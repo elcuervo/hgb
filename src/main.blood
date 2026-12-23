@@ -36,8 +36,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         },
     }
     if report {
-        let stages = inspect(source)
-        let text = "TOKENS\n${stages.tokens}\nAST\n${stages.tree}\nTYPES\n${stages.types}\nBLOOD\n${stages.blood}\nCOMPILER MODEL\n${stages.proof}\n"
+        let stages = inspect(source, false)
+        let text = "TOKENS\n${stages.tokens}\nAST\n${stages.tree}\nTYPES\n${stages.types}\nBLOOD\n${stages.blood}\nCOMPILER MODEL\n${model_report()}\n"
         if !write_output(text) { return 1 }
         if !stages.error.is_empty() {
             std.sys.Stdio.eprintln("$path:${stages.error}")

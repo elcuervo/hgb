@@ -1,0 +1,147 @@
+namespace viewer
+
+// Both diagrams come from hgb. Parentheses force the comparison to group
+// from the left, without changing the parser or the model being checked.
+@derive(Copy)
+priv struct Reduction { right: bool, intermediate: i64, result: i64 }
+
+priv struct Lab {
+    pieces: Vec<str>
+    normal: Option<Reduction>
+    left: Option<Reduction>
+    step: u64 = 2
+}
+
+priv fn reduce(source: str) -> Option<Reduction> {
+    let parsed = hgb.inspect(source, true)
+    // The controls generate exactly three signed literals and two binary operators.
+    if !parsed.error.is_empty() { return .None }
+    let root = parsed.nodes[parsed.nodes.len() - 1]
+    let .Some(result) = root.folded else { return .None }
+    let rhs = parsed.nodes[root.inputs[1]]
+    let right = rhs.folded.is_some()
+    let first = if right { rhs.folded } else { parsed.nodes[root.inputs[0]].folded }
+    let .Some(intermediate) = first else { return .None }
+    .Some(Reduction { right, intermediate, result })
+}
+
+priv fn evaluate(parts: Vec<str>) -> (Option<Reduction>, Option<Reduction>) {
+    let prefix = "${parts[0]} ${parts[1]} ${parts[2]}"
+    let suffix = "${parts[3]} ${parts[4]}"
+    (reduce("puts $prefix $suffix"), reduce("puts ($prefix) $suffix"))
+}
+
+priv fn new_lab() -> Lab {
+    let parts: Vec<str> = ["1", "+", "2", "*", "2"]
+    let (normal, left) = evaluate(parts)
+    Lab { pieces: move parts, normal, left }
+}
+
+priv fn cycle(mut lab: Lab, i: u64) {
+    lab.pieces[i] = match lab.pieces[i] {
+        "-1" => "0", "0" => "1", "1" => "2", "2" => "-1",
+        "+" => "-", "-" => "*", _ => "+",
+    }
+    let (normal, left) = evaluate(lab.pieces)
+    lab.normal = normal
+    lab.left = left
+}
+
+priv fn equation(mut v: ui.View<Msg>, key: str, label: str, color: u32, size: f32) {
+    v.col(key, ui.Box { w: .Fill, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        v.text_box("value", label, .Fill, .Hug, tile(mut v, color, size))
+    }
+}
+
+priv fn diagram(mut v: ui.View<Msg>, key: str, title: str, lab: Lab, r: Reduction, width: f32, color: u32) {
+    let first = if r.right { 3u64 } else { 1u64 }
+    let second = 4 - first
+    let w = width - 36.0
+    let dim = 0x717787u32
+    let ink = if lab.step >= 1 { color } else { dim }
+    let finish = if lab.step == 2 { color } else { dim }
+    let p = lab.pieces
+    v.col(key, ui.Box { w: .Fill, style: panel_style(mut v), pad: ui.Insets.all(18.0) }) { mut v =>
+        v.row("title", ui.Box { align: .Center }) { mut v =>
+            v.text("title", title, type_style(mut v, 16.0, ui.FACE_SEMIBOLD, INK))
+            v.space()
+            v.text("order", if r.right { "right pair first" } else { "left pair first" }, type_style(mut v, 13.0, ui.FACE_MONO, color))
+        }
+        v.spacer("gap", .Fill, .Fixed(18.0))
+        v.row("values", ui.Box {}) { mut v =>
+            equation(mut v, "a", p[0], if r.right { MUTED } else { color }, 18.0)
+            equation(mut v, "b", p[2], color, 18.0)
+            equation(mut v, "c", p[4], if r.right { color } else { MUTED }, 18.0)
+        }
+        v.canvas_static("pair", ui.Size { w, h: 40.0 }) { mut c =>
+            wire(mut c, w / 6.0, w * 0.25, 40.0, if r.right { MUTED } else { ink })
+            wire(mut c, w * 0.5, if r.right { w * 0.75 } else { w * 0.25 }, 40.0, ink)
+            wire(mut c, w * 5.0 / 6.0, w * 0.75, 40.0, if r.right { ink } else { MUTED })
+        }
+        let partial = if lab.step >= 1 { "${r.intermediate}" } else { "?" }
+        let expr = "${p[first - 1]} ${p[first]} ${p[first + 1]} = $partial"
+        v.row("reduced", ui.Box {}) { mut v =>
+            if r.right { equation(mut v, "a", p[0], MUTED, 16.0) }
+            equation(mut v, "pair", expr, ink, 16.0)
+            if !r.right { equation(mut v, "c", p[4], MUTED, 16.0) }
+        }
+        v.canvas_static("join", ui.Size { w, h: 40.0 }) { mut c =>
+            wire(mut c, w * 0.25, w * 0.5, 40.0, finish)
+            wire(mut c, w * 0.75, w * 0.5, 40.0, finish)
+        }
+        let result = if lab.step == 2 { "${r.result}" } else { "?" }
+        let answer = if r.right { "${p[0]} ${p[second]} $partial = $result" }
+            else { "$partial ${p[second]} ${p[4]} = $result" }
+        v.text_box("answer", answer, .Fill, .Hug, tile(mut v, finish, 21.0))
+    }
+}
+
+priv fn draw_lab(s: State, mut v: ui.View<Msg>) {
+    let lab = s.lab
+    let wide = v.width() >= 800.0
+    let width = if wide { (v.width() - 44.0) * 0.5 } else { v.width() - 32.0 }
+    let .Some(normal) = lab.normal else { v.text("missing", "The original expression did not fold.", ui.StyleId.none()); return }
+    let .Some(left) = lab.left else { v.text("missing", "The grouped expression did not fold.", ui.StyleId.none()); return }
+    let match_result = normal.result == left.result
+    let color = if match_result { ACCENT } else { ROSE }
+    let title = type_style(mut v, 15.0, ui.FACE_SEMIBOLD, INK)
+    let hint = type_style(mut v, 13.0, ui.FACE_REGULAR, MUTED)
+    v.scroll("lab", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        v.row("edit", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.all(12.0), style: panel_style(mut v) }) { mut v =>
+            if wide {
+                v.col("legend", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    v.text("name", "Operator precedence", title)
+                    v.text("hint", "Click a number or operator to change it.", hint)
+                }
+            }
+            for i in 0..lab.pieces.len() {
+                let tint = if i % 2 == 0 { ACCENT } else { GOLD }
+                v.button_box("part$i", lab.pieces[i], if wide { .Fixed(52.0) } else { .Fill }, .Fixed(42.0), tile(mut v, tint, 18.0), .Cycle(i))
+            }
+            if wide { v.space() }
+            choice(mut v, "Reset", .Hug, false, .Reset)
+        }
+        if wide {
+            v.row("compare", ui.Box { gap: 12.0 }) { mut v =>
+                diagram(mut v, "ruby", "Ruby precedence", lab, normal, width, MINT)
+                diagram(mut v, "left", "Forced left to right", lab, left, width, color)
+            }
+        } else {
+            diagram(mut v, "ruby", "Ruby precedence", lab, normal, width, MINT)
+            diagram(mut v, "left", "Forced left to right", lab, left, width, color)
+        }
+        v.row("steps", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+            choice(mut v, "Start", .Hug, lab.step == 0, .FoldStep(0))
+            choice(mut v, "First fold", .Hug, lab.step == 1, .FoldStep(1))
+            choice(mut v, "Result", .Hug, lab.step == 2, .FoldStep(2))
+            let note = if lab.step < 2 { "Follow the wires to combine each pair." }
+                else if match_result { "Both groupings produce the same value here." }
+                else { "Different results: multiplication takes precedence." }
+            v.text_box("note", note, .Fill, .Hug, type_style(mut v, 14.0, ui.FACE_MEDIUM, if lab.step < 2 { MUTED } else { color }))
+        }
+        v.col("proof", ui.Box { gap: 6.0, pad: ui.Insets.all(16.0), style: panel_style(mut v) }) { mut v =>
+            v.text("title", "Blood verify   /   bounded arithmetic model", title)
+            v.text_box("report", s.proof, .Fill, .Hug, type_style(mut v, 13.0, ui.FACE_MONO, MUTED))
+        }
+    }
+}

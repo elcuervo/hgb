@@ -1,0 +1,78 @@
+namespace viewer
+
+test "graph follows branch operands and recursive calls without expanding forever" {
+    let s = initial("", "")
+    let w = ui.Scene.open<Msg>(512, 1120.0, 740.0)
+    defer w.close()
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let root = s.graph.focus
+    assert s.snapshot.nodes[root].label == "if"
+    let graph = ui.key("root").child("panes").child("graph")
+    let operands = graph.child("flow").index(0).child("operands")
+    w.input_with(mut s, .Activate(operands.index(2).child("node").child("go")), draw, scene_on)
+    assert s.snapshot.nodes[s.graph.focus].label == "Plus"
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate(operands.index(0).child("node").child("go")), draw, scene_on)
+    assert s.snapshot.nodes[s.graph.focus].target == .Some(root)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate(graph.child("flow").child("target")), draw, scene_on)
+    assert s.graph.focus == root
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate(graph.child("bar").child("Back")), draw, scene_on)
+    assert s.snapshot.nodes[s.graph.focus].label == "fib()"
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate(ui.key("root").child("toolbar").child("samples").child("Math")), draw, scene_on)
+    assert s.graph.history.is_empty() && s.snapshot.nodes[s.graph.focus].folded == .Some(5)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let line = ui.key("root").child("panes").child("source").child("math.rb").index(2).child("code")
+    w.input_with(mut s, .Activate(line), draw, scene_on)
+    assert s.snapshot.nodes[s.graph.focus].folded == .Some(6)
+}
+
+test "wide arrays page through siblings and Back restores the selected page" {
+    let s = initial("a.rb", "puts [1, 2, 3, 4]")
+    let w = ui.Scene.open<Msg>(512, 1120.0, 740.0)
+    defer w.close()
+    let shell = ui.FakeShell {}
+    let graph = ui.key("root").child("panes").child("graph")
+    let flow = graph.child("flow")
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate(flow.child("paging").child("More")), draw, scene_on)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let last = flow.index(3).child("operands").index(0).child("node").child("go")
+    w.input_with(mut s, .Activate(last), draw, scene_on)
+    assert s.snapshot.nodes[s.graph.focus].label == "4"
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate(graph.child("bar").child("Back")), draw, scene_on)
+    assert s.graph.start == 3 && s.snapshot.nodes[s.graph.focus].label == "Array"
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate(flow.child("paging").child("Earlier")), draw, scene_on)
+    assert s.graph.start == 0
+}
+
+test "model controls recompute both groupings and reset after a negative operand" {
+    let s = initial("", "")
+    let w = ui.Scene.open<Msg>(512, 1120.0, 740.0)
+    defer w.close()
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .Char('5') }, draw, scene_on)
+    assert s.lab.normal is .Some(n) && n.right && n.intermediate == 4 && n.result == 5
+    assert s.lab.left is .Some(l) && !l.right && l.intermediate == 3 && l.result == 6
+    let lab = ui.key("root").child("lab")
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate(lab.child("steps").child("First fold")), draw, scene_on)
+    assert s.lab.step == 1
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate(lab.child("edit").child("part4")), draw, scene_on)
+    assert s.lab.normal is .Some(n) && n.result == -1
+    assert s.lab.left is .Some(l) && l.result == -3
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate(lab.child("edit").child("part3")), draw, scene_on)
+    assert s.lab.normal is .Some(n) && !n.right && n.result == 2
+    assert s.lab.left is .Some(l) && l.result == 2
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate(lab.child("edit").child("Reset")), draw, scene_on)
+    assert s.lab.step == 2 && s.lab.normal is .Some(n) && n.result == 5
+}

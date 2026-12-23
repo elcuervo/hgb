@@ -69,7 +69,7 @@ priv fn explore_folding() -> verify.Explored<FoldCase, FoldAction, verify.Exact<
     spec.try_explore(.{ name: "integer folding" })
 }
 
-priv fn model_report() -> str {
+pub fn model_report() -> str {
     let run = explore_folding()
     let counts = "${run.space.states_len()} states, ${run.space.generated_edges()} edges"
     let verdict = match run.verdict {

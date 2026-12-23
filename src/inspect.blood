@@ -7,7 +7,7 @@ pub struct Snapshot {
     pub types: str = ""
     pub blood: str = ""
     pub error: str = ""
-    pub proof: str
+    pub nodes: Vec<Expression> = []
 }
 
 priv fn operator_label(op: Operator) -> str {
@@ -123,35 +123,103 @@ priv fn type_listing(p: Program, types: Vec<Type>) -> str {
     out
 }
 
-priv fn inspect_stages(source: str, mut snapshot: Snapshot) fails { CompileError } {
+/// Keep the parser's IDs and edges even when folding replaces a binary node.
+pub struct Expression {
+    pub line: u64
+    pub column: u64
+    pub label: str
+    pub inputs: Vec<u64> = []
+    pub target: Option<u64> = .None
+    pub inferred: str = ""
+    pub folded: Option<i64> = .None
+}
+
+priv fn describe(p: Program, source: str, id: u64) -> Expression {
+    let at = p.nodes[id].at
+    let node = Expression { line: at.line, column: at.column, label: "" }
+    let token = source[at.start..at.end]
+    node.label = match p.nodes[id].expr {
+        .Param => "parameter $token",
+        .Integer(n) => "$n",
+        .Text(_) => "string",
+        .Read(binding) => {
+            node.target = .Some(binding)
+            "read $token"
+        },
+        .Array(items) => {
+            node.inputs = items.clone()
+            "Array"
+        },
+        .Filled(count, value) => {
+            node.inputs = [count, value]
+            "Array.new"
+        },
+        .Index(array, index) => {
+            node.inputs = [array, index]
+            "index"
+        },
+        .Length(array) => {
+            node.inputs = [array]
+            "length"
+        },
+        .Binary(op, a, b) => {
+            node.inputs = [a, b]
+            operator_label(op)
+        },
+        .Call(f, args) => {
+            node.inputs = args.clone()
+            node.target = .Some(p.functions[f].body)
+            "${p.functions[f].name}()"
+        },
+        .Branch(c, yes, no) => {
+            node.inputs = [c, yes, no]
+            "if"
+        },
+    }
+    node
+}
+
+priv fn inspect_stages(source: str, graph: bool, mut snapshot: Snapshot) fails { CompileError } {
     let tokens = lex(source)?
     snapshot.tokens = token_listing(source, tokens)
     let p = parse_tokens(source.clone(), move tokens)?
     snapshot.tree = tree_listing(p)
+    if graph {
+        for id in 0..p.nodes.len() { snapshot.nodes.push(describe(p, source, id)) }
+    }
     fold(mut p)?
+    for id in 0..snapshot.nodes.len() {
+        if !snapshot.nodes[id].inputs.is_empty() && p.nodes[id].expr is .Integer(n) {
+            snapshot.nodes[id].folded = .Some(n)
+        }
+    }
     let types = infer(p)?
+    for id in 0..snapshot.nodes.len() { snapshot.nodes[id].inferred = ruby_type(types[id]) }
     snapshot.types = type_listing(p, types)
     snapshot.blood = emit(p, types)
 }
 
 /// Inspect without running the input program or invoking the native toolchain.
-pub fn inspect(source: str) -> Snapshot {
-    let snapshot = Snapshot { proof: model_report() }
-    inspect_stages(source, mut snapshot) catch {
+pub fn inspect(source: str, graph: bool) -> Snapshot {
+    let snapshot = Snapshot {}
+    inspect_stages(source, graph, mut snapshot) catch {
         CompileError { line, column, message } => snapshot.error = "$line:$column: $message",
     }
     snapshot
 }
 
 test "inspection preserves the parsed expression before folding" {
-    let view = inspect("puts 6 * 7")
+    let view = inspect("puts 6 * 7", true)
+    assert view.nodes[2].inputs == [0, 1] && view.nodes[2].folded == .Some(42)
+    assert view.nodes[2].column == 8 && view.nodes[2].inferred == "Integer"
     assert view.tree.contains("Star")
     assert view.types.contains("Integer  42")
     assert view.blood == compile("puts 6 * 7")?
 }
 
 test "a type error preserves the syntax and stops emission" {
-    let view = inspect("puts [1, 'bad']")
+    let view = inspect("puts [1, 'bad']", true)
+    assert view.nodes[2].inputs == [0, 1] && view.nodes[2].inferred.is_empty()
     assert view.error.contains("1:10:")
     assert view.tree.contains("Array") && !view.tokens.is_empty()
     assert view.blood.is_empty() && view.types.is_empty()
