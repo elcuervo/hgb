@@ -1,0 +1,66 @@
+namespace hgb
+
+@derive(Copy, Eq)
+priv enum Type { Int, Bool, Text }
+
+priv struct Inference {
+    types: Vec<Option<Type>> = []
+    known: u64 = 0
+}
+
+priv fn Inference.require(mut s: Inference, id: u64, ty: Type, at: Token) fails { CompileError } {
+    if s.types[id] is .Some(found) {
+        if found != ty { fail diagnostic(at, "incompatible types") }
+    } else {
+        s.types[id] = .Some(ty)
+        s.known += 1
+    }
+}
+
+priv fn Inference.same(mut s: Inference, a: u64, b: u64, at: Token) fails { CompileError } {
+    if s.types[a] is .Some(ty) {
+        s.require(b, ty, at)?
+    } else if s.types[b] is .Some(other) {
+        s.require(a, other, at)?
+    }
+}
+
+// Each slot can go from unknown to concrete only once. A recursive call
+// shares the type of the method's result, not a fresh type at each call.
+priv fn infer(program: Program) -> Vec<Type> fails { CompileError } {
+    let s = Inference {}
+    for _ in program.nodes { s.types.push(.None) }
+    loop {
+        let before = s.known
+        for id in 0..program.nodes.len() {
+            let at = program.nodes[id].at
+            match program.nodes[id].expr {
+                .Param => {},
+                .Integer(_) => s.require(id, .Int, at)?,
+                .Text(_) => s.require(id, .Text, at)?,
+                .Read(binding) => s.same(id, binding, at)?,
+                .Binary(op, a, b) => {
+                    s.require(a, .Int, at)?
+                    s.require(b, .Int, at)?
+                    s.require(id, if op is .Plus | .Minus | .Star { .Int } else { .Bool }, at)?
+                },
+                .Branch(cond, yes, no) => {
+                    s.require(cond, .Bool, at)?
+                    s.same(id, yes, at)?
+                    s.same(id, no, at)?
+                },
+                .Call(f, args) => {
+                    for i in 0..args.len() { s.same(args[i], program.functions[f].params[i], at)? }
+                    s.same(id, program.functions[f].body, at)?
+                },
+            }
+        }
+        if before == s.known { break }
+    }
+    let types: Vec<Type> = []
+    for i in 0..s.types.len() {
+        let .Some(ty) = s.types[i] else { fail diagnostic(program.nodes[i].at, "cannot infer type") }
+        types.push(ty)
+    }
+    types
+}

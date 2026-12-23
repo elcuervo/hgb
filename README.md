@@ -1,36 +1,44 @@
-# bruby
+# hgb
 
-A small Ruby-to-C compiler written in [Blood](https://github.com/anomalyco/blood). The resulting executable uses libc, not a Ruby runtime.
+A small ahead-of-time Ruby compiler written in [Blood](https://github.com/anomalyco/blood). It parses Ruby, infers one concrete signature per method, emits Blood source and uses `blood build` to produce a standalone native executable. No Ruby interpreter is needed.
 
-## Run the example
-
-With Nix flakes enabled:
+## Try it
 
 ```sh
-nix develop
-mkdir -p build
-blood run -- examples/hello.rb > build/hello.c
-clang -std=c11 build/hello.c -o build/hello
-./build/hello
+nix run . -- examples/fib.rb -o fib
+./fib
 ```
 
-Expected output:
+This prints `0`, `1`, `55` and `6765` on separate lines. To inspect the generated Blood instead of building an executable, omit `-o`:
 
-```text
-Hello from bruby!
-42
+```sh
+nix run . -- examples/fib.rb
 ```
 
-The flake supplies Blood 0.0.20, its precompiled standard library and Clang on Apple Silicon macOS and x86-64 or arm64 Linux. No global Blood install is needed.
+`hgb FILE.rb -o PATH` builds in a temporary Blood package, separate from the project. Without `-o`, stdout contains only the generated source. Syntax and type errors go to stderr with the Ruby line and byte column.
 
 ## Ruby subset
 
-One `puts` per line, with zero or one argument. Blank lines and `#` comments are allowed. Arguments can be single- or double-quoted UTF-8 strings without escapes or interpolation, or decimal integers with `+`, `-` and `*`. The compiler folds arithmetic using checked signed 64-bit integers. No variables, parentheses or other Ruby statements yet.
+- Top-level `puts` with zero or one argument, assignments, blank lines and `#` comments.
+- Decimal signed 64-bit integers, `+`, `-`, `*`, parentheses, and integer comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`). Literal arithmetic is checked and folded during compilation.
+- Single- and double-quoted UTF-8 strings without escapes or Ruby interpolation.
+- Top-level `def` with parenthesized parameters and calls. Define methods before calling them. Self-recursion is supported.
+- Methods can assign locals before their result expression. Results can use `if`/`else`/`end` with a boolean condition, an implicit return, explicit `return`, or a `return value if condition` guard.
 
-`bruby FILE.rb` writes C to stdout. Unsupported syntax produces a diagnostic on stderr with a line and byte column, and no partial C output.
+Each parameter and result must resolve to a single integer, boolean or string type. There is no dynamic dispatch, arbitrary-precision arithmetic, or Ruby object runtime.
 
 ## Develop
 
-In `nix develop`, use `blood test` while editing, then `blood check`, `blood lint` and `blood build -o bruby`. See the [Blood skill](https://github.com/anomalyco/blood/blob/v0.0.20/skills/blood/SKILL.md) or `blood guide` for language help.
+The Nix flake pins Blood 0.0.20 and its standard library for Apple Silicon macOS and x86-64 or arm64 Linux.
 
-From outside the shell, `nix build` creates `result/bin/bruby`, `nix run . -- examples/hello.rb` prints C, and `nix flake check` runs the Blood checks and compiles and runs the example.
+```sh
+nix develop
+blood test
+blood check
+blood lint
+blood build -o hgb
+./hgb examples/fib.rb -o fib
+./fib
+```
+
+`nix build` packages the compiler with its Blood toolchain. `nix flake check` runs the Blood tests and checks native output. See the [Blood skill](https://github.com/anomalyco/blood/blob/v0.0.20/skills/blood/SKILL.md) or `blood guide` for language help.

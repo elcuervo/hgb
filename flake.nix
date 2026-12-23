@@ -1,5 +1,5 @@
 {
-  description = "bruby — a small Ruby-to-C compiler written in Blood";
+  description = "hgb — a Ruby-to-Blood ahead-of-time compiler";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
@@ -45,40 +45,54 @@
             '';
             meta.mainProgram = "blood";
           };
-          bruby = clangStdenv.mkDerivation {
-            pname = "bruby";
+          hgb = clangStdenv.mkDerivation {
+            pname = "hgb";
             version = "0.1.0";
             src = lib.fileset.toSource {
               root = ./.;
               fileset = lib.fileset.fileFilter (file: file.hasExt "blood") ./.;
             };
-            nativeBuildInputs = [ blood ];
+            nativeBuildInputs = [ blood pkgs.makeWrapper ];
             buildPhase = ''
-              blood build -o bruby
+              blood build -o hgb
             '';
             installPhase = ''
-              install -Dm755 bruby $out/bin/bruby
+              install -Dm755 hgb $out/bin/hgb
+              wrapProgram $out/bin/hgb --prefix PATH : ${lib.makeBinPath [ blood ]}
             '';
-            meta.mainProgram = "bruby";
+            meta.mainProgram = "hgb";
           };
         in {
-          packages = { inherit blood bruby; default = bruby; };
+          packages = { inherit blood hgb; default = hgb; };
           shell = (pkgs.mkShell.override { stdenv = clangStdenv; }) {
             packages = [ blood ];
           };
-          check = pkgs.runCommandCC "bruby-check" { nativeBuildInputs = [ blood bruby ]; } ''
-            cp -r ${bruby.src}/. .
+          check = pkgs.runCommand "hgb-check" { nativeBuildInputs = [ blood hgb ]; } ''
+            cp -r ${hgb.src}/. .
             blood test
             blood check
             blood lint
-            bruby ${./examples/hello.rb} > hello.c
-            $CC -std=c11 -Wall -Werror hello.c -o hello
+            hgb ${./examples/hello.rb} -o hello
             ./hello > actual
-            printf 'Hello from bruby!\n42\n' | diff -u - actual
+            printf 'Hello from hgb!\n42\n' | diff -u - actual
+
+            hgb ${./examples/fib.rb} -o fib
+            ./fib > actual
+            printf '0\n1\n55\n6765\n' | diff -u - actual
+
+            cat > strings.rb <<'RUBY'
+            # heading
+            puts 'café # "hi"' # comment
+            puts
+            puts '$name'
+            RUBY
+            hgb strings.rb -o strings
+            ./strings > actual
+            printf 'café # "hi"\n\n$name\n' | diff -u - actual
 
             printf 'puts 1\nputs 2 +\n' > invalid.rb
-            if bruby invalid.rb > invalid.c 2> diagnostic; then exit 1; fi
-            test ! -s invalid.c
+            if hgb invalid.rb > invalid.blood 2> diagnostic; then exit 1; fi
+            test ! -s invalid.blood
             grep -q '^invalid.rb:2:9:' diagnostic
             touch $out
           '';

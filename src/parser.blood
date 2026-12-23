@@ -1,0 +1,210 @@
+namespace hgb
+
+// Expression IDs index Program.nodes. Reads refer to the binding visible at
+// the time of the read, so a later assignment cannot change an earlier one.
+priv enum Expr {
+    Param, Integer(i64), Text(str), Read(u64), Binary(Operator, u64, u64),
+    Call(u64, Vec<u64>), Branch(u64, u64, u64),
+}
+
+priv struct Node { at: Token, expr: Expr }
+
+@derive(Copy)
+priv enum Statement { Bind(u64), Print(Option<u64>) }
+priv struct Function {
+    name: str
+    params: Vec<u64>
+    bindings: Vec<u64>
+    body: u64
+}
+priv struct Program {
+    nodes: Vec<Node> = []
+    functions: Vec<Function> = []
+    main: Vec<Statement> = []
+}
+
+priv struct Parser {
+    source: str
+    tokens: Vec<Token>
+    pos: u64 = 0
+    locals: Map<str, u64> = Map.new()
+    methods: Map<str, u64> = Map.new()
+    program: Program = Program {}
+}
+
+priv fn Parser.peek(p: Parser) -> Token { p.tokens[p.pos] }
+
+priv fn Parser.take(mut p: Parser, kind: Kind) -> bool {
+    if p.peek().kind != kind { return false }
+    p.pos += 1
+    true
+}
+
+priv fn Parser.expect(mut p: Parser, kind: Kind, message: str) -> Token fails { CompileError } {
+    let t = p.peek()
+    if !p.take(kind) { fail diagnostic(t, message.clone()) }
+    t
+}
+
+priv fn Parser.newline(mut p: Parser) fails { CompileError } {
+    if p.peek().kind == .Eof { return }
+    let _ = p.expect(.Newline, "expected end of line")?
+    while p.take(.Newline) {}
+}
+
+priv fn Parser.node(mut p: Parser, at: Token, move expr: Expr) -> u64 {
+    let id = p.program.nodes.len()
+    p.program.nodes.push(Node { at, expr: move expr })
+    id
+}
+
+priv fn Parser.primary(mut p: Parser) -> u64 fails { CompileError } {
+    let t = p.peek()
+    if p.take(.Open) {
+        let id = p.expression(1)?
+        let _ = p.expect(.Close, "expected ')'")?
+        return id
+    }
+    if p.take(.String) {
+        let text = p.source[t.start + 1..t.end - 1].clone()
+        return p.node(t, .Text(move text))
+    }
+    if p.take(.Name) {
+        let name = p.source[t.start..t.end]
+        if p.peek().kind != .Open {
+            let .Some(id) = p.locals.lookup(name) else { fail diagnostic(t, "unknown local '$name'") }
+            return p.node(t, .Read(id))
+        }
+        let .Some(f) = p.methods.lookup(name) else { fail diagnostic(t, "unknown method '$name'") }
+        p.pos += 1
+        let args: Vec<u64> = []
+        if !p.take(.Close) {
+            loop {
+                args.push(p.expression(1)?)
+                if !p.take(.Comma) { break }
+            }
+            let _ = p.expect(.Close, "expected ')' after arguments")?
+        }
+        if args.len() != p.program.functions[f].params.len() { fail diagnostic(t, "wrong number of arguments") }
+        return p.node(t, .Call(f, move args))
+    }
+    let _ = p.take(.Op(.Minus))
+    let digits = p.expect(.Number, "expected expression")?
+    let value = std.num.parse_i64(p.source[t.start..digits.end]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail diagnostic(t, "integer out of range"),
+    }
+    p.node(t, .Integer(value))
+}
+
+priv fn precedence(k: Operator) -> u64 {
+    match k {
+        .Eq | .Ne => 1,
+        .Lt | .Le | .Gt | .Ge => 2,
+        .Plus | .Minus => 3,
+        .Star => 4,
+    }
+}
+
+priv fn Parser.expression(mut p: Parser, min: u64) -> u64 fails { CompileError } {
+    let lhs = p.primary()?
+    while p.peek().kind is .Op(op) {
+        if precedence(op) < min { break }
+        let at = p.peek()
+        p.pos += 1
+        let rhs = p.expression(precedence(op) + 1)?
+        lhs = p.node(at, .Binary(op, lhs, rhs))
+    }
+    lhs
+}
+
+priv fn Parser.assignment(mut p: Parser) -> u64 fails { CompileError } {
+    let t = p.peek()
+    p.pos += 1
+    let _ = p.expect(.Assign, "expected assignment")?
+    let id = p.expression(1)?
+    p.locals.insert(p.source[t.start..t.end].clone(), id)
+    p.newline()?
+    id
+}
+
+// Ruby's last expression is the method result, including the selected arm of an if.
+priv fn Parser.result(mut p: Parser) -> u64 fails { CompileError } {
+    let t = p.peek()
+    if p.take(.If) {
+        let condition = p.expression(1)?
+        p.newline()?
+        let yes = p.result()?
+        let _ = p.expect(.Else, "expected else")?
+        p.newline()?
+        let no = p.result()?
+        let _ = p.expect(.End, "expected end of if")?
+        p.newline()?
+        return p.node(t, .Branch(condition, yes, no))
+    }
+    let explicit = p.take(.Return)
+    let value = p.expression(1)?
+    if explicit && p.take(.If) {
+        let condition = p.expression(1)?
+        p.newline()?
+        let rest = p.result()?
+        return p.node(t, .Branch(condition, value, rest))
+    }
+    p.newline()?
+    value
+}
+
+priv fn Parser.function(mut p: Parser) fails { CompileError } {
+    let t = p.expect(.Name, "expected method name")?
+    let name = p.source[t.start..t.end].clone()
+    if p.methods.contains(name) { fail diagnostic(t, "duplicate method") }
+    let outer = std.mem.replace(mut p.locals, Map.new())
+    let params: Vec<u64> = []
+    let _ = p.expect(.Open, "expected '(' after method name")?
+    if !p.take(.Close) {
+        loop {
+            let param = p.expect(.Name, "expected parameter name")?
+            let key = p.source[param.start..param.end].clone()
+            if p.locals.contains(key) { fail diagnostic(param, "duplicate parameter") }
+            let id = p.node(param, .Param)
+            params.push(id)
+            p.locals.insert(move key, id)
+            if !p.take(.Comma) { break }
+        }
+        let _ = p.expect(.Close, "expected ')' after parameters")?
+    }
+    p.newline()?
+    // Register the signature before parsing recursive calls in the body.
+    let f = p.program.functions.len()
+    p.methods.insert(name.clone(), f)
+    p.program.functions.push(Function { name: move name, params: move params, bindings: [], body: 0 })
+    while p.peek().kind == .Name && p.tokens[p.pos + 1].kind == .Assign {
+        let id = p.assignment()?
+        p.program.functions[f].bindings.push(id)
+    }
+    let body = p.result()?
+    p.program.functions[f].body = body
+    let _ = p.expect(.End, "expected end of method")?
+    p.newline()?
+    p.locals = move outer
+}
+
+priv fn parse(move source: str) -> Program fails { CompileError } {
+    let tokens = lex(source)?
+    let p = Parser { source: move source, tokens: move tokens }
+    while p.take(.Newline) {}
+    while p.peek().kind != .Eof {
+        if p.take(.Def) {
+            p.function()?
+        } else if p.take(.Puts) {
+            let value: Option<u64> = if p.peek().kind is .Newline | .Eof { .None } else { .Some(p.expression(1)?) }
+            p.program.main.push(.Print(value))
+            p.newline()?
+        } else if p.peek().kind == .Name {
+            let id = p.assignment()?
+            p.program.main.push(.Bind(id))
+        } else {
+            fail diagnostic(p.peek(), "expected def, assignment or puts")
+        }
+    }
+    move p.program
+}

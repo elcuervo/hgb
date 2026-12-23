@@ -1,13 +1,25 @@
-namespace bruby
+namespace hgb
 
-test "integer precedence and left associativity" {
-    let code = compile("puts 10 - 3 * 4 - 1\nputs -4 * -5 + 1")?
-    assert code.contains("puts(\"-3\");\n    puts(\"21\");")
+test "integer precedence, parentheses and left associativity" {
+    let p = parse("puts 10 - 3 * 4 - 1\nputs -4 * (-5 + 1)")?
+    fold(mut p)?
+    let .Print(.Some(a)) = p.main[0] else { assert false; return }
+    let .Print(.Some(b)) = p.main[1] else { assert false; return }
+    assert p.nodes[a].expr is .Integer(-3)
+    assert p.nodes[b].expr is .Integer(16)
 }
 
-test "quotes, UTF-8, comments and blank puts" {
-    let code = compile("# heading\n\n  puts 'café # \"hi\"' # comment\nputs\n")?
-    assert code.contains("puts(\"café # \\\"hi\\\"\");\n    puts(\"\");")
+test "recursive result and arguments share a concrete integer type" {
+    let p = parse("def f(n)\n  return n if n <= 1\n  f(n - 1) + f(n - 2)\nend\nputs f(7)")?
+    let types = infer(p)?
+    assert types[p.functions[0].params[0]] == .Int
+    assert types[p.functions[0].body] == .Int
+}
+
+test "inference propagates from the caller through an identity method" {
+    let p = parse("def id(x)\n x\nend\nputs id('hello')")?
+    let types = infer(p)?
+    assert types[p.functions[0].body] == .Text
 }
 
 test "unsupported input reports its source position" {
@@ -16,7 +28,16 @@ test "unsupported input reports its source position" {
 }
 
 test "reject invalid literals and overflowing arithmetic" {
-    for source in ["puts 'oops", "puts \"#{1}\"", "puts 010", "puts 1 +", "puts 9223372036854775808", "puts 9223372036854775807 + 1", "puts 5000000000 * 5000000000"] {
-        assert (try compile(source)).is_err()
-    }
+    let cases = ["puts 'oops", "puts \"#{1}\"", "puts 010", "puts 1 +", "puts 9223372036854775808", "puts 9223372036854775807 + 1", "puts 5000000000 * 5000000000"]
+    for source in move cases { assert (try compile(move source)).is_err() }
+}
+
+test "reject unresolved names, bad calls, incomplete branches and conflicting types" {
+    let cases = [
+        "puts missing(1)", "puts x", "def f(n)\n n\nend\nputs f()",
+        "def f(n)\n if n < 2\n n\n end\nend",
+        "def f(n)\n if n < 2\n 'x'\n else\n n\n end\nend\nputs f(1)",
+        "def id(x)\n x\nend\nputs id(1)\nputs id('x')",
+    ]
+    for source in move cases { assert (try compile(move source)).is_err() }
 }

@@ -1,9 +1,25 @@
-namespace bruby
+namespace hgb
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn build(code: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("hgb")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    std.sys.write_text(dir.join("package.blood")?, "Package { name: \"program\", entry: \"program.main\" }\n")?
+    std.sys.write_text(dir.join("main.blood")?, code)?
+    let cmd = std.sys.command("blood")
+    std.sys.in_dir(mut cmd, dir.path())
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, std.path.join(std.path.resolve(".")?, output))
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status is .Code(0) { return 0 }
+    std.sys.Stdio.eprintln("Blood build failed:\n${result.stdout}${result.stderr}")
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let args = std.os.args()
-    if args.len() != 1 {
-        std.sys.Stdio.eprintln("usage: bruby FILE.rb > FILE.c")
+    if args.len() != 1 && !(args.len() == 3 && args[1] == "-o") {
+        std.sys.Stdio.eprintln("usage: hgb FILE.rb [-o EXECUTABLE]")
         return 2
     }
     let path = args[0]
@@ -17,15 +33,23 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             return 1
         },
     }
-    let code = compile(source) catch {
+    let code = compile(move source) catch {
         CompileError { line, column, message } => {
             std.sys.Stdio.eprintln("$path:$line:$column: $message")
             return 1
         },
     }
+    if args.len() == 3 {
+        return build(code, args[2]) catch {
+            std.sys.IoError { path: failed, .. } => {
+                std.sys.Stdio.eprintln("hgb: cannot build native program: $failed")
+                return 1
+            },
+        }
+    }
     std.sys.Stdio.write_out(code) catch {
         std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("bruby: cannot write output")
+            std.sys.Stdio.eprintln("hgb: cannot write output")
             return 1
         },
     }
