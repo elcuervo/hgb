@@ -3,4 +3,5 @@ Package {
     version: "0.1.0"
     src: "src"
     entry: "hgb.main"
+    deps: [Dep { name: "verify" }]
 }

@@ -1,5 +1,7 @@
 .blood/
 /hgb
+/hgb-viewer
+/pkg/
 /fib
 /result*
 /build/

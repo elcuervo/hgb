@@ -1,7 +1,7 @@
 namespace hgb
 
 @derive(Copy, Eq)
-priv enum Type { Int, Bool, Text }
+priv enum Type { Int, Bool, Text, Array }
 
 priv struct Inference {
     types: Vec<Option<Type>> = []
@@ -25,6 +25,25 @@ priv fn Inference.same(mut s: Inference, a: u64, b: u64, at: Token) fails { Comp
     }
 }
 
+priv fn Inference.statements(mut s: Inference, program: Program, stmts: Vec<Statement>) fails { CompileError } {
+    for stmt in stmts {
+        match stmt {
+            .While(condition, _) => s.require(condition, .Bool, program.nodes[condition].at)?,
+            .Store(slot, value) => s.same(slot, value, program.nodes[value].at)?,
+            .Push(array, value) => {
+                s.require(array, .Array, program.nodes[array].at)?
+                s.require(value, .Int, program.nodes[value].at)?
+            },
+            .Write(array, index, _, value) => {
+                s.require(array, .Array, program.nodes[array].at)?
+                s.require(index, .Int, program.nodes[index].at)?
+                s.require(value, .Int, program.nodes[value].at)?
+            },
+            .Bind(_) | .Print(_) | .EndLoop => {},
+        }
+    }
+}
+
 // Each slot can go from unknown to concrete only once. A recursive call
 // shares the type of the method's result, not a fresh type at each call.
 priv fn infer(program: Program) -> Vec<Type> fails { CompileError } {
@@ -42,7 +61,25 @@ priv fn infer(program: Program) -> Vec<Type> fails { CompileError } {
                 .Binary(op, a, b) => {
                     s.require(a, .Int, at)?
                     s.require(b, .Int, at)?
-                    s.require(id, if op is .Plus | .Minus | .Star { .Int } else { .Bool }, at)?
+                    s.require(id, if op is .Plus | .Minus | .Star | .Mod { .Int } else { .Bool }, at)?
+                },
+                .Array(items) => {
+                    for item in items { s.require(item, .Int, program.nodes[item].at)? }
+                    s.require(id, .Array, at)?
+                },
+                .Filled(count, fill) => {
+                    s.require(count, .Int, at)?
+                    s.require(fill, .Int, at)?
+                    s.require(id, .Array, at)?
+                },
+                .Index(array, index) => {
+                    s.require(array, .Array, at)?
+                    s.require(index, .Int, at)?
+                    s.require(id, .Int, at)?
+                },
+                .Length(array) => {
+                    s.require(array, .Array, at)?
+                    s.require(id, .Int, at)?
                 },
                 .Branch(cond, yes, no) => {
                     s.require(cond, .Bool, at)?
@@ -55,6 +92,8 @@ priv fn infer(program: Program) -> Vec<Type> fails { CompileError } {
                 },
             }
         }
+        s.statements(program, program.main)?
+        for f in program.functions { s.statements(program, f.statements)? }
         if before == s.known { break }
     }
     let types: Vec<Type> = []

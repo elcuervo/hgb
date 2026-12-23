@@ -41,3 +41,13 @@ test "reject unresolved names, bad calls, incomplete branches and conflicting ty
     ]
     for source in move cases { assert (try compile(move source)).is_err() }
 }
+
+test "reject ill-typed array operations and loop-carried values" {
+    let cases = [
+        "a = [1, 'two']", "a = []\na << 'text'", "puts [1]['x']", "puts 7.length",
+        "a = [1]\na[0] = 'text'", "puts Array.new('two', 0)", "puts 7 % 0",
+        "while 1\nend", "i = 1\nwhile i > 0\n i = 'x'\nend",
+        "while 1 < 0\n x = 1\nend\nputs x", "while 1 < 2\n puts 1",
+    ]
+    for source in move cases { assert (try compile(move source)).is_err() }
+}

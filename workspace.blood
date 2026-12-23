@@ -1,0 +1,9 @@
+Workspace {
+    toolchain: "0.0.20"
+    members: [
+        ".", "viewer", "pkg/verify", "pkg/abi",
+        "pkg/ui", "pkg/ui/app", "pkg/ui/authority", "pkg/ui/doc",
+        "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/tokens",
+    ]
+    default: [".", "viewer"]
+}

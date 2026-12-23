@@ -18,11 +18,13 @@ priv fn build(code: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Env, std
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let args = std.os.args()
-    if args.len() != 1 && !(args.len() == 3 && args[1] == "-o") {
-        std.sys.Stdio.eprintln("usage: hgb FILE.rb [-o EXECUTABLE]")
+    let report = args.len() > 0 && args[0] == "--inspect"
+    let valid = if report { args.len() == 2 } else { args.len() == 1 || (args.len() == 3 && args[1] == "-o") }
+    if !valid {
+        std.sys.Stdio.eprintln("usage: hgb FILE.rb [-o EXECUTABLE] | hgb --inspect FILE.rb")
         return 2
     }
-    let path = args[0]
+    let path = if report { args[1] } else { args[0] }
     let source = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("$path: cannot read file")
@@ -32,6 +34,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             std.sys.Stdio.eprintln("$path: expected UTF-8 source")
             return 1
         },
+    }
+    if report {
+        let stages = inspect(source)
+        let text = "TOKENS\n${stages.tokens}\nAST\n${stages.tree}\nTYPES\n${stages.types}\nBLOOD\n${stages.blood}\nCOMPILER MODEL\n${stages.proof}\n"
+        if !write_output(text) { return 1 }
+        if !stages.error.is_empty() {
+            std.sys.Stdio.eprintln("$path:${stages.error}")
+            return 1
+        }
+        return 0
     }
     let code = compile(move source) catch {
         CompileError { line, column, message } => {
@@ -47,11 +59,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             },
         }
     }
-    std.sys.Stdio.write_out(code) catch {
+    if write_output(code) { 0 } else { 1 }
+}
+
+priv fn write_output(text: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("hgb: cannot write output")
-            return 1
+            return false
         },
     }
-    0
+    true
 }

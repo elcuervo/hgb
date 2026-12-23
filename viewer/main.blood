@@ -1,0 +1,337 @@
+namespace viewer
+
+@derive(Copy, Eq)
+priv enum Input { File, Fib, Arrays, Loop }
+
+@derive(Copy, Eq)
+priv enum Stage { Tokens, Tree, Types, Blood, Model }
+
+@derive(Copy, Eq)
+priv enum Msg { Select(Input), Show(Stage) }
+
+priv struct State {
+    filename: str
+    file: str
+    input: Input
+    stage: Stage = .Blood
+    snapshot: hgb.Snapshot
+}
+
+priv fn source_text(input: Input, file: str) -> view str from { file } {
+    match input {
+        .File => file,
+        .Fib => """
+def fib(n)
+  if n < 2
+    n
+  else
+    fib(n - 1) + fib(n - 2)
+  end
+end
+
+puts fib(10)
+""",
+        .Arrays => """
+def double(values)
+  i = 0
+  while i < values.length
+    values[i] *= 2
+    i += 1
+  end
+  values
+end
+
+numbers = [1, 2, 3]
+numbers << 4
+result = double(numbers)
+puts result[-1]
+""",
+        .Loop => """
+def advance(n)
+  value = 1
+  while n > 0
+    value = (value * 48271) % 2147483647
+    n -= 1
+  end
+  value
+end
+
+puts advance(20)
+""",
+    }
+}
+
+priv fn initial(path: str, move source: str) -> State {
+    let input = if path.is_empty() { Input.Fib } else { Input.File }
+    let filename = std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
+    let snapshot = hgb.inspect(source_text(input, source))
+    State { filename: move filename, file: move source, input, snapshot: move snapshot }
+}
+
+priv fn output(s: State) -> view str {
+    match s.stage {
+        .Tokens => s.snapshot.tokens,
+        .Tree => s.snapshot.tree,
+        .Types => s.snapshot.types,
+        .Blood => s.snapshot.blood,
+        .Model => s.snapshot.proof,
+    }
+}
+
+priv fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Select(input) => {
+            if s.input == input { return }
+            s.input = input
+            s.snapshot = hgb.inspect(source_text(input, s.file))
+        },
+        .Show(stage) => s.stage = stage,
+    }
+}
+
+priv const CANVAS: u32 = 0x0D0E11
+priv const PANEL: u32 = 0x17191E
+priv const EDGE: u32 = 0x30333B
+priv const INK: u32 = 0xF2F3F6
+priv const MUTED: u32 = 0xADB3C1
+priv const ACCENT: u32 = 0xA2BCFF
+
+priv fn rgb(color: u32) -> ui.Color { ui.Color.from_rgb(color, 1.0) }
+
+priv fn type_style(mut v: ui.View<Msg>, size: f32, face: u8, color: u32) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(rgb(color)) })
+}
+
+priv fn choice(mut v: ui.View<Msg>, label: str, width: ui.Sizing, chosen: bool, msg: Msg) {
+    let style = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center)
+        pad: ui.Insets.xy(10.0, 5.0)
+        radius: 7.0
+        color: .Some(rgb(if chosen { ACCENT } else { MUTED }))
+        bg: .Some(if chosen { rgb(EDGE) } else { ui.Color.clear() })
+        border: .Some(rgb(0x454955))
+        border_w: if chosen { 1.0 } else { 0.0 }
+        hover_color: .Some(rgb(INK))
+        hover_bg: .Some(rgb(0x292C34))
+        pressed_bg: .Some(rgb(0x383D49))
+    })
+    v.button_box(label, label, width, .Fixed(32.0), style, msg)
+}
+
+priv fn toolbar(s: State, mut v: ui.View<Msg>, width: f32) {
+    let well = v.style(ui.Style { radius: 10.0, bg: .Some(rgb(PANEL)), pad: ui.Insets.all(3.0) })
+    let caption = type_style(mut v, 14.0, ui.FACE_MEDIUM, MUTED)
+    v.row("toolbar", ui.Box.row(12.0)) { mut v =>
+        if width >= 440.0 {
+            let brand = type_style(mut v, 24.0, ui.FACE_BOLD, INK)
+            v.text("brand", "hgb", brand)
+            if width >= 680.0 { v.text("name", "Compiler explorer", caption) }
+            v.space()
+        }
+        if width >= 760.0 { v.text("input", "Source", caption) }
+        v.row("samples", ui.Box { w: .Hug, gap: 2.0, style: well }) { mut v =>
+            if !s.filename.is_empty() { choice(mut v, "File", .Hug, s.input == .File, .Select(.File)) }
+            choice(mut v, "Fibonacci", .Hug, s.input == .Fib, .Select(.Fib))
+            choice(mut v, "Arrays", .Hug, s.input == .Arrays, .Select(.Arrays))
+            choice(mut v, "Loop", .Hug, s.input == .Loop, .Select(.Loop))
+        }
+    }
+    v.row("stages", ui.Box { style: well, gap: 3.0 }) { mut v =>
+        let wide = width >= 580.0
+        choice(mut v, if wide { "1   Tokens" } else { "Tokens" }, .Fill, s.stage == .Tokens, .Show(.Tokens))
+        choice(mut v, if wide { "2   Syntax tree" } else { "Tree" }, .Fill, s.stage == .Tree, .Show(.Tree))
+        choice(mut v, if wide { "3   Types" } else { "Types" }, .Fill, s.stage == .Types, .Show(.Types))
+        choice(mut v, if wide { "4   Blood" } else { "Blood" }, .Fill, s.stage == .Blood, .Show(.Blood))
+        v.rect("split", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(EDGE)) }) })
+        choice(mut v, if wide { "5   Model" } else { "Model" }, .Fill, s.stage == .Model, .Show(.Model))
+    }
+}
+
+// Keep the gutter beside its logical line even when the code wraps. Borrow each
+// line from the current snapshot rather than splitting it into owned strings.
+priv fn listing(mut v: ui.View<Msg>, text: str, numbered: bool) {
+    let code = type_style(mut v, 14.0, ui.FACE_MONO, 0xE3E6ED)
+    let signature = type_style(mut v, 14.0, ui.FACE_MONO, ACCENT)
+    let gutter = v.style(ui.Style {
+        font: ui.Font.aligned(14.0, ui.FACE_MONO, .Right), color: .Some(rgb(0x858D9F))
+    })
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line = text[start..end]
+        n += 1
+        if numbered {
+            let highlight = line.starts_with("def ") || line.starts_with("priv fn ") || line.starts_with("pub fn ")
+            v.row_ix(n, ui.Box { gap: 16.0 }) { mut v =>
+                v.text_box("number", "$n", .Fixed(36.0), .Hug, gutter)
+                v.text_box("code", line, .Fill, .Hug, if highlight { signature } else { code })
+            }
+        } else {
+            v.item_styled(n, line, code)
+        }
+    }
+}
+
+priv fn pane(mut v: ui.View<Msg>, key: str, width: ui.Sizing, name: str, detail: str, text: str, numbered: bool) {
+    let card = v.style(ui.Style {
+        bg: .Some(rgb(PANEL)), radius: 12.0, clip_children: true
+        border: .Some(rgb(EDGE)), border_w: 1.0
+    })
+    let meta = type_style(mut v, 12.0, ui.FACE_MONO, MUTED)
+    v.col(key, ui.Box { w: width, h: .Fill, style: card }) { mut v =>
+        v.row("header", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(18.0, 14.0) }) { mut v =>
+            let title = type_style(mut v, 15.0, ui.FACE_SEMIBOLD, INK)
+            v.text("title", name, title)
+            v.text_box("detail", detail, .Fill, .Hug, meta)
+            v.text("size", "${text.len()} B", meta)
+        }
+        v.rect("rule", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(rgb(EDGE)) }) })
+        v.scroll(if key == "source" { detail } else { name }, ui.Box { h: .Fill, gap: 5.0, pad: ui.Insets.all(16.0) }) { mut v =>
+            if text.is_empty() {
+                v.text("empty", if key == "source" { "Empty source file" } else { "No output for this view" }, meta)
+            } else {
+                listing(mut v, text, numbered)
+            }
+        }
+    }
+}
+
+priv fn filename(s: State) -> view str {
+    match s.input {
+        .File => s.filename, .Fib => "fib.rb", .Arrays => "arrays.rb", .Loop => "loop.rb",
+    }
+}
+
+priv fn panels(s: State, mut v: ui.View<Msg>, left: ui.Sizing) {
+    let title = match s.stage {
+        .Tokens => "Token stream", .Tree => "Parsed nodes", .Types => "Inferred types",
+        .Blood => "Generated Blood", .Model => "Finite model results",
+    }
+    pane(mut v, "source", left, "Ruby", filename(s), source_text(s.input, s.file), true)
+    pane(mut v, "result", .Fill, title, "", output(s), s.stage == .Blood)
+}
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    let width = v.width()
+    let root = v.style(ui.Style { bg: .Some(rgb(CANVAS)), pad: ui.Insets.all(16.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
+        v.key(.Char('1'), ui.Mods {}, .Show(.Tokens))
+        v.key(.Char('2'), ui.Mods {}, .Show(.Tree))
+        v.key(.Char('3'), ui.Mods {}, .Show(.Types))
+        v.key(.Char('4'), ui.Mods {}, .Show(.Blood))
+        v.key(.Char('5'), ui.Mods {}, .Show(.Model))
+        toolbar(s, mut v, width)
+        if !s.snapshot.error.is_empty() {
+            let error = v.style(ui.Style {
+                font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(rgb(0xFFB6B2))
+                bg: .Some(rgb(0x382024)), pad: ui.Insets.xy(16.0, 10.0), radius: 8.0
+            })
+            v.text_box("error", "Compiler error   ${s.snapshot.error}", .Fill, .Hug, error)
+        }
+        if width >= 800.0 {
+            v.row("panes", ui.Box { h: .Fill, gap: 12.0 }) { mut v => panels(s, mut v, .Fixed(width * 0.39)) }
+        } else {
+            v.col("panes", ui.Box { h: .Fill, gap: 12.0 }) { mut v => panels(s, mut v, .Fill) }
+        }
+        let note = match s.stage {
+            .Tokens => "The lexer groups Ruby source into tokens.",
+            .Tree => "The parser turns tokens into nodes and resolves names.",
+            .Types => "Each method has one concrete signature across all calls.",
+            .Blood => "This view shows the generated source without running the program.",
+            .Model => "These checks cover a finite compiler model, not the selected Ruby program.",
+        }
+        let hint = type_style(mut v, 13.0, ui.FACE_REGULAR, MUTED)
+        v.row("footer", ui.Box.row(12.0)) { mut v =>
+            v.text_box("note", note, .Fill, .Hug, hint)
+            if width >= 800.0 { v.text("keys", "Press 1–5 to switch views", hint) }
+        }
+    }
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: hgb-viewer [FILE.rb] [--stage tokens|tree|types|blood|model] [--png PATH]")
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        let file: Option<u64> = .None
+        let png: Option<u64> = .None
+        let stage: Option<Stage> = .None
+        let i: u64 = 0
+        while i < args.len() {
+            match args[i] {
+                "--help" | "-h" => {
+                    let _ = usage()
+                    return 0
+                },
+                "--stage" if stage.is_none() && i + 1 < args.len() => {
+                    i += 1
+                    stage = .Some(match args[i] {
+                        "tokens" => Stage.Tokens, "tree" => Stage.Tree, "types" => Stage.Types,
+                        "blood" => Stage.Blood, "model" => Stage.Model, _ => return usage(),
+                    })
+                },
+                "--png" if png.is_none() && i + 1 < args.len() => {
+                    i += 1
+                    png = .Some(i)
+                },
+                path if file.is_none() && !path.starts_with("-") => file = .Some(i),
+                _ => return usage(),
+            }
+            i += 1
+        }
+        let state = if file is .Some(index) {
+            let path = args[index]
+            let text = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("$path: cannot read file")
+                    return 1
+                },
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("$path: expected UTF-8 source")
+                    return 1
+                },
+            }
+            initial(path, move text)
+        } else {
+            initial("", "")
+        }
+        if stage is .Some(selected) { state.stage = selected }
+        if png is .Some(index) {
+            let path = args[index]
+            if export_png(state, path) { return 0 }
+            std.sys.Stdio.eprintln("$path: cannot render or write the viewer image")
+            return 1
+        }
+        let status = ui.app.run("hgb — Compiler explorer", 1120.0, 740.0, move state, draw, on)
+        if status != 0 { std.sys.Stdio.eprintln("hgb: cannot open the compiler explorer window") }
+        status
+    }
+}
+
+priv fn scene_on(mut s: State, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    on(mut s, move m, mut cmds)
+    move cmds
+}
+
+test "a failed file remains inspectable after switching to a working sample" {
+    let s = initial("broken.rb", "puts missing(1)\n")
+    let w = ui.Scene.open<Msg>(256, 1120.0, 740.0)
+    defer w.close()
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert !s.snapshot.error.is_empty()
+    let samples = ui.key("root").child("toolbar").child("samples")
+    w.input_with(mut s, .Activate(samples.child("Fibonacci")), draw, scene_on)
+    assert s.snapshot.error.is_empty() && output(s).contains("rb_fib")
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate(samples.child("File")), draw, scene_on)
+    assert !s.snapshot.error.is_empty() && !output(s).contains("rb_fib")
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .Char('5') }, draw, scene_on)
+    assert !output(s).is_empty() && output(s) == s.snapshot.proof
+}

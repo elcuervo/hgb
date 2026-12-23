@@ -1,0 +1,89 @@
+namespace hgb
+
+priv struct FoldModel { literals: Vec<i64> = [-1, 0, 1, 2] }
+
+@derive(Copy)
+priv enum FoldAction { Add(i64), Subtract(i64), Multiply(i64) }
+
+// Keep the source in the state key: equal values need not parse alike.
+// The oracle accumulates signed products without consulting the AST or
+// the compiler's precedence table. Only the last term can still change.
+@derive(Eq, Hash)
+priv struct FoldCase {
+    source: str
+    sum: i64 = 0
+    term: i64
+    ops: u64 = 0
+}
+
+priv fn folded_puts(source: str) -> Option<i64> fails { CompileError } {
+    let p = parse(source.clone())?
+    fold(mut p)?
+    if p.main.len() != 1 { return .None }
+    let .Print(.Some(id)) = p.main[0] else { return .None }
+    let .Integer(value) = p.nodes[id].expr else { return .None }
+    .Some(value)
+}
+
+impl verify.Model<FoldCase, FoldAction> for FoldModel {
+    fn init(m: Self, mut out: Vec<FoldCase>) {
+        for n in m.literals { out.push(FoldCase { source: "puts $n", term: n }) }
+    }
+
+    fn actions(m: Self, s: FoldCase, mut out: Vec<FoldAction>) {
+        if s.ops == 2 { return }
+        for n in m.literals {
+            out.push(.Add(n))
+            out.push(.Subtract(n))
+            out.push(.Multiply(n))
+        }
+    }
+
+    fn step(_m: Self, s: FoldCase, a: FoldAction) -> Option<FoldCase> {
+        if s.ops == 2 { return .None }
+        let ops = s.ops + 1
+        .Some(match a {
+            .Add(n) => FoldCase { source: "${s.source} + $n", sum: s.sum + s.term, term: n, ops },
+            .Subtract(n) => FoldCase { source: "${s.source} - $n", sum: s.sum + s.term, term: -n, ops },
+            .Multiply(n) => FoldCase { source: "${s.source} * $n", sum: s.sum, term: s.term * n, ops },
+        })
+    }
+
+    fn check(_m: Self, s: FoldCase, mut broken: Vec<verify.FailureId>) {
+        let expected = s.sum + s.term
+        let result = try folded_puts(s.source)
+        let problem = match result {
+            .Ok(.Some(actual)) => {
+                if actual == expected { return }
+                "got $actual"
+            },
+            .Ok(.None) => "no folded integer",
+            .Err(e) => "${e.message} at ${e.line}:${e.column}",
+        }
+        broken.push(verify.FailureId.invariant(s.source, .Custom("Expected $expected; $problem")))
+    }
+}
+
+priv fn explore_folding() -> verify.Explored<FoldCase, FoldAction, verify.Exact<FoldModel, FoldCase>> {
+    let spec = verify.spec<FoldModel, FoldCase, FoldAction>(FoldModel {})
+    spec.try_explore(.{ name: "integer folding" })
+}
+
+priv fn model_report() -> str {
+    let run = explore_folding()
+    let counts = "${run.space.states_len()} states, ${run.space.generated_edges()} edges"
+    let verdict = match run.verdict {
+        .Proved { .. } => "Proved: parse and fold match signed sums of products.",
+        .Violated { id, detail, .. } => {
+            if id.kind is .Custom(problem) { "Counterexample: ${id.op}\n$problem" }
+            else { "Violated: $detail" }
+        },
+        .Bounded { reason, .. } => {
+            let limit = if reason is .MaxStates { "state" } else { "depth" }
+            "Not proved: reached the $limit limit."
+        },
+        .Unknown { detail, .. } => "Unknown: $detail",
+        .Sampled { accepted, .. } => "Not proved: only $accepted samples accepted.",
+    }
+    "$verdict\n$counts\nputs with 1-3 literals from -1, 0, 1, 2; + - *; no parentheses."
+}

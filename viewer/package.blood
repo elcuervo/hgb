@@ -1,0 +1,9 @@
+Package {
+    name: "viewer"
+    entry: "viewer.main"
+    deps: [
+        Dep { name: "hgb" }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+    ]
+}

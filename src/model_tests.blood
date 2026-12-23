@@ -1,0 +1,18 @@
+namespace hgb
+
+test "folding agrees with signed products for every arithmetic prefix" {
+    let run = explore_folding()
+    run.verdict.assert_proved()
+    // Four roots, then twelve extensions per prefix at each of two levels.
+    assert run.space.states_len() == 4 + 4 * 12 + 4 * 12 * 12
+    assert run.space.generated_edges() == 4 * 12 + 4 * 12 * 12
+}
+
+test "folding invariant catches a left-to-right oracle that ignores precedence" {
+    let wrong = FoldCase { source: "puts 1 + 2 * 2", term: 6, ops: 2 }
+    let broken: Vec<verify.FailureId> = []
+    verify.Model.check(FoldModel {}, wrong, mut broken)
+    assert broken.len() == 1
+    assert broken[0].op == wrong.source
+    assert broken[0].kind is .Custom(problem) && problem.contains("got 5")
+}

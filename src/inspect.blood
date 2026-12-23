@@ -1,0 +1,158 @@
+namespace hgb
+
+/// Completed stages remain visible when the next stage rejects the input.
+pub struct Snapshot {
+    pub tokens: str = ""
+    pub tree: str = ""
+    pub types: str = ""
+    pub blood: str = ""
+    pub error: str = ""
+    pub proof: str
+}
+
+priv fn operator_label(op: Operator) -> str {
+    std.text.show(op).replace("Operator.", "")
+}
+
+priv fn token_listing(source: str, tokens: Vec<Token>) -> str {
+    let out = ""
+    for token in tokens {
+        if token.kind is .Newline | .Eof { continue }
+        let kind = match token.kind {
+            .Op(op) => operator_label(op),
+            .Update(op) => "Update ${operator_label(op)}",
+            _ => std.text.show(token.kind).replace("Kind.", ""),
+        }
+        out.push("${token.line}:${token.column}   $kind   ")
+        out.push(source[token.start..token.end])
+        out.push("\n")
+    }
+    out
+}
+
+priv fn refs(ids: Vec<u64>) -> str {
+    let out = ""
+    for i in 0..ids.len() {
+        if i > 0 { out.push(", ") }
+        out.push("#${ids[i]}")
+    }
+    out
+}
+
+priv fn expression_label(p: Program, id: u64) -> str {
+    match p.nodes[id].expr {
+        .Integer(n) => "Integer  $n",
+        .Text(s) => {
+            let out = "String  "
+            out.push_quoted(s)
+            out
+        },
+        .Param => "Parameter",
+        .Read(binding) => "Read  #$binding",
+        .Array(items) => "Array  [${refs(items)}]",
+        .Filled(count, fill) => "Array.new  #$count, #$fill",
+        .Index(array, index) => "Index  #$array[#$index]",
+        .Length(array) => "Length  #$array",
+        .Binary(op, a, b) => "${operator_label(op)}  #$a, #$b",
+        .Call(f, args) => "Call  ${p.functions[f].name}(${refs(args)})",
+        .Branch(c, yes, no) => "If  #$c  then #$yes  else #$no",
+    }
+}
+
+priv fn statement_listing(stmts: Vec<Statement>, mut out: str) {
+    let depth: u64 = 1
+    for stmt in stmts {
+        if stmt is .EndLoop { depth -= 1 }
+        for _ in 0..depth { out.push("  ") }
+        match stmt {
+            .Bind(id) => out.push("Bind  #$id"),
+            .Store(slot, value) => out.push("Set  #$slot = #$value"),
+            .Print(.None) => out.push("Puts"),
+            .Print(.Some(value)) => out.push("Puts  #$value"),
+            .While(c, until) => {
+                let keyword = if until { "Until" } else { "While" }
+                out.push("$keyword  #$c")
+                depth += 1
+            },
+            .EndLoop => out.push("End"),
+            .Push(array, value) => out.push("Push  #$array, #$value"),
+            .Write(array, index, op, value) => {
+                let action = if op is .Some(k) { operator_label(k) } else { "Set" }
+                out.push("$action  #$array[#$index], #$value")
+            },
+        }
+        out.push("\n")
+    }
+}
+
+priv fn tree_listing(p: Program) -> str {
+    let out = ""
+    for f in p.functions {
+        out.push("Def  ${f.name}(${refs(f.params)})\n")
+        statement_listing(f.statements, mut out)
+        out.push("  Return  #${f.body}\n\n")
+    }
+    out.push("Main\n")
+    statement_listing(p.main, mut out)
+    out.push("\nExpressions\n")
+    for id in 0..p.nodes.len() {
+        out.push("#$id   ${expression_label(p, id)}\n")
+    }
+    out
+}
+
+priv fn ruby_type(ty: Type) -> str {
+    match ty { .Int => "Integer", .Text => "String", .Bool => "Boolean", .Array => "Array<Integer>" }
+}
+
+priv fn type_listing(p: Program, types: Vec<Type>) -> str {
+    let out = ""
+    for f in p.functions {
+        out.push("${f.name}(")
+        for i in 0..f.params.len() {
+            if i > 0 { out.push(", ") }
+            out.push(ruby_type(types[f.params[i]]))
+        }
+        out.push(") -> ${ruby_type(types[f.body])}\n")
+    }
+    if !p.functions.is_empty() { out.push("\n") }
+    for id in 0..p.nodes.len() {
+        let at = p.nodes[id].at
+        out.push("#$id   ${at.line}:${at.column}   ${ruby_type(types[id])}   ${expression_label(p, id)}\n")
+    }
+    out
+}
+
+priv fn inspect_stages(source: str, mut snapshot: Snapshot) fails { CompileError } {
+    let tokens = lex(source)?
+    snapshot.tokens = token_listing(source, tokens)
+    let p = parse_tokens(source.clone(), move tokens)?
+    snapshot.tree = tree_listing(p)
+    fold(mut p)?
+    let types = infer(p)?
+    snapshot.types = type_listing(p, types)
+    snapshot.blood = emit(p, types)
+}
+
+/// Inspect without running the input program or invoking the native toolchain.
+pub fn inspect(source: str) -> Snapshot {
+    let snapshot = Snapshot { proof: model_report() }
+    inspect_stages(source, mut snapshot) catch {
+        CompileError { line, column, message } => snapshot.error = "$line:$column: $message",
+    }
+    snapshot
+}
+
+test "inspection preserves the parsed expression before folding" {
+    let view = inspect("puts 6 * 7")
+    assert view.tree.contains("Star")
+    assert view.types.contains("Integer  42")
+    assert view.blood == compile("puts 6 * 7")?
+}
+
+test "a type error preserves the syntax and stops emission" {
+    let view = inspect("puts [1, 'bad']")
+    assert view.error.contains("1:10:")
+    assert view.tree.contains("Array") && !view.tokens.is_empty()
+    assert view.blood.is_empty() && view.types.is_empty()
+}

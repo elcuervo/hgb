@@ -5,7 +5,8 @@
 
   outputs = { nixpkgs, ... }:
     let
-      version = "0.0.20";
+      version = builtins.head (builtins.match ''.*toolchain: "([0-9.]+)".*''
+        (builtins.readFile ./workspace.blood));
       releases = {
         aarch64-darwin = {
           host = "macos-arm64";
@@ -26,6 +27,29 @@
           pkgs = nixpkgs.legacyPackages.${system};
           inherit (pkgs) lib clangStdenv;
           inherit (releases.${system}) host hash;
+          sources = pkgs.fetchFromGitHub {
+            owner = "anomalyco";
+            repo = "blood";
+            tag = "v${version}";
+            hash = "sha256-RkPexNHGgn8bID0+2mP7otw2nbxBY3uH7w0r8uy3XQQ=";
+          };
+          # Blood's workspace reader needs regular files, not symlinks into the store.
+          sdk = pkgs.runCommand "blood-packages-${version}" { } ''
+            mkdir -p $out
+            cp -R ${sources}/pkg/{abi,verify,ui} $out/
+            # ui.app's own tests provide WindowHost and are only valid when
+            # ui.app itself is the workspace root. Import its library batch.
+            chmod u+w $out/ui/app
+            rm $out/ui/app/*_tests.blood
+            substituteInPlace $out/ui/app/package.blood \
+              --replace-fail ', exclude: ["pkg/ui/app/*_tests.blood"]' "" \
+              --replace-fail 'Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui/app/*_tests.blood"] }' ""
+            echo "$out" > $out/.hgb-sdk
+          '';
+          project = lib.fileset.toSource {
+            root = ./.;
+            fileset = lib.fileset.unions [ ./package.blood ./workspace.blood ./src ./viewer ];
+          };
           blood = pkgs.stdenvNoCC.mkDerivation {
             pname = "blood";
             inherit version;
@@ -45,33 +69,60 @@
             '';
             meta.mainProgram = "blood";
           };
-          hgb = clangStdenv.mkDerivation {
-            pname = "hgb";
+          # Metal's MTLCompileOptions.mathMode requires macOS 15 headers.
+          desktopInputs = lib.optionals clangStdenv.hostPlatform.isDarwin [
+            pkgs.apple-sdk_15 (pkgs.darwinMinVersionHook "15.0")
+          ];
+          buildProgram = name: entry: clangStdenv.mkDerivation {
+            pname = name;
             version = "0.1.0";
-            src = lib.fileset.toSource {
-              root = ./.;
-              fileset = lib.fileset.fileFilter (file: file.hasExt "blood") ./.;
-            };
+            src = project;
             nativeBuildInputs = [ blood pkgs.makeWrapper ];
+            buildInputs = lib.optionals (name == "hgb-viewer") desktopInputs;
             buildPhase = ''
-              blood build -o hgb
+              cp -R ${sdk} pkg
+              blood build ${entry} -o ${name}
             '';
             installPhase = ''
-              install -Dm755 hgb $out/bin/hgb
+              install -Dm755 ${name} $out/bin/${name}
+            '' + lib.optionalString (name == "hgb") ''
               wrapProgram $out/bin/hgb --prefix PATH : ${lib.makeBinPath [ blood ]}
             '';
-            meta.mainProgram = "hgb";
+            meta.mainProgram = name;
           };
+          hgb = buildProgram "hgb" "hgb.main";
+          viewer = buildProgram "hgb-viewer" "viewer.main";
         in {
-          packages = { inherit blood hgb; default = hgb; };
+          packages = { inherit blood hgb; default = hgb; }
+            // lib.optionalAttrs clangStdenv.hostPlatform.isDarwin { inherit viewer; };
           shell = (pkgs.mkShell.override { stdenv = clangStdenv; }) {
             packages = [ blood ];
+            buildInputs = desktopInputs;
+            shellHook = ''
+              if [ -f workspace.blood ]; then
+                if [ ! -e pkg ]; then
+                  cp -R ${sdk} pkg
+                  chmod -R u+w pkg
+                elif ! cmp -s ${sdk}/.hgb-sdk pkg/.hgb-sdk; then
+                  echo 'Blood SDK mismatch: move pkg/ aside and re-enter nix develop.' >&2
+                  return 1
+                fi
+              fi
+            '';
           };
-          check = pkgs.runCommand "hgb-check" { nativeBuildInputs = [ blood hgb ]; } ''
-            cp -r ${hgb.src}/. .
-            blood test
-            blood check
-            blood lint
+          check = pkgs.runCommandWith {
+            name = "hgb-check";
+            stdenv = clangStdenv;
+            derivationArgs = {
+              nativeBuildInputs = [ blood hgb ];
+              buildInputs = desktopInputs;
+            };
+          } ''
+            cp -R ${project}/. .
+            cp -R ${sdk} pkg
+            blood test src/ ${lib.optionalString clangStdenv.hostPlatform.isDarwin "viewer/"}
+            blood check src/ viewer/
+            blood lint src/ viewer/
             hgb ${./examples/hello.rb} -o hello
             ./hello > actual
             printf 'Hello from hgb!\n42\n' | diff -u - actual
@@ -79,6 +130,30 @@
             hgb ${./examples/fib.rb} -o fib
             ./fib > actual
             printf '0\n1\n55\n6765\n' | diff -u - actual
+
+            hgb ${./examples/arrays.rb} -o arrays
+            ./arrays > actual
+            printf '10\n30\n' | diff -u - actual
+
+            cat > loops.rb <<'RUBY'
+            a = Array.new(3, 1)
+            b = a
+            i = 0
+            while i < a.length do
+              j = 0
+              until j == i
+                a[i] += 2
+                j += 1
+              end
+              i += 1
+            end
+            b[b.size] = a[-1] + 1
+            puts a
+            puts -5 % 3
+            RUBY
+            hgb loops.rb -o loops
+            ./loops > actual
+            printf '1\n3\n5\n6\n1\n' | diff -u - actual
 
             cat > strings.rb <<'RUBY'
             # heading
@@ -94,12 +169,22 @@
             if hgb invalid.rb > invalid.blood 2> diagnostic; then exit 1; fi
             test ! -s invalid.blood
             grep -q '^invalid.rb:2:9:' diagnostic
+            if hgb --inspect invalid.rb > stages 2> diagnostic; then exit 1; fi
+            grep -q '^invalid.rb:2:9:' diagnostic
+            grep -q '^2:8 .*+' stages
+            hgb --inspect ${./examples/fib.rb} > stages
+            grep -q '^fib(Integer) -> Integer' stages
+            grep -q '^priv fn rb_fib(' stages
+            grep -q '^Proved:' stages
             touch $out
           '';
         });
     in {
       packages = forEachSystem (system: projects.${system}.packages);
       devShells = forEachSystem (system: { default = projects.${system}.shell; });
-      checks = forEachSystem (system: { default = projects.${system}.check; });
+      checks = forEachSystem (system: { default = projects.${system}.check; }
+        // nixpkgs.lib.optionalAttrs (projects.${system}.packages ? viewer) {
+          inherit (projects.${system}.packages) viewer;
+        });
     };
 }

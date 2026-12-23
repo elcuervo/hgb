@@ -1,0 +1,14 @@
+namespace viewer
+
+// Use the same draw function and GPU renderer as the live window. The
+// headless host renders only this scene and never captures the desktop.
+priv fn export_png(state: State, path: str) -> bool needs { ui.WindowHost } {
+    let window = ui.Window.open(1120.0, 740.0, "hgb", .Dark, .Headless { scale: .Scale1x })
+    defer window.close()
+    if !window.is_open() { return false }
+    let scene = ui.Scene.open<Msg>(1024, 1120.0, 740.0)
+    defer scene.close()
+    let frame = scene.step_host_with(state, mut window, draw)
+    let _ = window.present_offscreen(mut scene, frame, false)
+    window.screenshot(path)
+}
