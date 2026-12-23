@@ -1,0 +1,22 @@
+namespace bruby
+
+test "integer precedence and left associativity" {
+    let code = compile("puts 10 - 3 * 4 - 1\nputs -4 * -5 + 1")?
+    assert code.contains("puts(\"-3\");\n    puts(\"21\");")
+}
+
+test "quotes, UTF-8, comments and blank puts" {
+    let code = compile("# heading\n\n  puts 'café # \"hi\"' # comment\nputs\n")?
+    assert code.contains("puts(\"café # \\\"hi\\\"\");\n    puts(\"\");")
+}
+
+test "unsupported input reports its source position" {
+    let result = try compile("puts 1\n  puts 2; exit")
+    assert result is .Err(e) && e.line == 2 && e.column == 9
+}
+
+test "reject invalid literals and overflowing arithmetic" {
+    for source in ["puts 'oops", "puts \"#{1}\"", "puts 010", "puts 1 +", "puts 9223372036854775808", "puts 9223372036854775807 + 1", "puts 5000000000 * 5000000000"] {
+        assert (try compile(source)).is_err()
+    }
+}

@@ -1,0 +1,33 @@
+namespace bruby
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: bruby FILE.rb > FILE.c")
+        return 2
+    }
+    let path = args[0]
+    let source = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("$path: cannot read file")
+            return 1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("$path: expected UTF-8 source")
+            return 1
+        },
+    }
+    let code = compile(source) catch {
+        CompileError { line, column, message } => {
+            std.sys.Stdio.eprintln("$path:$line:$column: $message")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out(code) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bruby: cannot write output")
+            return 1
+        },
+    }
+    0
+}

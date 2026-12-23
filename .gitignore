@@ -1,0 +1,5 @@
+.blood/
+/bruby
+/result*
+/build/
+*.o

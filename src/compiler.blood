@@ -1,0 +1,129 @@
+namespace bruby
+
+priv struct CompileError {
+    line: u64
+    column: u64
+    message: str
+}
+
+priv struct Parser {
+    text: str
+    line: u64
+    pos: u64 = 0
+}
+
+priv fn Parser.error(p: Parser, move message: str) -> CompileError {
+    CompileError { line: p.line, column: p.pos + 1, message: move message }
+}
+
+priv fn Parser.peek(p: Parser) -> u8 {
+    if p.pos < p.text.len() { p.text.byte(p.pos) } else { 0 }
+}
+
+priv fn Parser.spaces(mut p: Parser) {
+    while p.peek() == ' ' || p.peek() == '\t' { p.pos += 1 }
+}
+
+priv fn Parser.at_end(p: Parser) -> bool {
+    p.pos == p.text.len() || p.peek() == '#'
+}
+
+priv fn Parser.integer(mut p: Parser) -> i64 fails { CompileError } {
+    let start = p.pos
+    if p.peek() == '-' { p.pos += 1 }
+    if !std.text.is_ascii_digit(p.peek()) { fail p.error("expected a decimal integer") }
+    let zero = p.peek() == '0'
+    p.pos += 1
+    if zero && std.text.is_ascii_digit(p.peek()) { fail p.error("leading zeros are not supported") }
+    while std.text.is_ascii_digit(p.peek()) { p.pos += 1 }
+    std.num.parse_i64(p.text[start..p.pos]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail p.error("integer out of range"),
+    }
+}
+
+// Fold constant expressions before emitting C. Multiplication binds more tightly.
+priv fn Parser.product(mut p: Parser) -> i64 fails { CompileError } {
+    let value = p.integer()?
+    p.spaces()
+    while p.peek() == '*' {
+        p.pos += 1
+        p.spaces()
+        let rhs = p.integer()?
+        value = value.checked_mul(rhs) catch {
+            std.Overflow { .. } => fail p.error("integer overflow"),
+        }
+        p.spaces()
+    }
+    value
+}
+
+priv fn Parser.expression(mut p: Parser) -> i64 fails { CompileError } {
+    let value = p.product()?
+    while p.peek() == '+' || p.peek() == '-' {
+        let op = p.peek()
+        p.pos += 1
+        p.spaces()
+        let rhs = p.product()?
+        value = try {
+            if op == '+' { value.checked_add(rhs)? } else { value.checked_sub(rhs)? }
+        } catch {
+            std.Overflow { .. } => fail p.error("integer overflow"),
+        }
+    }
+    value
+}
+
+priv fn Parser.string(mut p: Parser, mut out: str) fails { CompileError } {
+    let quote = p.peek()
+    p.pos += 1
+    let start = p.pos
+    while p.pos < p.text.len() && p.peek() != quote {
+        let c = p.peek()
+        if c == '\\' || c == 0 || c == '\r' { fail p.error("unsupported string character or escape") }
+        if quote == '"' && c == '#' && p.pos + 1 < p.text.len() {
+            let next = p.text.byte(p.pos + 1)
+            if next == '{' || next == '@' || next == '$' { fail p.error("interpolation is not supported") }
+        }
+        // Escape C quotes and trigraphs without splitting UTF-8 characters.
+        if c == '"' || c == '?' {
+            out.push(p.text[start..p.pos])
+            out.push("\\")
+            start = p.pos
+        }
+        p.pos += 1
+    }
+    if p.pos == p.text.len() { fail p.error("unterminated string") }
+    out.push(p.text[start..p.pos])
+    p.pos += 1
+    p.spaces()
+}
+
+priv fn Parser.statement(mut p: Parser, mut out: str) fails { CompileError } {
+    p.spaces()
+    if p.at_end() { return }
+    if !p.text[p.pos..p.text.len()].starts_with("puts") { fail p.error("expected puts") }
+    p.pos += 4
+    if !p.at_end() && p.peek() != ' ' && p.peek() != '\t' { fail p.error("expected space after puts") }
+    p.spaces()
+    out.push("    puts(\"")
+    if p.peek() == '"' || p.peek() == '\'' {
+        p.string(mut out)?
+    } else if !p.at_end() {
+        out.push_i64(p.expression()?)
+    }
+    if !p.at_end() { fail p.error("unexpected input after puts argument") }
+    out.push("\");\n")
+}
+
+priv fn compile(source: str) -> str fails { CompileError } {
+    let out = "#include <stdio.h>\n\nint main(void) {\n"
+    let lines = source.lines()
+    let line: u64 = 0
+    for text in move lines {
+        line += 1
+        let p = Parser { text: move text, line }
+        p.statement(mut out)?
+    }
+    out.push("    return 0;\n}\n")
+    out
+}
