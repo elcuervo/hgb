@@ -16,16 +16,40 @@ priv fn build(code: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Env, std
     1
 }
 
+priv fn run(move source: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CompileError, std.sys.IoError } {
+    if args[0] == "--diff" {
+        if args.len() == 1 { return compare_model()? }
+        return compare_cruby(move source, args[1])?
+    }
+    let checked = compile(move source)?
+    if args[0] == "--check" { return 0 }
+    let code = emit(checked.program, checked.types)
+    if args.len() == 3 { return build(code, args[2])? }
+    if write_output(code) { 0 } else { 1 }
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let args = std.os.args()
-    let report = args.len() > 0 && args[0] == "--inspect"
-    let valid = if report { args.len() == 2 } else { args.len() == 1 || (args.len() == 3 && args[1] == "-o") }
+    if args.len() > 0 && (args[0] == "verify" || args[0] == "run") {
+        return try {
+            if args[0] == "run" { project_command(args)? } else { rails_command(args)? }
+        } catch {
+            std.sys.IoError { kind, path } => {
+                let reason = if kind == .TimedOut { "timed out" } else { "I/O or process error" }
+                std.sys.Stdio.eprintln("hgb ${args[0]}: $reason: $path")
+                return 2
+            },
+        }
+    }
+    let mode = args.len() > 0 && (args[0] == "--inspect" || args[0] == "--check" || args[0] == "--diff")
+    let model = args.len() == 1 && args[0] == "--diff"
+    let valid = if mode { args.len() == 2 || model } else { args.len() == 1 || (args.len() == 3 && args[1] == "-o") }
     if !valid {
-        std.sys.Stdio.eprintln("usage: hgb FILE.rb [-o EXECUTABLE] | hgb --inspect FILE.rb")
+        std.sys.Stdio.eprintln("usage: hgb FILE.rb [-o EXECUTABLE] | hgb (--check | --inspect) FILE.rb | hgb --diff [FILE.rb] | hgb run ENTRY [OPTIONS] | hgb verify PATH [OPTIONS]")
         return 2
     }
-    let path = if report { args[1] } else { args[0] }
-    let source = std.sys.Fs.read_text(path) catch {
+    let path = if model { "folding model" } else if mode { args[1] } else { args[0] }
+    let source = if model { "" } else { std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("$path: cannot read file")
             return 1
@@ -34,8 +58,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             std.sys.Stdio.eprintln("$path: expected UTF-8 source")
             return 1
         },
-    }
-    if report {
+    } }
+    if args[0] == "--inspect" {
         let stages = inspect(source, false)
         let text = "TOKENS\n${stages.tokens}\nAST\n${stages.tree}\nTYPES\n${stages.types}\nBLOOD\n${stages.blood}\nCOMPILER MODEL\n${model_report()}\n"
         if !write_output(text) { return 1 }
@@ -45,21 +69,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         }
         return 0
     }
-    let code = compile(move source) catch {
+    run(move source, args) catch {
         CompileError { line, column, message } => {
             std.sys.Stdio.eprintln("$path:$line:$column: $message")
-            return 1
+            1
+        },
+        std.sys.IoError { kind, path: failed } => {
+            let reason = if kind == .TimedOut { "timed out" } else { "I/O or process error" }
+            std.sys.Stdio.eprintln("hgb: $reason: $failed")
+            1
         },
     }
-    if args.len() == 3 {
-        return build(code, args[2]) catch {
-            std.sys.IoError { path: failed, .. } => {
-                std.sys.Stdio.eprintln("hgb: cannot build native program: $failed")
-                return 1
-            },
-        }
-    }
-    if write_output(code) { 0 } else { 1 }
 }
 
 priv fn write_output(text: str) -> bool needs { std.sys.Stdio } {

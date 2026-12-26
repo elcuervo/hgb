@@ -3,8 +3,9 @@ namespace hgb
 // Expression IDs index Program.nodes. Loop-carried reads and writes refer
 // to the same binding so each iteration sees the previous iteration's value.
 priv enum Expr {
-    Param, Integer(i64), Text(str), Read(u64), Binary(Operator, u64, u64),
+    Param, Integer(i64), Boolean(bool), Text(str), Read(u64), Binary(Operator, u64, u64),
     Call(u64, Vec<u64>), Branch(u64, u64, u64),
+    Template(Vec<str>, Vec<u64>), Arg(u64), ArgCount,
     Array(Vec<u64>), Filled(u64, u64), Index(u64, u64), Length(u64),
 }
 
@@ -22,10 +23,17 @@ priv struct Function {
     statements: Vec<Statement>
     body: u64
 }
+
+@derive(Copy)
+priv struct Declaration { id: u64, ty: Type }
+priv struct Signature { at: Token, params: Vec<Type>, result: Type }
+
 priv struct Program {
     nodes: Vec<Node> = []
+    declarations: Vec<Declaration> = []
     functions: Vec<Function> = []
     main: Vec<Statement> = []
+    argv: bool = false
 }
 
 priv struct Parser {
@@ -75,6 +83,33 @@ priv fn Parser.arguments(mut p: Parser, close: Kind) -> Vec<u64> fails { Compile
     args
 }
 
+// Only local reads are interpolated. Store their bindings, not their names:
+// loop-carried variables must be read when the string is constructed.
+priv fn Parser.string(mut p: Parser, at: Token) -> u64 fails { CompileError } {
+    let start = at.start + 1
+    let end = at.end - 1
+    if p.source.byte(at.start) == '\'' || !p.source[start..end].contains("#{") {
+        return p.node(at, .Text(p.source[start..end].clone()))
+    }
+    let segments: Vec<str> = []
+    let bindings: Vec<u64> = []
+    let i = start
+    while i + 1 < end {
+        if p.source.byte(i) != '#' || p.source.byte(i + 1) != '{' { i += 1; continue }
+        segments.push(p.source[start..i].clone())
+        i += 2
+        let name = i
+        while i < end && (std.text.is_ascii_alnum(p.source.byte(i)) || p.source.byte(i) == '_') { i += 1 }
+        if i == end || p.source.byte(i) != '}' { fail diagnostic(at, "expected interpolation of a local variable") }
+        let .Some(id) = p.locals.lookup(p.source[name..i]) else { fail diagnostic(at, "unknown interpolation local '${p.source[name..i]}'") }
+        bindings.push(id)
+        i += 1
+        start = i
+    }
+    segments.push(p.source[start..end].clone())
+    p.node(at, .Template(move segments, move bindings))
+}
+
 priv fn Parser.primary(mut p: Parser) -> u64 fails { CompileError } {
     let t = p.peek()
     if p.take(.LeftBracket) {
@@ -97,9 +132,21 @@ priv fn Parser.primary(mut p: Parser) -> u64 fails { CompileError } {
         let _ = p.expect(.Close, "expected ')'")?
         return id
     }
-    if p.take(.String) {
-        let text = p.source[t.start + 1..t.end - 1].clone()
-        return p.node(t, .Text(move text))
+    if p.take(.True) || p.take(.False) { return p.node(t, .Boolean(t.kind == .True)) }
+    if p.take(.String) { return p.string(t)? }
+    if p.take(.Argv) {
+        p.program.argv = true
+        if p.take(.LeftBracket) {
+            let index = p.expression(1)?
+            let _ = p.expect(.RightBracket, "expected ']'")?
+            return p.node(t, .Arg(index))
+        }
+        let _ = p.expect(.Dot, "expected ARGV[index] or ARGV.length")?
+        let method = p.expect(.Name, "expected length or size")?
+        let name = p.source[method.start..method.end]
+        if name != "length" && name != "size" { fail diagnostic(method, "expected length or size") }
+        if p.take(.Open) { let _ = p.expect(.Close, "expected ')'")? }
+        return p.node(t, .ArgCount)
     }
     if p.take(.Name) {
         let name = p.source[t.start..t.end]
@@ -236,7 +283,17 @@ priv fn Parser.statement(mut p: Parser, mut stmts: Vec<Statement>, in_loop: bool
         let value: Option<u64> = if p.peek().kind is .Newline | .Eof { .None } else { .Some(p.expression(1)?) }
         stmts.push(.Print(value))
     } else {
-        stmts.push(p.assignment(in_loop)?)
+        let stmt = p.assignment(in_loop)?
+        if p.take(.Annotation) {
+            let id = match stmt {
+                .Bind(value) => value,
+                .Store(_, value) => value,
+                _ => fail diagnostic(t, "type annotation requires a local assignment"),
+            }
+            let ty = p.annotation_type()?
+            p.program.declarations.push(Declaration { id, ty })
+        }
+        stmts.push(stmt)
     }
     p.newline()?
 }
@@ -267,7 +324,43 @@ priv fn Parser.result(mut p: Parser) -> u64 fails { CompileError } {
     value
 }
 
+priv fn Parser.annotation_type(mut p: Parser) -> Type fails { CompileError } {
+    if p.take(.ArrayClass) {
+        let _ = p.expect(.LeftBracket, "expected Array[Integer]")?
+        let item = p.expect(.Name, "expected Integer")?
+        if p.source[item.start..item.end] != "Integer" { fail diagnostic(item, "expected Integer") }
+        let _ = p.expect(.RightBracket, "expected ']'")?
+        return .Array
+    }
+    let t = p.expect(.Name, "expected a type")?
+    let name = p.source[t.start..t.end]
+    match name {
+        "Integer" => .Int, "String" => .Text, "bool" => .Bool,
+        _ => fail diagnostic(t, "unsupported type '$name'"),
+    }
+}
+
+priv fn Parser.signature(mut p: Parser) -> Option<Signature> fails { CompileError } {
+    let at = p.peek()
+    if !p.take(.Annotation) { return .None }
+    let params: Vec<Type> = []
+    let _ = p.expect(.Open, "expected '(...) -> Type' before def")?
+    if !p.take(.Close) {
+        loop {
+            params.push(p.annotation_type()?)
+            if !p.take(.Comma) { break }
+        }
+        let _ = p.expect(.Close, "expected ')' after parameter types")?
+    }
+    let _ = p.expect(.Arrow, "expected '->' before result type")?
+    let result = p.annotation_type()?
+    p.newline()?
+    .Some(Signature { at, params: move params, result })
+}
+
 priv fn Parser.function(mut p: Parser) fails { CompileError } {
+    let signature = p.signature()?
+    let _ = p.expect(.Def, "expected def after method signature")?
     let t = p.expect(.Name, "expected method name")?
     let name = p.source[t.start..t.end].clone()
     if p.methods.contains(name) { fail diagnostic(t, "duplicate method") }
@@ -287,6 +380,12 @@ priv fn Parser.function(mut p: Parser) fails { CompileError } {
         let _ = p.expect(.Close, "expected ')' after parameters")?
     }
     p.newline()?
+    if signature is .Some(sig) {
+        if sig.params.len() != params.len() { fail diagnostic(sig.at, "signature arity does not match method") }
+        for i in 0..params.len() {
+            p.program.declarations.push(Declaration { id: params[i], ty: sig.params[i] })
+        }
+    }
     // Register the signature before parsing recursive calls in the body.
     let f = p.program.functions.len()
     p.methods.insert(name.clone(), f)
@@ -296,6 +395,7 @@ priv fn Parser.function(mut p: Parser) fails { CompileError } {
     p.program.functions[f].statements = move statements
     let body = p.result()?
     p.program.functions[f].body = body
+    if signature is .Some(sig) { p.program.declarations.push(Declaration { id: body, ty: sig.result }) }
     let _ = p.expect(.End, "expected end of method")?
     p.newline()?
     p.locals = move outer
@@ -311,7 +411,7 @@ priv fn parse_tokens(move source: str, move tokens: Vec<Token>) -> Program fails
     let statements: Vec<Statement> = []
     while p.take(.Newline) {}
     while p.peek().kind != .Eof {
-        if p.take(.Def) {
+        if p.peek().kind is .Def | .Annotation {
             p.function()?
         } else {
             p.statement(mut statements, false, true)?

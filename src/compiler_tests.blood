@@ -22,6 +22,46 @@ test "inference propagates from the caller through an identity method" {
     assert types[p.functions[0].body] == .Text
 }
 
+test "declared identities are checked even without callers" {
+    let names = ["Integer", "String", "bool", "Array[Integer]"]
+    for input in names {
+        for output in names {
+            let view = inspect("#: ($input) -> $output\ndef id(x)\n x\nend", false)
+            if input == output {
+                assert view.error.is_empty() && view.types.contains("id($input) -> $output")
+            } else {
+                assert view.error.contains("3:2: incompatible types") && view.blood.is_empty()
+            }
+        }
+    }
+}
+
+test "annotated calls, branches and loop assignments reject conflicting types at the value" {
+    let call = try compile("#: (Integer) -> Integer\ndef id(n)\n n\nend\nputs id('a')")
+    assert call is .Err(e) && e.line == 5 && e.column == 9 && e.message.contains("Integer and String")
+    let branch = try compile("#: (bool) -> Integer\ndef f(b)\n if b\n  1\n else\n  false\n end\nend")
+    assert branch is .Err(e) && e.line == 6 && e.message.contains("Integer and bool")
+    let local = try compile("n = 0\nwhile n < 2\n n += 1 #: String\nend")
+    assert local is .Err(e) && e.line == 3 && e.message.contains("String and Integer")
+}
+
+test "type comments constrain recursive results and ordinary comments stay inert" {
+    let src = "# heading #: typo\n#: (String) -> String\ndef f(s)\n f(s)\nend\nx = '#: text' #: String\nputs x"
+    let view = inspect(src, true)
+    assert view.error.is_empty() && view.types.contains("f(String) -> String")
+    assert view.nodes[0].inferred == "String"
+}
+
+test "reject incomplete or misplaced declarations instead of dropping them" {
+    let cases = [
+        "#: (Integer) -> Integer\ndef f()\n 1\nend", "#: () -> Integer\nputs 1",
+        "#: (String) String\ndef id(x)\n x\nend", "x = 1 #: Unknown",
+        "x = [1] #: Array[String]", "x = 1 #: Integer extra", "x = 1 #:", "puts 1 #: Integer",
+        "x = 1 #: Integer\nputs Integer", "x = 1 #: Integer\nx = true #: Integer",
+    ]
+    for source in move cases { assert (try compile(move source)).is_err() }
+}
+
 test "unsupported input reports its source position" {
     let result = try compile("puts 1\n  puts 2; exit")
     assert result is .Err(e) && e.line == 2 && e.column == 9

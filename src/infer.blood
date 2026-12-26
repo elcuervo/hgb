@@ -3,6 +3,10 @@ namespace hgb
 @derive(Copy, Eq)
 priv enum Type { Int, Bool, Text, Array }
 
+priv fn ruby_type(ty: Type) -> str {
+    match ty { .Int => "Integer", .Text => "String", .Bool => "bool", .Array => "Array[Integer]" }
+}
+
 priv struct Inference {
     types: Vec<Option<Type>> = []
     known: u64 = 0
@@ -10,7 +14,7 @@ priv struct Inference {
 
 priv fn Inference.require(mut s: Inference, id: u64, ty: Type, at: Token) fails { CompileError } {
     if s.types[id] is .Some(found) {
-        if found != ty { fail diagnostic(at, "incompatible types") }
+        if found != ty { fail diagnostic(at, "incompatible types: ${ruby_type(found)} and ${ruby_type(ty)}") }
     } else {
         s.types[id] = .Some(ty)
         s.known += 1
@@ -18,10 +22,10 @@ priv fn Inference.require(mut s: Inference, id: u64, ty: Type, at: Token) fails 
 }
 
 priv fn Inference.same(mut s: Inference, a: u64, b: u64, at: Token) fails { CompileError } {
-    if s.types[a] is .Some(ty) {
-        s.require(b, ty, at)?
-    } else if s.types[b] is .Some(other) {
-        s.require(a, other, at)?
+    if s.types[b] is .Some(ty) {
+        s.require(a, ty, at)?
+    } else if s.types[a] is .Some(other) {
+        s.require(b, other, at)?
     }
 }
 
@@ -49,6 +53,8 @@ priv fn Inference.statements(mut s: Inference, program: Program, stmts: Vec<Stat
 priv fn infer(program: Program) -> Vec<Type> fails { CompileError } {
     let s = Inference {}
     for _ in program.nodes { s.types.push(.None) }
+    // Declarations constrain the same slots as calls and bodies, never casts.
+    for d in program.declarations { s.require(d.id, d.ty, program.nodes[d.id].at)? }
     loop {
         let before = s.known
         for id in 0..program.nodes.len() {
@@ -56,7 +62,19 @@ priv fn infer(program: Program) -> Vec<Type> fails { CompileError } {
             match program.nodes[id].expr {
                 .Param => {},
                 .Integer(_) => s.require(id, .Int, at)?,
+                .Boolean(_) => s.require(id, .Bool, at)?,
                 .Text(_) => s.require(id, .Text, at)?,
+                .Template(_, bindings) => {
+                    for binding in bindings {
+                        if s.types[binding] is .Some(.Array) { fail diagnostic(at, "array interpolation is not supported") }
+                    }
+                    s.require(id, .Text, at)?
+                },
+                .Arg(index) => {
+                    s.require(index, .Int, at)?
+                    s.require(id, .Text, at)?
+                },
+                .ArgCount => s.require(id, .Int, at)?,
                 .Read(binding) => s.same(id, binding, at)?,
                 .Binary(op, a, b) => {
                     s.require(a, .Int, at)?
@@ -83,11 +101,13 @@ priv fn infer(program: Program) -> Vec<Type> fails { CompileError } {
                 },
                 .Branch(cond, yes, no) => {
                     s.require(cond, .Bool, at)?
-                    s.same(id, yes, at)?
-                    s.same(id, no, at)?
+                    s.same(id, yes, program.nodes[yes].at)?
+                    s.same(id, no, program.nodes[no].at)?
                 },
                 .Call(f, args) => {
-                    for i in 0..args.len() { s.same(args[i], program.functions[f].params[i], at)? }
+                    for i in 0..args.len() {
+                        s.same(program.functions[f].params[i], args[i], program.nodes[args[i]].at)?
+                    }
                     s.same(id, program.functions[f].body, at)?
                 },
             }

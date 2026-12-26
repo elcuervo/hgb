@@ -86,7 +86,9 @@
             installPhase = ''
               install -Dm755 ${name} $out/bin/${name}
             '' + lib.optionalString (name == "hgb") ''
-              wrapProgram $out/bin/hgb --prefix PATH : ${lib.makeBinPath [ blood ]}
+              wrapProgram $out/bin/hgb --prefix PATH : ${lib.makeBinPath [ blood ]} \
+                --set HGB_RAILS_FRONTEND ${./rails}/extract.rb \
+                --set HGB_RAILS_RUBY ${pkgs.ruby_4_0}/bin/ruby
             '';
             meta.mainProgram = name;
           };
@@ -96,10 +98,11 @@
           packages = { inherit blood hgb; default = hgb; }
             // lib.optionalAttrs clangStdenv.hostPlatform.isDarwin { inherit viewer; };
           shell = (pkgs.mkShell.override { stdenv = clangStdenv; }) {
-            packages = [ blood ];
+            packages = [ blood pkgs.ruby_4_0 ];
             buildInputs = desktopInputs;
             shellHook = ''
               if [ -f workspace.blood ]; then
+                export HGB_RAILS_FRONTEND="$PWD/rails/extract.rb"
                 if [ ! -e pkg ]; then
                   cp -R ${sdk} pkg
                   chmod -R u+w pkg
@@ -114,7 +117,7 @@
             name = "hgb-check";
             stdenv = clangStdenv;
             derivationArgs = {
-              nativeBuildInputs = [ blood hgb ];
+              nativeBuildInputs = [ blood hgb pkgs.ruby_4_0 ];
               buildInputs = desktopInputs;
             };
           } ''
@@ -123,17 +126,17 @@
             blood test src/ ${lib.optionalString clangStdenv.hostPlatform.isDarwin "viewer/"}
             blood check src/ viewer/
             blood lint src/ viewer/
+            ruby --disable-gems ${./test/rails.rb} hgb ${./rails}/replay.rb
+            ruby --disable-gems ${./test/project.rb} hgb
             hgb ${./examples/hello.rb} -o hello
             ./hello > actual
             printf 'Hello from hgb!\n42\n' | diff -u - actual
 
-            hgb ${./examples/fib.rb} -o fib
-            ./fib > actual
-            printf '0\n1\n55\n6765\n' | diff -u - actual
-
-            hgb ${./examples/arrays.rb} -o arrays
-            ./arrays > actual
-            printf '10\n30\n' | diff -u - actual
+            hgb --diff
+            hgb --diff ${./examples/fib.rb}
+            hgb --diff ${./examples/arrays.rb}
+            hgb --diff ${./examples/typed.rb}
+            hgb --diff ${./bench/puts.rb}
 
             cat > loops.rb <<'RUBY'
             a = Array.new(3, 1)
@@ -150,10 +153,16 @@
             b[b.size] = a[-1] + 1
             puts a
             puts -5 % 3
+            divisor = -3
+            puts 5 % divisor
+            puts -5 % divisor
+            puts []
+            puts [-9223372036854775808, 0, 9223372036854775807]
+            puts Array.new(4096, 0)
+            puts true
+            puts false
             RUBY
-            hgb loops.rb -o loops
-            ./loops > actual
-            printf '1\n3\n5\n6\n1\n' | diff -u - actual
+            hgb --diff loops.rb
 
             cat > strings.rb <<'RUBY'
             # heading
@@ -161,9 +170,13 @@
             puts
             puts '$name'
             RUBY
-            hgb strings.rb -o strings
-            ./strings > actual
-            printf 'café # "hi"\n\n$name\n' | diff -u - actual
+            hgb --diff strings.rb
+
+            hgb --check ${./examples/typed.rb}
+            printf 'x = 1 #: String\n' > annotated.rb
+            if hgb --check annotated.rb > unexpected 2> diagnostic; then exit 1; fi
+            test ! -s unexpected
+            grep -q '^annotated.rb:1:5: .*String.*Integer' diagnostic
 
             printf 'puts 1\nputs 2 +\n' > invalid.rb
             if hgb invalid.rb > invalid.blood 2> diagnostic; then exit 1; fi

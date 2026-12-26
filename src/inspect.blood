@@ -42,11 +42,15 @@ priv fn refs(ids: Vec<u64>) -> str {
 priv fn expression_label(p: Program, id: u64) -> str {
     match p.nodes[id].expr {
         .Integer(n) => "Integer  $n",
+        .Boolean(value) => "Boolean  $value",
         .Text(s) => {
             let out = "String  "
             out.push_quoted(s)
             out
         },
+        .Template(_, ids) => "Interpolate  ${refs(ids)}",
+        .Arg(index) => "ARGV[#$index]",
+        .ArgCount => "ARGV.length",
         .Param => "Parameter",
         .Read(binding) => "Read  #$binding",
         .Array(items) => "Array  [${refs(items)}]",
@@ -101,10 +105,6 @@ priv fn tree_listing(p: Program) -> str {
     out
 }
 
-priv fn ruby_type(ty: Type) -> str {
-    match ty { .Int => "Integer", .Text => "String", .Bool => "Boolean", .Array => "Array<Integer>" }
-}
-
 priv fn type_listing(p: Program, types: Vec<Type>) -> str {
     let out = ""
     for f in p.functions {
@@ -141,7 +141,17 @@ priv fn describe(p: Program, source: str, id: u64) -> Expression {
     node.label = match p.nodes[id].expr {
         .Param => "parameter $token",
         .Integer(n) => "$n",
+        .Boolean(value) => "$value",
         .Text(_) => "string",
+        .Template(_, ids) => {
+            node.inputs = ids.clone()
+            "interpolate"
+        },
+        .Arg(index) => {
+            node.inputs = [index]
+            "ARGV"
+        },
+        .ArgCount => "ARGV.length",
         .Read(binding) => {
             node.target = .Some(binding)
             "read $token"
@@ -214,7 +224,8 @@ test "inspection preserves the parsed expression before folding" {
     assert view.nodes[2].column == 8 && view.nodes[2].inferred == "Integer"
     assert view.tree.contains("Star")
     assert view.types.contains("Integer  42")
-    assert view.blood == compile("puts 6 * 7")?
+    let checked = compile("puts 6 * 7")?
+    assert view.blood == emit(checked.program, checked.types)
 }
 
 test "a type error preserves the syntax and stops emission" {

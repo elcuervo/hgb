@@ -1,0 +1,92 @@
+namespace hgb
+
+// Compare streams without trimming, splitting UTF-8 or dumping a large output.
+priv fn difference(expected: str, actual: str) -> Option<str> {
+    if expected == actual { return .None }
+    let i: u64 = 0
+    let line: u64 = 1
+    while i < expected.len() && i < actual.len() && expected.byte(i) == actual.byte(i) {
+        if expected.byte(i) == '\n' { line += 1 }
+        i += 1
+    }
+    let want = if i == expected.len() { "EOF" } else { "${expected.byte(i)}" }
+    let got = if i == actual.len() { "EOF" } else { "${actual.byte(i)}" }
+    .Some("line $line, byte ${i + 1}: CRuby $want, native $got")
+}
+
+priv fn exit_label(status: std.sys.Exit) -> str {
+    match status {
+        .Code(code) => "exit $code",
+        .Signal(number) => "signal $number",
+        .Unknown => "unknown exit status",
+    }
+}
+
+priv fn compare_cruby(move source: str, label: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CompileError, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("hgb-diff")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    // Run the same snapshot even if the input file changes during the build.
+    let script = dir.join("input.rb")?
+    std.sys.write_text(script, source)?
+    let checked = compile(move source)?
+    let exe = dir.join("native")?
+    if build(emit(checked.program, checked.types), exe)? != 0 { return 1 }
+
+    compare_files(exe, script, label, [], 0)?
+}
+
+// For projects, CRuby must load the original dependency graph, not the
+// statically linked source. Otherwise a linker bug affects both oracles.
+priv fn compare_files(exe: str, script: str, label: str, args: Vec<str>, first: u64) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let ruby = std.sys.command("ruby")
+    std.sys.arg(mut ruby, "--disable-gems")
+    std.sys.arg(mut ruby, "--enable-frozen-string-literal")
+    std.sys.arg(mut ruby, script)
+    let native = std.sys.command(exe)
+    for i in first..args.len() {
+        std.sys.arg(mut ruby, args[i])
+        std.sys.arg(mut native, args[i])
+    }
+    std.sys.timeout(mut ruby, 10000000000)
+    std.sys.timeout(mut native, 10000000000)
+    let expected = std.sys.Process.run_status(ruby)?
+    let actual = std.sys.Process.run_status(native)?
+    if !(expected.status is .Code(0)) || !(actual.status is .Code(0)) {
+        std.sys.Stdio.eprintln("$label: CRuby ${exit_label(expected.status)}, native ${exit_label(actual.status)}\n${expected.stderr}${actual.stderr}")
+        return 1
+    }
+    if difference(expected.stdout, actual.stdout) is .Some(detail) {
+        std.sys.Stdio.eprintln("$label: stdout differs at $detail")
+        return 1
+    }
+    if difference(expected.stderr, actual.stderr) is .Some(detail) {
+        std.sys.Stdio.eprintln("$label: stderr differs at $detail")
+        return 1
+    }
+    std.sys.Stdio.write_out("$label: native output matches CRuby\n")?
+    0
+}
+
+// One build, one output line per explored expression, in breadth-first order.
+priv fn compare_model() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CompileError, std.sys.IoError } {
+    let model = explore_folding()
+    if !(model.verdict is .Proved { .. }) {
+        std.sys.Stdio.eprintln("integer folding model did not prove its invariant")
+        return 1
+    }
+    let count = model.space.states_len()
+    let source = "puts ["
+    for i in 0..count {
+        let .Some(state) = model.space.get_cloned(i) else { return 1 }
+        if i > 0 { source.push(", ") }
+        source.push(state.source["puts ".len()..state.source.len()])
+    }
+    source.push("]\n")
+    compare_cruby(move source, "$count folding cases")?
+}
+
+test "CRuby comparisons preserve trailing whitespace and report byte differences" {
+    assert difference("one\ntwo\n", "one\ntwo") == .Some("line 2, byte 8: CRuby 10, native EOF")
+    assert difference("", " ") == .Some("line 1, byte 1: CRuby EOF, native 32")
+    assert difference("café", "cafe") == .Some("line 1, byte 4: CRuby 195, native 101")
+}

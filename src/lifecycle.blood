@@ -1,0 +1,124 @@
+namespace hgb
+
+@derive(Copy, std.Json)
+priv struct Transition { destination: u64, line: u64, refreshed: bool }
+
+@derive(Copy, std.Json)
+priv struct TimedTransition { original: Transition, fresh: Transition }
+
+// rows[state][action] is total, including guarded no-ops. A method is one
+// atomic action; intermediates are not persisted states in this projection.
+@derive(std.Json)
+priv struct Lifecycle {
+    subject: str
+    file: str
+    labels: Vec<str>
+    initial: u64
+    actions: Vec<str>
+    rows: Vec<Vec<TimedTransition>>
+    assumptions: str
+    property: str
+    target: u64
+}
+
+@derive(std.Json)
+priv struct RailsInput {
+    models: Vec<Lifecycle>
+    issues: Vec<str>
+    inventory: Vec<str>
+    files: u64
+}
+
+// Remember the violating edge even when its destination is an already seen
+// state (e.g. open -> resolved -> open). Otherwise deduplication hides it.
+@derive(Copy, Eq, Hash)
+priv struct Phase { label: u64, fresh: bool = false, left_terminal: bool = false }
+
+// Under a frozen clock, an updated_at read sees either its original age
+// or zero after a persisted change. Witnesses must use the same branch.
+priv fn transition(m: Lifecycle, s: Phase, a: u64) -> Transition {
+    let pair = m.rows[s.label][a]
+    if s.fresh { pair.fresh } else { pair.original }
+}
+
+impl verify.Model<Phase, u64> for Lifecycle {
+    fn init(m: Self, mut out: Vec<Phase>) { out.push(Phase { label: m.initial }) }
+
+    fn actions(m: Self, _s: Phase, mut out: Vec<u64>) {
+        for a in 0..m.actions.len() { out.push(a) }
+    }
+
+    fn step(m: Self, s: Phase, a: u64) -> Option<Phase> {
+        let edge = transition(m, s, a)
+        .Some(Phase {
+            label: edge.destination, fresh: edge.refreshed,
+            left_terminal: m.property == "terminal" && s.label == m.target && edge.destination != s.label,
+        })
+    }
+
+    fn check(m: Self, s: Phase, mut broken: Vec<verify.FailureId>) {
+        if s.left_terminal || (m.property == "forbid" && s.label == m.target) {
+            broken.push(verify.FailureId.invariant(m.subject, .Custom(m.property.clone())))
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct LifecycleStep { action: str, line: u64, before: str, after: str }
+
+@derive(std.Json)
+priv struct LifecycleReport {
+    subject: str
+    file: str
+    initial: str
+    actions: Vec<str>
+    assumptions: str
+    property: str
+    target: str
+    verdict: str = "UNKNOWN"
+    detail: str = ""
+    trace: Vec<LifecycleStep> = []
+}
+
+priv fn verify_lifecycle(move model: Lifecycle) -> LifecycleReport {
+    let spec = verify.spec<Lifecycle, Phase, u64>(move model)
+    let run = spec.try_explore(.{ name: "enum lifecycle" })
+    let m = spec.model
+    let report = LifecycleReport {
+        subject: m.subject.clone(), file: m.file.clone(), initial: m.labels[m.initial].clone(),
+        actions: m.actions.clone(), property: m.property.clone(), target: m.labels[m.target].clone(),
+        assumptions: m.assumptions.clone(),
+    }
+    match run.verdict {
+        .Proved { .. } => {
+            let reached = for i in 0..run.space.states_len() {
+                if run.space.get_cloned(i) is .Some(s) && s.label == m.target { break true }
+            } else { false }
+            if m.property == "terminal" && !reached {
+                report.detail = "terminal label unreachable; no preservation check exercised"
+            } else {
+                report.verdict = "PROVED"
+                report.detail = "${run.space.states_len()} reachable states, ${run.space.generated_edges()} edges"
+            }
+        },
+        .Violated { witness, .. } => {
+            if witness is .Trace { steps, .. } {
+                report.verdict = "VIOLATED"
+                report.detail = if m.property == "terminal" { "left terminal label" } else { "reached forbidden label" }
+                let current = Phase { label: m.initial }
+                for a in steps {
+                    let edge = transition(m, current, a)
+                    report.trace.push(LifecycleStep {
+                        action: m.actions[a].clone(), line: edge.line,
+                        before: m.labels[current.label].clone(), after: m.labels[edge.destination].clone(),
+                    })
+                    current = Phase { label: edge.destination, fresh: edge.refreshed }
+                }
+            } else { report.detail = "no action trace" }
+        },
+        .Unknown { detail, .. } => report.detail = detail.clone(),
+        .Bounded { .. } => report.detail = "incomplete search",
+        .Sampled { .. } => report.detail = "non-exhaustive search",
+    }
+    report
+}

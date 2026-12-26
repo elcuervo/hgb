@@ -17,6 +17,107 @@ nix run . -- examples/fib.rb
 
 `hgb FILE.rb -o PATH` builds in a temporary Blood package, separate from the project. Without `-o`, stdout contains only the generated source. Syntax and type errors go to stderr with the Ruby line and byte column.
 
+## Run a Ruby project
+
+```sh
+nix develop
+blood build hgb.main -o hgb
+./hgb run path/to/project --check
+./hgb run path/to/project -- inbox archive
+./hgb run path/to/project --diff -- inbox archive
+./hgb run path/to/project -o build/my-program
+./build/my-program inbox archive
+```
+
+Pass a directory with `main.rb` or an explicit entry file. The project linker uses Ruby and Prism at compile time, never `require` or `eval` on the application. It follows literal `require_relative` directives, links reachable top-level methods, `include`d module helpers and `def self.method` calls, then compiles the linked program with Blood. The resulting executable needs neither Ruby nor the project files. `--check` stops before code generation. `--diff` **executes the original project under CRuby** and compares both streams and successful exits with the native build. Use only trusted, unchanged files.
+
+Keep directives and definitions before executable statements. Dependencies may declare methods, simple modules and classes without inheritance, but may not run top-level code. Use multiline method definitions with positional parameters. Uncalled bodies aren't compiled. Dynamic loading, gems, Rails autoloading, Active Record and booting a Rails server are not supported. Diagnostics identify the original file and line; columns refer to the linked expression.
+
+To run real Rails code without booting the framework, put this entry next to a Chatwoot checkout named `chatwoot`:
+
+```ruby
+require_relative 'chatwoot/app/helpers/cache_keys_helper'
+include CacheKeysHelper
+puts get_prefixed_cache_key(42, ARGV[0])
+```
+
+Run `./hgb run main.rb -- inbox` to print `idb-cache-key-account-42-inbox`. `ruby --disable-gems test/project.rb ./hgb build/chatwoot build/fizzy` compares the actual helpers and model namespaces in both pinned checkouts with CRuby.
+
+## Verify a Rails lifecycle
+
+`hgb verify` reads a Rails root, a model directory, or one Ruby file with Prism. It does not boot Rails, run the target code or connect to a database. Unlike AOT compilation, this path requires CRuby with Prism (provided by Nix). Use a rule on the command line to leave an existing project untouched:
+
+```sh
+nix run . -- verify /path/to/chatwoot --terminal Conversation.status=resolved --actions toggle_status
+nix run . -- verify /path/to/chatwoot --forbid Conversation.status=snoozed --actions toggle_status --json
+```
+
+Alternatively, put rules directly above an `enum` and run `hgb verify app/models`:
+
+```ruby
+class Order < ApplicationRecord
+  # @terminal cancelled
+  # @actions cancel!, ship!
+  enum :status, { pending: 0, cancelled: 1, shipped: 2 }, default: :pending
+
+  def cancel!
+    update!(status: :cancelled) unless shipped?
+  end
+
+  def ship!
+    shipped! if pending?
+  end
+end
+```
+
+`terminal` checks that a reachable label cannot be left; `forbid` checks that a label is never reached, even initially. Start from `--initial label` (inline `# @initial label`), the enum default, or the conventional table's literal `db/schema.rb` default, in that order. Supply an explicit initial state for custom inflections or creation logic. Without a CLI rule only annotated enums are checked; if none are annotated, the command lists discovered enums and exits 2.
+
+**Scope:** Blood exhaustively explores sequences of the listed zero-argument instance methods on one enum, observing the in-memory label at method boundaries. The extractor understands literal mappings, enum predicates and bang writes, simple conditional branches and returns, assignments, `update`/`update!` of the enum (optionally with `*_at: Time.current` timestamps), and `save`/`save!`. It assumes standard Rails attribute methods and successful writes. Callbacks, validation failures, other methods, direct external writes and concurrency are outside this model. A counterexample disproves the stated rule in the model, not necessarily an application requirement.
+
+Exit `0` means all selected rules were proved, `1` means at least one was violated, and `2` means inconclusive or invalid input. Unsupported operations in selected actions and unreachable terminal labels do not pass. `--json` includes the action sequence and source lines for replay. See [the verification plan](PLAN.md) for an isolated Active Record replay and model limits.
+
+For guards that read extra attributes, use `--inputs` with fixed strings or `null`. For example, check whether a legacy Chatwoot import can be abandoned just before the fifteen-minute threshold:
+
+```sh
+./hgb verify build/chatwoot --actions 'abandon!' --initial processing \
+  --forbid DataImport.status=abandoned --serialized --age 899 \
+  --inputs '{"data_type":"contacts","source_provider":null}'
+```
+
+`--age` is the initial age of `updated_at` in seconds. Time stays frozen; a persisted enum change resets the age to zero. At 900 seconds the same rule is violated, as intended by Chatwoot. Each invocation checks one input partition, not all possible values. Inputs are printed in the report; do not supply secrets.
+
+`--serialized` explicitly assumes a clean record, successful persistence and no interference. It permits a method consisting of a single `with_lock` block with an optional trailing `reload`. Simple single-expression predicate helpers, literal string membership, equality, `blank?` and comparisons with duration constants are supported. This does not prove correctness under concurrent access or failed writes.
+
+## Check types in Ruby
+
+```ruby
+#: (Array[Integer], Integer) -> Array[Integer]
+def append(values, n)
+  values << n
+  values
+end
+
+numbers = [1, 2] #: Array[Integer]
+puts append(numbers, 3)
+```
+
+`hgb --check examples/typed.rb` parses, folds and checks the program without emitting code, running it or invoking Blood. Use `--inspect` to see the resulting signatures.
+
+Optional `#:` comments use a subset of inline RBS notation. Put a signature before a top-level `def` or a type after a local assignment. The four types are `Integer`, `String`, `bool` and `Array[Integer]`. A signature constrains every call and the method body, even if there are no callers. An assignment annotation checks that value, not future rebindings of the name. Annotations never coerce values or add runtime checks. CRuby treats them as comments.
+
+## Compare native code with CRuby
+
+```sh
+nix develop
+blood build hgb.main -o hgb
+./hgb --diff
+./hgb --diff examples/typed.rb
+```
+
+With no file, `--diff` requires the folding model below to prove its invariant, then batches all 628 expressions into one Ruby array and compares its printed values in model order. With a file, it compiles a snapshot to a temporary executable and runs that executable and the same source under `ruby --disable-gems --enable-frozen-string-literal`. Both must exit successfully with byte-identical stdout and stderr. The first difference reports the stream, line and byte. Each run has a ten-second limit; output is captured in memory. **Only compare trusted programs**: both versions execute on your machine.
+
+This follows [Spinel's CRuby comparison policy](https://github.com/matz/spinel/blob/master/CONTRIBUTING.md). The development shell and flake check use CRuby 4.0. Outside that shell, put CRuby on `PATH` for `--diff`. Neither normal compilation nor the native executable requires Ruby. Differential checks cover the tested programs, not every Ruby program or every runtime error.
+
 ## Inspect the compiler
 
 ```sh
@@ -38,22 +139,25 @@ The compiler model uses Blood's `verify` library to exhaustively compare parsing
 
 - Top-level `puts` with zero or one argument, assignments, blank lines and `#` comments.
 - Decimal signed 64-bit integers, `+`, `-`, `*`, `%`, parentheses, and integer comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`). Literal arithmetic is checked and folded during compilation.
-- Nested `while` and `until` loops with boolean conditions. Initialize loop-carried locals before the loop. Both locals and indexed elements support `+=`, `-=`, `*=` and `%=`.
+- Boolean literals `true` and `false`. Nested `while` and `until` loops with boolean conditions. Initialize loop-carried locals before the loop. Both locals and indexed elements support `+=`, `-=`, `*=` and `%=`.
 - Dense integer arrays: `[]`, `[1, 2]`, `Array.new(count, value)`, `a[i]`, `a[i] = value`, `a << value`, `a.push(value)`, `.length` and `.size`. Negative indices count from the end. Assigning at the length appends. Out-of-range reads and sparse writes trap rather than producing `nil`.
-- Single- and double-quoted UTF-8 strings without escapes or Ruby interpolation.
+- Single- and double-quoted UTF-8 strings without escapes. Double quotes support `#{local}` interpolation for integer, boolean and string locals.
+- Read-only `ARGV.length`, `ARGV.size` and `ARGV[i]` (strings). Negative indices count from the end; missing arguments trap instead of yielding `nil`.
 - Top-level `def` with parenthesized parameters and calls. Define methods before calling them. Self-recursion is supported.
 - Methods can assign locals before their result expression. Results can use `if`/`else`/`end` with a boolean condition, an implicit return, explicit `return`, or a `return value if condition` guard.
 
 Each parameter and result has one concrete type: integer, boolean, string or integer array. Array assignments and method calls share the same mutable array. Arrays live until program exit; allocating fresh arrays repeatedly in a loop retains them. There is no dynamic dispatch, arbitrary-precision arithmetic or garbage collection.
 
-## Loop and array benchmarks
+## Loop, array and output benchmarks
+
+`bench/puts.rb` prints 50,000 integers. Array `puts` formats integers directly into a reusable byte buffer, flushing at 8 KiB and at the end of the array. Compare output with `hgb --diff bench/puts.rb` before timing with stdout redirected away from the terminal.
 
 `bench/loop.rb` runs four million dependent integer updates. `bench/arrays.rb` grows a 500,000-element array and updates and sums it six times. Compile each file once, then time the executables separately from compilation. For example, with Spinel, Ruby and Hyperfine on `PATH`:
 
 ```sh
 nix build
 mkdir -p build
-for name in loop arrays; do
+for name in loop arrays puts; do
   file=bench/$name.rb
   ./result/bin/hgb "$file" -o build/hgb-$name
   spinel "$file" -o build/spinel-$name

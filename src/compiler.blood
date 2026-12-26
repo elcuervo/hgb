@@ -41,14 +41,30 @@ priv fn binary(op: Operator, a: str, b: str) -> str {
 
 // Ruby arrays are references. An index into a program-owned pool survives
 // vector growth and preserves identity across assignments and calls.
-priv const ARRAY_SUPPORT: str = """
+priv const INDEX_SUPPORT: str = """
 priv fn array_index(len: u64, i: i64) -> u64 {
     if i < 0 { len - i.unsigned_abs() } else { i.to_u64() }
 }
 
+"""
+
+priv const ARRAY_SUPPORT: str = """
 priv fn array_write(mut a: Vec<i64>, i: i64, value: i64) {
     let index = array_index(a.len(), i)
     if index == a.len() { a.push(value) } else { a[index] = value }
+}
+
+priv fn puts_array(values: Vec<i64>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    for item in values {
+        out.push_i64(item)
+        out.push_byte(10)
+        if out.len() >= 8192 {
+            std.sys.Stdio.write_out(out.view_of())?
+            out.clear()
+        }
+    }
+    if out.len() > 0 { std.sys.Stdio.write_out(out.view_of())? }
 }
 
 """
@@ -69,10 +85,20 @@ priv fn Emitter.line(mut e: Emitter, text: str) {
     e.out.push("\n")
 }
 
-priv fn Emitter.list(mut e: Emitter, ids: Vec<u64>) {
+// Inline folded integers: long literal arrays otherwise exceed Blood's
+// nesting limit with one let per item. Keep effectful operands in order.
+priv fn Emitter.operands(mut e: Emitter, p: Program, types: Vec<Type>, ids: Vec<u64>) {
+    for id in ids {
+        if !(p.nodes[id].expr is .Integer(_)) { e.expr(p, types, id) }
+    }
+}
+
+priv fn Emitter.list(mut e: Emitter, p: Program, ids: Vec<u64>) {
     for i in 0..ids.len() {
         if i > 0 { e.out.push(", ") }
-        e.out.push("t${ids[i]}")
+        let id = ids[i]
+        if p.nodes[id].expr is .Integer(n) { e.out.push("$n") }
+        else { e.out.push("t$id") }
     }
 }
 
@@ -81,6 +107,7 @@ priv fn Emitter.list(mut e: Emitter, ids: Vec<u64>) {
 priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
     match p.nodes[id].expr {
         .Integer(n) => e.line("let t$id: i64 = $n"),
+        .Boolean(value) => e.line("let t$id = $value"),
         .Text(text) => {
             let literal = ""
             literal.push_quoted(text)
@@ -88,6 +115,22 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
             e.out.push("let t$id = ")
             e.out.push(literal.replace("$", "\\x24"))
             e.out.push("\n")
+        },
+        .Template(segments, bindings) => {
+            let literal = "\""
+            for i in 0..segments.len() {
+                if i > 0 { literal.push("\x24{v${bindings[i - 1]}}") }
+                let quoted = ""
+                quoted.push_quoted(segments[i])
+                let escaped = quoted.replace("$", "\\x24")
+                literal.push(escaped[1..escaped.len() - 1])
+            }
+            e.line("let t$id = $literal\"")
+        },
+        .ArgCount => e.line("let t$id = argv.len().to_i64()"),
+        .Arg(index) => {
+            e.expr(p, types, index)
+            e.line("let t$id = argv[array_index(argv.len(), t$index)].clone()")
         },
         .Read(binding) => {
             let suffix = if types[id] == .Text { ".clone()" } else { "" }
@@ -100,11 +143,11 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
             e.line("let t$id = $expr")
         },
         .Array(items) => {
-            for item in items { e.expr(p, types, item) }
+            e.operands(p, types, items)
             e.line("let t$id = arrays.len()")
             e.indent()
             e.out.push("arrays.push([")
-            e.list(items)
+            e.list(p, items)
             e.out.push("])\n")
         },
         .Filled(count, fill) => {
@@ -124,14 +167,18 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
             e.line("let t$id = arrays[t$array].len().to_i64()")
         },
         .Call(f, args) => {
-            for arg in args { e.expr(p, types, arg) }
+            e.operands(p, types, args)
             e.indent()
             e.out.push("let t$id = rb_${p.functions[f].name}(")
+            if p.argv {
+                e.out.push("argv")
+                if e.arrays || !args.is_empty() { e.out.push(", ") }
+            }
             if e.arrays {
                 e.out.push("mut arrays")
                 if !args.is_empty() { e.out.push(", ") }
             }
-            e.list(args)
+            e.list(p, args)
             e.out.push(")\n")
         },
         .Branch(condition, yes, no) => {
@@ -194,7 +241,10 @@ priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
             .Print(.Some(id)) => {
                 e.expr(p, types, id)
                 if types[id] == .Array {
-                    e.line("for item in arrays[t$id] { std.sys.Stdio.write_out(\"\x24item\\n\")? }")
+                    e.line("puts_array(arrays[t$id])?")
+                } else if types[id] == .Text {
+                    e.line("std.sys.Stdio.write_out(t$id)?")
+                    e.line("if !t$id.ends_with(\"\\n\") { std.sys.Stdio.write_out(\"\\n\")? }")
                 } else {
                     e.line("std.sys.Stdio.write_out(\"\x24t$id\\n\")?")
                 }
@@ -205,12 +255,17 @@ priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
 
 priv fn emit(p: Program, types: Vec<Type>) -> str {
     let e = Emitter { arrays: types.contains(.Array) }
+    if e.arrays || p.argv { e.out.push(INDEX_SUPPORT) }
     if e.arrays { e.out.push(ARRAY_SUPPORT) }
     for f in p.functions {
         e.out.push("priv fn rb_${f.name}(")
-        if e.arrays { e.out.push("mut arrays: Vec<Vec<i64>>") }
+        if p.argv { e.out.push("argv: Vec<str>") }
+        if e.arrays {
+            if p.argv { e.out.push(", ") }
+            e.out.push("mut arrays: Vec<Vec<i64>>")
+        }
         for i in 0..f.params.len() {
-            if i > 0 || e.arrays { e.out.push(", ") }
+            if i > 0 || e.arrays || p.argv { e.out.push(", ") }
             let id = f.params[i]
             e.out.push("arg$id: ${type_name(types[id])}")
         }
@@ -222,17 +277,21 @@ priv fn emit(p: Program, types: Vec<Type>) -> str {
         e.line("t${f.body}")
         e.out.push("}\n\n")
     }
-    e.out.push("pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\n")
+    let env = if p.argv { ", std.sys.Env" } else { "" }
+    e.out.push("pub fn main() needs { std.sys.Stdio$env } fails { std.sys.IoError } {\n")
     e.depth = 1
+    if p.argv { e.line("let argv = std.os.args()") }
     if e.arrays { e.line("let arrays: Vec<Vec<i64>> = []") }
     e.statements(p, types, p.main)
     e.out.push("}\n")
     move e.out
 }
 
-priv fn compile(move source: str) -> str fails { CompileError } {
+priv struct Checked { program: Program, types: Vec<Type> }
+
+priv fn compile(move source: str) -> Checked fails { CompileError } {
     let program = parse(move source)?
     fold(mut program)?
     let types = infer(program)?
-    emit(program, types)
+    Checked { program: move program, types: move types }
 }
