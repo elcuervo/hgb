@@ -11,7 +11,7 @@ priv enum Operator { Plus, Minus, Star, Mod, Lt, Le, Gt, Ge, Eq, Ne }
 
 @derive(Copy, Eq, Show)
 priv enum Kind {
-    Name, Number, String, True, False, Def, If, Else, End, Return, Puts,
+    Name, Constant, Number, String, True, False, Def, If, Else, End, Return, Puts,
     While, Until, Do, ArrayClass, Argv, Annotation, Arrow,
     Op(Operator), Assign, Update(Operator), Append,
     Open, Close, LeftBracket, RightBracket, Dot, Comma, Newline, Eof,
@@ -69,7 +69,7 @@ priv fn lex(source: str) -> Vec<Token> fails { CompileError } {
         } else if std.text.is_ascii_alpha(c) || c == '_' {
             while pos < source.len() && (std.text.is_ascii_alnum(source.byte(pos)) || source.byte(pos) == '_') { pos += 1 }
             t.kind = keyword(source[t.start..pos])
-            if !annotation && std.text.is_ascii_upper(c) && t.kind == .Name { fail diagnostic(t, "unsupported constant") }
+            if !annotation && std.text.is_ascii_upper(c) && t.kind == .Name { t.kind = .Constant }
         } else if c == '"' || c == '\'' {
             while pos < source.len() && source.byte(pos) != c {
                 let b = source.byte(pos)

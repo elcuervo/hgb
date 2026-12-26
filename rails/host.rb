@@ -6,7 +6,7 @@ require 'rbconfig'
 require 'json'
 require 'shellwords'
 require 'digest/sha2'
-require 'prism'
+require_relative 'jvm_host' if RUBY_ENGINE == 'jruby'
 
 module Hgb
   class Host
@@ -23,19 +23,22 @@ module Hgb
       unless service.empty?
         file = File.realpath(File.expand_path(service, root))
         source = File.binread(file).force_encoding(Encoding::UTF_8)
-        owner, methods = extract(file, source)
-        config.merge!(file: file, owner: owner, digest: Digest::SHA256.hexdigest(source))
-        print methods
+        config.merge!(file: file, digest: Digest::SHA256.hexdigest(source))
+        print source
       end
       File.write(File.join(@dir, 'app.json'), JSON.generate(config))
     end
 
     def link(output)
-      config = RbConfig::CONFIG
-      abort 'hgb rails: the application Ruby needs a shared libruby' unless config['ENABLE_SHARED'] == 'yes'
       app = JSON.parse(File.read(File.join(@dir, 'app.json')))
       native = app.key?('file')
+      app['owner'] = File.read(File.join(@dir, 'owner')) if native
       methods = native ? JSON.parse(File.read(File.join(@dir, 'native.json'))) : []
+      if RUBY_ENGINE == 'jruby'
+        return JvmHost.new(@dir, methods).link(output, app.fetch('root'), startup(app))
+      end
+      config = RbConfig::CONFIG
+      abort 'hgb rails: the application Ruby needs a shared libruby' unless config['ENABLE_SHARED'] == 'yes'
       source = File.join(@dir, 'host.c')
       File.write(source, host(app, methods))
       flags = ["-I#{config.fetch('rubyhdrdir')}", "-I#{config.fetch('rubyarchhdrdir')}", source]
@@ -48,34 +51,6 @@ module Hgb
     end
 
     private
-
-    def extract(file, source)
-      result = Prism.parse(source)
-      error = result.errors.first
-      abort "#{file}:#{error.location.start_line}: #{error.message}" if error
-      nodes = result.value.statements.body
-      owner = nodes.first
-      unless nodes.one? && (owner.is_a?(Prism::ClassNode) || owner.is_a?(Prism::ModuleNode)) &&
-             owner.constant_path.is_a?(Prism::ConstantReadNode) && !(owner.is_a?(Prism::ClassNode) && owner.superclass) &&
-             owner.body.is_a?(Prism::StatementsNode)
-        abort "#{file}: expected one named class or module of typed singleton methods"
-      end
-      lines = source.lines
-      out = +''
-      next_line = 1
-      owner.body.body.each do |node|
-        at = node.location.start_line
-        signature = lines[at - 2]
-        unless node.is_a?(Prism::DefNode) && node.receiver.is_a?(Prism::SelfNode) &&
-               node.name.to_s.match?(/\A[a-z_][a-zA-Z0-9_]*\z/) && node.slice.start_with?('def self.') &&
-               signature&.lstrip&.start_with?('#:') && node.body && node.body.location.start_line > at
-          abort "#{file}:#{at}: expected a #: signature followed by a multiline def self.name(...)"
-        end
-        out << "\n" * (at - 1 - next_line) << signature << node.slice.sub('def self.', 'def      ') << "\n"
-        next_line = node.location.end_line + 1
-      end
-      [owner.constant_path.slice, out]
-    end
 
     def binding_code(method)
       name, params, result = method.values_at('name', 'params', 'result')
@@ -140,7 +115,8 @@ module Hgb
         if ARGV.empty?
           require './config/environment'
           abort 'Rails did not initialize' unless Rails.application.initialized?
-          puts "#{Rails.application.class.name} initialized (Rails #{Rails.version}, embedded CRuby #{RUBY_VERSION})"
+          engine = RUBY_ENGINE == 'jruby' ? "JRuby #{JRUBY_VERSION}" : "CRuby #{RUBY_VERSION}"
+          puts "#{Rails.application.class.name} initialized (Rails #{Rails.version}, embedded #{engine})"
         else
           load $0
         end
@@ -155,6 +131,7 @@ module Hgb
     def host(app, methods)
       <<~C
         #include <ruby.h>
+        #include <locale.h>
         #include <unistd.h>
         #include <stdio.h>
         #include <stdlib.h>
@@ -163,6 +140,7 @@ module Hgb
         static char startup[] = #{bytes(startup(app))};
         int main(int argc, char **argv) {
           if (chdir(root) != 0) { perror(root); return 1; }
+          setlocale(LC_CTYPE, "");
           ruby_sysinit(&argc, &argv);
           RUBY_INIT_STACK;
           ruby_init();
@@ -179,7 +157,9 @@ module Hgb
 end
 
 begin
-  mode, dir, path, service = ARGV
+  mode, dir, path, service, runtime = ARGV
+  expected = runtime == 'cruby' ? 'ruby' : 'jruby'
+  abort "hgb rails: expected #{runtime}, got #{RUBY_ENGINE}" unless RUBY_ENGINE == expected
   host = Hgb::Host.new(dir)
   mode == 'prepare' ? host.prepare(path, service) : host.link(path)
 rescue SystemCallError => e

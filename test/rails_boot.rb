@@ -9,13 +9,16 @@ require 'rbconfig'
 
 HGB = File.expand_path(ARGV.fetch(0))
 RUBY = RbConfig.ruby
-ENV['HGB_APP_RUBY'] = RUBY
+JVM = RUBY_ENGINE == 'jruby'
+HOST_COMMAND = [HGB, 'rails', '.', '--runtime', JVM ? 'jruby' : 'cruby'].freeze
+ENV[JVM ? 'HGB_JRUBY' : 'HGB_APP_RUBY'] = RUBY
 ENV['RAILS_ENV'] = 'test'
 ENV.delete('BUNDLE_GEMFILE')
 ENV.delete('DATABASE_URL')
 
 def run(*args, failure: nil)
-  stdout, stderr, status = Open3.capture3([args.first, args.first], *args.drop(1))
+  # JRuby routes a lone command string through the shell, including paths with spaces.
+  stdout, stderr, status = Open3.capture3('env', *args)
   return stdout if !failure && status.success?
   return stderr if failure && !status.success? && stderr.include?(failure)
   abort "#{args.join(' ')} exited #{status.exitstatus}:\n#{stdout}#{stderr}"
@@ -29,6 +32,15 @@ Dir.mktmpdir('hgb-rails-test') do |tmp|
       '--skip-solid', '--skip-brakeman', '--skip-bundler-audit', '--skip-rubocop', '--skip-dev-gems',
       '--skip-system-test', '--skip-docker', '--skip-ci', '--skip-jbuilder')
   Dir.chdir(app) do
+    if JVM
+      File.write('Gemfile', <<~'GEMS')
+        source 'https://rubygems.org'
+        gem 'rails', '~> 8.1.0'
+        gem 'activerecord-jdbcsqlite3-adapter', '81.0.pre1'
+        gem 'tzinfo-data'
+        gem 'puma'
+      GEMS
+    end
     run(RUBY, Gem.bin_path('bundler', 'bundle'), 'lock', '--local')
     FileUtils.mkdir_p('app/services')
     service = 'app/services/pricing.rb'
@@ -64,9 +76,16 @@ Dir.mktmpdir('hgb-rails-test') do |tmp|
     File.write('request.rb', <<~'RUBY')
       raise unless Rails.application.initialized? && Rails.env.test?
       native = ARGV.fetch(0) == 'native'
-      raise 'wrong method implementation' unless Pricing.method(:total).source_location.nil? == native
+      raise 'wrong runtime' unless RUBY_ENGINE == ARGV.fetch(1)
+      raise 'argument encoding changed' unless ARGV.fetch(2) == 'café 𐐷'
       if native
         raise unless Pricing.method(:total).owner == HgbNative
+        if RUBY_ENGINE == 'jruby'
+          bridge = Java::Hgb::Bridge.java_class
+          raise unless bridge.declared_methods.any? { |m| m.name == 'n0' && java.lang.reflect.Modifier.isNative(m.modifiers) }
+        else
+          raise unless Pricing.method(:total).source_location.nil?
+        end
         [[1.5, 2, true], [1, 2, nil], [2**80, 2, false]].each do |args|
           begin
             Pricing.total(*args)
@@ -88,21 +107,24 @@ Dir.mktmpdir('hgb-rails-test') do |tmp|
         puts session.response.body
       end
     RUBY
-    reference = run(RUBY, 'bin/rails', 'runner', 'request.rb', 'ruby')
+    request_args = [RUBY_ENGINE, 'café 𐐷']
+    reference = run(RUBY, 'bin/rails', 'runner', 'request.rb', 'ruby', *request_args)
     raise reference unless reference.lines.map(&:strip) == ['{"total":375,"free":false}', '{"total":0,"free":true}']
-    run(HGB, 'rails', app, '--native', service, '-o', host)
-    puts run(host)
-    output = run(host, 'runner', 'request.rb', 'native')
+    run(*HOST_COMMAND, '--native', service, '-o', host)
+    initialized = run(host)
+    raise initialized unless initialized.include?(JVM ? 'embedded JRuby' : 'embedded CRuby')
+    puts initialized
+    output = run(host, 'runner', 'request.rb', 'native', *request_args)
     raise output unless output == reference
     puts output
-    raise unless run(HGB, 'rails', app, '--', 'runner', 'request.rb', 'ruby') == reference
-    _, err, status = Open3.capture3(HGB, 'rails', app, '--', 'runner', '-', stdin_data: "warn 'from stdin'; exit 17\n")
+    raise unless run(*HOST_COMMAND, '--', 'runner', 'request.rb', 'ruby', *request_args) == reference
+    _, err, status = Open3.capture3(*HOST_COMMAND, '--', 'runner', '-', stdin_data: "warn 'from stdin'; exit 17\n")
     raise err unless status.exitstatus == 17 && err.include?('from stdin')
     File.open(service, 'a') { |f| f.puts '# source changed' }
     run(host, failure: 'native source changed')
     File.write(service, "class Pricing\n  #: (Integer) -> bool\n  def self.total(x)\n    x + 1\n  end\nend\n")
-    run(HGB, 'rails', app, '--native', service, failure: 'incompatible types')
-    run(HGB, 'rails', tmp, failure: 'missing')
-    puts 'Rails boot, native dispatch and database-backed requests matched CRuby'
+    run(*HOST_COMMAND, '--native', service, failure: 'incompatible types')
+    run(HGB, 'rails', tmp, '--runtime', JVM ? 'jruby' : 'cruby', failure: 'missing')
+    puts "Rails boot, native dispatch and database-backed requests matched #{RUBY_ENGINE}"
   end
 end

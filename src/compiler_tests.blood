@@ -82,6 +82,21 @@ test "reject unresolved names, bad calls, incomplete branches and conflicting ty
     for source in move cases { assert (try compile(move source)).is_err() }
 }
 
+test "Rails service parsing preserves original lines and rejects dynamic initialization" {
+    let service = parse_service("module Pricing\n  #: (Integer) -> bool\n  def self.free(n)\n    n == 0\n  end\nend\n")?
+    assert service.owner == "Pricing"
+    let p = move service.program
+    assert p.nodes[p.functions[0].body].at.line == 4
+    assert infer(p)?[p.functions[0].body] == .Bool
+    let body = "#: (Integer) -> Integer\ndef self.id(n)\n n\nend\n"
+    for invalid in [
+        "class A\n${body}puts 0\nend", "class A\n${body}end\nputs 1",
+        "class A\ndef self.id(n)\n n\nend\nend",
+        "class A\n#: (Integer) -> Integer\ndef id(n)\n n\nend\nend",
+        "class A < B\n${body}end",
+    ] { assert (try parse_service(invalid.clone())).is_err() }
+}
+
 test "reject ill-typed array operations and loop-carried values" {
     let cases = [
         "a = [1, 'two']", "a = []\na << 'text'", "puts [1]['x']", "puts 7.length",

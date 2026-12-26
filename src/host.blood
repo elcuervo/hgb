@@ -11,7 +11,8 @@ priv fn native_type(ty: Type, at: Token) -> str fails { CompileError } {
 }
 
 priv fn compile_service(move source: str, dir: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CompileError, std.sys.IoError } {
-    let checked = compile(move source)?
+    let service = parse_service(move source)?
+    let checked = check_program(move service.program)?
     let program = move checked.program
     if !program.main.is_empty() || program.argv || checked.types.contains(.Array) {
         fail CompileError { line: 1, column: 1, message: "Rails native services cannot use top-level code, ARGV or arrays" }
@@ -29,6 +30,7 @@ priv fn compile_service(move source: str, dir: str) -> u8 needs { std.sys.Fs, st
     let package = "Package { name: \"program\", ffi: Ffi { symbols: ${std.json.encode(symbols)} } }\n"
     std.sys.write_text(std.path.join(dir, "package.blood"), package)?
     std.sys.write_text(std.path.join(dir, "service.blood"), emit_service(program, checked.types))?
+    std.sys.write_text(std.path.join(dir, "owner"), service.owner)?
     std.sys.write_text(std.path.join(dir, "native.json"), std.json.encode(methods))?
     let cmd = std.sys.command("blood")
     std.sys.in_dir(mut cmd, dir)
@@ -41,40 +43,48 @@ priv fn compile_service(move source: str, dir: str) -> u8 needs { std.sys.Fs, st
     1
 }
 
-priv struct HostTool { script: str, dir: str, file: str }
+priv struct HostTool { script: str, dir: str, file: str, runtime: str }
 
 priv fn HostTool.run(tool: HostTool, mode: str, arg: str) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
-    let cmd = std.sys.command(std.sys.Env.var("HGB_APP_RUBY") ?? "ruby")
+    let ruby = if tool.runtime == "jruby" { std.sys.Env.var("HGB_JRUBY") ?? "jruby" }
+        else { std.sys.Env.var("HGB_APP_RUBY") ?? "ruby" }
+    let cmd = std.sys.command(ruby)
     std.sys.arg(mut cmd, "--disable-gems")
     std.sys.arg(mut cmd, tool.script)
     std.sys.arg(mut cmd, mode)
     std.sys.arg(mut cmd, tool.dir)
     std.sys.arg(mut cmd, arg)
     std.sys.arg(mut cmd, tool.file)
+    std.sys.arg(mut cmd, tool.runtime)
     std.sys.Process.run_status(cmd)?
 }
 
 priv fn host_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    let usage = "usage: hgb rails ROOT [--native FILE] [-o HOST | -- RAILS_COMMAND ...] (embeds CRuby)"
+    let usage = "usage: hgb rails ROOT [--runtime cruby|jruby] [--native FILE] [-o HOST | -- RAILS_COMMAND ...]"
     if args.len() < 2 || args[1] == "--help" {
         std.sys.Stdio.eprintln(usage)
         return if args.len() < 2 { 2 } else { 0 }
     }
     let file = ""
     let output = ""
+    let runtime = ""
     let i: u64 = 2
     while i < args.len() {
         if args[i] == "--" && output.is_empty() { i += 1; break }
         if i + 1 >= args.len() || args[i + 1].is_empty() { std.sys.Stdio.eprintln(usage); return 2 }
         if args[i] == "--native" && file.is_empty() { file = args[i + 1].clone() }
         else if args[i] == "-o" && output.is_empty() { output = args[i + 1].clone() }
+        else if args[i] == "--runtime" && runtime.is_empty() && (args[i + 1] == "cruby" || args[i + 1] == "jruby") {
+            runtime = args[i + 1].clone()
+        }
         else { std.sys.Stdio.eprintln(usage); return 2 }
         i += 2
     }
     let .Some(script) = frontend_path("host.rb") else { std.sys.Stdio.eprintln("hgb rails: cannot locate rails/host.rb"); return 2 }
     let dir = std.r#test.TempDir.with_prefix("hgb-rails")?
     defer std.r#test.TempDir.close_quiet(move dir)
-    let tool = HostTool { script: move script, dir: dir.path().clone(), file: move file }
+    if runtime.is_empty() { runtime = "cruby" }
+    let tool = HostTool { script: move script, dir: dir.path().clone(), file: move file, runtime: move runtime }
     let prepared = tool.run("prepare", args[1])?
     if !prepared.stderr.is_empty() { std.sys.Stdio.eprintln(prepared.stderr) }
     if !(prepared.status is .Code(0)) { return 1 }

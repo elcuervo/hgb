@@ -302,7 +302,10 @@ priv fn emit(p: Program, types: Vec<Type>) -> str {
 priv struct Checked { program: Program, types: Vec<Type> }
 
 priv fn compile(move source: str) -> Checked fails { CompileError } {
-    let program = parse(move source)?
+    check_program(parse(move source)?)?
+}
+
+priv fn check_program(move program: Program) -> Checked fails { CompileError } {
     fold(mut program)?
     let types = infer(program)?
     Checked { program: move program, types: move types }

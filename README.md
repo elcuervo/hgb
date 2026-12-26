@@ -45,9 +45,24 @@ Run `./hgb run main.rb -- inbox` to print `idb-cache-key-account-42-inbox`. `rub
 
 ## Boot a Rails application
 
-`hgb rails` builds an executable that embeds **CRuby** for Rails, Bundler, autoloading, gems and Active Record. Unlike `hgb run`, this is a hybrid host, not a Ruby-free executable. You can opt one typed service into Blood AOT compilation. Without `--native`, all application methods run on CRuby.
+`hgb rails` builds a hybrid executable. Rails, Bundler, autoloading, gems and Active Record run on the selected VM. Blood can AOT-compile one typed service. Without `--native`, all application methods run on the VM.
 
-Use a trusted application with its bundle installed. Put `blood`, a C compiler and the app's Ruby (3.4+ with Prism, development headers and shared `libruby`) on `PATH`. Set `HGB_APP_RUBY` to the absolute Ruby executable if the compiler shell has a different version. Use the same gem environment when running the saved host.
+### Without CRuby
+
+Use `--runtime jruby` with a JRuby 10.1 distribution, JDK 21, `blood` and a C compiler. Set `JAVA_HOME` and put `jruby` on `PATH` or set `HGB_JRUBY` to its executable. Use a trusted JRuby-compatible bundle: for SQLite on Rails 8.1 the integration test uses `activerecord-jdbcsqlite3-adapter` 81.0.pre1, not the CRuby `sqlite3` extension.
+
+```sh
+./hgb rails path/to/app --runtime jruby --native app/services/pricing.rb -o ./ledger
+./ledger
+./ledger runner 'p [RUBY_ENGINE, Pricing.method(:total).owner]'
+./ledger server -b 127.0.0.1
+```
+
+The builder runs JRuby, not CRuby. The executable loads `libjvm` in-process and registers the compiled Blood methods via JNI. It still needs the JDK, JRuby distribution and application bundle at their build locations. There is no fallback to CRuby. This is not an all-Blood implementation of Rails.
+
+### With CRuby (default)
+
+Use a trusted application with its bundle installed. Put `blood`, a C compiler and the app's Ruby (3.4+ with development headers and shared `libruby`) on `PATH`. Set `HGB_APP_RUBY` to the absolute Ruby executable if the compiler shell has a different version. Use the same gem environment when running the saved host.
 
 ```sh
 RAILS_ENV=test ./hgb rails path/to/app
@@ -57,6 +72,8 @@ RAILS_ENV=test ./hgb rails path/to/app
 ```
 
 With no Rails command the host initializes `config/environment.rb` and exits. Arguments after `--` or passed to a saved host go to the app's `bin/rails`. The executable records the absolute app path; it does not bundle the app, gems, database or Ruby library.
+
+### Compiling a service on either runtime
 
 Example `app/services/pricing.rb`:
 
@@ -72,7 +89,7 @@ end
 
 Use a single top-level class or module with only signed, multiline `def self.name(...)` methods. Parameters and results must be `Integer` (signed 64-bit) or `bool`; use the compiler's scalar subset. The Rails preparation hook binds the compiled methods after autoloading. Check dispatch with `./ledger runner 'p Pricing.method(:total).owner'` (`HgbNative`). Rebuild after changing the service; a source checksum mismatch stops preparation. Do not rely on native dispatch in earlier initializers.
 
-`ruby test/rails_boot.rb ./hgb` is an opt-in integration check. It generates an isolated Rails app, locks locally installed gems, and compares SQLite-backed controller responses with ordinary Rails. Tested with Rails 8.1.4.1, Ruby 3.4.13, SQLite, Puma, `image_processing` 1.x and `debug`.
+`jruby test/rails_boot.rb ./hgb` and `ruby test/rails_boot.rb ./hgb` generate isolated apps, lock installed gems locally and compare database-backed responses with the same engine's ordinary `bin/rails`. Install Rails 8.1.4.1 and Puma, plus `tzinfo-data` and the JDBC adapter on JRuby, or `sqlite3`, `image_processing` 1.x and `debug` on CRuby.
 
 ## Verify a Rails lifecycle
 

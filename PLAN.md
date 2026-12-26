@@ -89,6 +89,7 @@ Exit 3 indicates a stale write, 0 means no stale writes observed; other errors a
 
 - [x] `hgb rails ROOT` embeds the app's CRuby for Rails, gems and dynamic dispatch. `--native app/services/pricing.rb` links a Blood static library into the same executable; `-o PATH` saves the host. Only explicitly selected scalar methods are AOT compiled. No change to `hgb run`'s Ruby-free output.
 - [x] `ruby test/rails_boot.rb ./hgb` generates a full `rails/all` application with the Rails 8.1 generator, exercises a real route, controller and SQLite model, and compares JSON with `bin/rails runner`. It verifies the native method owner as well as values, wrong argument types, a second thread, stale sources and incompatible annotations. This does not establish that Chatwoot or Fizzy boots.
+- [x] Boot `rails/all` without CRuby using `--runtime jruby`. The Blood parser reads typed singleton methods directly; JRuby hosts the framework and JNI invokes statically linked Blood exports. Reproduce with `jruby test/rails_boot.rb ./hgb` (JRuby 10.1.3.1, JDK 21, Rails 8.1.4.1, JDBC SQLite adapter 81.0.pre1). This removes CRuby, not the need for a dynamic VM.
 - [ ] Expand native service coverage to multiple classes, strings, and checked errors. Compare the same request before and after each opt-in. Run a pinned upstream app with its real Ruby, bundle and disposable services; keep untested app stacks distinct from generated Rails fixtures.
 
 ## Resume here

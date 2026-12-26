@@ -358,9 +358,15 @@ priv fn Parser.signature(mut p: Parser) -> Option<Signature> fails { CompileErro
     .Some(Signature { at, params: move params, result })
 }
 
-priv fn Parser.function(mut p: Parser) fails { CompileError } {
+priv fn Parser.function(mut p: Parser, service: bool) fails { CompileError } {
     let signature = p.signature()?
+    if service && signature is .None { fail diagnostic(p.peek(), "expected a #: signature before def self.name") }
     let _ = p.expect(.Def, "expected def after method signature")?
+    if service {
+        let owner = p.expect(.Name, "expected def self.name")?
+        if p.source[owner.start..owner.end] != "self" { fail diagnostic(owner, "expected def self.name") }
+        let _ = p.expect(.Dot, "expected def self.name")?
+    }
     let t = p.expect(.Name, "expected method name")?
     let name = p.source[t.start..t.end].clone()
     if p.methods.contains(name) { fail diagnostic(t, "duplicate method") }
@@ -401,6 +407,28 @@ priv fn Parser.function(mut p: Parser) fails { CompileError } {
     p.locals = move outer
 }
 
+// The Rails ABI permits just one constant with annotated singleton methods.
+// Parse the actual file so diagnostics and signatures keep their Ruby locations.
+priv struct Service { owner: str, program: Program }
+
+priv fn parse_service(move source: str) -> Service fails { CompileError } {
+    let tokens = lex(source)?
+    let p = Parser { source: move source, tokens: move tokens }
+    while p.take(.Newline) {}
+    let at = p.expect(.Name, "expected class or module")?
+    let kind = p.source[at.start..at.end]
+    if kind != "class" && kind != "module" { fail diagnostic(at, "expected class or module") }
+    let name = p.expect(.Constant, "expected a single service constant")?
+    let owner = p.source[name.start..name.end].clone()
+    p.newline()?
+    while p.peek().kind != .End { p.function(true)? }
+    if p.program.functions.is_empty() { fail diagnostic(at, "expected a typed service method") }
+    p.pos += 1
+    p.newline()?
+    let _ = p.expect(.Eof, "expected a single service class or module")?
+    Service { owner: move owner, program: move p.program }
+}
+
 priv fn parse(move source: str) -> Program fails { CompileError } {
     let tokens = lex(source)?
     parse_tokens(move source, move tokens)?
@@ -412,7 +440,7 @@ priv fn parse_tokens(move source: str, move tokens: Vec<Token>) -> Program fails
     while p.take(.Newline) {}
     while p.peek().kind != .Eof {
         if p.peek().kind is .Def | .Annotation {
-            p.function()?
+            p.function(false)?
         } else {
             p.statement(mut statements, false, true)?
         }
