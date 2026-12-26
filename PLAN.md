@@ -85,6 +85,12 @@ Exit 3 indicates a stale write, 0 means no stale writes observed; other errors a
 - [x] Add `hgb run` for explicit Ruby entrypoints and directories with `main.rb`. Statically resolve `require_relative`, included helpers and singleton methods. Compile reachable methods with Blood, including `ARGV` reads and scalar interpolation. Reject unsupported file initialization rather than silently removing its effects.
 - [x] Compare original CRuby execution to the native binary, not a Ruby translation of the linked program. Run `ruby --disable-gems test/project.rb ./hgb` for the isolated fixture and append `build/chatwoot build/fizzy` for the app checks. These exercise `CacheKeysHelper#get_prefixed_cache_key`, `PaginationHelper#pagination_frame_id_for` and two `table_name_prefix` methods, not full Rails boot.
 
+## Full Rails boot (hybrid)
+
+- [x] `hgb rails ROOT` embeds the app's CRuby for Rails, gems and dynamic dispatch. `--native app/services/pricing.rb` links a Blood static library into the same executable; `-o PATH` saves the host. Only explicitly selected scalar methods are AOT compiled. No change to `hgb run`'s Ruby-free output.
+- [x] `ruby test/rails_boot.rb ./hgb` generates a full `rails/all` application with the Rails 8.1 generator, exercises a real route, controller and SQLite model, and compares JSON with `bin/rails runner`. It verifies the native method owner as well as values, wrong argument types, a second thread, stale sources and incompatible annotations. This does not establish that Chatwoot or Fizzy boots.
+- [ ] Expand native service coverage to multiple classes, strings, and checked errors. Compare the same request before and after each opt-in. Run a pinned upstream app with its real Ruby, bundle and disposable services; keep untested app stacks distinct from generated Rails fixtures.
+
 ## Resume here
 
 For the runtime, grow the set of **executed** Rails entrypoints. Start with another helper per app, collect the first unsupported operation at its original source line, implement it in Blood and add a CRuby comparison before expanding again. Keep compile failures separate from behavioral differences, and include empty, Unicode and boundary inputs. No fallback to executing application methods in Ruby during native runs.

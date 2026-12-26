@@ -30,9 +30,13 @@ priv fn run(move source: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let args = std.os.args()
-    if args.len() > 0 && (args[0] == "verify" || args[0] == "run") {
+    if args.len() > 0 && (args[0] == "verify" || args[0] == "run" || args[0] == "rails") {
         return try {
-            if args[0] == "run" { project_command(args)? } else { rails_command(args)? }
+            match args[0] {
+                "run" => project_command(args)?,
+                "rails" => host_command(args)?,
+                _ => rails_command(args)?,
+            }
         } catch {
             std.sys.IoError { kind, path } => {
                 let reason = if kind == .TimedOut { "timed out" } else { "I/O or process error" }
@@ -45,7 +49,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
     let model = args.len() == 1 && args[0] == "--diff"
     let valid = if mode { args.len() == 2 || model } else { args.len() == 1 || (args.len() == 3 && args[1] == "-o") }
     if !valid {
-        std.sys.Stdio.eprintln("usage: hgb FILE.rb [-o EXECUTABLE] | hgb (--check | --inspect) FILE.rb | hgb --diff [FILE.rb] | hgb run ENTRY [OPTIONS] | hgb verify PATH [OPTIONS]")
+        std.sys.Stdio.eprintln("usage: hgb FILE.rb [-o EXECUTABLE] | hgb (--check | --inspect) FILE.rb | hgb --diff [FILE.rb] | hgb run ENTRY [OPTIONS] | hgb rails ROOT [OPTIONS] | hgb verify PATH [OPTIONS]")
         return 2
     }
     let path = if model { "folding model" } else if mode { args[1] } else { args[0] }

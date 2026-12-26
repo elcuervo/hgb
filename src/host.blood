@@ -1,0 +1,97 @@
+namespace hgb
+
+@derive(std.Json)
+priv struct NativeMethod { name: str, params: Vec<str> = [], result: str }
+
+// Keep the export ABI tied to the inferred types, never a second annotation
+// parser. No Ruby objects or borrowed Ruby storage cross the Blood boundary.
+priv fn native_type(ty: Type, at: Token) -> str fails { CompileError } {
+    if ty is .Int | .Bool { return type_name(ty) }
+    fail diagnostic(at, "Rails native methods require Integer or bool")
+}
+
+priv fn compile_service(move source: str, dir: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CompileError, std.sys.IoError } {
+    let checked = compile(move source)?
+    let program = move checked.program
+    if !program.main.is_empty() || program.argv || checked.types.contains(.Array) {
+        fail CompileError { line: 1, column: 1, message: "Rails native services cannot use top-level code, ARGV or arrays" }
+    }
+    let symbols: Vec<str> = []
+    let methods: Vec<NativeMethod> = []
+    for f in program.functions {
+        let method = NativeMethod {
+            name: f.name.clone(), result: native_type(checked.types[f.body], program.nodes[f.body].at)?,
+        }
+        for id in f.params { method.params.push(native_type(checked.types[id], program.nodes[id].at)?) }
+        methods.push(move method)
+        symbols.push("hgb_${f.name}")
+    }
+    let package = "Package { name: \"program\", ffi: Ffi { symbols: ${std.json.encode(symbols)} } }\n"
+    std.sys.write_text(std.path.join(dir, "package.blood"), package)?
+    std.sys.write_text(std.path.join(dir, "service.blood"), emit_service(program, checked.types))?
+    std.sys.write_text(std.path.join(dir, "native.json"), std.json.encode(methods))?
+    let cmd = std.sys.command("blood")
+    std.sys.in_dir(mut cmd, dir)
+    for arg in ["build", "program", "--emit", "staticlib", "--emit-header", "service.h", "-o", "service.a"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status is .Code(0) { return 0 }
+    std.sys.Stdio.eprintln("Blood service build failed:\n${result.stdout}${result.stderr}")
+    1
+}
+
+priv struct HostTool { script: str, dir: str, file: str }
+
+priv fn HostTool.run(tool: HostTool, mode: str, arg: str) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Env.var("HGB_APP_RUBY") ?? "ruby")
+    std.sys.arg(mut cmd, "--disable-gems")
+    std.sys.arg(mut cmd, tool.script)
+    std.sys.arg(mut cmd, mode)
+    std.sys.arg(mut cmd, tool.dir)
+    std.sys.arg(mut cmd, arg)
+    std.sys.arg(mut cmd, tool.file)
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn host_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let usage = "usage: hgb rails ROOT [--native FILE] [-o HOST | -- RAILS_COMMAND ...] (embeds CRuby)"
+    if args.len() < 2 || args[1] == "--help" {
+        std.sys.Stdio.eprintln(usage)
+        return if args.len() < 2 { 2 } else { 0 }
+    }
+    let file = ""
+    let output = ""
+    let i: u64 = 2
+    while i < args.len() {
+        if args[i] == "--" && output.is_empty() { i += 1; break }
+        if i + 1 >= args.len() || args[i + 1].is_empty() { std.sys.Stdio.eprintln(usage); return 2 }
+        if args[i] == "--native" && file.is_empty() { file = args[i + 1].clone() }
+        else if args[i] == "-o" && output.is_empty() { output = args[i + 1].clone() }
+        else { std.sys.Stdio.eprintln(usage); return 2 }
+        i += 2
+    }
+    let .Some(script) = frontend_path("host.rb") else { std.sys.Stdio.eprintln("hgb rails: cannot locate rails/host.rb"); return 2 }
+    let dir = std.r#test.TempDir.with_prefix("hgb-rails")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let tool = HostTool { script: move script, dir: dir.path().clone(), file: move file }
+    let prepared = tool.run("prepare", args[1])?
+    if !prepared.stderr.is_empty() { std.sys.Stdio.eprintln(prepared.stderr) }
+    if !(prepared.status is .Code(0)) { return 1 }
+    if !tool.file.is_empty() {
+        let status = compile_service(move prepared.stdout, dir.path()) catch {
+            CompileError { line, column, message } => {
+                std.sys.Stdio.eprintln("${tool.file}:$line:$column: $message")
+                return 1
+            },
+            _ => ?,
+        }
+        if status != 0 { return status }
+    }
+    let exe = if output.is_empty() { dir.join("host")? } else { std.path.join(std.path.resolve(".")?, output) }
+    let linked = tool.run("link", exe)?
+    if !linked.stderr.is_empty() { std.sys.Stdio.eprintln(linked.stderr) }
+    if !(linked.status is .Code(0)) { return 1 }
+    if !output.is_empty() { return 0 }
+    run_inherited(exe, args, i)?
+}

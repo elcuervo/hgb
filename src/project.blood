@@ -55,12 +55,26 @@ priv fn project_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Proce
     let exe = dir.join("native")?
     if build(code, exe)? != 0 { return 1 }
     if diff { return compare_files(exe, project.entry, args[1], args, first)? }
-    let native = std.sys.command(exe)
-    for i in first..args.len() { std.sys.arg(mut native, args[i]) }
-    let result = std.sys.Process.run_status(native)?
-    std.sys.Stdio.write_out(result.stdout)?
-    if !result.stderr.is_empty() { std.sys.Stdio.eprintln(result.stderr) }
-    if result.status is .Code(0) { return 0 }
-    std.sys.Stdio.eprintln("${project.entry}: native ${exit_label(result.status)}")
+    run_inherited(exe, args, first)?
+}
+
+// Applications may be interactive or long-lived. Capture only differential
+// checks, never a running server's output or a console's input.
+priv fn run_inherited(exe: str, args: Vec<str>, first: u64) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let argv: Vec<std.bytes.Bytes> = []
+    let path = std.bytes.Bytes.new()
+    path.push_str(exe)
+    argv.push(move path)
+    for i in first..args.len() {
+        let arg = std.bytes.Bytes.new()
+        arg.push_str(args[i])
+        argv.push(move arg)
+    }
+    let cmd = std.sys.RawCommand.new(move argv)
+    let status = std.sys.run_raw_inherit(cmd, std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    })?
+    if status is .Code(code) { return code }
+    std.sys.Stdio.eprintln("hgb ${args[0]}: ${exit_label(status)}")
     1
 }

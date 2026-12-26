@@ -43,6 +43,37 @@ puts get_prefixed_cache_key(42, ARGV[0])
 
 Run `./hgb run main.rb -- inbox` to print `idb-cache-key-account-42-inbox`. `ruby --disable-gems test/project.rb ./hgb build/chatwoot build/fizzy` compares the actual helpers and model namespaces in both pinned checkouts with CRuby.
 
+## Boot a Rails application
+
+`hgb rails` builds an executable that embeds **CRuby** for Rails, Bundler, autoloading, gems and Active Record. Unlike `hgb run`, this is a hybrid host, not a Ruby-free executable. You can opt one typed service into Blood AOT compilation. Without `--native`, all application methods run on CRuby.
+
+Use a trusted application with its bundle installed. Put `blood`, a C compiler and the app's Ruby (3.4+ with Prism, development headers and shared `libruby`) on `PATH`. Set `HGB_APP_RUBY` to the absolute Ruby executable if the compiler shell has a different version. Use the same gem environment when running the saved host.
+
+```sh
+RAILS_ENV=test ./hgb rails path/to/app
+./hgb rails path/to/app -- runner 'puts Rails.version'
+./hgb rails path/to/app --native app/services/pricing.rb -o ./ledger
+./ledger server -b 127.0.0.1
+```
+
+With no Rails command the host initializes `config/environment.rb` and exits. Arguments after `--` or passed to a saved host go to the app's `bin/rails`. The executable records the absolute app path; it does not bundle the app, gems, database or Ruby library.
+
+Example `app/services/pricing.rb`:
+
+```ruby
+class Pricing
+  #: (Integer, Integer, bool) -> Integer
+  def self.total(price, quantity, waived)
+    return 0 if waived
+    price * quantity
+  end
+end
+```
+
+Use a single top-level class or module with only signed, multiline `def self.name(...)` methods. Parameters and results must be `Integer` (signed 64-bit) or `bool`; use the compiler's scalar subset. The Rails preparation hook binds the compiled methods after autoloading. Check dispatch with `./ledger runner 'p Pricing.method(:total).owner'` (`HgbNative`). Rebuild after changing the service; a source checksum mismatch stops preparation. Do not rely on native dispatch in earlier initializers.
+
+`ruby test/rails_boot.rb ./hgb` is an opt-in integration check. It generates an isolated Rails app, locks locally installed gems, and compares SQLite-backed controller responses with ordinary Rails. Tested with Rails 8.1.4.1, Ruby 3.4.13, SQLite, Puma, `image_processing` 1.x and `debug`.
+
 ## Verify a Rails lifecycle
 
 `hgb verify` reads a Rails root, a model directory, or one Ruby file with Prism. It does not boot Rails, run the target code or connect to a database. Unlike AOT compilation, this path requires CRuby with Prism (provided by Nix). Use a rule on the command line to leave an existing project untouched:

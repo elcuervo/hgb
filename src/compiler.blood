@@ -253,12 +253,11 @@ priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
     }
 }
 
-priv fn emit(p: Program, types: Vec<Type>) -> str {
-    let e = Emitter { arrays: types.contains(.Array) }
-    if e.arrays || p.argv { e.out.push(INDEX_SUPPORT) }
-    if e.arrays { e.out.push(ARRAY_SUPPORT) }
+priv fn Emitter.functions(mut e: Emitter, p: Program, types: Vec<Type>, export: bool) {
     for f in p.functions {
-        e.out.push("priv fn rb_${f.name}(")
+        if export { e.out.push("@export(\"hgb_${f.name}\")\npub ") }
+        else { e.out.push("priv ") }
+        e.out.push("fn rb_${f.name}(")
         if p.argv { e.out.push("argv: Vec<str>") }
         if e.arrays {
             if p.argv { e.out.push(", ") }
@@ -277,6 +276,19 @@ priv fn emit(p: Program, types: Vec<Type>) -> str {
         e.line("t${f.body}")
         e.out.push("}\n\n")
     }
+}
+
+priv fn emit_service(p: Program, types: Vec<Type>) -> str {
+    let e = Emitter { arrays: false }
+    e.functions(p, types, true)
+    move e.out
+}
+
+priv fn emit(p: Program, types: Vec<Type>) -> str {
+    let e = Emitter { arrays: types.contains(.Array) }
+    if e.arrays || p.argv { e.out.push(INDEX_SUPPORT) }
+    if e.arrays { e.out.push(ARRAY_SUPPORT) }
+    e.functions(p, types, false)
     let env = if p.argv { ", std.sys.Env" } else { "" }
     e.out.push("pub fn main() needs { std.sys.Stdio$env } fails { std.sys.IoError } {\n")
     e.depth = 1
