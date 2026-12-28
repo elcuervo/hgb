@@ -22,36 +22,33 @@ priv fn exit_label(status: std.sys.Exit) -> str {
     }
 }
 
-priv fn compare_cruby(move source: str, label: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CompileError, std.sys.IoError } {
-    let dir = std.r#test.TempDir.with_prefix("hgb-diff")?
-    defer std.r#test.TempDir.close_quiet(move dir)
-    // Run the same snapshot even if the input file changes during the build.
-    let script = dir.join("input.rb")?
-    std.sys.write_text(script, source)?
-    let checked = compile(move source)?
-    let exe = dir.join("native")?
-    if build(emit(checked.program, checked.types), exe)? != 0 { return 1 }
-
-    compare_files(exe, script, label, [], 0)?
-}
-
-// For projects, CRuby must load the original dependency graph, not the
-// statically linked source. Otherwise a linker bug affects both oracles.
-priv fn compare_files(exe: str, script: str, label: str, args: Vec<str>, first: u64) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn oracle(script: str, args: Vec<str>, first: u64, preload: Option<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
     let ruby = std.sys.command("ruby")
     std.sys.arg(mut ruby, "--disable-gems")
     std.sys.arg(mut ruby, "--enable-frozen-string-literal")
     // Blood arguments are UTF-8 even in a build sandbox with LC_ALL=C.
     std.sys.arg(mut ruby, "-EUTF-8")
-    std.sys.arg(mut ruby, script)
-    let native = std.sys.command(exe)
-    for i in first..args.len() {
-        std.sys.arg(mut ruby, args[i])
-        std.sys.arg(mut native, args[i])
+    if preload is .Some(path) {
+        std.sys.arg(mut ruby, "-r")
+        std.sys.arg(mut ruby, path)
     }
+    std.sys.arg(mut ruby, script)
+    for i in first..args.len() { std.sys.arg(mut ruby, args[i]) }
     std.sys.timeout(mut ruby, 10000000000)
+    std.sys.Process.run_status(ruby)?
+}
+
+// Project comparisons run the original dependency graph, never the
+// statically linked source. Otherwise linker errors affect both oracles.
+priv fn compare_files(exe: str, script: str, label: str, args: Vec<str>, first: u64, preload: Option<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let expected = oracle(script, args, first, preload)?
+    compare_output(exe, label, expected, args, first)?
+}
+
+priv fn compare_output(exe: str, label: str, expected: std.sys.Output, args: Vec<str>, first: u64) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let native = std.sys.command(exe)
+    for i in first..args.len() { std.sys.arg(mut native, args[i]) }
     std.sys.timeout(mut native, 10000000000)
-    let expected = std.sys.Process.run_status(ruby)?
     let actual = std.sys.Process.run_status(native)?
     if !(expected.status is .Code(0)) || !(actual.status is .Code(0)) {
         std.sys.Stdio.eprintln("$label: CRuby ${exit_label(expected.status)}, native ${exit_label(actual.status)}\n${expected.stderr}${actual.stderr}")
@@ -69,6 +66,56 @@ priv fn compare_files(exe: str, script: str, label: str, args: Vec<str>, first: 
     0
 }
 
+priv fn diff_program(move source: str, args: Vec<str>, cmd: Command) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CompileError, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("hgb-diff")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let script = dir.join("input.rb")?
+    std.sys.write_text(script, source)?
+    let checked = compile(move source)?
+    let label = args[cmd.file]
+    let opts = cmd.opts
+    opts.explain = cmd.bisect.is_some()
+    let generated = generate(checked.program, checked.types, opts)
+    let exe = dir.join("native")?
+    if build(generated.out, exe)? != 0 { return 1 }
+    let expected = oracle(script, args, cmd.first, .None)?
+    if compare_output(exe, label, expected, args, cmd.first)? == 0 { return 0 }
+    let .Some(index) = cmd.bisect else { return 1 }
+    let dest = args[index]
+    std.sys.Fs.create_dir(dest)?
+    let _ = std.sys.Fs.copy_file(script, std.path.join(dest, "input.rb"))?
+    std.sys.write_text(std.path.join(dest, "command.json"), std.json.encode(args))?
+    std.sys.write_text(std.path.join(dest, "decisions.txt"), generated.passes.report)?
+    std.sys.Stdio.eprintln("Saved mismatch in $dest")
+    if !(expected.status is .Code(0)) { return 1 }
+
+    // Reuse the same CRuby observation. Establish a passing baseline before
+    // searching for a failing prefix: a language mismatch is not a pass bug.
+    let hi = std.num.min(opts.limit, generated.passes.count)
+    let lo: u64 = 0
+    opts.explain = false
+    opts.limit = 0
+    loop {
+        let trial = dir.join("trial-${opts.limit}")?
+        if build(emit_with(checked.program, checked.types, opts), trial)? != 0 { return 1 }
+        if compare_output(trial, "prefix ${opts.limit}", expected, args, cmd.first)? != 0 {
+            if opts.limit == 0 {
+                std.sys.Stdio.eprintln("Mismatch with all optional passes disabled; no optimization isolated")
+                return 1
+            }
+            hi = opts.limit
+        } else { lo = opts.limit }
+        if hi <= lo + 1 { break }
+        opts.limit = lo + (hi - lo) / 2
+    }
+    if hi > 0 {
+        let detail = "passing prefix $lo, failing prefix $hi: ${generated.passes.decisions[hi - 1]}"
+        std.sys.write_text(std.path.join(dest, "boundary.txt"), "$detail\n")?
+        std.sys.Stdio.eprintln(detail)
+    }
+    1
+}
+
 // One build, one output line per explored expression, in breadth-first order.
 priv fn compare_model() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CompileError, std.sys.IoError } {
     let model = explore_folding()
@@ -84,7 +131,7 @@ priv fn compare_model() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, st
         source.push(state.source["puts ".len()..state.source.len()])
     }
     source.push("]\n")
-    compare_cruby(move source, "$count folding cases")?
+    diff_program(move source, ["--diff", "$count folding cases"], Command { file: 1, first: 2 })?
 }
 
 test "CRuby comparisons preserve trailing whitespace and report byte differences" {

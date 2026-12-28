@@ -1,0 +1,32 @@
+namespace hgb
+
+// Nodes are allocated after their children. Fold literal arithmetic only;
+// calls and variable reads stay in the program for the native compiler.
+priv fn fold(mut program: Program) fails { CompileError } {
+    fold_from(mut program, 0)?
+}
+
+priv fn fold_from(mut program: Program, start: u64) fails { CompileError } {
+    for i in start..program.nodes.len() {
+        let .Binary(op, a, b) = program.nodes[i].expr else { continue }
+        let .Integer(lhs) = program.nodes[a].expr else { continue }
+        let .Integer(rhs) = program.nodes[b].expr else { continue }
+        let value = try {
+            match op {
+                .Plus => lhs.checked_add(rhs)?,
+                .Minus => lhs.checked_sub(rhs)?,
+                .Star => lhs.checked_mul(rhs)?,
+                .Mod => {
+                    if rhs == 0 { fail diagnostic(program.nodes[i].at, "modulo by zero") }
+                    if rhs == -1 { 0 } else { lhs.rem_floor(rhs) }
+                },
+                _ => continue,
+            }
+        } catch {
+            std.Overflow { .. } => fail diagnostic(program.nodes[i].at, "integer overflow"),
+            _ => ?,
+        }
+        program.nodes[i].expr = .Integer(value)
+    }
+}
+

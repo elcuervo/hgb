@@ -1,0 +1,152 @@
+namespace hgb
+
+// Method slots are append-only. Aliases point at a slot, not at a name; a new
+// definition gets a new slot even when its source is byte-for-byte identical.
+@derive(std.Json)
+priv struct ProfileBody {
+    version: u64
+    owner: u64
+    name: str
+    file: str
+    start: u64
+    lines: Vec<str>
+}
+
+@derive(std.Json)
+priv struct ProfileCall {
+    definition: u64
+    message: str
+    instance: bool
+    receiver: u64
+    klass: u64
+    class_name: str
+    shape: str
+    calls: u64 = 0
+    backedges: u64 = 0
+}
+
+@derive(std.Json)
+priv struct RubyProfile {
+    format: str
+    entry: str = ""
+    rails: bool = false
+    definitions: Vec<ProfileBody> = []
+    observations: Vec<ProfileCall> = []
+    backedges: u64 = 0
+}
+
+priv struct Recorder {
+    active: bool = false
+    definitions: Map<u64, u64> = Map.new()
+    samples: Map<str, u64> = Map.new()
+    data: RubyProfile = RubyProfile { format: "hgb-profile-v1" }
+}
+
+priv fn profile_shape(args: Vec<Value>) -> str {
+    let shape = ""
+    for arg in args {
+        if !shape.is_empty() { shape.push(",") }
+        shape.push(match arg {
+            .Int(_) => "Integer", .Bool(_) => "bool", .Nil => "nil", .Text(_) => "String",
+            .List(_) => "Array", .Set(_) => "Set", .Path(_) => "Pathname", .Version(_) => "Version",
+            .Symbol(_) => "Symbol", .Keyword(_) => "Keyword", .Space(_) => "Module",
+            .Object(_) => "Object", .Missing(_) => "LoadError",
+        })
+    }
+    shape
+}
+
+priv fn profile_observe(mut vm: RubyVm, method: u64, message: str, receiver: Value, args: Vec<Value>) -> u64 {
+    let instance = receiver is .Object(_)
+    let id = match receiver { .Object(i) | .Space(i) => i, _ => 0 }
+    let shape = profile_shape(args)
+    let key = "$method:$message:$instance:$id:$shape"
+    if vm.recorder.samples.lookup(key) is .Some(index) {
+        vm.recorder.data.observations[index].calls += 1
+        return index
+    }
+    let definition = if vm.recorder.definitions.lookup(method) is .Some(existing) { existing } else {
+        let body = vm.bodies[method]
+        let file = vm.files[body.file]
+        let index = vm.recorder.data.definitions.len()
+        vm.recorder.data.definitions.push(ProfileBody {
+            version: method, owner: body.owner, name: body.name.clone(), file: file.path.clone(),
+            start: body.start, lines: file.lines.slice(body.start - 1, body.end + 1),
+        })
+        vm.recorder.definitions.insert(method, index)
+        index
+    }
+    let index = vm.recorder.data.observations.len()
+    let klass = if instance { vm.objects[id].klass } else { id }
+    vm.recorder.data.observations.push(ProfileCall {
+        definition, message: message.clone(), instance, receiver: id, klass, class_name: vm.spaces[klass].name.clone(),
+        shape: move shape, calls: 1,
+    })
+    vm.recorder.samples.insert(move key, index)
+    index
+}
+
+// A guard miss is distinct from a native error. A native worker has no VM
+// reference or host capabilities and cannot ask for an interpreted retry.
+priv enum NativeResult { ShapeMiss, Number(i64), Trap { error: CompileError, loops: Vec<u64> } }
+priv struct NativeTarget {
+    version: u64
+    owner: u64
+    name: str
+    file: str
+    start: u64
+    lines: Vec<str>
+    message: str
+    receiver: Value
+    klass: u64
+    class_name: str
+    depth: u64
+    arity: u64
+    worker: fn(Vec<Value>) -> NativeResult
+}
+
+// Check immutable facts once when a method is installed. A profile is a hint,
+// never evidence that a slot in a new VM contains the same program.
+priv fn profile_bind(mut vm: RubyVm, method: u64) {
+    let body = vm.bodies[method]
+    if !body.default_expr.is_empty() || !body.named.is_empty() || !body.rest.is_empty() || !body.block.is_empty() { return }
+    let file = vm.files[body.file]
+    let matches: Vec<u64> = []
+    for i in 0..vm.targets.len() {
+        let target = vm.targets[i]
+        if target.version != method || target.owner != body.owner || target.name != body.name ||
+            target.file != file.path || target.start != body.start || target.arity != body.params.len() ||
+            target.lines.len() != body.end - body.start + 2 { continue }
+        let same = for j in 0..target.lines.len() {
+            if target.lines[j] != file.lines[body.start - 1 + j] { break false }
+        } else { true }
+        if same { matches.push(i) }
+    }
+    vm.bodies[method].targets = move matches
+}
+
+priv fn profile_enter(mut vm: RubyVm, method: u64, message: str, receiver: Value, args: Vec<Value>) -> Option<Value> needs { std.sys.Stdio } fails { CompileError } {
+    for i in vm.bodies[method].targets {
+        let target = vm.targets[i]
+        if target.message != message || target.receiver != receiver || target.arity != args.len() ||
+            vm.stack.len() + target.depth >= 128 { continue }
+        let klass = match receiver { .Object(id) => vm.objects[id].klass, .Space(id) => id, _ => continue }
+        if klass != target.klass || vm.spaces[klass].name != target.class_name { continue }
+        let run = target.worker
+        let result = run(args)
+        if vm.features.trace && !(result is .ShapeMiss) { std.sys.Stdio.eprintln("native $message version=$method") }
+        match move result {
+            .ShapeMiss => return .None,
+            .Number(n) => return .Some(.Int(n)),
+            .Trap { error, loops } => {
+                // Reconstruct only the failed call's diagnostic frames. While
+                // executing a loop, ruby_execute adds one frame per nesting.
+                vm.stack.push(RubyFrame { file: vm.file, line: vm.line })
+                vm.file = vm.bodies[method].file
+                for line in loops { vm.stack.push(RubyFrame { file: vm.file, line }) }
+                fail move error
+            },
+        }
+    }
+    .None
+}

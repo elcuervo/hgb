@@ -54,7 +54,10 @@ priv fn project_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Proce
     defer std.r#test.TempDir.close_quiet(move dir)
     let exe = dir.join("native")?
     if build(code, exe)? != 0 { return 1 }
-    if diff { return compare_files(exe, project.entry, args[1], args, first)? }
+    if diff {
+        let preload: Option<str> = if std.sys.Env.var("HGB_HARNESS") == .Some("once") { frontend_path("once.rb") } else { .None }
+        return compare_files(exe, project.entry, args[1], args, first, preload)?
+    }
     run_inherited(exe, args, first)?
 }
 

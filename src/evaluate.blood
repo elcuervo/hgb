@@ -213,7 +213,7 @@ priv fn ruby_atom(mut vm: RubyVm, mut p: Parser, scope: RubyScope) -> Value need
         return ruby_operation(mut vm, .Int(0), rhs, .Minus, at)?
     }
     let digits = token_expect(mut p, .Number, "unsupported Ruby expression")?
-    let value = std.num.parse_i64(p.source[at.start..digits.end]) catch {
+    let value = parse_integer_literal(p.source[at.start..digits.end]) catch {
         std.Malformed { .. } | std.Overflow { .. } => fail diagnostic(at, "integer out of range"),
     }
     .Int(value)
@@ -450,9 +450,11 @@ priv fn ruby_define(mut vm: RubyVm, mut p: Parser, scope: RubyScope, limit: u64)
         if skip { return end + 1 }
     }
     let sep = if singleton || owner == 0 { "." } else { "#" }
-    vm.methods.insert("$owner$sep$name", vm.bodies.len())
+    let method = vm.bodies.len()
+    ruby_install_method(mut vm, "$owner$sep$name", method)
     let hidden = !singleton && scope.private_methods
     vm.bodies.push(RubyMethod { owner, name: move name, file: vm.file, start, end, params: move params, optional, default_expr: move default_expr, named: move named, rest: move rest, block: move block, hidden })
+    if !vm.targets.is_empty() { profile_bind(mut vm, method) }
     end + 1
 }
 
@@ -542,6 +544,10 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
                 if truth != (at.kind == .While) { break }
                 let value = ruby_execute(mut vm, file, i, block.last, mut scope)?
                 if scope.returned { result = value; break }
+                if vm.recorder.active {
+                    vm.recorder.data.backedges += 1
+                    if scope.sample is .Some(index) { vm.recorder.data.observations[index].backedges += 1 }
+                }
             }
             if scope.returned { break }
             i = block.last + 1
@@ -565,7 +571,8 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
             p.pos += 1
             loop {
                 let name = method_symbol(mut p)?
-                vm.methods.insert("${scope.owner}#$name", vm.bodies.len())
+                let method = vm.bodies.len()
+                ruby_install_method(mut vm, "${scope.owner}#$name", method)
                 vm.bodies.push(RubyMethod {
                     owner: scope.owner, name: move name, file, start: i, end: i,
                     params: [], optional: 0, default_expr: "", named: [], rest: "", block: "",

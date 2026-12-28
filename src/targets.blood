@@ -1,0 +1,248 @@
+namespace hgb
+
+// The manifest describes the public ABI, not Blood's allocator or other
+// runtime exports. bits is the wire width (a wasm boolean travels as i32).
+@derive(std.Json)
+priv struct TargetValue { kind: str, bits: u64 }
+
+@derive(std.Json)
+priv struct TargetExport {
+    name: str
+    symbol: str
+    params: Vec<TargetValue> = []
+    result: TargetValue
+}
+
+@derive(std.Json)
+priv struct TargetManifest {
+    version: u64 = 1
+    target: str
+    imports: Vec<str> = []
+    exports: Vec<TargetExport> = []
+    trap: str
+    top_level: bool = false
+}
+
+priv fn target_value(ty: Type, at: Token, wasm: bool) -> TargetValue fails { CompileError } {
+    match ty {
+        .Int => TargetValue { kind: "i64", bits: 64 },
+        .Bool => TargetValue { kind: "bool", bits: if wasm { 32 } else { 8 } },
+        _ => fail diagnostic(at, "library exports require Integer or bool, not ${ruby_type(ty)}"),
+    }
+}
+
+priv fn target_manifest(p: Program, types: Vec<Type>, target: str) -> TargetManifest fails { CompileError } {
+    // WASI preview 1 in Blood supports Stdio, not std.sys.Env. The service
+    // emitter also lacks the executable's array pool and argv parameters.
+    if p.argv {
+        for node in p.nodes {
+            if node.expr is .Arg(_) | .ArgInt(_, _) | .ArgCount {
+                fail diagnostic(node.at, "target $target does not support ARGV")
+            }
+        }
+    }
+    if target == "wasi" {
+        return TargetManifest {
+            target: "wasi", top_level: true,
+            exports: [TargetExport { name: "_start", symbol: "_start", result: TargetValue { kind: "void", bits: 0 } }],
+            trap: "nonzero WASI exit or WebAssembly.RuntimeError; start a new instance",
+        }
+    }
+    if p.functions.is_empty() {
+        fail CompileError { line: 1, column: 1, message: "library targets require at least one def" }
+    }
+    for id in 0..types.len() {
+        if types[id] == .Array { fail diagnostic(p.nodes[id].at, "library targets do not support arrays") }
+    }
+    let wasm = target == "wasm"
+    let manifest = TargetManifest {
+        target: target.clone(),
+        trap: if wasm { "WebAssembly.RuntimeError; discard the instance before the next call" }
+            else { "check blood_last_trap_code() immediately on the calling thread; nonzero invalidates the result" },
+    }
+    // Top-level calls participate in ordinary whole-program inference, but
+    // are never emitted as a library initializer or run during compilation.
+    for f in p.functions {
+        let method = TargetExport {
+            name: f.name.clone(), symbol: "hgb_${f.name}",
+            result: target_value(types[f.body], p.nodes[f.body].at, wasm)?,
+        }
+        for id in f.params { method.params.push(target_value(types[id], p.nodes[id].at, wasm)?) }
+        manifest.exports.push(move method)
+    }
+    manifest
+}
+
+priv fn target_c_type(value: TargetValue) -> str {
+    if value.kind == "i64" { "int64_t" } else { "bool" }
+}
+
+// Keep Blood's exact C declarations, including the runtime's trap accessors.
+// The checked prefix cannot collide with any raw symbol (all start hgb_).
+priv fn target_header(manifest: TargetManifest, raw: str) -> str {
+    let out = "#pragma once\n#include <stdbool.h>\n#include <stdint.h>\n"
+    out.push(raw)
+    out.push("\n/* Returns zero on success. On a trap *out is unchanged. */\n")
+    for method in manifest.exports {
+        let result = target_c_type(method.result)
+        out.push("static inline int hgbCall_${method.name}(")
+        for i in 0..method.params.len() { out.push("${target_c_type(method.params[i])} a$i, ") }
+        out.push("$result *out) {\n    $result value = ${method.symbol}(")
+        for i in 0..method.params.len() {
+            if i != 0 { out.push(", ") }
+            out.push("a$i")
+        }
+        out.push(");\n    int trap = blood_last_trap_code();\n    if (!trap) *out = value;\n    return trap;\n}\n")
+    }
+    out
+}
+
+// Never let the JS-to-Wasm conversion wrap a large BigInt or coerce a
+// Number. Traps can leave the wasm stack pointer dirty; never replay a call.
+priv const TARGET_JS: str = """
+export function instantiate(source) {
+  const module = source instanceof WebAssembly.Module ? source : new WebAssembly.Module(source);
+  if (WebAssembly.Module.imports(module).length) throw new TypeError('expected an import-free hgb module');
+  function fresh() {
+    const { exports } = new WebAssembly.Instance(module);
+    exports.__wasm_call_ctors?.();
+    return exports;
+  }
+  let instance = fresh();
+  const api = Object.create(null);
+  for (const { name, symbol, params, result } of manifest.exports) {
+    if (typeof instance[symbol] !== 'function') throw new TypeError('missing export ' + symbol);
+    api[name] = (...args) => {
+      if (args.length !== params.length) throw new TypeError(name + ': wrong arity');
+      for (let i = 0; i < args.length; ++i) {
+        const value = args[i];
+        if (params[i].kind === 'bool') {
+          if (typeof value !== 'boolean') throw new TypeError(name + ': expected boolean');
+          args[i] = Number(value);
+        } else {
+          if (typeof value !== 'bigint') throw new TypeError(name + ': expected BigInt');
+          if (BigInt.asIntN(params[i].bits, value) !== value) throw new RangeError(name + ': outside i64');
+        }
+      }
+      try {
+        const value = instance[symbol](...args);
+        return result.kind === 'bool' ? value !== 0 : value;
+      } catch (error) {
+        instance = fresh();
+        throw error;
+      }
+    };
+  }
+  return api;
+}
+"""
+
+// The linker can remove all of Stdio, even when there is a dead print in
+// the source. Read the function imports from the actual linked module.
+priv fn wasm_u32(bytes: [u8], mut cursor: u64) -> u64 fails { std.Malformed } {
+    let .Ok { value, next } = bind.read_uleb128(bytes, cursor) else { fail std.Malformed { at: cursor } }
+    if next - cursor > 5 || value > 4294967295 { fail std.Malformed { at: cursor } }
+    cursor = next
+    value
+}
+
+priv fn wasm_name(bytes: [u8], mut cursor: u64) -> str fails { std.Malformed } {
+    let size = wasm_u32(bytes, mut cursor)?
+    let start = cursor
+    if size > bytes.len - start { fail std.Malformed { at: start } }
+    cursor += size
+    std.bytes.to_str(bytes[start..cursor])?
+}
+
+priv fn wasm_imports(bytes: [u8]) -> Vec<str> fails { std.Malformed } {
+    let cursor: u64 = 8
+    let names: Vec<str> = []
+    while cursor < bytes.len {
+        let kind = bytes[cursor]
+        cursor += 1
+        let size = wasm_u32(bytes, mut cursor)?
+        if size > bytes.len - cursor { fail std.Malformed { at: cursor } }
+        if kind == 2 {
+            let section = bytes[cursor..cursor + size]
+            let pos: u64 = 0
+            let count = wasm_u32(section, mut pos)?
+            for _ in 0..count {
+                let owner = wasm_name(section, mut pos)?
+                let name = wasm_name(section, mut pos)?
+                if pos == size || section[pos] != 0 { fail std.Malformed { at: cursor + pos } }
+                pos += 1
+                let _ = wasm_u32(section, mut pos)?
+                names.push("$owner.$name")
+            }
+            break
+        }
+        if kind > 2 { break }
+        cursor += size
+    }
+    names
+}
+
+priv fn target_build(move source: str, target: str, output: str, opts: PassOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { CompileError, std.sys.IoError } {
+    if target != "wasi" && target != "wasm" && target != "cdylib" {
+        std.sys.Stdio.eprintln("hgb: expected --target wasi, wasm or cdylib")
+        return 2
+    }
+    let checked = compile(move source)?
+    let manifest = target_manifest(checked.program, checked.types, target)?
+    let dir = std.r#test.TempDir.with_prefix("hgb-target")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let cmd = std.sys.command("blood")
+    std.sys.in_dir(mut cmd, dir.path())
+    std.sys.arg(mut cmd, "build")
+    if target == "wasi" {
+        std.sys.write_text(dir.join("package.blood")?, "Package { name: \"program\", entry: \"program.main\" }\n")?
+        std.sys.write_text(dir.join("main.blood")?, emit_with(checked.program, checked.types, opts))?
+        for arg in ["program.main", "--target", "wasm32-wasip1"] { std.sys.arg(mut cmd, arg) }
+    } else {
+        let symbols: Vec<str> = []
+        for method in manifest.exports { symbols.push(method.symbol.clone()) }
+        let package = "Package { name: \"program\", ffi: Ffi { symbols: ${std.json.encode(symbols)} } }\n"
+        std.sys.write_text(dir.join("package.blood")?, package)?
+        std.sys.write_text(dir.join("service.blood")?, emit_service_with(checked.program, checked.types, opts))?
+        for arg in ["program", "--emit", "cdylib"] { std.sys.arg(mut cmd, arg) }
+        if target == "wasm" {
+            std.sys.arg(mut cmd, "--target")
+            std.sys.arg(mut cmd, "wasm32-unknown-unknown")
+        } else {
+            std.sys.arg(mut cmd, "--emit-header")
+            std.sys.arg(mut cmd, "exports.h")
+        }
+    }
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, std.path.join(std.path.resolve(".")?, output))
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code(0)) {
+        std.sys.Stdio.eprintln("Blood $target build failed:\n${result.stdout}${result.stderr}")
+        return 1
+    }
+    if target != "cdylib" {
+        let bytes = std.sys.Fs.read(output)?
+        manifest.imports = wasm_imports(bytes.view_of()) catch {
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("unexpected WebAssembly import section at byte $at")
+                return 1
+            },
+        }
+        if target == "wasm" && !manifest.imports.is_empty() {
+            std.sys.Stdio.eprintln("freestanding module requires host imports")
+            return 1
+        }
+    }
+    let json = std.json.encode(manifest)
+    if target == "cdylib" {
+        let raw = std.sys.Fs.read_text(dir.join("exports.h")?) catch {
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("Blood emitted an invalid C header"); return 1 },
+            _ => ?,
+        }
+        std.sys.write_text("${output}.h", target_header(manifest, raw))?
+    } else if target == "wasm" {
+        std.sys.write_text("${output}.mjs", "const manifest = $json;\n$TARGET_JS")?
+    }
+    std.sys.write_text("${output}.json", json)?
+    0
+}

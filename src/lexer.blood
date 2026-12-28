@@ -12,7 +12,7 @@ priv enum Operator { Plus, Minus, Star, Mod, Lt, Le, Gt, Ge, Eq, Ne }
 @derive(Copy, Eq, Show)
 priv enum Kind {
     Name, Constant, Number, String, Words, True, False, Def, If, Else, End, Return, Puts,
-    While, Until, Do, ArrayClass, Argv, Annotation, Arrow,
+    While, Until, Do, Unless, Then, Elsif, Raise, Pipe, Or, ArrayClass, Argv, Annotation, Arrow,
     Op(Operator), Assign, Update(Operator), Append, Scope, OrAssign, Instance, Predicate, Bang, Power, Semicolon,
     Open, Close, LeftBracket, RightBracket, LeftBrace, RightBrace, Amp, Colon, Dot, Comma, Newline, Eof,
 }
@@ -42,6 +42,11 @@ priv fn lex(source: str) -> Vec<Token> fails { CompileError } {
     lex_tokens(source, false)?
 }
 
+priv fn parse_integer_literal(text: str) -> i64 fails { std.Malformed, std.Overflow } {
+    if !text.contains("_") { return std.num.parse_i64(text)? }
+    std.num.parse_i64(text.replace("_", ""))?
+}
+
 // The AOT parser must still reject runtime-only syntax during lexing.
 priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileError } {
     let tokens: Vec<Token> = []
@@ -68,12 +73,29 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
             line += 1
             base = pos
         } else if std.text.is_ascii_digit(c) {
-            while pos < source.len() && std.text.is_ascii_digit(source.byte(pos)) { pos += 1 }
+            while pos < source.len() {
+                if std.text.is_ascii_digit(source.byte(pos)) { pos += 1; continue }
+                if source.byte(pos) != '_' { break }
+                if pos + 1 >= source.len() || !std.text.is_ascii_digit(source.byte(pos + 1)) {
+                    fail diagnostic(t, "expected digit after numeric separator")
+                }
+                pos += 2
+            }
             if c == '0' && pos > t.start + 1 { fail diagnostic(t, "leading zeros are not supported") }
             t.kind = .Number
         } else if std.text.is_ascii_alpha(c) || c == '_' {
             while pos < source.len() && (std.text.is_ascii_alnum(source.byte(pos)) || source.byte(pos) == '_') { pos += 1 }
-            t.kind = keyword(source[t.start..pos])
+            let word = source[t.start..pos]
+            t.kind = if runtime { keyword(word) } else {
+                match word {
+                    "unless" => .Unless, "then" => .Then, "elsif" => .Elsif, "raise" => .Raise,
+                    "break" | "next" | "redo" | "retry" | "yield" | "super" =>
+                        fail diagnostic(t, "unsupported control flow '$word'"),
+                    "_1" | "_2" | "_3" | "_4" | "_5" | "_6" | "_7" | "_8" | "_9" =>
+                        fail diagnostic(t, "numbered block parameters are not supported"),
+                    _ => keyword(word),
+                }
+            }
             if !annotation && std.text.is_ascii_upper(c) && t.kind == .Name { t.kind = .Constant }
         } else if c == '"' || c == '\'' {
             while pos < source.len() && source.byte(pos) != c {
@@ -112,6 +134,9 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
             } else if runtime && c == '|' && next == '|' && pos + 1 < source.len() && source.byte(pos + 1) == '=' {
                 t.kind = .OrAssign
                 pos += 2
+            } else if !runtime && c == '|' {
+                t.kind = .Pipe
+                if next == '|' { t.kind = .Or; pos += 1 }
             } else if c == '<' && next == '<' {
                 t.kind = .Append
                 pos += 1
@@ -123,7 +148,7 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
                 }
                 pos += 1
             } else {
-                if !runtime && (c is '{' | '}' | '&' | ':' | '@' | '?' | '!' | ';') { fail diagnostic(t, "unexpected character") }
+                if !runtime && (c is '&' | ':' | '@' | '?' | '!') { fail diagnostic(t, "unexpected character") }
                 if runtime && c == '/' { fail diagnostic(t, "unsupported regexp literal or division") }
                 t.kind = match c {
                     '+' => .Op(.Plus), '-' => .Op(.Minus), '*' => .Op(.Star), '%' => .Op(.Mod),

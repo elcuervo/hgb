@@ -1,0 +1,55 @@
+namespace hgb
+
+test "array model matches every dense prefix and catches a missing store invalidation" {
+    explore_arrays(false).verdict.assert_proved()
+    let mutant = explore_arrays(true)
+    verify.breaks("stale store", mutant.verdict, op: .Some("dense array")).assert_caught()
+    let .Violated { witness: .Trace { steps, .. }, .. } = mutant.verdict else { assert false; return }
+    assert steps.len() == 3
+    assert steps[0].op is .Write(i) && steps[1].op is .Write(j) && steps[2].op is .Read(k) && i == j && j == k
+    assert steps[0].slot != steps[1].slot && steps[2].slot == steps[0].slot
+}
+
+priv fn array_trace(len: u64, actions: [ArrayAction; 3], omit_invalidation: bool) -> ArrayCase {
+    let s = array_root(len)
+    for a in actions {
+        let .Some(next) = verify.Model.step(ArrayModel { omit_invalidation }, s, a) else { break }
+        s = move next
+    }
+    move s
+}
+
+test "array model forwards only the last store across aliases" {
+    let actions = [
+        ArrayAction { slot: 0, op: .Write(0) }, ArrayAction { slot: 1, op: .Write(0) },
+        ArrayAction { slot: 0, op: .Read(0) },
+    ]
+    let correct = array_trace(1, actions, false)
+    assert correct.ordinary == correct.candidate && correct.candidate.output[0] == 8
+    assert correct.facts.length_version == 0 && correct.facts.content_version == 2
+    let stale = array_trace(1, actions, true)
+    assert stale.ordinary.output[0] == 8 && stale.candidate.output[0] == 7
+}
+
+test "array model recomputes negative indices and length after growth" {
+    let s = array_trace(0, [
+        ArrayAction { slot: 0, op: .Write(0) }, ArrayAction { slot: 1, op: .Push },
+        ArrayAction { slot: 0, op: .Read(-1) },
+    ], false)
+    assert s.ordinary == s.candidate && s.candidate.output[0] == 8
+    assert s.candidate.len == 2 && s.candidate.data[0] == 7
+    assert s.facts.length_version == 2 && s.facts.content_version == 2
+}
+
+test "array model preserves output before underflow and sparse traps" {
+    let traps = [ArrayOperation.Read(-3), .Write(-3), .Read(2), .Write(3)]
+    for op in traps {
+        let s = array_trace(2, [
+            ArrayAction { slot: 0, op: .Read(-1) }, ArrayAction { slot: 1, op: .Read(-2) },
+            ArrayAction { slot: 1, op },
+        ], false)
+        assert s.ordinary == s.candidate && s.ordinary.output == [2, 1, 0] && s.ordinary.printed == 2
+        let expected = if op is .Read(-3) | .Write(-3) { ArrayTrap.Underflow } else { ArrayTrap.Bounds }
+        assert s.ordinary.trap == expected && s.ordinary.len == 2
+    }
+}

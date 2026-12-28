@@ -19,6 +19,7 @@ priv struct RubyScope {
     returned: bool = false
     method: Option<u64> = .None
     arguments: Vec<Value> = []
+    sample: Option<u64> = .None
 }
 @derive(Copy)
 priv struct RubyFrame { file: u64, line: u64 }
@@ -36,6 +37,7 @@ priv struct RubyMethod {
     block: str
     hidden: bool
     reader: bool = false
+    targets: Vec<u64> = []
 }
 priv struct RubyVm {
     features: Features
@@ -58,6 +60,8 @@ priv struct RubyVm {
     sets: Vec<RubySet> = []
     keywords: Vec<Keyword> = []
     main_thread: Option<u64> = .None
+    recorder: Recorder = Recorder {}
+    targets: Vec<NativeTarget> = []
 }
 
 priv fn secure_random(mut vm: RubyVm, name: str, args: Vec<Value>, at: Token) -> Value needs { std.sys.Random } fails { CompileError } {
@@ -170,13 +174,18 @@ priv fn RubyVm.path(mut vm: RubyVm, move path: str) -> Value {
     .Path(i)
 }
 
-priv fn RubyVm.invoke(mut vm: RubyVm, method: u64, receiver: Value, args: Vec<Value>, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn RubyVm.invoke(mut vm: RubyVm, method: u64, message: str, receiver: Value, args: Vec<Value>, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
     if vm.bodies[method].reader {
         let .Object(id) = receiver else { fail diagnostic(at, "expected instance for attribute") }
         if !args.is_empty() { fail diagnostic(at, "attribute reader takes no arguments") }
         return vm.objects[id].fields.lookup(vm.bodies[method].name) ?? .Nil
     }
+    if !vm.targets.is_empty() {
+        if profile_enter(mut vm, method, message, receiver, args)? is .Some(value) { return value }
+        if vm.features.trace { std.sys.Stdio.eprintln("interpret $message version=$method") }
+    }
     let scope = RubyScope { owner: vm.bodies[method].owner, receiver, method: .Some(method), arguments: args.clone() }
+    if vm.recorder.active { scope.sample = .Some(profile_observe(mut vm, method, message, receiver, args)) }
     let positional = args.len()
     while positional > 0 && args[positional - 1] is .Keyword(_) { positional -= 1 }
     for j in 0..positional { if args[j] is .Keyword(_) { fail diagnostic(at, "positional argument after keyword") } }
@@ -226,6 +235,12 @@ priv fn RubyVm.invoke(mut vm: RubyVm, method: u64, receiver: Value, args: Vec<Va
     ruby_execute(mut vm, file, start, end, mut scope)?
 }
 
+// A fresh definition or alias directly replaces an earlier undef tombstone.
+priv fn ruby_install_method(mut vm: RubyVm, move key: str, method: u64) {
+    if !vm.undefined.is_empty() { let _ = vm.undefined.remove(key) }
+    vm.methods.insert(move key, method)
+}
+
 priv fn ruby_lookup(vm: RubyVm, owner: u64, separator: str, name: str) -> Option<u64> {
     let klass = owner
     loop {
@@ -269,7 +284,7 @@ priv fn ruby_super(mut vm: RubyVm, scope: RubyScope, args: Vec<Value>, at: Token
         }
         fail diagnostic(at, "no superclass method ${vm.bodies[method].name}")
     }
-    vm.invoke(parent, scope.receiver, args, at)?
+    vm.invoke(parent, "super", scope.receiver, args, at)?
 }
 
 priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
@@ -299,7 +314,7 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
         fail diagnostic(at, "unsupported kind_of? operand")
     }
     if receiver is .Space(id) {
-        if ruby_lookup(vm, id, ".", name) is .Some(method) { return vm.invoke(method, receiver, args, at)? }
+        if ruby_lookup(vm, id, ".", name) is .Some(method) { return vm.invoke(method, name, receiver, args, at)? }
         let owner = vm.spaces[id].name.clone()
         if owner == "SecureRandom" { return secure_random(mut vm, name, args, at)? }
         if owner == "Thread" {
@@ -319,7 +334,7 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
             else { vm.spaces[id].includes.push(mixin) }
             let callback = if name == "extend" { "extended" } else { "included" }
             if ruby_lookup(vm, mixin, ".", callback) is .Some(hook) {
-                let _ = vm.invoke(hook, .Space(mixin), [receiver], at)?
+                let _ = vm.invoke(hook, callback, .Space(mixin), [receiver], at)?
             }
             return receiver
         }
@@ -338,7 +353,7 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
             if owner == "File" { fail diagnostic(at, "File.new is not supported") }
             let obj: Value = .Object(vm.objects.len())
             vm.objects.push(RubyObject { klass: id })
-            if ruby_lookup(vm, id, "#", "initialize") is .Some(init) { let _ = vm.invoke(init, obj, args, at)? }
+            if ruby_lookup(vm, id, "#", "initialize") is .Some(init) { let _ = vm.invoke(init, "initialize", obj, args, at)? }
             else if subclass_of(vm, id, "Exception") && args.len() == 1 {
                 vm.objects[vm.objects.len() - 1].fields.insert("exception:message", args[0])
             } else if !args.is_empty() { fail diagnostic(at, "wrong number of arguments to new") }
@@ -349,7 +364,7 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
     }
     if receiver is .Object(id) {
         let klass = vm.objects[id].klass
-        if ruby_lookup(vm, klass, "#", name) is .Some(method) { return vm.invoke(method, receiver, args, at)? }
+        if ruby_lookup(vm, klass, "#", name) is .Some(method) { return vm.invoke(method, name, receiver, args, at)? }
         if vm.undefined.contains("$klass#$name") { fail diagnostic(at, "undefined method '$name'") }
         if subclass_of(vm, klass, "Hash") {
             if name == "size" && args.is_empty() { return .Int(vm.objects[id].fields.len().to_i64()) }

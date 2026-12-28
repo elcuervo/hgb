@@ -1,7 +1,7 @@
 namespace hgb
 
 @derive(std.Json)
-priv struct NativeMethod { name: str, params: Vec<str> = [], result: str }
+priv struct NativeMethod { name: str, params: Vec<str> = [], result: str, batch: bool }
 
 // Keep the export ABI tied to the inferred types, never a second annotation
 // parser. No Ruby objects or borrowed Ruby storage cross the Blood boundary.
@@ -17,19 +17,31 @@ priv fn compile_service(move source: str, dir: str) -> u8 needs { std.sys.Fs, st
     if !program.main.is_empty() || program.argv || checked.types.contains(.Array) {
         fail CompileError { line: 1, column: 1, message: "Rails native services cannot use top-level code, ARGV or arrays" }
     }
+    let regions = batch_regions(program, checked.types)
     let symbols: Vec<str> = []
     let methods: Vec<NativeMethod> = []
-    for f in program.functions {
+    for i in 0..program.functions.len() {
+        let f = program.functions[i]
+        for stmt in f.statements {
+            if stmt is .Print(_) | .Raise(_) {
+                fail diagnostic(program.nodes[f.body].at, "Rails native services cannot perform I/O or raise")
+            }
+        }
         let method = NativeMethod {
-            name: f.name.clone(), result: native_type(checked.types[f.body], program.nodes[f.body].at)?,
+            name: f.name.clone(), result: native_type(checked.types[f.body], program.nodes[f.body].at)?, batch: regions[i],
         }
         for id in f.params { method.params.push(native_type(checked.types[id], program.nodes[id].at)?) }
         methods.push(move method)
         symbols.push("hgb_${f.name}")
+        if regions[i] { symbols.push("hgbrows_${f.name}") }
+    }
+    let code = emit_service(program, checked.types)
+    for i in 0..program.functions.len() {
+        if regions[i] { emit_batch(mut code, program.functions[i], checked.types) }
     }
     let package = "Package { name: \"program\", ffi: Ffi { symbols: ${std.json.encode(symbols)} } }\n"
     std.sys.write_text(std.path.join(dir, "package.blood"), package)?
-    std.sys.write_text(std.path.join(dir, "service.blood"), emit_service(program, checked.types))?
+    std.sys.write_text(std.path.join(dir, "service.blood"), code)?
     std.sys.write_text(std.path.join(dir, "owner"), service.owner)?
     std.sys.write_text(std.path.join(dir, "native.json"), std.json.encode(methods))?
     let cmd = std.sys.command("blood")

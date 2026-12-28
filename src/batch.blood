@@ -1,0 +1,85 @@
+namespace hgb
+
+// Scalar locals and checked arithmetic are private to one invocation. A read
+// refers to a binding already visited at its definition, not another evaluation.
+// Calls are edges, not recursive AST walks: a pure recursive region is valid.
+priv struct ServiceRegion {
+    scalar: bool = true
+    calls: Vec<u64> = []
+}
+
+priv fn ServiceRegion.visit(mut r: ServiceRegion, p: Program, types: Vec<Type>, id: u64) {
+    if !(types[id] is .Int | .Bool) { r.scalar = false; return }
+    match p.nodes[id].expr {
+        .Param | .Integer(_) | .Boolean(_) | .Read(_) => {},
+        .Binary(_, a, b) => {
+            r.visit(p, types, a)
+            r.visit(p, types, b)
+        },
+        .Branch(condition, yes, no) => {
+            r.visit(p, types, condition)
+            r.visit(p, types, yes)
+            r.visit(p, types, no)
+        },
+        .Call(f, args) => {
+            r.calls.push(f)
+            for arg in args { r.visit(p, types, arg) }
+        },
+        _ => { r.scalar = false },
+    }
+}
+
+// Unknown effects, I/O, mutable references and non-scalar data stop a region.
+// Propagate exclusions back through all callers, including recursive cycles.
+priv fn batch_regions(p: Program, types: Vec<Type>) -> Vec<bool> {
+    let callers: Vec<Vec<u64>> = []
+    for _ in p.functions { callers.push([]) }
+    let eligible: Vec<bool> = []
+    let excluded: Vec<u64> = []
+    for index in 0..p.functions.len() {
+        let f = p.functions[index]
+        let r = ServiceRegion {}
+        for param in f.params { r.visit(p, types, param) }
+        for stmt in f.statements {
+            match stmt {
+                .Bind(id) | .Evaluate(id) | .Store(_, id) | .While(id, _) | .If(id, _) => r.visit(p, types, id),
+                .EndLoop | .Else | .EndIf => {},
+                _ => { r.scalar = false },
+            }
+        }
+        r.visit(p, types, f.body)
+        eligible.push(r.scalar)
+        if !r.scalar { excluded.push(index) }
+        for callee in r.calls { callers[callee].push(index) }
+    }
+    let cursor: u64 = 0
+    while cursor < excluded.len() {
+        let index = excluded[cursor]
+        cursor += 1
+        for caller in callers[index] {
+            if eligible[caller] {
+                eligible[caller] = false
+                excluded.push(caller)
+            }
+        }
+    }
+    eligible
+}
+
+// One checked Blood entry per region, not one per row. The host owns two
+// disjoint slices of a single packed buffer. No VM references cross this ABI.
+priv fn emit_batch(mut out: str, f: Function, types: Vec<Type>) {
+    let width = f.params.len()
+    out.push("@export(\"hgbrows_${f.name}\")\npub fn batch_${f.name}(input: [i64], mut output: [i64]) {\n")
+    out.push("    assert input.len() == output.len() * $width\n")
+    out.push("    for i in 0..output.len() {\n        let value = rb_${f.name}(")
+    for col in 0..width {
+        if col > 0 { out.push(", ") }
+        out.push("input[i * $width + $col]")
+        if types[f.params[col]] == .Bool { out.push(" != 0") }
+    }
+    out.push(")\n        output[i] = ")
+    if types[f.body] == .Bool { out.push("if value { 1i64 } else { 0i64 }") }
+    else { out.push("value") }
+    out.push("\n    }\n}\n\n")
+}

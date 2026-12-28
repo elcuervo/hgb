@@ -6,18 +6,89 @@ require 'pathname'
 
 HGB = ARGV.fetch(0)
 
-def project(path, *args, exit_code: 0)
-  out, err, status = Open3.capture3(HGB, 'run', path, *args)
+def project(path, *args, exit_code: 0, harness: nil)
+  out, err, status = Open3.capture3({ 'HGB_HARNESS' => harness }, HGB, 'run', path, *args)
   raise "#{path}: exit #{status.exitstatus}\n#{out}#{err}" unless status.exitstatus == exit_code
   return err unless exit_code.zero?
   raise err unless err.empty?
   out
 end
 
-def compare(path, *args)
-  out = project(path, '--diff', '--', *args)
+def compare(path, *args, harness: nil)
+  out = project(path, '--diff', '--', *args, harness:)
   raise out unless out.include?('native output matches CRuby')
   puts out
+end
+
+def harness_projects(dir, entry)
+  loader = File.join(dir, 'loader.rb')
+  File.write(loader, <<~'RUBY')
+    if RUBY_ENGINE == "spinel"
+      require_relative "missing"
+    else
+      unless defined?(run_benchmark)
+        require ENV.fetch("UNKNOWN_LOADER")
+      end
+    end
+  RUBY
+  File.write(entry, <<~'RUBY')
+    require_relative 'loader'
+    COUNT = 1_2
+    EXPECTED = COUNT * 2 + 4
+
+    def twice(n)
+      n * 2
+    end
+
+    @result = 0
+    2.times do
+      @result = @result + twice(1)
+    end
+
+    run_benchmark(7) do
+      a = Array.new(COUNT, 0)
+      COUNT.times do |i|
+        2.times { a[i] += 1 }
+      end
+      if a[1] != 2
+        raise "incorrect result"
+      end
+      @result = twice(COUNT) + @result
+      puts @result
+    end
+
+    raise "unexpected result: #{@result}" unless @result == EXPECTED
+  RUBY
+  raise unless project(entry, '--check', exit_code: 1).include?('loader.rb:1:')
+  compare(entry, harness: 'once')
+  raise unless project(entry, '--check', harness: 'other', exit_code: 1).include?('HGB_HARNESS')
+
+  File.write(entry, "run_benchmark(1) do\n  if 1 != 2\n    raise \"wrong answer\"\n  end\nend\n")
+  diagnostic = project(entry, '--diff', harness: 'once', exit_code: 1)
+  raise diagnostic unless diagnostic.include?('CRuby exit 1, native ') && !diagnostic.include?('native exit 0')
+
+  File.write(entry, "require_relative 'loader'\nrun_benchmark(1) do\n  puts ARGV[true]\nend\n")
+  diagnostic = project(entry, '--check', harness: 'once', exit_code: 1)
+  raise diagnostic unless diagnostic.include?('main.rb:3:') && diagnostic.include?('incompatible types')
+
+  # Even an opted-in loader cannot run arbitrary setup in the selected arm.
+  marker = File.join(dir, 'unsafe')
+  File.write(loader, "if RUBY_ENGINE == 'ruby'\n  File.write(#{marker.dump}, 'bad')\nend\n")
+  diagnostic = project(entry, '--check', harness: 'once', exit_code: 1)
+  raise diagnostic unless diagnostic.include?('loader.rb:2:') && !File.exist?(marker)
+
+  {
+    'run_benchmark(puts(1)) { puts 2 }' => 'run_benchmark(integer)',
+    'run_benchmark(3) { |i| puts i }' => 'parameterless block',
+    'puts run_benchmark(1) { puts 2 }' => 'top-level run_benchmark',
+    "def run_benchmark(n)\n  n\nend\nrun_benchmark(1) { puts 2 }" => 'cannot redefine',
+    'run_benchmark(3) { @n = 0 }' => 'initialize instance variable',
+    "hgb_ivar_n = 1\nrun_benchmark(3) { puts hgb_ivar_n }" => 'reserved harness local'
+  }.each do |source, message|
+    File.write(entry, "#{source}\n")
+    diagnostic = project(entry, '--check', harness: 'once', exit_code: 1)
+    raise diagnostic unless diagnostic.include?('main.rb:1:') && diagnostic.include?(message)
+  end
 end
 
 def rails_projects(dir, chatwoot, fizzy)
@@ -43,6 +114,13 @@ def rails_projects(dir, chatwoot, fizzy)
 end
 
 Dir.mktmpdir('hgb-project') do |dir|
+  if ARGV.length == 2
+    # ruby/ruby-bench ad736c2140ac3baa10b7fab4ed18f760f27a47d9, untouched.
+    %w[loops-times fib send_rubyfunc_inline].each do |name|
+      compare(File.join(ARGV[1], 'benchmarks', "#{name}.rb"), harness: 'once')
+    end
+    next
+  end
   if ARGV.length == 3
     rails_projects(dir, ARGV[1], ARGV[2])
     next
@@ -113,5 +191,6 @@ Dir.mktmpdir('hgb-project') do |dir|
   raise unless project(dir) == "0\n"
   project(dir, '--check')
   project(dir, '-o', exit_code: 2)
+  harness_projects(dir, entry)
   puts 'Native project checks passed'
 end

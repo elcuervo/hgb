@@ -13,6 +13,11 @@ module Hgb
     Unit = Data.define(:file, :node, :comments)
 
     def initialize
+      harness = ENV['HGB_HARNESS']
+      raise Unsupported, 'HGB_HARNESS must be once or unset' if harness && harness != 'once'
+      @once = harness == 'once'
+      @ivars = {}
+      @constants = {}
       @loaded = {}
       @namespaces = {}
       @methods = {}
@@ -27,6 +32,7 @@ module Hgb
       entry = File.realpath(File.directory?(path) ? File.join(path, 'main.rb') : path)
       load_file(entry, entry: true)
       main = @pending.map { |unit| [unit, rewrite(unit, nil)] }
+      raise Unsupported, "#{entry}: expected a top-level run_benchmark block" if @once && !@benchmark
       main.each { |unit, code| append(unit, code) }
       { entry:, source: @source, locations: @locations }
     end
@@ -45,10 +51,50 @@ module Hgb
       error = result.errors.first
       reject(file, error, error.message) if error
       comments = result.comments.to_h { |c| [c.location.start_line, c.location.slice] }
-      result.value.statements.body.each do |node|
-        if node.is_a?(Prism::CallNode) && !node.receiver && %i[require_relative include].include?(node.name)
+      load_statements(file, result.value.statements.body, comments, entry)
+    end
+
+    # The once harness is already defined, just as with ruby -r.../once.rb.
+    # Only these two predicates are static. The selected arm must still obey
+    # the ordinary project rules; never resolve ENV, glob, or run a loader.
+    def load_branch(node)
+      return unless node.is_a?(Prism::IfNode) || node.is_a?(Prism::UnlessNode)
+
+      case node.predicate
+      in Prism::DefinedNode[value: Prism::CallNode[receiver: nil, name: :run_benchmark, arguments: nil, block: nil]]
+        condition = true
+      in Prism::CallNode[receiver: Prism::ConstantReadNode[name: :RUBY_ENGINE], name: :==, block: nil,
+                         arguments: Prism::ArgumentsNode[arguments: [Prism::StringNode[unescaped: engine]]]]
+        condition = engine == 'ruby'
+      else
+        return
+      end
+      if node.is_a?(Prism::UnlessNode)
+        return node.statements&.body || [] unless condition
+        other = node.else_clause
+      else
+        return node.statements&.body || [] if condition
+        other = node.subsequent
+        return [other] if other.is_a?(Prism::IfNode)
+      end
+      other&.statements&.body || []
+    end
+
+    def load_statements(file, nodes, comments, entry)
+      nodes.each do |node|
+        if @once && @pending.empty? && (branch = load_branch(node))
+          load_statements(file, branch, comments, entry)
+        elsif node.is_a?(Prism::CallNode) && !node.receiver && %i[require_relative include].include?(node.name)
           reject(file, node, 'directives must precede executable code') unless @pending.empty?
           directive(file, node, entry)
+        elsif entry && node.is_a?(Prism::ConstantWriteNode)
+          reject(file, node, 'constants must precede executable code') unless @pending.empty?
+          reject(file, node, "reserved or duplicate constant #{node.name}") if
+            %i[Array ARGV RUBY_ENGINE].include?(node.name) || @namespaces.key?(node.name) || @constants.key?(node.name)
+          # Keep initializers in source order before any linked methods. Blood
+          # checks that these are integer expressions; do not evaluate them.
+          @constants[node.name] = true
+          append(Unit.new(file, node, comments), node.slice)
         elsif node.is_a?(Prism::ModuleNode) || node.is_a?(Prism::ClassNode) || node.is_a?(Prism::DefNode)
           reject(file, node, 'definitions must precede executable code') unless @pending.empty?
           declaration(file, node, comments)
@@ -82,7 +128,8 @@ module Hgb
 
       name = node.constant_path
       reject(file, node, 'expected a simple module or class without inheritance') unless name.is_a?(Prism::ConstantReadNode) &&
-        !(node.is_a?(Prism::ClassNode) && node.superclass) && !@namespaces.key?(name.name)
+        !(node.is_a?(Prism::ClassNode) && node.superclass) && !@namespaces.key?(name.name) &&
+        !@constants.key?(name.name) && !(@once && name.name == :RUBY_ENGINE)
       @namespaces[name.name] = node.is_a?(Prism::ModuleNode) ? :module : :class
       return unless node.body
       reject(file, node, 'unsupported namespace body') unless node.body.is_a?(Prism::StatementsNode)
@@ -94,6 +141,7 @@ module Hgb
     end
 
     def register(file, node, comments, owner)
+      reject(file, node, 'cannot redefine the once harness') if @once && node.name == :run_benchmark
       reject(file, node, 'unsupported method receiver') if node.receiver && (!owner || !node.receiver.is_a?(Prism::SelfNode))
       key = [owner, !!node.receiver, node.name]
       reject(file, node, "duplicate method #{node.name}") if @methods.key?(key)
@@ -102,7 +150,7 @@ module Hgb
 
     def resolve(unit, call, scope)
       if call.receiver.is_a?(Prism::ConstantReadNode)
-        return if %i[Array ARGV].include?(call.receiver.name)
+        return if %i[Array ARGV].include?(call.receiver.name) || @constants.key?(call.receiver.name)
         key = [call.receiver.name, true, call.name]
         reject(unit.file, call, "unknown class method #{call.receiver.name}.#{call.name}") unless @methods.key?(key)
         return key
@@ -134,6 +182,36 @@ module Hgb
       name
     end
 
+    # Preserve block scope and captures. Replacing only the send keeps every
+    # statement (including setup, warmups and assertions) on its original line.
+    def benchmark_edit(unit, call)
+      block = call.block
+      args = call.arguments&.arguments
+      reject(unit.file, call, 'expected top-level run_benchmark(integer) with a parameterless block') unless
+        call.equal?(unit.node) && !call.receiver && args&.one? && args.first.is_a?(Prism::IntegerNode) &&
+        block.is_a?(Prism::BlockNode) && !block.parameters && block.location.start_line == call.location.start_line
+      @benchmark = true
+      [0, block.location.start_offset - call.location.start_offset, '1.times ']
+    end
+
+    # Entry-file instance variables live on main. They can share a local slot
+    # across blocks only if initialized unconditionally before their first use.
+    def harness_edit(unit, child, base)
+      case child
+      when Prism::InstanceVariableReadNode, Prism::InstanceVariableWriteNode, Prism::InstanceVariableOperatorWriteNode
+        unless @ivars.key?(child.name) || (child.equal?(unit.node) && child.is_a?(Prism::InstanceVariableWriteNode))
+          reject(unit.file, child, 'initialize instance variable at top level before use')
+        end
+        loc = child.is_a?(Prism::InstanceVariableReadNode) ? child.location : child.name_loc
+        [loc.start_offset - base, loc.end_offset - base, "hgb_ivar_#{child.name.to_s.delete_prefix('@')}"]
+      when Prism::EmbeddedVariableNode
+        reject(unit.file, child, 'expected braced interpolation')
+      else
+        reject(unit.file, child, 'reserved harness local') if child.respond_to?(:name) && child.name&.start_with?('hgb_ivar_')
+        benchmark_edit(unit, child) if child.is_a?(Prism::CallNode) && child.name == :run_benchmark
+      end
+    end
+
     def rewrite(unit, scope, header = nil)
       node = unit.node
       base = node.location.start_offset
@@ -146,6 +224,10 @@ module Hgb
       until stack.empty?
         child = stack.pop
         stack.concat(child.compact_child_nodes)
+        if @once && !header && (edit = harness_edit(unit, child, base))
+          edits << edit
+          next
+        end
         next unless child.is_a?(Prism::CallNode)
         key = resolve(unit, child, scope)
         unless key
@@ -158,6 +240,7 @@ module Hgb
         name += '()' unless child.opening_loc
         edits << [child.location.start_offset - base, child.message_loc.end_offset - base, name]
       end
+      @ivars[node.name] = true if @once && node.is_a?(Prism::InstanceVariableWriteNode)
       code = node.slice.b
       edits.sort_by(&:first).reverse_each { |start, finish, text| code[start...finish] = text }
       code.force_encoding(Encoding::UTF_8)

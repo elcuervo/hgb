@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+set -eu
+hgb=$1
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+export HGB_RUNTIME_SRC=${HGB_RUNTIME_SRC:-"$PWD/src"}
+unset RUBYLIB
+entry="$work/app.rb"
+profile="$work/profile.json"
+exe="$work/app"
+cat > "$work/definitions.rb" <<'RUBY'
+class Meter
+  def sum(n, total)
+    while n > 0
+      total += n
+      n -= 1
+    end
+    total # literal $name in a profile must not become Blood interpolation
+  end
+  alias_method :saved, :sum
+  def add(x, y)
+    x + y
+  end
+  def rem(x, y)
+    x % y
+  end
+  def observe(x)
+    puts 'argument'
+    x
+  end
+  def cold(n)
+    n * 10
+  end
+end
+RUBY
+cat > "$entry" <<'RUBY'
+require_relative 'definitions'
+m = Meter.new
+puts m.sum(4, 1)
+puts m.saved(2, 3)
+puts m.add(1, 2)
+puts m.add(3, 4)
+puts m.rem(-5, 3)
+puts m.rem(5, -3)
+puts m.observe('one')
+puts m.observe('two')
+puts m.observe(1)
+puts m.observe(2)
+puts m.cold(1)
+RUBY
+
+PATH='' "$hgb" run "$entry" --runtime blood --profile-out "$profile" > "$work/training"
+ruby --disable-gems "$entry" > "$work/ruby"
+diff -u "$work/ruby" "$work/training"
+ruby --disable-gems -rjson - "$profile" <<'RUBY'
+profile = JSON.parse(File.read(ARGV.fetch(0)))
+abort 'wrong loop count' unless profile.fetch('backedges') == 6
+calls = profile.fetch('observations').to_h { |row| [row.fetch('message'), row] }
+abort 'wrong per-call back-edges' unless calls.fetch('sum').fetch('backedges') == 4 && calls.fetch('saved').fetch('backedges') == 2
+shapes = profile.fetch('observations').select { |row| row.fetch('message') == 'observe' }.map { |row| row.fetch('shape') }
+abort 'wrong shapes' unless calls.fetch('add').fetch('shape') == 'Integer,Integer' && shapes.sort == %w[Integer String]
+RUBY
+"$hgb" run "$entry" --runtime blood --profile-in "$profile" -o "$exe" > "$work/build"
+test ! -s "$work/build"
+PATH='' "$exe" --trace > "$work/out" 2> "$work/log"
+diff -u "$work/training" "$work/out"
+for method in sum saved add rem; do grep -q "^native $method " "$work/log"; done
+grep -q '^interpret cold ' "$work/log"
+test "$(grep -c '^interpret observe ' "$work/log")" = 4
+
+# Change the workload, not the profile. The argument callback runs once even
+# on a shape miss. An alias keeps the original body until explicitly rebound.
+cat > "$entry" <<'RUBY'
+require_relative 'definitions'
+m = Meter.new
+puts m.add(m.observe('left'), 'right')
+puts Meter.new.add(2, 4)
+puts m.add(3, 7)
+class Meter
+  undef :sum
+  def sum(n, total)
+    puts 'changed'
+    n + total
+  end
+end
+puts m.sum(m.observe(4), 8)
+puts m.saved(4, 8)
+class Meter
+  undef :saved
+  alias_method :saved, :sum
+end
+puts m.saved(4, 8)
+puts m.rem(-9223372036854775808, -1)
+RUBY
+compare() {
+  ruby --disable-gems "$entry" > "$work/ruby"
+  PATH='' "$hgb" run "$entry" --runtime blood > "$work/plain"
+  PATH='' "$exe" --trace > "$work/out" 2> "$work/log"
+  diff -u "$work/ruby" "$work/plain"
+  diff -u "$work/plain" "$work/out"
+}
+compare
+test "$(grep -c '^interpret add ' "$work/log")" = 2
+test "$(grep -c '^native add ' "$work/log")" = 1
+grep -q '^interpret sum ' "$work/log"
+grep -q '^native saved ' "$work/log"
+grep -q '^interpret saved ' "$work/log"
+
+# A native arithmetic error is terminal, with the same output, source position
+# and frame stack as an interpreted error (including the loop's frame).
+for call in 'sum(2, 9223372036854775807)' 'rem(3, 0)'; do
+  printf "require_relative 'definitions'\nputs 'before'\nputs Meter.new.%s\n" "$call" > "$entry"
+  if PATH='' "$hgb" run "$entry" --runtime blood > "$work/plain" 2> "$work/plain.err"; then exit 1; fi
+  if PATH='' "$exe" > "$work/out" 2> "$work/log"; then exit 1; fi
+  diff -u "$work/plain" "$work/out"
+  diff -u "$work/plain.err" "$work/log"
+  if PATH='' "$exe" --trace > /dev/null 2> "$work/log"; then exit 1; fi
+  grep -q "^native ${call%%(*} " "$work/log"
+done
+
+# Keep version number, source location, receiver and shape fixed while changing
+# the implementation. A stale profile must not bypass the new write.
+sed 's/^      total += n$/      puts n/' "$work/definitions.rb" > "$work/changed"
+mv "$work/changed" "$work/definitions.rb"
+printf "require_relative 'definitions'\nputs Meter.new.sum(3, 0)\n" > "$entry"
+compare
+grep -q '^interpret sum ' "$work/log"

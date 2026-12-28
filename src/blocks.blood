@@ -85,7 +85,7 @@ priv fn ruby_alias(mut vm: RubyVm, mut p: Parser, owner: u64, at: Token) fails {
     let source = method_symbol(mut p)?
     if token_peek(p).kind != .Eof && defined_guard(vm, mut p, owner)? { return }
     let .Some(id) = ruby_lookup(vm, owner, "#", source) else { fail diagnostic(at, "cannot alias undefined method '$source'") }
-    vm.methods.insert("$owner#$target", id)
+    ruby_install_method(mut vm, "$owner#$target", id)
 }
 
 priv fn ruby_sync(mut vm: RubyVm, mut p: Parser, scope: RubyScope, receiver: Value, at: Token) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {

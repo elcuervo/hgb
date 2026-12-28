@@ -1,0 +1,217 @@
+namespace hgb
+
+// One dense object with two names (a and b). Three actions can grow the
+// largest root to six elements or print three lines. No heap per transition.
+@derive(Copy, Eq, Hash)
+priv enum ArrayTrap { None, Underflow, Bounds }
+
+@derive(Eq, Hash)
+priv struct ArrayObservation {
+    len: u64
+    data: [i64; 6] = [1, 2, 3, 0, 0, 0]
+    output: [i64; 3] = [0, 0, 0]
+    printed: u64 = 0
+    trap: ArrayTrap = .None
+}
+
+@derive(Copy)
+priv enum ArrayOperation { Read(i64), Write(i64), Push, Length }
+
+@derive(Copy)
+priv struct ArrayAction { slot: u64, op: ArrayOperation }
+
+// Reference: normalize in signed arithmetic, then perform the ordinary
+// dense operation. Underflow in array_index is distinct from a vector trap.
+priv fn ordinary_array_step(mut a: ArrayObservation, action: ArrayAction, value: i64) {
+    let i = match action.op {
+        .Push => {
+            a.data[a.len] = value
+            a.len += 1
+            return
+        },
+        .Length => {
+            a.output[a.printed] = a.len.to_i64()
+            a.printed += 1
+            return
+        },
+        .Read(i) | .Write(i) => i,
+    }
+    if i < 0 { i += a.len.to_i64() }
+    if i < 0 { a.trap = .Underflow; return }
+    let index = i.to_u64()
+    if index > a.len || (index == a.len && action.op is .Read(_)) {
+        a.trap = .Bounds
+    } else if action.op is .Read(_) {
+        a.output[a.printed] = a.data[index]
+        a.printed += 1
+    } else {
+        a.data[index] = value
+        if index == a.len { a.len += 1 }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ArrayStoreFact { version: u64, index: u64, value: i64 }
+
+// Facts can be recorded through either name, but both version counters
+// belong to the object. A print is a forwarding barrier, not a mutation.
+@derive(Eq, Hash)
+priv struct ArrayFacts {
+    length_version: u64 = 0
+    content_version: u64 = 0
+    cached_version: u64 = 0
+    cached_len: u64
+    stores: [Option<ArrayStoreFact>; 2] = [.None, .None]
+}
+
+priv fn candidate_array_step(mut a: ArrayObservation, mut f: ArrayFacts, action: ArrayAction, value: i64, omit_invalidation: bool) {
+    if f.cached_version != f.length_version {
+        f.cached_len = a.len
+        f.cached_version = f.length_version
+    }
+    let raw = match action.op {
+        .Length => {
+            a.output[a.printed] = f.cached_len.to_i64()
+            a.printed += 1
+            f.stores = [.None, .None]
+            return
+        },
+        .Push => f.cached_len.to_i64(),
+        .Read(i) | .Write(i) => i,
+    }
+    if raw < 0 && raw.unsigned_abs() > f.cached_len { a.trap = .Underflow; return }
+    let index = if raw < 0 { f.cached_len - raw.unsigned_abs() } else { raw.to_u64() }
+    if action.op is .Read(_) {
+        if index >= f.cached_len { a.trap = .Bounds; return }
+        let fact = f.stores[action.slot]
+        if raw >= 0 && fact is .Some(store) && store.version == f.content_version && store.index == index {
+            a.output[a.printed] = store.value
+        } else {
+            a.output[a.printed] = a.data[index]
+        }
+        a.printed += 1
+        f.stores = [.None, .None]
+    } else if index < f.cached_len {
+        a.data[index] = value
+        // The mutant only breaks the direct store, not the negative fallback.
+        if raw < 0 || !omit_invalidation { f.content_version += 1 }
+        if raw >= 0 {
+            f.stores[action.slot] = .Some(ArrayStoreFact { version: f.content_version, index, value })
+        }
+    } else if index == f.cached_len {
+        a.data[a.len] = value
+        a.len += 1
+        f.length_version += 1
+        f.content_version += 1
+    } else {
+        a.trap = .Bounds
+    }
+}
+
+@derive(Eq, Hash)
+priv struct ArrayCase {
+    ordinary: ArrayObservation
+    candidate: ArrayObservation
+    facts: ArrayFacts
+    depth: u64 = 0
+}
+
+@derive(Copy)
+priv struct ArrayModel { omit_invalidation: bool = false }
+
+priv fn array_root(len: u64) -> ArrayCase {
+    let a = ArrayObservation { len }
+    ArrayCase { ordinary: a.clone(), candidate: move a, facts: ArrayFacts { cached_len: len } }
+}
+
+impl verify.Model<ArrayCase, ArrayAction> for ArrayModel {
+    fn init(_m: Self, mut out: Vec<ArrayCase>) {
+        for len in 0..=3 { out.push(array_root(len)) }
+    }
+
+    fn actions(_m: Self, s: ArrayCase, mut out: Vec<ArrayAction>) {
+        if s.depth == 3 || s.ordinary.trap != .None { return }
+        let n = s.ordinary.len.to_i64()
+        for slot in 0..2 {
+            for i in (-n - 1)..=(n + 1) {
+                out.push(ArrayAction { slot, op: .Write(i) })
+                out.push(ArrayAction { slot, op: .Read(i) })
+            }
+            out.push(ArrayAction { slot, op: .Push })
+            out.push(ArrayAction { slot, op: .Length })
+        }
+    }
+
+    fn step(m: Self, s: ArrayCase, a: ArrayAction) -> Option<ArrayCase> {
+        if s.depth == 3 || s.ordinary.trap != .None { return .None }
+        // Distinct values expose stale reads without branching on payloads.
+        let value = 7 + s.depth.to_i64()
+        let next = s.clone()
+        ordinary_array_step(mut next.ordinary, a, value)
+        candidate_array_step(mut next.candidate, mut next.facts, a, value, m.omit_invalidation)
+        next.depth += 1
+        .Some(move next)
+    }
+
+    fn check(_m: Self, s: ArrayCase, mut broken: Vec<verify.FailureId>) {
+        if s.ordinary != s.candidate {
+            broken.push(verify.FailureId.invariant("dense array", .Custom("different data, length, output or trap")))
+        }
+    }
+}
+
+priv fn explore_arrays(omit_invalidation: bool) -> verify.Explored<ArrayCase, ArrayAction, verify.Exact<ArrayModel, ArrayCase>> {
+    let spec = verify.spec<ArrayModel, ArrayCase, ArrayAction>(ArrayModel { omit_invalidation })
+    spec.try_explore(.{ name: "versioned array facts" })
+}
+
+// Exact-mode verify traces contain actions, not the initial state. Replay
+// from each of the four roots to recover a runnable Ruby reproducer.
+priv fn array_witness(steps: Vec<ArrayAction>, omit_invalidation: bool) -> str {
+    let model = ArrayModel { omit_invalidation }
+    for len in 0..=3 {
+        let s = array_root(len)
+        let source = "a = ["
+        for i in 0..len {
+            if i > 0 { source.push(", ") }
+            source.push("${s.ordinary.data[i]}")
+        }
+        source.push("]\nb = a\n")
+        for action in steps {
+            let name = if action.slot == 0 { "a" } else { "b" }
+            let value = 7 + s.depth.to_i64()
+            let .Some(next) = verify.Model.step(model, s, action) else { break }
+            source.push(match action.op {
+                .Write(i) => "$name[$i] = $value\n",
+                .Read(i) => "puts $name[$i]\n",
+                .Length => "puts $name.length\n",
+                .Push => "$name << $value\n",
+            })
+            s = move next
+            if s.ordinary != s.candidate { return source }
+        }
+    }
+    "no replayable trace\n"
+}
+
+priv fn array_model_result(omit_invalidation: bool) -> str {
+    let run = explore_arrays(omit_invalidation)
+    match run.verdict {
+        .Proved { .. } => {
+            if omit_invalidation { return "FAILED: missing invalidation survived" }
+            "matched (${run.space.states_len()} states, ${run.space.generated_edges()} edges)"
+        },
+        .Violated { witness: .Trace { steps, .. }, .. } => {
+            let label = if omit_invalidation { "witness" } else { "counterexample" }
+            "$label:\n${array_witness(steps, omit_invalidation)}"
+        },
+        .Violated { detail, .. } | .Unknown { detail, .. } => "inconclusive: $detail",
+        .Bounded { .. } | .Sampled { .. } => "inconclusive: incomplete search",
+    }
+}
+
+priv fn array_model_report() -> str {
+    let result = array_model_result(false)
+    let mutant = array_model_result(true)
+    "Bounded array model (2 aliases, initial lengths 0-3, up to 3 actions): $result\nMissing content invalidation: $mutant"
+}

@@ -17,6 +17,38 @@ nix run . -- examples/fib.rb
 
 `hgb FILE.rb -o PATH` builds in a temporary Blood package, separate from the project. Without `-o`, stdout contains only the generated source. Syntax and type errors go to stderr with the Ruby line and byte column.
 
+## Inspect or isolate an optimization
+
+```sh
+./hgb --inspect bench/arrays.rb --optimizations
+./hgb bench/arrays.rb --passes none -o baseline
+./hgb bench/arrays.rb --passes reserve,bounds,forward -o optimized
+./hgb --diff bench/arrays.rb --bisect build/repro
+```
+
+`--passes` takes `all` (default), `none`, or a comma-separated subset of `reserve`, `bounds`, `forward`, `remainder`, `recursion`. It controls the optional passes, not literal folding or immediate `Array.new` consumers. `--limit N` enables the first N eligible decisions in emission order. Inspection includes the source token, decision ID, assumptions and rejection reasons. Its bounded alias model is separate from the actual program.
+
+`--diff FILE [--bisect NEW_DIRECTORY] [-- ARGS...]` compares one snapshot with CRuby. A mismatch saves the snapshot, invocation and decision log when bisection is requested. If the zero-pass baseline agrees, bisection identifies adjacent passing and failing prefixes. Rerun those limits to confirm: nondeterminism or interacting passes can produce multiple boundaries. Use only trusted, deterministic, side-effect-free inputs; generated executables can be run more than once. See [the optimization plan](OPTIMIZATION_PLAN.md).
+
+## WebAssembly and libraries
+
+```sh
+./hgb bench/puts.rb --target wasi -o print.wasm
+./hgb bench/loop.rb --target wasm -o loop.wasm
+./hgb bench/loop.rb --target cdylib -o libloop.dylib
+```
+
+WASI Preview 1 runs the program's top level. The other targets export top-level methods (Integer and bool signatures, no array pool); calls at the top level constrain inference but are not run. All three reject `ARGV`. Use `BLOOD_CC` and `BLOOD_WASM_LD` for a wasm-capable Clang and wasm-ld outside the Nix toolchain. Each target writes `OUTPUT.json` describing the public ABI and trap protocol.
+
+```js
+import { readFileSync } from 'node:fs';
+import { instantiate } from './loop.wasm.mjs';
+const api = instantiate(readFileSync('loop.wasm'));
+console.log(api.advance(4000000n)); // 111912599n
+```
+
+The JS binding takes BigInt or boolean, discards a trapped instance and rethrows without retrying the call. Include `libloop.dylib.h` from C and check the return code of `hgbCall_advance(4000000, &result)` before reading the `int64_t` result. Use `.so` on Linux. `node --no-warnings bench/targets.mjs ./hgb` measures build, startup and calls separately.
+
 ## Run a Ruby project
 
 ```sh
@@ -43,6 +75,8 @@ puts get_prefixed_cache_key(42, ARGV[0])
 
 Run `./hgb run main.rb -- inbox` to print `idb-cache-key-account-42-inbox`. `ruby --disable-gems test/project.rb ./hgb build/chatwoot build/fizzy` compares the actual helpers and model namespaces in both pinned checkouts with CRuby.
 
+For RubyBench, `HGB_HARNESS=once ./hgb run path/to/benchmarks/loops-times.rb --diff` predefines `run_benchmark` to yield once on both sides, retaining the program's own result checks. This opt-in supports static loader guards and simple entry-point instance variables. It does not run RubyBench's timing or reporting infrastructure.
+
 ## Boot a Rails application
 
 The default CRuby and optional JRuby backends build hybrid executables. Rails, Bundler, autoloading, gems and Active Record run on the selected VM. Blood can AOT-compile one typed service. Without `--native`, all application methods run on the VM.
@@ -59,6 +93,16 @@ This mode **interprets** a subset of Ruby in the Blood executable. It uses no Ru
 Point `GEM_HOME` or `GEM_PATH` at installed gems. The native `bundler/setup` reads installed `GEM` releases from `Gemfile.lock` and their RubyGems require paths. It does not run the Gemfile, install dependencies, handle git/path sources or load native extensions. `RUBYLIB` adds explicit source directories. `pathname`, `securerandom` and `thread` expose limited Blood implementations; the evaluator is single-threaded.
 
 The Rails 8.1 fixture reaches I18n but **does not initialize Rails**. For a smaller working example, put `require "bundler/setup"`, `require "rails/version"` and `puts Rails.version` on separate lines in `version.rb` and run it with `--runtime blood` and `BUNDLE_GEMFILE` set to the app's absolute Gemfile path.
+
+### Offline native regions
+
+```sh
+./hgb run app.rb --runtime blood --profile-out profile.json
+./hgb run app.rb --runtime blood --profile-in profile.json -o app
+./app --trace
+```
+
+Training executes the program and records body source, receiver identities, argument shapes, calls and loop back-edges. Treat the profile as private source code. Build in `nix develop` or set `HGB_RUNTIME_SRC` to the matching trusted `src` directory. The executable reloads the original absolute entry path. Repeated pure integer methods and those with observed loops can use native workers. Live method version, body, receiver and argument guards run before choosing the worker. Changed code and other shapes stay interpreted; arithmetic failures do not replay the call.
 
 ### JRuby (without CRuby)
 
@@ -103,6 +147,8 @@ end
 Use a single top-level class or module with only signed, multiline `def self.name(...)` methods. Parameters and results must be `Integer` (signed 64-bit) or `bool`; use the compiler's scalar subset. The Rails preparation hook binds the compiled methods after autoloading. Check dispatch with `./ledger runner 'p Pricing.method(:total).owner'` (`HgbNative`). Rebuild after changing the service; a source checksum mismatch stops preparation. Do not rely on native dispatch in earlier initializers.
 
 `jruby test/rails_boot.rb ./hgb` and `ruby test/rails_boot.rb ./hgb` generate isolated apps, lock installed gems locally and compare database-backed responses with the same engine's ordinary `bin/rails`. Install Rails 8.1.4.1 and Puma, plus `tzinfo-data` and the JDBC adapter on JRuby, or `sqlite3`, `image_processing` 1.x and `debug` on CRuby.
+
+For a pure scalar native service, `HgbNative::Batch.total([[125, 3, false], [150, 2, true]])` calls the compiled method over rows and returns `[375, 0]`. This is opt-in; the scalar method remains available. `RAILS_ENV=test ./ledger-host runner "$PWD/bench/rails_batch.rb"` compares Ruby, scalar native and batch calls, including conversion and SQLite request timings.
 
 ## Verify a Rails lifecycle
 
@@ -204,7 +250,9 @@ The compiler model uses Blood's `verify` library to exhaustively compare parsing
 - Dense integer arrays: `[]`, `[1, 2]`, `Array.new(count, value)`, `a[i]`, `a[i] = value`, `a << value`, `a.push(value)`, `.length` and `.size`. Negative indices count from the end. Assigning at the length appends. Out-of-range reads and sparse writes trap rather than producing `nil`.
 - Single- and double-quoted UTF-8 strings without escapes. Double quotes support `#{local}` interpolation for integer, boolean and string locals.
 - Read-only `ARGV.length`, `ARGV.size` and `ARGV[i]` (strings). Negative indices count from the end; missing arguments trap instead of yielding `nil`.
-- Top-level `def` with parenthesized parameters and calls. Calls may span lines and stand alone for their side effects. Define methods before calling them. Self-recursion is supported.
+- Top-level `def` with or without parentheses around parameters. Calls may span lines and stand alone for their side effects. Define methods before calling them. Self-recursion is supported.
+- Decimal separators, integer constants, statement separators, `then`, `elsif`, statement `if`/`unless` and top-level `raise` guards. `Integer#times` supports `do`/`end` or braces, an optional block parameter, block-local names and updates to existing locals. Nonlocal exits are not supported.
+- `ARGV[i].to_i` and `(ARGV[i] || integer_expression).to_i` support signed decimal prefixes and lazy defaults on missing arguments.
 - Methods can assign locals before their result expression. Results can use `if` or `unless` with a boolean condition and an `else` branch, an implicit return, explicit `return`, or a `return value if condition` guard.
 
 Each parameter and result has one concrete type: integer, boolean, string or integer array. Array assignments and method calls share the same mutable array. Arrays live until program exit; allocating fresh arrays repeatedly in a loop retains them. There is no dynamic dispatch, arbitrary-precision arithmetic or garbage collection.

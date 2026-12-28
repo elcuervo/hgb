@@ -62,6 +62,7 @@
               mkdir -p $out/libexec/blood $out/bin
               tar -xzf $src -C $out/libexec/blood blood std-store share LICENSE
               makeWrapper $out/libexec/blood/blood $out/bin/blood \
+                --set-default BLOOD_WASM_LD ${pkgs.llvmPackages.lld}/bin/wasm-ld \
                 --set-default BLOOD_CC ${clangStdenv.cc}/bin/clang
             '';
             meta.mainProgram = "blood";
@@ -84,6 +85,7 @@
               install -Dm755 ${name} $out/bin/${name}
             '' + lib.optionalString (name == "hgb") ''
               wrapProgram $out/bin/hgb --prefix PATH : ${lib.makeBinPath [ blood ]} \
+                --set-default HGB_RUNTIME_SRC ${./src} \
                 --set HGB_RAILS_FRONTEND ${./rails}/extract.rb \
                 --set HGB_RAILS_RUBY ${pkgs.ruby_4_0}/bin/ruby
             '';
@@ -100,6 +102,7 @@
             shellHook = ''
               if [ -f workspace.blood ]; then
                 export HGB_RAILS_FRONTEND="$PWD/rails/extract.rb"
+                export HGB_RUNTIME_SRC="$PWD/src"
                 if [ ! -e pkg ]; then
                   cp -R ${sdk} pkg
                   chmod -R u+w pkg
@@ -125,7 +128,10 @@
             blood lint src/ viewer/
             ruby --disable-gems ${./test/rails.rb} hgb ${./rails}/replay.rb
             ruby --disable-gems ${./test/project.rb} hgb
+            ruby --disable-gems ${./test/syntax.rb} hgb
+            bash ${./test/profile.sh} "$(type -P hgb)"
             bash ${./test/blood_boot.sh} "$(type -P hgb)"
+            bash ${./test/optimizations.sh} "$(type -P hgb)"
             hgb ${./examples/hello.rb} -o hello
             ./hello > actual
             printf 'Hello from hgb!\n42\n' | diff -u - actual

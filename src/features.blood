@@ -177,17 +177,16 @@ priv fn blood_runtime_requested(args: Vec<str>) -> bool {
     false
 }
 
-// No Process capability: this path cannot delegate evaluation to a host VM.
-priv fn blood_runtime(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
-    let rails = args[0] == "rails"
-    if args.len() < 4 || args[2] != "--runtime" || args[3] != "blood" || args.len() > 5 || (args.len() == 5 && args[4] != "--trace") {
-        std.sys.Stdio.eprintln("usage: hgb ${args[0]} PATH --runtime blood [--trace]")
-        return 2
-    }
-    let path = std.path.resolve(args[1])?
+// Recording and running a specialized executable have no Process capability.
+priv fn interpret_blood(path: str, rails: bool, trace: bool, record: str, move targets: Vec<NativeTarget>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
     let cwd = if rails { path.clone() } else { std.path.resolve(".")? }
     let entry = if rails { std.path.join(path, "config/environment.rb") } else { path.clone() }
-    let vm = RubyVm { features: Features { cwd: move cwd, trace: args.len() == 5 } }
+    let vm = RubyVm { features: Features { cwd: move cwd, trace }, targets: move targets }
+    if !record.is_empty() {
+        vm.recorder.active = true
+        vm.recorder.data.entry = path.clone()
+        vm.recorder.data.rails = rails
+    }
     if std.sys.Env.var("RUBYLIB") is .Some(paths) {
         for dir in std.text.split(paths, ":") { if !dir.is_empty() { vm.features.add_path(dir) } }
     }
@@ -213,5 +212,6 @@ priv fn blood_runtime(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std
         },
         _ => ?,
     }
+    if vm.recorder.active { std.sys.write_text(record, std.json.encode(vm.recorder.data))? }
     0
 }

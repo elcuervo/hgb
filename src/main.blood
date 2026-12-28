@@ -16,15 +16,76 @@ priv fn build(code: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Env, std
     1
 }
 
-priv fn run(move source: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CompileError, std.sys.IoError } {
+priv struct Command {
+    file: u64 = 0
+    output: Option<u64> = .None
+    target: Option<u64> = .None
+    bisect: Option<u64> = .None
+    first: u64
+    opts: PassOptions = PassOptions {}
+}
+
+priv fn compiler_args(args: Vec<str>) -> Option<Command> {
+    if args.is_empty() { return .None }
+    let cmd = Command { first: args.len() }
+    let diff = args[0] == "--diff"
+    let view = args[0] == "--inspect"
+    let check = args[0] == "--check"
+    if diff || view || check { cmd.file = 1 }
+    if view && args.len() > 1 && args[1] == "--optimizations" {
+        cmd.file = 2
+        cmd.opts.explain = true
+    }
+    if cmd.file >= args.len() && !diff { return .None }
+    let pos = cmd.file + 1
+    while pos < args.len() {
+        let flag = args[pos]
+        pos += 1
+        if diff && flag == "--" {
+            cmd.first = pos
+            break
+        }
+        if view && flag == "--optimizations" {
+            cmd.opts.explain = true
+            continue
+        }
+        if pos == args.len() || check { return .None }
+        if flag == "--passes" {
+            let .Some(selected) = pass_selection(args[pos]) else { return .None }
+            cmd.opts.reserve = selected.reserve
+            cmd.opts.bounds = selected.bounds
+            cmd.opts.forward = selected.forward
+            cmd.opts.remainder = selected.remainder
+            cmd.opts.recursion = selected.recursion
+        } else if flag == "--limit" {
+            cmd.opts.limit = std.num.parse_u64(args[pos]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None,
+            }
+        } else if diff && flag == "--bisect" {
+            cmd.bisect = .Some(pos)
+        } else if !diff && !view && flag == "-o" && cmd.output.is_none() {
+            cmd.output = .Some(pos)
+        } else if !diff && !view && flag == "--target" && cmd.target.is_none() {
+            cmd.target = .Some(pos)
+        } else { return .None }
+        pos += 1
+    }
+    if cmd.target.is_some() && cmd.output.is_none() { return .None }
+    .Some(move cmd)
+}
+
+priv fn run(move source: str, args: Vec<str>, cmd: Command) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CompileError, std.sys.IoError } {
     if args[0] == "--diff" {
         if args.len() == 1 { return compare_model()? }
-        return compare_cruby(move source, args[1])?
+        return diff_program(move source, args, cmd)?
+    }
+    if cmd.target is .Some(target) && cmd.output is .Some(out) {
+        return target_build(move source, args[target], args[out], cmd.opts)?
     }
     let checked = compile(move source)?
     if args[0] == "--check" { return 0 }
-    let code = emit(checked.program, checked.types)
-    if args.len() == 3 { return build(code, args[2])? }
+    let code = emit_with(checked.program, checked.types, cmd.opts)
+    if cmd.output is .Some(out) { return build(code, args[out])? }
     if write_output(code) { 0 } else { 1 }
 }
 
@@ -48,14 +109,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             },
         }
     }
-    let mode = args.len() > 0 && (args[0] == "--inspect" || args[0] == "--check" || args[0] == "--diff")
-    let model = args.len() == 1 && args[0] == "--diff"
-    let valid = if mode { args.len() == 2 || model } else { args.len() == 1 || (args.len() == 3 && args[1] == "-o") }
-    if !valid {
-        std.sys.Stdio.eprintln("usage: hgb FILE.rb [-o EXECUTABLE] | hgb (--check | --inspect) FILE.rb | hgb --diff [FILE.rb] | hgb run ENTRY [OPTIONS] | hgb rails ROOT [OPTIONS] | hgb verify PATH [OPTIONS]")
+    let .Some(cmd) = compiler_args(args) else {
+        std.sys.Stdio.eprintln("usage: hgb FILE.rb [--target wasi|wasm|cdylib] [-o PATH] [--passes all|none|LIST] [--limit N] | hgb --check FILE.rb | hgb --inspect FILE.rb [--optimizations] | hgb --diff [FILE.rb [--bisect DIR] [-- ARGS...]] | hgb run ENTRY [OPTIONS] | hgb rails ROOT [OPTIONS] | hgb verify PATH [OPTIONS]")
         return 2
     }
-    let path = if model { "folding model" } else if mode { args[1] } else { args[0] }
+    let model = args.len() == 1 && args[0] == "--diff"
+    let path = if model { "folding model" } else { args[cmd.file] }
     let source = if model { "" } else { std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("$path: cannot read file")
@@ -67,7 +126,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         },
     } }
     if args[0] == "--inspect" {
-        let stages = inspect(source, false)
+        let stages = inspect_with(source, false, cmd.opts)
         let text = "TOKENS\n${stages.tokens}\nAST\n${stages.tree}\nTYPES\n${stages.types}\nBLOOD\n${stages.blood}\nCOMPILER MODEL\n${model_report()}\n"
         if !write_output(text) { return 1 }
         if !stages.error.is_empty() {
@@ -76,7 +135,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         }
         return 0
     }
-    run(move source, args) catch {
+    run(move source, args, cmd) catch {
         CompileError { line, column, message } => {
             std.sys.Stdio.eprintln("$path:$line:$column: $message")
             1

@@ -32,7 +32,9 @@ priv fn Inference.same(mut s: Inference, a: u64, b: u64, at: Token) fails { Comp
 priv fn Inference.statements(mut s: Inference, program: Program, stmts: Vec<Statement>) fails { CompileError } {
     for stmt in stmts {
         match stmt {
-            .While(condition, _) => s.require(condition, .Bool, program.nodes[condition].at)?,
+            .While(condition, _) | .If(condition, _) => s.require(condition, .Bool, program.nodes[condition].at)?,
+            .Raise(message) => s.require(message, .Text, program.nodes[message].at)?,
+            .Else | .EndIf => {},
             .Store(slot, value) => s.same(slot, value, program.nodes[value].at)?,
             .Push(array, value) => {
                 s.require(array, .Array, program.nodes[array].at)?
@@ -75,6 +77,11 @@ priv fn infer(program: Program) -> Vec<Type> fails { CompileError } {
                     s.require(id, .Text, at)?
                 },
                 .ArgCount => s.require(id, .Int, at)?,
+                .ArgInt(index, fallback) => {
+                    s.require(index, .Int, at)?
+                    s.require(fallback, .Int, at)?
+                    s.require(id, .Int, at)?
+                },
                 .Read(binding) => s.same(id, binding, at)?,
                 .Binary(op, a, b) => {
                     s.require(a, .Int, at)?
@@ -122,4 +129,78 @@ priv fn infer(program: Program) -> Vec<Type> fails { CompileError } {
         types.push(ty)
     }
     types
+}
+
+// A descending fixed point over [1, MAX], [0, MAX] and the full i64
+// interval. Every store (including conditional stores and back-edges) must
+// preserve the fact. Arithmetic still traps before publishing an overflow.
+@derive(Copy, Eq)
+priv enum Sign { Positive, Nonnegative, Unknown }
+
+@derive(Copy)
+priv struct SlotFact {
+    sign: Sign = .Positive
+    identity: u64
+    assigned: bool = false
+}
+
+priv fn widen(a: Sign, b: Sign) -> Sign {
+    if a == .Unknown || b == .Unknown { return .Unknown }
+    if a == .Positive && b == .Positive { .Positive } else { .Nonnegative }
+}
+
+priv fn expression_sign(expr: Expr, facts: Vec<SlotFact>) -> Sign {
+    match expr {
+        .Integer(n) => if n > 0 { .Positive } else if n == 0 { .Nonnegative } else { .Unknown },
+        .Read(slot) => facts[slot].sign,
+        .Length(_) | .ArgCount => .Nonnegative,
+        .Binary(.Plus, a, b) | .Binary(.Star, a, b) => widen(facts[a].sign, facts[b].sign),
+        .Binary(.Mod, _, b) => if facts[b].sign == .Positive { .Nonnegative } else { .Unknown },
+        .Branch(_, a, b) => widen(facts[a].sign, facts[b].sign),
+        _ => .Unknown,
+    }
+}
+
+priv fn collect_stores(stmts: Vec<Statement>, mut stores: Vec<Statement>, mut facts: Vec<SlotFact>) {
+    for stmt in stmts {
+        if stmt is .Store(slot, _) {
+            facts[slot].assigned = true
+            stores.push(stmt)
+        }
+    }
+}
+
+priv fn slot_facts(p: Program, types: Vec<Type>) -> Vec<SlotFact> {
+    let facts: Vec<SlotFact> = []
+    for id in 0..p.nodes.len() { facts.push(SlotFact { identity: id }) }
+    let stores: Vec<Statement> = []
+    collect_stores(p.main, mut stores, mut facts)
+    for f in p.functions { collect_stores(f.statements, mut stores, mut facts) }
+    for id in 0..p.nodes.len() {
+        if types[id] == .Array && !facts[id].assigned && p.nodes[id].expr is .Read(src) && !facts[src].assigned {
+            let root = facts[src].identity
+            facts[id].identity = root
+        }
+    }
+    loop {
+        let changed = false
+        for id in 0..p.nodes.len() {
+            if types[id] != .Int { continue }
+            let next = widen(facts[id].sign, expression_sign(p.nodes[id].expr, facts))
+            if next != facts[id].sign {
+                facts[id].sign = next
+                changed = true
+            }
+        }
+        for stmt in stores {
+            let .Store(slot, value) = stmt else { continue }
+            let next = widen(facts[slot].sign, facts[value].sign)
+            if next != facts[slot].sign {
+                facts[slot].sign = next
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    facts
 }

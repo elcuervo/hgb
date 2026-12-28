@@ -1,0 +1,25 @@
+namespace hgb
+
+// String#to_i consumes the decimal prefix (not necessarily the full string).
+// Accumulate into the signed result so INT64_MIN never needs a positive i64.
+priv const ARG_INT_SUPPORT: str = """
+priv fn argv_integer(value: str) -> i64 {
+    let i: u64 = 0
+    while i < value.len() {
+        let c = value.byte(i)
+        if c != ' ' && (c < 9 || c > 13) { break }
+        i += 1
+    }
+    let negative = i < value.len() && value.byte(i) == '-'
+    if negative || (i < value.len() && value.byte(i) == '+') { i += 1 }
+    let result: i64 = 0
+    while i < value.len() && std.text.is_ascii_digit(value.byte(i)) {
+        let digit = (value.byte(i) - '0').to_i64()
+        result = result * 10 + (if negative { -digit } else { digit })
+        i += 1
+        if i < value.len() && value.byte(i) == '_' { i += 1 }
+    }
+    result
+}
+
+"""

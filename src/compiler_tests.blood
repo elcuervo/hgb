@@ -63,7 +63,7 @@ test "reject incomplete or misplaced declarations instead of dropping them" {
 }
 
 test "unsupported input reports its source position" {
-    let result = try compile("puts 1\n  puts 2; exit")
+    let result = try compile("puts 1\n  puts 2@ exit")
     assert result is .Err(e) && e.line == 2 && e.column == 9
 }
 
