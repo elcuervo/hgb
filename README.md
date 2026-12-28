@@ -17,6 +17,8 @@ nix run . -- examples/fib.rb
 
 `hgb FILE.rb -o PATH` builds in a temporary Blood package, separate from the project. Without `-o`, stdout contains only the generated source. Syntax and type errors go to stderr with the Ruby line and byte column.
 
+Native builds reuse a finished executable when the generated Blood, build flags and toolchain match. This also applies to `run` and `--diff`; project linking, type checks and comparisons still run. First builds still use full release optimization and LTO. Set `HGB_CACHE=0` to force a fresh build, or delete `${XDG_CACHE_HOME:-$HOME/.cache}/hgb` to clear the cache. Use a private cache directory: entries contain compiled program data.
+
 ## Inspect or isolate an optimization
 
 ```sh
@@ -89,6 +91,12 @@ GEM_HOME=/absolute/path/to/gems ./hgb rails path/to/app --runtime blood --trace
 ```
 
 This mode **interprets** a subset of Ruby in the Blood executable. It uses no Ruby, Prism, JVM or subprocess, and does not build a server or AOT-compile the app. It executes trusted source, starting at `config/environment.rb` for `rails`, and checks `Rails.application.initialized?` if the entry returns. `--trace` reports files and native libraries to stderr. Unsupported execution stops with a diagnostic and call stack; there is no VM fallback.
+
+Try `./hgb run bench/loop.rb --runtime blood` or `./hgb run bench/arrays.rb --runtime blood`. After the first iteration, eligible `while` and `until` loops reuse decoded operations instead of parsing each statement again. Checked sums and modular recurrences can skip iterations while preserving the final counter and profile counts. Loops with calls or branches still use the ordinary evaluator.
+
+The interpreter supports signed 64-bit integer division, remainder, bitwise operations and shifts, and mutable arrays with `Array.new`, `<<`, `push`, `pop`, `first`, `last`, indexed writes and compound updates. Integer overflow is a diagnostic, not promotion to a larger integer.
+
+Pass script arguments after `--`: `./hgb run app.rb --runtime blood -- 42 'two words'`. The script can read `ARGV` and use `to_i` for decimal input. Profile-built scripts accept the same `-- ARGS...` syntax at execution time. Outside profiling, small pure additive recurrences can use the same checked table as native builds.
 
 Point `GEM_HOME` or `GEM_PATH` at installed gems. The native `bundler/setup` reads installed `GEM` releases from `Gemfile.lock` and their RubyGems require paths. It does not run the Gemfile, install dependencies, handle git/path sources or load native extensions. `RUBYLIB` adds explicit source directories. `pathname`, `securerandom` and `thread` expose limited Blood implementations; the evaluator is single-threaded.
 

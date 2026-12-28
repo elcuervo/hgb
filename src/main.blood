@@ -1,24 +1,36 @@
 namespace hgb
 
 priv fn build(code: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let package = "Package { name: \"program\", entry: \"program.main\" }\n"
+    let flags: Vec<str> = ["build", "--release", "--opt", "3", "--lto", "full"]
+    let cache = native_cache(code, package, flags)
+    if cache is .Some(entry) && install_native(entry, output)? { return 0 }
+
     let dir = std.r#test.TempDir.with_prefix("hgb")?
     defer std.r#test.TempDir.close_quiet(move dir)
-    std.sys.write_text(dir.join("package.blood")?, "Package { name: \"program\", entry: \"program.main\" }\n")?
-    std.sys.write_text(dir.join("main.blood")?, code)?
+    std.sys.Fs.write_atomic(dir.join("package.blood")?, package)?
+    std.sys.Fs.write_atomic(dir.join("main.blood")?, code)?
     let cmd = std.sys.command("blood")
     std.sys.in_dir(mut cmd, dir.path())
-    std.sys.arg(mut cmd, "build")
-    std.sys.arg(mut cmd, "--release")
-    std.sys.arg(mut cmd, "--opt")
-    std.sys.arg(mut cmd, "3")
-    std.sys.arg(mut cmd, "--lto")
-    std.sys.arg(mut cmd, "full")
+    for flag in flags { std.sys.arg(mut cmd, flag) }
+    // A random package path can never reuse Blood's per-workspace store.
+    std.sys.arg(mut cmd, "--db")
+    std.sys.arg(mut cmd, dir.join("store")?)
     std.sys.arg(mut cmd, "-o")
-    std.sys.arg(mut cmd, std.path.join(std.path.resolve(".")?, output))
+    // Never populate the cache from a caller-controlled or shared output path.
+    let exe = dir.join("native")?
+    std.sys.arg(mut cmd, exe)
     let result = std.sys.Process.run_status(cmd)?
-    if result.status is .Code(0) { return 0 }
-    std.sys.Stdio.eprintln("Blood build failed:\n${result.stdout}${result.stderr}")
-    1
+    if !(result.status is .Code(0)) {
+        std.sys.Stdio.eprintln("Blood build failed:\n${result.stdout}${result.stderr}")
+        return 1
+    }
+    let _ = std.sys.Fs.copy_file(exe, output)?
+    if cache is .Some(entry) {
+        // Cache storage is optional; the requested executable is already installed.
+        cache_native(entry, exe) catch { std.sys.IoError { .. } => return 0 }
+    }
+    0
 }
 
 priv struct Command {

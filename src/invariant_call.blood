@@ -16,20 +16,44 @@ priv fn kernel_value(p: Program, types: Vec<Type>, id: u64) -> bool {
     }
 }
 
-priv fn private_kernel(p: Program, types: Vec<Type>, locals: Vec<bool>, f: Function) -> bool {
-    if f.owner.is_some() || types[f.body] != .Int || !kernel_value(p, types, f.body) { return false }
+// A leaf helper may update its caller's private scratch, never an input.
+// Transfer write permission only through a direct read, in parameter order.
+// Reject array rebindings in both frames, so a writable slot cannot switch
+// to a borrowed array, even at a back-edge.
+priv fn kernel_rhs(p: Program, types: Vec<Type>, writable: Set<u64>, id: u64, leaf: bool) -> bool {
+    let .Call(index, args) = p.nodes[id].expr else { return kernel_value(p, types, id) }
+    if leaf || !(types[id] is .Int | .Maybe | .Bool) { return false }
+    let callee = p.functions[index]
+    let scratch: Set<u64> = Set.new()
+    for i in 0..args.len() {
+        let .Some(arg) = argument_at(p, index, args, i) else { return false }
+        if !kernel_value(p, types, arg) { return false }
+        if p.nodes[arg].expr is .Read(slot) && writable.contains(slot) {
+            scratch.insert(callee.params[i])
+        }
+    }
+    private_kernel(p, types, mut scratch, callee, true)
+}
+
+priv fn private_kernel(p: Program, types: Vec<Type>, mut writable: Set<u64>, f: Function, leaf: bool) -> bool {
+    if f.owner.is_some() || !kernel_value(p, types, f.body) { return false }
     for stmt in f.statements {
         match stmt {
             .Bind(id) => {
                 if p.nodes[id].expr is .Filled(count, value) {
-                    if types[id] != .Array || !locals[id] || !kernel_value(p, types, count) || !kernel_value(p, types, value) { return false }
-                } else if !kernel_value(p, types, id) { return false }
+                    if types[id] != .Array || !kernel_value(p, types, count) || !kernel_value(p, types, value) { return false }
+                    writable.insert(id)
+                } else if !kernel_rhs(p, types, writable, id, leaf) { return false }
             },
-            .Store(_, id) | .If(id, _) | .While(id, _) | .Exit(.Some(id)) => {
+            .Store(slot, id) => {
+                if types[slot] == .Array || !kernel_rhs(p, types, writable, id, leaf) { return false }
+            },
+            .Evaluate(id) => if !kernel_rhs(p, types, writable, id, leaf) { return false },
+            .If(id, _) | .While(id, _) | .Exit(.Some(id)) => {
                 if !kernel_value(p, types, id) { return false }
             },
             .Write(slot, sub, _, value) => {
-                if types[slot] != .Array || !locals[slot] || !kernel_value(p, types, sub) || !kernel_value(p, types, value) { return false }
+                if !writable.contains(slot) || !kernel_value(p, types, sub) || !kernel_value(p, types, value) { return false }
             },
             .EndIf | .Else | .EndLoop | .Next | .Break => {},
             _ => return false,
@@ -44,7 +68,7 @@ priv struct InvariantCall { counter: u64, total: u64, term: u64 }
 // Exact two-store loop. Arguments are invariant and the test cannot mutate
 // them. Run the first call only once we know there is a first iteration.
 // Keep the original order of checked additions and condition evaluation.
-priv fn invariant_call(p: Program, types: Vec<Type>, locals: Vec<bool>, stmts: Vec<Statement>, at: u64) -> Option<InvariantCall> {
+priv fn invariant_call(p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64) -> Option<InvariantCall> {
     if at + 3 >= stmts.len() || !(stmts[at + 3] is .EndLoop) { return .None }
     let .While(test_id, false) = stmts[at] else { return .None }
     if types[test_id] != .Bool || !kernel_value(p, types, test_id) { return .None }
@@ -59,6 +83,7 @@ priv fn invariant_call(p: Program, types: Vec<Type>, locals: Vec<bool>, stmts: V
         let .Read(slot) = p.nodes[arg].expr else { return .None }
         if slot == total || slot == counter || !(types[slot] is .Int | .Array | .Bool) { return .None }
     }
-    if !private_kernel(p, types, locals, p.functions[f]) { return .None }
+    let writable: Set<u64> = Set.new()
+    if types[p.functions[f].body] != .Int || !private_kernel(p, types, mut writable, p.functions[f], false) { return .None }
     .Some(InvariantCall { counter, total, term })
 }

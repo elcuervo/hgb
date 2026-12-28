@@ -1,0 +1,85 @@
+namespace hgb
+
+@derive(Copy, Eq)
+priv struct XorStride { receiver: Option<u64>, slot: u64, mask: u64 }
+
+// Only identical writes to one integer local or field. Neither an accessor
+// send nor an intervening statement may observe or alter a partial update.
+priv fn xor_stride(p: Program, types: Vec<Type>, stmt: Statement, i: u64) -> Option<XorStride> {
+    let receiver: Option<u64> = .None
+    let (slot, rhs) = match stmt {
+        .Store(dst, expr) => (dst, expr),
+        .Evaluate(id) => {
+            let .SetField(obj, field, expr) = p.nodes[id].expr else { return .None }
+            if !(types[obj] is .Object(_)) { return .None }
+            receiver = .Some(obj)
+            (field, expr)
+        },
+        _ => return .None,
+    }
+    if slot == i || types[slot] != .Int || types[rhs] != .Int { return .None }
+    let .Binary(.Plus, xor, step) = p.nodes[rhs].expr else { return .None }
+    let .Binary(.BitXor, prev, operand) = p.nodes[xor].expr else { return .None }
+    let .Read(mask) = p.nodes[operand].expr else { return .None }
+    if mask == i || mask == slot || types[mask] != .Int || !reads_slot(p, step, i) { return .None }
+    if receiver is .Some(obj) {
+        if !(p.nodes[prev].expr is .Field(src, field) && src == obj && field == slot) { return .None }
+    } else if !reads_slot(p, prev, slot) { return .None }
+    .Some(XorStride { receiver, slot, mask })
+}
+
+priv fn stride_prefix(mut passes: Passes, p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64, condition: u64) -> Option<str> {
+    if at + 3 >= stmts.len() { return .None }
+    let .Binary(.Lt, lhs, rhs) = p.nodes[condition].expr else { return .None }
+    let .Read(i) = p.nodes[lhs].expr else { return .None }
+    if types[i] != .Int || types[rhs] != .Int { return .None }
+    let .Some(s) = xor_stride(p, types, stmts[at + 1], i) else { return .None }
+    let limit = match p.nodes[rhs].expr {
+        .Read(bound) => if bound != i && bound != s.slot { "v$bound" } else { return .None },
+        .Integer(n) => if n > 0 { "${n}i64" } else { return .None },
+        _ => return .None,
+    }
+    let pos = at + 2
+    while pos < stmts.len() && xor_stride(p, types, stmts[pos], i) == .Some(s) { pos += 1 }
+    if pos + 1 >= stmts.len() || !increments(p, stmts[pos], i) || !(stmts[pos + 1] is .EndLoop) { return .None }
+    let repeats = pos - at - 1
+    let dst = if s.receiver is .Some(obj) {
+        let .Object(c) = types[obj] else { return .None }
+        "objects.pool$c[v$obj].f${s.slot}"
+    } else { "v${s.slot}" }
+    let enabled = passes.opts.reduction
+    let apply = choose_pass(mut passes, p, condition, "reduction", enabled, true)
+    if passes.opts.explain { passes.report.push("stable XOR mask, check low-bit cycle before skipping monotone strides\n") }
+    if !apply { return .None }
+    let mask = "v${s.mask}"
+    // P is a power of two greater than the mask. Adding a multiple of P
+    // commutes with XOR. Measure one block after peeling P steps: from then
+    // on i > mask, so (x XOR mask) + i increases x. If the low bits repeat,
+    // every subsequent block adds the previous delta plus repeats * P^2:
+    // each of P counter increments is now P larger than in the prior block.
+    // All skipped prefixes are bounded by the checked endpoint. A failed
+    // cycle check or a partial final block continues at the original loop.
+    .Some("""
+    if v$i >= 0 && v$i < $limit && $mask.to_u64() < (($limit - v$i) / 3).to_u64() && $dst >= 0 {
+        let width = 1i64 << (64 - $mask.to_u64().leading_zeros()).to_i64()
+        if width <= ($limit - v$i) / 3 {
+            let x = $dst
+            let before = x
+            for _ in 0..2 {
+                before = x
+                for _ in 0i64..width {
+                    for _ in 0..$repeats { x = (x ^ $mask) + v$i }
+                    v$i += 1
+                }
+            }
+            if ((x ^ before) & (width - 1)) == 0 {
+                let n = ($limit - v$i) / width
+                let triangle = if (n & 1) == 0 { (n / 2) * (n + 1) } else { n * ((n + 1) / 2) }
+                x += (x - before) * n + triangle * width * width * $repeats
+                v$i += n * width
+            }
+            $dst = x
+        }
+    }
+    """)
+}

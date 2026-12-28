@@ -1,5 +1,21 @@
 namespace hgb
 
+// Text is immutable, but a local holding the literal can be rebound.
+priv fn literal_text_size(mut passes: Passes, p: Program, id: u64, ascii_only: bool) -> Option<u64> {
+    let source = id
+    if p.nodes[id].expr is .Read(slot) {
+        if passes.facts[slot].assigned { return .None }
+        source = slot
+    }
+    let .Text(text) = p.nodes[source].expr else { return .None }
+    if ascii_only && !std.bytes.is_ascii(text) { return .None }
+    let enabled = passes.opts.local
+    let selected = choose_pass(mut passes, p, id, "local", enabled, true)
+    if passes.opts.explain { passes.report.push("immutable literal character layout\n") }
+    if !selected { return .None }
+    .Some(if ascii_only { text.len() } else { text.char_count() })
+}
+
 // A text parameter cannot change through an alias. Memoize its scalar count
 // on demand, never scanning an unused string on entry or at a zero-trip loop.
 priv fn text_sizes(p: Program, types: Vec<Type>, mut passes: Passes) -> Set<u64> {

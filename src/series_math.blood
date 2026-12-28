@@ -1,0 +1,23 @@
+namespace hgb
+
+// Sum n successive nonnegative integers. Divide the even factor first;
+// a failed proof leaves the original, individually checked operations.
+priv fn consecutive(first: i64, n: i64) -> i64 fails { std.Overflow } {
+    if n == 0 { return 0 }
+    let prior = n - 1
+    let triangle = if n % 2 == 0 { (n / 2).checked_mul(prior)? } else { n.checked_mul(prior / 2)? }
+    first.checked_mul(n)?.checked_add(triangle)?
+}
+
+// For a positive divisor, Ruby's floor remainder is nonnegative even
+// for a negative range start. Peel the partial cycle at either end.
+priv fn periodic_delta(first: i64, n: i64, period: i64) -> i64 fails { std.Overflow } {
+    if period == 0 { return consecutive(first, n)? }
+    let residue = first.rem_floor(period)
+    let head = std.num.min(n, period - residue)
+    let remaining = n - head
+    let cycles = remaining / period
+    let middle = if cycles == 0 { 0i64 } else { consecutive(0, period)?.checked_mul(cycles)? }
+    let tail = consecutive(0, remaining % period)?
+    consecutive(residue, head)?.checked_add(middle)?.checked_add(tail)?
+}

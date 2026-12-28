@@ -1,0 +1,235 @@
+namespace hgb
+
+// Enter after one interpreted back-edge, when loop-local bindings exist. Only
+// lower assignments and nested loops without sends to user code. A miss is possible
+// while decoding, never after executing an instruction (arrays may alias).
+@derive(Copy)
+priv enum RubyOp {
+    Binary(Operator, u64, u64), CopyValue(u64), Length(u64), Read(u64, u64),
+    Write(u64, u64), Push(u64), Nested(u64),
+}
+
+priv struct RubyInstruction { op: RubyOp, dst: u64, at: Token }
+priv struct RubyBinding { name: str, slot: u64 }
+@derive(Copy)
+priv struct RegisterLink { parent: u64, child: u64 }
+priv struct RubyLoop {
+    children: Vec<RubyLoop> = []
+    links: Vec<RegisterLink> = []
+    values: Vec<Value> = []
+    slots: Map<str, u64> = Map.new()
+    writes: Vec<RubyBinding> = []
+    code: Vec<RubyInstruction> = []
+    header: u64 = 0
+    until: bool = false
+}
+
+priv fn RubyLoop.reg(mut plan: RubyLoop, value: Value) -> u64 {
+    let id = plan.values.len()
+    plan.values.push(value)
+    id
+}
+
+priv fn RubyLoop.emit_op(mut plan: RubyLoop, op: RubyOp, at: Token) -> u64 {
+    let dst = plan.reg(.Nil)
+    plan.code.push(RubyInstruction { op, dst, at })
+    dst
+}
+
+priv fn ruby_runtime_keyword(name: str) -> bool {
+    name is "self" | "nil" | "raise" | "super" | "__FILE__" | "__dir__" | "private" | "public" | "begin" |
+        "class" | "module" | "attr_reader" | "alias_method" | "alias" | "undef" | "unless" | "private_constant" | "and"
+}
+
+priv fn RubyLoop.local(mut plan: RubyLoop, scope: RubyScope, name: str, at: Token) -> u64 fails { CompileError } {
+    if plan.slots.lookup(name) is .Some(slot) { return slot }
+    if ruby_runtime_keyword(name) { fail diagnostic(at, "runtime keyword") }
+    let .Some(value) = scope.locals.lookup(name) else { fail diagnostic(at, "not a local") }
+    let slot = plan.reg(value)
+    plan.slots.insert(name.clone(), slot)
+    slot
+}
+
+// Array handles here are fixed for the loop. A statement rebinding a list
+// rejects the entire plan. Read the current length and contents on every use.
+priv fn RubyLoop.operand(mut plan: RubyLoop, mut p: Parser, scope: RubyScope) -> u64 fails { CompileError } {
+    let at = token_peek(p)
+    if token_take(mut p, .Open) {
+        let id = plan.expression(mut p, scope, 1)?
+        let _ = token_expect(mut p, .Close, "expected ')'")?
+        return id
+    }
+    if token_take(mut p, .Name) {
+        let id = plan.local(scope, ruby_word(p, at), at)?
+        if plan.values[id] is .List(array) {
+            if token_take(mut p, .Dot) {
+                let member = token_expect(mut p, .Name, "expected array method")?
+                if !(ruby_word(p, member) is "length" | "size") { fail diagnostic(member, "not a length") }
+                return plan.emit_op(.Length(array), member)
+            }
+            if token_take(mut p, .LeftBracket) {
+                let index = token_peek(p)
+                let sub = plan.expression(mut p, scope, 1)?
+                let _ = token_expect(mut p, .RightBracket, "expected ']'")?
+                return plan.emit_op(.Read(array, sub), index)
+            }
+        }
+        return id
+    }
+    let _ = token_take(mut p, .Op(.Minus))
+    let digits = token_expect(mut p, .Number, "expected integer")?
+    let n = parse_integer_literal(p.source[at.start..digits.end]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail diagnostic(at, "integer out of range"),
+    }
+    plan.reg(.Int(n))
+}
+
+priv fn RubyLoop.expression(mut plan: RubyLoop, mut p: Parser, scope: RubyScope, min: u64) -> u64 fails { CompileError } {
+    let left = plan.operand(mut p, scope)?
+    while ruby_binary_operator(token_peek(p).kind) is .Some(op) {
+        if precedence(op) < min { break }
+        let at = token_peek(p)
+        p.pos += 1
+        let right = plan.expression(mut p, scope, precedence(op) + 1)?
+        left = plan.emit_op(.Binary(op, left, right), at)
+    }
+    left
+}
+
+priv fn RubyLoop.statement(mut plan: RubyLoop, mut p: Parser, scope: RubyScope) fails { CompileError } {
+    let at = token_expect(mut p, .Name, "expected a local")?
+    let name = ruby_word(p, at)
+    let slot = plan.local(scope, name, at)?
+    let target = plan.values[slot]
+    if target is .List(array) && token_take(mut p, .Append) {
+        let item = plan.expression(mut p, scope, precedence(.Left) + 1)?
+        plan.code.push(RubyInstruction { op: .Push(array), dst: item, at: p.tokens[1] })
+        return
+    }
+    let sub: Option<u64> = .None
+    if target is .List(_) && token_take(mut p, .LeftBracket) {
+        sub = .Some(plan.expression(mut p, scope, 1)?)
+        let _ = token_expect(mut p, .RightBracket, "expected ']'")?
+    } else if !(target is .Int(_)) { fail diagnostic(at, "not an integer local") }
+    let assign = token_peek(p)
+    if !(assign.kind is .Assign | .Update(_)) { fail diagnostic(assign, "expected assignment") }
+    p.pos += 1
+    let start = plan.code.len()
+    let old = slot
+    if assign.kind is .Update(_) && target is .List(array) && sub is .Some(index) {
+        old = plan.emit_op(.Read(array, index), p.tokens[2])
+    }
+    let rhs = plan.expression(mut p, scope, 1)?
+    if assign.kind is .Update(op) { rhs = plan.emit_op(.Binary(op, old, rhs), assign) }
+    if target is .List(array) && sub is .Some(index) {
+        plan.code.push(RubyInstruction { op: .Write(array, index), dst: rhs, at: p.tokens[2] })
+    } else {
+        // Write the final operation straight to the destination register.
+        if plan.code.len() != start { plan.code[plan.code.len() - 1].dst = slot }
+        else { plan.code.push(RubyInstruction { op: .CopyValue(rhs), dst: slot, at }) }
+        plan.writes.push(RubyBinding { name: move name, slot })
+    }
+}
+
+priv fn decode_loop(file: RubyFile, mut guard: Parser, scope: RubyScope, start: u64, end: u64, depth: u64) -> RubyLoop fails { CompileError } {
+    if depth >= 128 { fail diagnostic(guard.tokens[0], "Ruby call depth exceeded") }
+    let plan = RubyLoop { until: guard.tokens[0].kind == .Until }
+    guard.pos = 1
+    let id = plan.expression(mut guard, scope, 1)?
+    let _ = token_take(mut guard, .Do)
+    // ruby_execute owns the line terminator, including on a fast exit.
+    if token_peek(guard).kind != .Eof { fail diagnostic(token_peek(guard), "unsupported loop guard") }
+    plan.header = plan.code.len()
+    if plan.header == 0 || plan.code[plan.header - 1].dst != id { fail diagnostic(guard.tokens[0], "expected loop test") }
+    let cursor = start
+    while cursor < end {
+        if std.text.trim_start_view(file.lines[cursor]).starts_with("#") { cursor += 1; continue }
+        let p = ruby_logical_line(file, mut cursor, end)?
+        let at = token_peek(p)
+        if at.kind == .Eof { continue }
+        if at.kind is .While | .Until {
+            let block = ruby_block(file, cursor, end, at)?
+            let child = decode_loop(file, mut p, scope, cursor, block.last, depth + 1)?
+            // Nested loops share Ruby locals. Link registers once, without
+            // looking up names or allocating on subsequent entries.
+            for key in child.slots.keys_view() {
+                let .Some(id) = child.slots.lookup(key) else { fail diagnostic(at, "unknown local") }
+                let parent = plan.local(scope, key, at)?
+                child.links.push(RegisterLink { parent, child: id })
+            }
+            for write in child.writes {
+                let slot = plan.local(scope, write.name, at)?
+                plan.writes.push(RubyBinding { name: write.name.clone(), slot })
+            }
+            plan.code.push(RubyInstruction { op: .Nested(plan.children.len()), dst: 0, at })
+            plan.children.push(move child)
+            cursor = block.last + 1
+            continue
+        }
+        plan.statement(mut p, scope)?
+        let _ = token_expect(mut p, .Eof, "unsupported statement")?
+    }
+    move plan
+}
+
+priv fn run_instruction(mut vm: RubyVm, mut regs: Vec<Value>, mut children: Vec<RubyLoop>, inst: RubyInstruction) -> u64 fails { CompileError } {
+    let dst = inst.dst
+    match inst.op {
+        .Binary(op, a, b) => regs[dst] = ruby_operation(mut vm, regs[a], regs[b], op, inst.at)?,
+        .CopyValue(src) => regs[dst] = regs[src],
+        .Nested(id) => {
+            let caller = RubyFrame { file: vm.file, line: vm.line }
+            vm.stack.push(caller)
+            vm.line = inst.at.line
+            for link in children[id].links { children[id].values[link.child] = regs[link.parent] }
+            let count = run_register_loop(mut vm, mut children[id])?
+            for link in children[id].links { regs[link.parent] = children[id].values[link.child] }
+            vm.line = caller.line
+            let _ = vm.stack.try_pop()
+            return count
+        },
+        .Length(id) => regs[dst] = .Int(vm.arrays[id].len().to_i64()),
+        .Push(id) => ruby_array_push(mut vm, id, regs[dst], inst.at)?,
+        .Write(id, sub) => {
+            let .Int(index) = regs[sub] else { fail diagnostic(inst.at, "unsupported method '[]='") }
+            ruby_array_store(mut vm, id, index, regs[dst], inst.at)?
+        },
+        .Read(id, sub) => {
+            let .Int(n) = regs[sub] else { fail diagnostic(inst.at, "unsupported method '[]'") }
+            regs[dst] = ruby_array_load(vm, id, n)
+        },
+    }
+    0
+}
+
+priv fn run_register_loop(mut vm: RubyVm, mut plan: RubyLoop) -> u64 fails { CompileError } {
+    if plan.children.is_empty() && reduce_loop(mut plan) is .Some(n) { return n }
+    let count: u64 = 0
+    loop {
+        for pc in 0..plan.code.len() {
+            let inst = plan.code[pc]
+            count += run_instruction(mut vm, mut plan.values, mut plan.children, inst) catch {
+                err => {
+                    if pc >= plan.header && !(inst.op is .Nested(_)) { vm.stack.push(RubyFrame { file: vm.file, line: vm.line }) }
+                    fail move err
+                },
+            }
+            if pc + 1 == plan.header && (plan.values[inst.dst] is .Nil | .Bool(false)) != plan.until { return count }
+        }
+        count += 1
+    }
+}
+
+priv fn run_hot_loop(mut vm: RubyVm, mut scope: RubyScope, mut guard: Parser, start: u64, end: u64) -> bool fails { CompileError } {
+    let .Ok(plan) = try decode_loop(vm.files[vm.file], mut guard, scope, start, end, vm.stack.len()) else { return false }
+    let count = run_register_loop(mut vm, mut plan)?
+    for binding in plan.writes { scope.locals.insert(binding.name.clone(), plan.values[binding.slot]) }
+    record_iterations(mut vm, scope, count)
+    true
+}
+
+priv fn record_iterations(mut vm: RubyVm, scope: RubyScope, count: u64) {
+    if !vm.recorder.active { return }
+    vm.recorder.data.backedges += count
+    if scope.sample is .Some(index) { vm.recorder.data.observations[index].backedges += count }
+}

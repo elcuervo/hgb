@@ -1,0 +1,36 @@
+namespace hgb
+
+priv const DENSE_SWEEP_SUPPORT: str = """
+
+priv fn sweep_array(mut a: RArray, passes: i64, total: i64) -> Option<i64> {
+    if a.data.len() != a.size { return .None }
+    let n = a.size.to_i64()
+    if n == 0 { return .Some(total) }
+    if total == std.i64.MIN { return .None }
+
+    // At pass k, item i is x[i] + k*i. Bound its magnitude by the per-item
+    // share of the accumulator's headroom, even for mixed signs. This proves
+    // all n*passes additions, not just the final sum. No writes on a miss.
+    let budget = (std.i64.MAX - total.unsigned_abs().to_i64()) / n / passes
+    if n - 1 > budget / passes { return .None }
+    let mask = 0u64
+    let sum = 0i64
+    for x in a.data {
+        mask = mask | x.unsigned_abs()
+        sum = sum.wrapping_add(x)
+    }
+    if mask > (budget - (n - 1) * passes).to_u64() { return .None }
+
+    // The OR bounds every magnitude, so the speculative sum was exact.
+    // For n >= 2, n*(n-1)*passes^2 <= i64.MAX bounds both triangle products.
+    let drift = if n == 1 { 0i64 } else { (n * (n - 1) / 2) * (passes * (passes + 1) / 2) }
+    let result = total + (sum * passes + drift)
+    let delta = 0i64
+    for i in 0..a.data.len() {
+        a.data[i] = a.data[i].wrapping_add(delta)
+        delta = delta.wrapping_add(passes)
+    }
+    .Some(result)
+}
+
+"""

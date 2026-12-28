@@ -228,9 +228,43 @@ priv fn array_extremes(src: RArray) -> RArray {
 priv fn sorted_array(src: RArray) -> RArray {
     if src.size < 2 { return src.clone() }
     assert src.dense_len() + src.tail_len() == src.size
-    let data: Vec<i64> = Vec.with_capacity(src.size)
-    for i in 0..src.size { data.push(require_int(array_at(src, i))) }
-    data.sort_by(|a, b| std.Ord.cmp(a, b))
+    let data = if src.data.len() == src.size { src.data.clone() } else {
+        let copy: Vec<i64> = Vec.with_capacity(src.size)
+        for i in 0..src.size { copy.push(require_int(array_at(src, i))) }
+        move copy
+    }
+    if data.len() < 1024 {
+        data.sort_by(|a, b| std.Ord.cmp(a, b))
+        return array_dense(move data)
+    }
+    // Stable LSD radix passes. Skip uniform bytes, including common sign
+    // extension, and flip the sign bit only in the most significant byte.
+    let different: u64 = 0
+    let first = data[0]
+    for n in data { different |= (n ^ first).to_u64() }
+    if different == 0 { return array_dense(move data) }
+    let scratch = Vec.filled(data.len(), 0i64)
+    let shift: i64 = 0
+    while different != 0 {
+        if (different & 255) != 0 {
+            let start: [u64; 256] = [0; 256]
+            for n in data { start[(((n ^ std.i64.MIN) >> shift) & 255).to_u64()] += 1 }
+            let offset: u64 = 0
+            for i in 0..256 {
+                let count = start[i]
+                start[i] = offset
+                offset += count
+            }
+            for n in data {
+                let key = (((n ^ std.i64.MIN) >> shift) & 255).to_u64()
+                scratch[start[key]] = n
+                start[key] += 1
+            }
+            scratch = std.mem.replace(mut data, move scratch)
+        }
+        different = different >> 8
+        shift += 8
+    }
     array_dense(move data)
 }
 

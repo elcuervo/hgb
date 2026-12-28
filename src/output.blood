@@ -6,6 +6,7 @@ namespace hgb
 priv struct OutputPlan {
     regions: Map<u64, u64> = Map.new()
     leaves: Set<u64> = Set.new()
+    magnitudes: Map<u64, i64> = Map.new()
     guarded: bool = false
 }
 
@@ -75,6 +76,71 @@ priv fn output_regions(mut plan: OutputPlan, p: Program, types: Vec<Type>, stmts
         }
         if passes.opts.explain { passes.report.push("bounded byte output, scalar region with flush before traps\n") }
         skip = end
+    }
+}
+
+// At a unit increment, the enclosing loop test still bounds the counter
+// unless an intervening store may have changed it. An inclusive test also
+// needs a bound strictly below MAX (including a checked n - positive).
+priv fn output_increment(p: Program, types: Vec<Type>, facts: Vec<SlotFact>, stmts: Vec<Statement>, at: u64, slot: u64) -> bool {
+    if types[slot] != .Int || !increments(p, stmts[at], slot) { return false }
+    let depth: u64 = 0
+    let i = at
+    while i > 0 {
+        i -= 1
+        if stmts[i] is .Store(dst, _) && dst == slot { return false }
+        if stmts[i] is .EndLoop { depth += 1 }
+        let .While(cond, until) = stmts[i] else { continue }
+        if depth > 0 { depth -= 1; continue }
+        let .Binary(op, lhs, rhs) = p.nodes[cond].expr else { return false }
+        if until || !reads_slot(p, lhs, slot) || types[rhs] != .Int { return false }
+        if op == .Lt { return true }
+        if op != .Le { return false }
+        let bound = rhs
+        if p.nodes[rhs].expr is .Read(src) {
+            if facts[src].assigned { return false }
+            bound = src
+        }
+        match p.nodes[bound].expr {
+            .Integer(n) => return n < std.i64.MAX,
+            .Binary(.Minus, _, b) => return p.nodes[b].expr is .Integer(n) && n > 0,
+            _ => return false,
+        }
+    }
+    false
+}
+
+// A checked sum of integer squares below a threshold bounds every term
+// and its root. Require fresh bindings immediately before the break test:
+// in particular, x cannot have changed since evaluating square = x*x.
+priv fn square_bounds(mut bounds: Map<u64, i64>, p: Program, types: Vec<Type>, stmts: Vec<Statement>, before: u64, id: u64, limit: i64) -> bool {
+    if types[id] != .Int { return false }
+    if p.nodes[id].expr is .Binary(.Plus, a, b) {
+        return square_bounds(mut bounds, p, types, stmts, before, a, limit) &&
+            square_bounds(mut bounds, p, types, stmts, before, b, limit)
+    }
+    let .Read(square) = p.nodes[id].expr else { return false }
+    let .Binary(.Star, lhs, rhs) = p.nodes[square].expr else { return false }
+    let .Read(root) = p.nodes[lhs].expr else { return false }
+    if types[root] != .Int || !reads_slot(p, rhs, root) { return false }
+    let i = before
+    while i > 0 {
+        i -= 1
+        let .Bind(bound) = stmts[i] else { return false }
+        if bound != square { continue }
+        let bits = 64 - limit.to_u64().leading_zeros().to_i64()
+        bounds.insert(square, limit)
+        bounds.insert(root, 1i64 << ((bits + 1) / 2))
+        return true
+    }
+    false
+}
+
+priv fn output_magnitude(bounds: Map<u64, i64>, p: Program, id: u64) -> Option<i64> {
+    match p.nodes[id].expr {
+        .Integer(n) => if n >= -QUOTIENT_LIMIT && n <= QUOTIENT_LIMIT { .Some(n.unsigned_abs().to_i64()) } else { .None },
+        .Read(slot) => bounds.lookup(slot),
+        _ => bounds.lookup(id),
     }
 }
 

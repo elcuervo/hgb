@@ -85,6 +85,8 @@ priv struct Emitter {
     array_effects: Vec<Option<ArrayEffect>> = []
     refills: Vec<bool> = []
     wide: Wide = Wide {}
+    affine_maps: Vec<AffineMap> = []
+    dense_sweeps: bool = false
     values: Vec<bool> = []
     unused_text: Vec<bool> = []
     locals: Vec<bool> = []
@@ -409,6 +411,244 @@ priv fn emit_thread_map(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, v
     e.line("}")
 }
 
+// Recognize a countdown enclosing one complete, zero-based update and sum.
+// A reset of a pre-existing index is observable after the last sweep.
+priv fn emit_dense_sweep(mut e: Emitter, p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64, condition: u64) {
+    if at + 8 >= stmts.len() || !(stmts[at + 6] is .EndLoop) || !(stmts[at + 8] is .EndLoop) { return }
+    let .Binary(.Gt, lhs, zero) = p.nodes[condition].expr else { return }
+    let .Read(count) = p.nodes[lhs].expr else { return }
+    if types[count] != .Int || !(p.nodes[zero].expr is .Integer(0)) { return }
+    let .Store(dst, step) = stmts[at + 7] else { return }
+    let .Binary(.Minus, old, unit) = p.nodes[step].expr else { return }
+    if dst != count || !reads_slot(p, old, count) || !(p.nodes[unit].expr is .Integer(1)) { return }
+
+    let (index, start) = match stmts[at + 1] {
+        .Bind(id) => (id, id),
+        .Store(slot, value) => (slot, value),
+        _ => { return },
+    }
+    if index == count || types[index] != .Int || !(p.nodes[start].expr is .Integer(0)) { return }
+    let .While(inner, false) = stmts[at + 2] else { return }
+    let .Binary(.Lt, cursor, bound) = p.nodes[inner].expr else { return }
+    let .Length(receiver) = p.nodes[bound].expr else { return }
+    let .Write(array, key, op, rhs) = stmts[at + 3] else { return }
+    if types[array] != .Array || !reads_slot(p, receiver, array) || !reads_slot(p, cursor, index) || !reads_slot(p, key, index) { return }
+    let .Some(add) = count_add(p, types, array, key, op, rhs) else { return }
+    if !reads_slot(p, add.delta, index) || !increments(p, stmts[at + 5], index) { return }
+
+    let .Store(total, update) = stmts[at + 4] else { return }
+    if total == index || total == count || types[total] != .Int { return }
+    let .Binary(.Plus, previous, term) = p.nodes[update].expr else { return }
+    let .Index(base, sub) = p.nodes[term].expr else { return }
+    if !reads_slot(p, previous, total) || !reads_slot(p, base, array) || !reads_slot(p, sub, index) { return }
+
+    let enabled = e.passes.opts.reduction
+    let apply = choose_pass(mut e.passes, p, condition, "reduction", enabled, true)
+    if e.passes.opts.explain { e.passes.report.push("dense array sweeps, absolute bound on every update and sum prefix\n") }
+    if !apply { return }
+    e.dense_sweeps = true
+    let a = e.array(array)
+    // Leave the ordinary loop in place. Only success changes its entry test.
+    e.line("if v$count > 1 && sweep_array(mut $a, v$count, v$total) is .Some(result) {")
+    e.line("    v$total = result")
+    if stmts[at + 1] is .Store(_, _) { e.line("    v$index = $a.len().to_i64()") }
+    e.line("    v$count = 0")
+    e.line("}")
+}
+
+priv fn emit_parity_run(mut e: Emitter, p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64, id: u64) -> Option<u64> {
+    let .Some(s) = parity_step(p, types, stmts[at]) else { return .None }
+    let end = at + 1
+    while end < stmts.len() && parity_step(p, types, stmts[end]) == .Some(s) { end += 1 }
+    let count = end - at
+    if count < 2 || s.offset >= std.i64.MAX / count.to_i64() { return .None }
+    let enabled = e.passes.opts.reduction
+    let apply = choose_pass(mut e.passes, p, id, "reduction", enabled, true)
+    if e.passes.opts.explain { e.passes.report.push("periodic low-bit adjustment, $count pure calls with stable increment\n") }
+    if !apply { return .None }
+    let x = "v${s.total}"
+    let step = "v${s.step}"
+    // Each step adds step + offset +/- 1. A nonnegative step makes all
+    // checked prefixes monotone; the pre-add never exceeds its result.
+    let limit = std.i64.MAX / count.to_i64() - s.offset - 1
+    let odd = if count % 2 == 0 { "0i64" } else { "-adjust" }
+    e.line("if $step.to_u64() <= $limit {")
+    e.line("    let adjust = 1i64 - 2 * ($x & 1)")
+    e.line("    let correction = if ($step & 1) == 0 { adjust * $count } else { $odd }")
+    e.line("    $x += ($step + ${s.offset}) * $count + correction")
+    e.line("} else {")
+    e.line("    for _ in 0..$count { $x = (($x + $step) ^ 1) + ${s.offset} }")
+    e.line("}")
+    .Some(end)
+}
+
+priv fn rect_update(mut e: Emitter, p: Program, types: Vec<Type>, stmts: Vec<Statement>, first: u64, end: u64) {
+    e.line("{")
+    e.depth += 1
+    for pos in first..end {
+        let .Store(slot, value) = stmts[pos] else { assert false; continue }
+        e.expr(p, types, value)
+        e.line("v$slot = t$value")
+    }
+    e.depth -= 1
+    e.line("}")
+}
+
+priv fn emit_rectangular(mut e: Emitter, p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64, condition: u64) -> Option<u64> {
+    if at + 7 >= stmts.len() || !(stmts[at + 2] is .While(_, _)) { return .None }
+    let inner = at
+    while inner + 2 < stmts.len() && stmts[inner + 2] is .While(_, _) { inner += 2 }
+    let first = inner + 1
+    let .Store(total, _) = stmts[first] else { return .None }
+    if types[total] != .Int || wide_slot(e.wide, total) { return .None }
+    let end = first
+    while end < stmts.len() && stmts[end] is .Store(slot, _) && slot == total { end += 1 }
+    let next = end + (inner - at) + 2
+    if next > stmts.len() { return .None }
+    let axes: Vec<RectAxis> = []
+    let head = at
+    while head <= inner {
+        let .Some(axis) = rect_axis(p, types, stmts, at, head, end + (inner - head)) else { return .None }
+        if axis.counter == total || wide_slot(e.wide, axis.counter) { return .None }
+        for other in axes { if axis.counter == other.counter { return .None } }
+        axes.push(axis)
+        head += 2
+    }
+    // Check against the complete write set, including deeper resets. No
+    // triangular bounds, accumulator-dependent steps or escaping effects.
+    for axis in axes {
+        if !rect_invariant(p, types, e.wide, axes, total, axis.bound) { return .None }
+        if axis.initial is .Some(id) && !rect_invariant(p, types, e.wide, axes, total, id) { return .None }
+    }
+    for pos in first..end {
+        let .Store(_, value) = stmts[pos] else { return .None }
+        let .Binary(op, old, term) = p.nodes[value].expr else { return .None }
+        if !(op is .Plus | .Minus) || !reads_slot(p, old, total) || !rect_invariant(p, types, e.wide, axes, total, term) { return .None }
+    }
+    let enabled = e.passes.opts.reduction
+    let apply = choose_pass(mut e.passes, p, condition, "reduction", enabled, true)
+    if e.passes.opts.explain { e.passes.report.push("rectangular nest, invariant steps and checked first/last prefixes\n") }
+    if !apply { return .None }
+
+    for axis in axes {
+        let i = axis.counter
+        let start = if axis.initial is .Some(id) {
+            e.expr(p, types, id)
+            if !axis.local { e.line("v$i = ${converted(types, i, id)}") }
+            "t$id"
+        } else { "v$i" }
+        let bound = axis.bound
+        e.expr(p, types, bound)
+        let op = if axis.ascending { "<" } else { ">" }
+        e.line("if $start $op t$bound {")
+        e.depth += 1
+        if axis.ascending { e.line("let width$i = t$bound.to_u64().wrapping_sub($start.to_u64())") }
+        else { e.line("let width$i = $start.to_u64().wrapping_sub(t$bound.to_u64())") }
+    }
+    // Each intermediate prefix translates by the same delta on every visit.
+    // Check it in source order at both extrema. Multiply positive widths only
+    // after all entry guards and only for a nonzero translation: exceeding
+    // u64 then implies the original accumulator must also overflow.
+    e.line("let before = (v$total ^ std.i64.MIN).to_u64()")
+    rect_update(mut e, p, types, stmts, first, end)
+    e.line("let after = (v$total ^ std.i64.MIN).to_u64()")
+    e.line("if before != after {")
+    e.line("    let visits = 1u64")
+    for axis in axes { e.line("    visits *= width${axis.counter}") }
+    e.line("    if visits > 1 {")
+    e.line("        let skip = visits - 2")
+    e.line("        let last = if after > before { after + (after - before) * skip }")
+    e.line("                   else { after - (before - after) * skip }")
+    e.line("        v$total = last.to_i64() ^ std.i64.MIN")
+    e.depth += 2
+    rect_update(mut e, p, types, stmts, first, end)
+    e.depth -= 2
+    e.line("    }")
+    e.line("}")
+    while axes.try_pop() is .Some(axis) {
+        if !axis.local { e.line("v${axis.counter} = ${converted(types, axis.counter, axis.bound)}") }
+        e.depth -= 1
+        e.line("}")
+    }
+    .Some(next)
+}
+
+// For |x| <= m choose S = 2^k > 2*m*d and q = ceil(S/d).
+// 0 <= x*q + m - x*S/d <= 2*m < S/d, so the bias cannot cross
+// the next quotient boundary, even at a negative exact multiple.
+// With m,d <= 2^30, S <= 4*m*d and m*q + m <= 4*m*m + 2*m fits i64.
+priv fn bounded_quotient(mut e: Emitter, id: u64, a: u64, d: i64, m: i64) {
+    let k = 64 - (2 * m * d).to_u64().leading_zeros().to_i64()
+    let q = ((1i64 << k) + d - 1) / d
+    e.line("let t$id = t$a.wrapping_mul($q).wrapping_add($m) >> $k")
+}
+
+// A positive literal cannot cause either division trap. For negative x,
+// floor(x/d) = ~floor(~x/d); XOR with the sign mask implements both
+// complements without ever negating MIN or computing a remainder.
+priv fn emit_floor_division(mut e: Emitter, p: Program, id: u64, a: u64, b: u64) -> bool {
+    let .Integer(d) = p.nodes[b].expr else { return false }
+    if d <= 0 { return false }
+    let enabled = e.passes.opts.remainder
+    let apply = choose_pass(mut e.passes, p, id, "remainder", enabled, true)
+    let power = d.to_u64().popcount() == 1
+    if e.passes.opts.explain {
+        if power { e.passes.report.push("floor division by positive power of two $d\n") }
+        else { e.passes.report.push("floor division by positive literal $d\n") }
+    }
+    if !apply { return false }
+    if power {
+        e.line("let t$id = t$a >> ${d.to_u64().trailing_zeros()}")
+    } else if e.passes.facts[a].sign != .Unknown {
+        e.line("let t$id = (t$a.to_u64() / ${d}u64).to_i64()")
+    } else if e.output.guarded && d <= QUOTIENT_LIMIT && e.output.magnitudes.lookup(a) is .Some(m) && m > 0 {
+        bounded_quotient(mut e, id, a, d, m)
+    } else {
+        e.line("let sign$id = t$a >> 63")
+        e.line("let t$id = ((t$a ^ sign$id).to_u64() / ${d}u64).to_i64() ^ sign$id")
+    }
+    true
+}
+
+priv fn emit_output_update(mut e: Emitter, p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64) -> bool {
+    // Only fresh bindings preserve the proof across a statement boundary.
+    if stmts[at] is .Bind(_) { return false }
+    if !e.output.magnitudes.is_empty() { e.output.magnitudes = Map.new() }
+    let enabled = e.passes.opts.local
+    if stmts[at] is .Store(slot, value) && output_increment(p, types, e.passes.facts, stmts, at, slot) {
+        let apply = choose_pass(mut e.passes, p, value, "local", enabled, true)
+        if e.passes.opts.explain { e.passes.report.push("unit increment below i64 maximum on loop entry\n") }
+        if !apply { return false }
+        e.line("v$slot = v$slot.wrapping_add(1)")
+        rebind(mut e.passes, slot, types[slot])
+        return true
+    }
+    if at < 2 || !(stmts[at] is .EndIf) || !(stmts[at - 1] is .Break) { return false }
+    let .If(cond, false) = stmts[at - 2] else { return false }
+    let .Binary(op, sum, rhs) = p.nodes[cond].expr else { return false }
+    let .Integer(limit) = p.nodes[rhs].expr else { return false }
+    if !(op is .Ge | .Gt) || limit <= 0 || limit > QUOTIENT_LIMIT { return false }
+    let bounds: Map<u64, i64> = Map.new()
+    if !square_bounds(mut bounds, p, types, stmts, at - 2, sum, limit) { return false }
+    let apply = choose_pass(mut e.passes, p, cond, "local", enabled, true)
+    if e.passes.opts.explain { e.passes.report.push("checked sum of squares bounds fallthrough arithmetic\n") }
+    if apply { e.output.magnitudes = move bounds }
+    false
+}
+
+// Both input magnitudes are at most 2^30, so these operations cannot
+// overflow. Only propagate results that preserve the same invariant.
+priv fn emit_bounded_binary(mut e: Emitter, p: Program, op: Operator, id: u64, a: u64, b: u64) -> bool {
+    if e.output.magnitudes.is_empty() || !(op is .Plus | .Minus | .Star) { return false }
+    let .Some(x) = output_magnitude(e.output.magnitudes, p, a) else { return false }
+    let .Some(y) = output_magnitude(e.output.magnitudes, p, b) else { return false }
+    let bound = if op == .Star { x * y } else { x + y }
+    if bound <= QUOTIENT_LIMIT { e.output.magnitudes.insert(id, bound) }
+    let method = if op == .Star { "wrapping_mul" } else if op == .Minus { "wrapping_sub" } else { "wrapping_add" }
+    e.line("let t$id = t$a.$method(t$b)")
+    true
+}
+
 priv fn output_binary(mut e: Emitter, op: Operator, id: u64, a: u64, b: u64) -> bool {
     let check = match op {
         .Plus => "checked_add", .Minus => "checked_sub", .Star => "checked_mul",
@@ -557,6 +797,17 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
 
                 let refs = types[array] is .Objects(_)
                 let pool = if refs { "objects.refs" } else { "arrays" }
+                if name == "sort_by" && reads_slot(p, body, param) {
+                    let enabled = e.passes.opts.local
+                    let direct = choose_pass(mut e.passes, p, id, "local", enabled, true)
+                    if e.passes.opts.explain { e.passes.report.push("identity key, sort a private integer copy\n") }
+                    if direct {
+                        e.line("let sorted$id = sorted_array(arrays[t$array])")
+                        e.line("let t$id = arrays.len()")
+                        e.line("arrays.push(move sorted$id)")
+                        return
+                    }
+                }
                 if name == "map" {
                     e.line("let t$id = arrays.len()")
                     e.line("let cap$id = $pool[t$array].len()")
@@ -824,7 +1075,8 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
                 e.expr(p, types, a)
                 let text = e.borrow_text(p, types, s, kernel_value(p, types, i))
                 e.expr(p, types, i)
-                e.line("let t$id = append_character(mut buffers, t$a, $text, ${as_int(types, i)})")
+                let ascii = literal_text_size(mut e.passes, p, s, true).is_some()
+                e.line("let t$id = append_character(mut buffers, t$a, $text, ${as_int(types, i)}, $ascii)")
                 return
             }
             if op == .Left && types[a] == .Buffer && types[b] == .Text {
@@ -852,8 +1104,7 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
             }
             e.expr(p, types, a)
             if op == .Div && types[a] == .Int && types[b] == .Int &&
-                    floor_shift(mut e.passes, p, id, b) is .Some(shift) {
-                e.line("let t$id = t$a >> $shift")
+                    emit_floor_division(mut e, p, id, a, b) {
                 return
             }
             e.expr(p, types, b)
@@ -904,16 +1155,25 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
                 } else { e.line("let t$id = $result") }
                 return
             }
-            if e.output.guarded && output_binary(mut e, op, id, a, b) { return }
+            if e.output.guarded && (emit_bounded_binary(mut e, p, op, id, a, b) || output_binary(mut e, op, id, a, b)) { return }
             if op == .Mod {
                 let valid = e.passes.facts[a].sign != .Unknown && e.passes.facts[b].sign == .Positive
                 let enabled = e.passes.opts.remainder
-                let apply = choose_pass(mut e.passes, p, id, "remainder", enabled, valid)
+                let positive = p.nodes[b].expr is .Integer(m) && m > 0
+                let apply = choose_pass(mut e.passes, p, id, "remainder", enabled, valid || positive)
                 if e.passes.opts.explain {
-                    e.passes.report.push(if valid { "lhs >= 0 and rhs > 0 on all paths\n" } else { "unknown sign or zero divisor; retain floor semantics\n" })
+                    e.passes.report.push(if valid { "lhs >= 0 and rhs > 0 on all paths\n" }
+                        else if positive { "positive modulus, correct negative residues by sign mask\n" }
+                        else { "unknown sign or zero divisor; retain floor semantics\n" })
                 }
                 if apply {
-                    e.line("let t$id = (t$a.to_u64() % t$b.to_u64()).to_i64()")
+                    if valid { e.line("let t$id = (t$a.to_u64() % t$b.to_u64()).to_i64()") }
+                    else {
+                        // The truncated residue lies strictly between -m and m.
+                        // Only negative residues need m; the sum is in [0,m).
+                        e.line("let rem$id = ${as_int(types, a)} % t$b")
+                        e.line("let t$id = rem$id.wrapping_add((rem$id >> 63) & t$b)")
+                    }
                     return
                 }
             }
@@ -1083,6 +1343,10 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
                 return
             }
             if types[array] == .Text {
+                if literal_text_size(mut e.passes, p, array, false) is .Some(n) {
+                    e.line("let t$id: i64 = $n")
+                    return
+                }
                 if p.nodes[array].expr is .Read(slot) && e.sizes.contains(slot) {
                     e.line("if size$slot < 0 { size$slot = text_length(v$slot) }")
                     e.line("let t$id = size$slot")
@@ -1293,6 +1557,7 @@ priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                 e.output.guarded = true
             }
         }
+        if e.output.guarded && emit_output_update(mut e, p, types, stmts, at) { continue }
         if preheader is .Some(scan) && at == scan.split {
             invalidate(mut e.passes)
             e.line("while true {")
@@ -1395,6 +1660,12 @@ priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
             },
             .Store(slot, value) => {
                 if !e.dead.is_empty() && e.dead[slot] { continue }
+                if !e.output.guarded && e.wide.slots.is_empty() &&
+                        emit_parity_run(mut e, p, types, stmts, at, value) is .Some(next) {
+                    rebind(mut e.passes, slot, types[slot])
+                    skip = next
+                    continue
+                }
                 if types[slot] == .Array && refill_array(mut e, p, types, slot, value) {
                     // Finish the RHS before discarding the old contents, including
                     // shift offset, sparse tail and holes. Keep dense capacity.
@@ -1466,6 +1737,14 @@ priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                     e.loop_test(p, types, condition, until, false)
                     continue
                 }
+                if !until && e.wide.slots.is_empty() &&
+                        stride_prefix(mut e.passes, p, types, stmts, at, condition) is .Some(prefix) {
+                    e.line(prefix)
+                }
+                if emit_rectangular(mut e, p, types, stmts, at, condition) is .Some(next) {
+                    skip = next
+                    continue
+                }
                 if chains.lookup(condition) is .Some(walk) {
                     e.line(chain_code(condition, walk))
                     skip = at + 4
@@ -1490,6 +1769,10 @@ priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                         continue
                     }
                 }
+                if e.arrays && !until && e.wide.slots.is_empty() {
+                    emit_dense_sweep(mut e, p, types, stmts, at, condition)
+                    if modular_fold(mut e, p, types, stmts, at, condition) is .Some(code) { e.line(code) }
+                }
                 if e.arrays && drain_loop(p, types, stmts, at) is .Some(drain) {
                     let enabled = e.passes.opts.reduction
                     let apply = choose_pass(mut e.passes, p, condition, "reduction", enabled, true)
@@ -1500,7 +1783,7 @@ priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                         continue
                     }
                 }
-                if e.wide.slots.is_empty() && invariant_call(p, types, e.locals, stmts, at) is .Some(call) {
+                if e.wide.slots.is_empty() && invariant_call(p, types, stmts, at) is .Some(call) {
                     let enabled = e.passes.opts.reduction
                     let apply = choose_pass(mut e.passes, p, condition, "reduction", enabled, true)
                     if e.passes.opts.explain { e.passes.report.push("invariant scalar call, no escaping writes, guarded entry\n") }
@@ -1523,6 +1806,23 @@ priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                         skip = at + 4
                         continue
                     }
+                }
+                if select_affine(mut e, p, types, stmts, at, condition) is .Some(affine) {
+                    e.expr(p, types, condition)
+                    let invert = if until { "!" } else { "" }
+                    e.line("if ${invert}t$condition {")
+                    e.depth += 1
+                    for pos in at + 1..at + 3 {
+                        let .Store(slot, value) = stmts[pos] else { assert false; continue }
+                        e.expr(p, types, value)
+                        e.line("v$slot = t$value")
+                    }
+                    let tail = affine_tail(mut e.affine_maps, affine)
+                    e.line(tail)
+                    e.depth -= 1
+                    e.line("}")
+                    skip = at + 4
+                    continue
                 }
                 if range_sum(p, types, stmts, at) is .Some(sum) && !wide_slot(e.wide, sum.total) && !wide_slot(e.wide, sum.counter) {
                     let enabled = e.passes.opts.reduction
@@ -1567,6 +1867,12 @@ priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                         },
                     }
                     if apply { skip = series.end + 1; continue }
+                }
+                if e.wide.slots.is_empty() && scalar_updates(mut e, p, types, stmts, at, condition) is .Some((end, bound, code)) {
+                    e.expr(p, types, bound)
+                    e.line(code)
+                    skip = end + 1
+                    continue
                 }
                 if e.arrays && e.wide.slots.is_empty() && reduction(p, types, stmts, at) is .Some(r) {
                     let enabled = e.passes.opts.reduction
@@ -1948,6 +2254,7 @@ priv fn emit_service_with(p: Program, types: Vec<Type>, opts: PassOptions) -> st
     if p.shifts { e.out.push(SHIFT_SUPPORT) }
     if types.contains(.Maybe) { e.out.push(NIL_SUPPORT) }
     e.functions(p, types, true)
+    affine_tables(mut e)
     move e.out
 }
 
@@ -2048,7 +2355,7 @@ priv fn generate(p: Program, types: Vec<Type>, opts: PassOptions) -> Emitter {
     if e.arrays {
         for node in p.nodes {
             if node.expr is .Builtin(name, _) && (name is "first" | "last" | "take" | "drop" | "compact" | "reverse" |
-                    "digits" | "min" | "max" | "minmax" | "rotate" | "rotate!" | "uniq" | "sort" | "sort!" | "codepoints" | "index" | "include?") {
+                    "digits" | "min" | "max" | "minmax" | "rotate" | "rotate!" | "uniq" | "sort" | "sort!" | "sort_by" | "codepoints" | "index" | "include?") {
                 e.out.push(ARRAY_COPY_SUPPORT)
                 break
             }
@@ -2118,6 +2425,8 @@ priv fn generate(p: Program, types: Vec<Type>, opts: PassOptions) -> Emitter {
     e.statements(p, types, p.main)
     if p.threaded { e.out.push("    }\n") }
     e.out.push("}\n")
+    affine_tables(mut e)
+    if e.dense_sweeps { e.out.push(DENSE_SWEEP_SUPPORT) }
     e
 }
 

@@ -7,6 +7,24 @@ hgb = ARGV.fetch(0)
 Dir.mktmpdir('hgb-kernels') do |dir|
   file = File.join(dir, 'kernels.rb')
   File.write(file, <<~'RUBY')
+    def rolling(a, h, i)
+      while i < a.length
+        h = ((h * 2147483647) % 2147483648 + a[i]) % 2147483648
+        i += 1
+      end
+      puts i
+      h
+    end
+    a = Array.new(13, 2147483647)
+    puts rolling(a, 2147483647, 0)
+    a[8] = -9
+    puts rolling(a, 3, 0)
+    puts rolling(a, 8, -1)
+    a[4] = 2147483648
+    puts rolling(a, 1, 0)
+    puts rolling(a, -10, 0)
+    puts rolling(a, 2147483648, 13)
+    puts rolling(a, 0, 14)
     def scalar(n)
       a = Array.new(n, 2)
       i = 0
@@ -37,6 +55,48 @@ Dir.mktmpdir('hgb-kernels') do |dir|
     p assigned
     puts sum(-1, 0)
     puts sum(4, 3)
+    def add_to(src:, dst:)
+      dst[0] += src[0]
+      dst[0] + 1
+    end
+    def private_work(input)
+      scratch = Array.new(1, 2)
+      add_to(dst: scratch, src: input)
+      answer = add_to(src: input, dst: scratch)
+      answer + scratch[0]
+    end
+    def external_work(input)
+      scratch = Array.new(1, 2)
+      add_to(src: scratch, dst: input)
+      input[0] + 2
+    end
+    def rebound_work(input)
+      scratch = Array.new(1, 2)
+      scratch = input
+      add_to(src: input, dst: scratch)
+      scratch[0] + 1
+    end
+    input = [3]
+    total = 0
+    i = 0
+    while i < 8
+      total += private_work(input)
+      i += 1
+    end
+    puts total
+    i = 0
+    while i < 3
+      total += external_work(input)
+      i += 1
+    end
+    puts total
+    i = 0
+    while i < 3
+      total += rebound_work(input)
+      i += 1
+    end
+    puts total
+    puts input
     def repeated(rounds, n)
       r = 1
       result = 7

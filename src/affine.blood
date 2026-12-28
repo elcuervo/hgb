@@ -1,0 +1,121 @@
+namespace hgb
+
+@derive(Copy)
+priv struct AffineLoop {
+    counter: u64
+    state: u64
+    bound: u64
+    ascending: bool
+    inclusive: bool
+    factor: i64
+    offset: i64
+    modulus: i64
+}
+
+// Split either spelling of a commutative operation with a literal operand.
+priv fn affine_literal(p: Program, lhs: u64, rhs: u64) -> Option<(u64, i64)> {
+    if p.nodes[rhs].expr is .Integer(n) && n >= 0 { return .Some((lhs, n)) }
+    if p.nodes[lhs].expr is .Integer(n) && n >= 0 { return .Some((rhs, n)) }
+    .None
+}
+
+// The only writes must be an independent unit step and x = (k*x+c) % m.
+// Normalize the test into the direction of the step, including `until` and
+// reversed comparisons. The bound is read once, never evaluated speculatively.
+priv fn affine_loop(p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64) -> Option<AffineLoop> {
+    if at + 3 >= stmts.len() || !(stmts[at + 3] is .EndLoop) { return .None }
+    let .While(test_id, until) = stmts[at] else { return .None }
+    let .Binary(op, lhs, rhs) = p.nodes[test_id].expr else { return .None }
+    if !(op is .Lt | .Le | .Gt | .Ge) { return .None }
+    let .Store(a, x) = stmts[at + 1] else { return .None }
+    let .Store(b, y) = stmts[at + 2] else { return .None }
+    if a == b || types[a] != .Int || types[b] != .Int { return .None }
+    let (state, update, counter, step) = if p.nodes[x].expr is .Binary(.Mod, _, _) { (a, x, b, y) } else { (b, y, a, x) }
+    let .Binary(.Mod, expr, divisor) = p.nodes[update].expr else { return .None }
+    let .Integer(modulus) = p.nodes[divisor].expr else { return .None }
+    if modulus <= 0 { return .None }
+    let (product, offset) = if p.nodes[expr].expr is .Binary(.Plus, left, right) {
+        let .Some(pair) = affine_literal(p, left, right) else { return .None }
+        pair
+    } else { (expr, 0i64) }
+    let .Binary(.Star, left, right) = p.nodes[product].expr else { return .None }
+    let .Some((old, factor)) = affine_literal(p, left, right) else { return .None }
+    if !reads_slot(p, old, state) { return .None }
+    // The first update is checked in source order. All later inputs are in
+    // [0,m), so proving the largest multiply and add also proves every prefix.
+    let .Ok(max_product) = try (modulus - 1).checked_mul(factor) else { return .None }
+    if max_product > std.i64.MAX - offset { return .None }
+
+    let reversed = reads_slot(p, rhs, counter)
+    if !reversed && !reads_slot(p, lhs, counter) { return .None }
+    let bound = if reversed { lhs } else { rhs }
+    if types[bound] != .Int { return .None }
+    if !(p.nodes[bound].expr is .Integer(_) || (p.nodes[bound].expr is .Read(slot) && slot != state && slot != counter)) { return .None }
+    let ascending = (op is .Lt | .Le) != (reversed != until)
+    let inclusive = (op is .Le | .Ge) != until
+    let .Binary(dir, prev, unit) = p.nodes[step].expr else { return .None }
+    if !(p.nodes[unit].expr is .Integer(1)) || !reads_slot(p, prev, counter) { return .None }
+    if dir != (if ascending { Operator.Plus } else { Operator.Minus }) { return .None }
+    .Some(AffineLoop { counter, state, bound, ascending, inclusive, factor, offset, modulus })
+}
+
+// Compile f^(2^j) once per bit of the unsigned trip count. An invocation
+// then needs just one modular update per set bit and no scratch allocation.
+priv fn affine_tables(mut e: Emitter) {
+    for id in 0..e.affine_maps.len() {
+        let f = e.affine_maps[id]
+        let shifted = f.offset != 0
+        let size: u64 = if shifted { 128 } else { 64 }
+        e.out.push("\npriv const AFFINE_$id: [u64; $size] = [")
+        for bit in 0..64 {
+            if bit != 0 { e.out.push(", "); f = affine_square(f) }
+            e.out.push("${f.factor}")
+            if shifted { e.out.push(", ${f.offset}") }
+        }
+        e.out.push("]\n")
+    }
+}
+
+priv fn select_affine(mut e: Emitter, p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64, condition: u64) -> Option<AffineLoop> {
+    let .Some(s) = affine_loop(p, types, stmts, at) else { return .None }
+    if wide_slot(e.wide, s.state) || wide_slot(e.wide, s.counter) || wide_value(e.wide, s.bound) { return .None }
+    let enabled = e.passes.opts.reduction
+    let apply = choose_pass(mut e.passes, p, condition, "reduction", enabled, true)
+    if e.passes.opts.explain { e.passes.report.push("modular affine powers, checked first step and bounded residues\n") }
+    if apply { .Some(s) } else { .None }
+}
+
+// An inclusive loop also performs the step past the bound, which may
+// trap. Once the signed endpoints are checked, their ordered distance
+// fits u64 even if it crosses zero and is larger than i64.MAX.
+priv fn affine_tail(mut maps: Vec<AffineMap>, s: AffineLoop) -> str {
+    let id = maps.len()
+    let f = affine_map(s.factor, s.offset, s.modulus)
+    maps.push(f)
+    let past = if !s.inclusive { "" } else if s.ascending { " + 1" } else { " - 1" }
+    let (hi, lo) = if s.ascending { ("stop", "v${s.counter}") } else { ("v${s.counter}", "stop") }
+    let stride = if f.offset == 0 { "" } else { " * 2" }
+    let value = "v${s.state}"
+    let add = if f.offset == 0 { "" } else { " + AFFINE_${id}[index + 1]" }
+    let product = if f.modulus <= AFFINE_SMALL_MAX {
+        "let product = $value.to_u64() * factor"
+    } else {
+        """
+        let (_, product) = std.u64.div_rem_wide(std.u64.mul_wide($value.to_u64(), factor), ${f.modulus}) catch {
+            std.DivByZero { .. } | std.Overflow { .. } => { assert false; break },
+        }
+        """
+    }
+    """
+    let stop = t${s.bound}$past
+    let remaining = $hi.to_u64().wrapping_sub($lo.to_u64())
+    while remaining != 0 {
+        let index = remaining.trailing_zeros()$stride
+        let factor = AFFINE_${id}[index]
+        $product
+        $value = ((product$add) % ${f.modulus}).to_i64()
+        remaining = remaining & (remaining - 1)
+    }
+    v${s.counter} = stop
+    """
+}

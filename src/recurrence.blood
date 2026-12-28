@@ -1,0 +1,121 @@
+namespace hgb
+
+@derive(Copy)
+priv struct Recurrence {
+    threshold: i64
+    constant: Option<i64>
+    left: i64
+    right: i64
+    upper: i64
+}
+
+priv fn decrease(p: Program, id: u64, f: u64, param: u64, threshold: i64) -> Option<i64> {
+    let .Call(target, args) = p.nodes[id].expr else { return .None }
+    if target != f || args.len() != 1 { return .None }
+    let .Binary(.Minus, a, b) = p.nodes[args[0]].expr else { return .None }
+    let .Read(src) = p.nodes[a].expr else { return .None }
+    let .Integer(step) = p.nodes[b].expr else { return .None }
+    if src != param || step <= 0 || step > threshold { return .None }
+    .Some(step)
+}
+
+// Certify a closed subdomain of a pure two-child additive recurrence.
+// Inputs above it retain the original recursion and checked addition. At
+// depth d the result is at most max(base) * 2^d. Bound depth as well as
+// value, including the degenerate all-zero recurrence.
+priv fn recurrence(p: Program, index: u64) -> Option<Recurrence> {
+    let f = p.functions[index]
+    if f.params.len() != 1 || !f.statements.is_empty() { return .None }
+    let param = f.params[0]
+    let .Branch(condition, yes, no) = p.nodes[f.body].expr else { return .None }
+    let .Binary(.Lt, a, b) = p.nodes[condition].expr else { return .None }
+    let .Read(src) = p.nodes[a].expr else { return .None }
+    let .Integer(threshold) = p.nodes[b].expr else { return .None }
+    if src != param || threshold < 1 { return .None }
+    let constant: Option<i64> = match p.nodes[yes].expr {
+        .Integer(n) => if n >= 0 { .Some(n) } else { return .None },
+        .Read(slot) => if slot == param { .None } else { return .None },
+        _ => return .None,
+    }
+    let .Binary(.Plus, x, y) = p.nodes[no].expr else { return .None }
+    let .Some(left) = decrease(p, x, index, param, threshold) else { return .None }
+    let .Some(right) = decrease(p, y, index, param, threshold) else { return .None }
+    let step = std.num.min(left, right)
+    let bound = std.num.max(1i64, constant ?? (threshold - 1))
+    let upper = threshold - 1
+    while bound <= 4611686018427387903 && upper <= 9223372036854775807 - step {
+        bound *= 2
+        upper += step
+    }
+    if upper < threshold { return .None }
+    .Some(Recurrence { threshold, constant, left, right, upper })
+}
+
+priv fn recurrence_table(r: Recurrence, count: u64) -> Vec<i64> {
+    let table: Vec<i64> = Vec.with_capacity(count)
+    for offset in 0..count {
+        let n = r.threshold + offset.to_i64()
+        let a = n - r.left
+        let b = n - r.right
+        let left = if a < r.threshold { r.constant ?? a } else { table[(a - r.threshold).to_u64()] }
+        let right = if b < r.threshold { r.constant ?? b } else { table[(b - r.threshold).to_u64()] }
+        table.push(left + right)
+    }
+    move table
+}
+
+// Cache on the immutable method slot, not on the dispatch name. Require the
+// same branch and expression boundaries in both parsers before applying the
+// AOT proof. Neither a method call nor a keyword may masquerade as a local.
+priv struct RubySeries { proof: Recurrence, table: Vec<i64> }
+
+priv fn ruby_series(file: RubyFile, body: RubyMethod) -> Option<RubySeries> {
+    if body.end - body.start != 5 || body.params.len() != 1 || !body.default_expr.is_empty() ||
+        !body.named.is_empty() || !body.block.is_empty() || !body.rest.is_empty() { return .None }
+    let name = body.name
+    let param = body.params[0]
+    if name == param || name is "require" | "require_relative" | "warn" ||
+        ruby_runtime_keyword(param) || ruby_runtime_keyword(name) { return .None }
+    if !std.text.trim_start_view(file.lines[body.start]).starts_with("if ") { return .None }
+    let source = "def $name($param)\n"
+    for i in body.start..body.end {
+        let line = file.lines[i]
+        let .Ok(tokens) = try lex_tokens(line, true) else { return .None }
+        let depth: u64 = 0
+        for t in tokens {
+            match t.kind {
+                .Open => depth += 1,
+                .Close => { if depth == 0 { return .None }; depth -= 1 },
+                .Name => {
+                    let word = line[t.start..t.end]
+                    if word != name && word != param { return .None }
+                },
+                .If => if i != body.start { return .None },
+                .Else => if i != body.start + 2 || tokens.len() != 2 { return .None },
+                .End => if i != body.end - 1 || tokens.len() != 2 { return .None },
+                .Eof | .Number | .Op(.Lt) | .Op(.Plus) | .Op(.Minus) => {},
+                _ => return .None,
+            }
+        }
+        if depth != 0 || tokens.len() < 2 { return .None }
+        source.push(line)
+        source.push("\n")
+    }
+    source.push("end\n")
+    let .Ok(p) = try parse(move source) else { return .None }
+    if p.functions.len() != 1 || !p.main.is_empty() { return .None }
+    let .Some(proof) = recurrence(p, 0) else { return .None }
+    let count = (proof.upper - proof.threshold).to_u64() + 1
+    if count > 256 { return .None }
+    .Some(RubySeries { proof, table: recurrence_table(proof, count) })
+}
+
+priv fn series_lookup(series: RubySeries, n: i64, depth: u64) -> Option<Value> {
+    let r = series.proof
+    if n < r.threshold || n > r.upper { return .None }
+    let index = (n - r.threshold).to_u64()
+    // ruby_execute adds one method and one selected-branch frame per level.
+    let levels = index / std.num.min(r.left, r.right).to_u64() + 2
+    if depth + levels * 2 > 128 { return .None }
+    .Some(.Int(series.table[index]))
+}

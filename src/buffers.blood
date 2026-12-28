@@ -102,8 +102,8 @@ priv fn push_character(mut dest: str, s: str, i: i64, ascii: bool) {
 
 // Append one checked character without allocating a temporary Ruby string.
 @inline
-priv fn append_character(mut buffers: Vec<Buffer>, id: u64, s: str, i: i64) -> u64 {
-    let at = string_start(s, false, i)
+priv fn append_character(mut buffers: Vec<Buffer>, id: u64, s: str, i: i64, ascii: bool) -> u64 {
+    let at = string_start(s, ascii, i)
     assert at < s.len()
     let b = s.byte(at)
     if b < 128 {

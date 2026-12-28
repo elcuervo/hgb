@@ -37,6 +37,7 @@ priv struct RubyMethod {
     block: str
     hidden: bool
     reader: bool = false
+    series: Option<RubySeries> = .None
     targets: Vec<u64> = []
 }
 priv struct RubyVm {
@@ -93,6 +94,7 @@ priv fn ruby_install_core(mut vm: RubyVm, at: Token) fails { CompileError } {
     vm.spaces.push(RubySpace { name: "", is_class: false, outer: 0 })
     ruby_namespace_for(mut vm, "Object", true, at)?
     ruby_namespace_for(mut vm, "Hash", true, at)?
+    ruby_namespace_for(mut vm, "Array", true, at)?
     ruby_namespace_for(mut vm, "Exception", true, at)?
     ruby_namespace_for(mut vm, "StandardError", true, at)?
     vm.spaces[vm.spaces.len() - 1].base = vm.spaces.len() - 2
@@ -180,6 +182,56 @@ priv fn ruby_array(mut vm: RubyVm, move elements: Vec<Value>) -> Value {
     .List(slot)
 }
 
+priv fn ruby_array_load(vm: RubyVm, id: u64, index: i64) -> Value {
+    let length = vm.arrays[id].len().to_i64()
+    let slot = if index < 0 { index + length } else { index }
+    if slot < 0 || slot >= length { return .Nil }
+    vm.arrays[id][slot.to_u64()]
+}
+
+priv fn ruby_array_mutable(vm: RubyVm, id: u64, at: Token) fails { CompileError } {
+    if !vm.frozen_arrays.is_empty() && vm.frozen_arrays.contains(id) { fail diagnostic(at, "cannot modify frozen Array") }
+}
+
+priv fn ruby_array_push(mut vm: RubyVm, id: u64, value: Value, at: Token) fails { CompileError } {
+    ruby_array_mutable(vm, id, at)?
+    vm.arrays[id].push(value)
+}
+
+priv fn ruby_array_store(mut vm: RubyVm, id: u64, index: i64, value: Value, at: Token) fails { CompileError } {
+    ruby_array_mutable(vm, id, at)?
+    let length = vm.arrays[id].len()
+    let offset = if index < 0 { index + length.to_i64() } else { index }
+    if offset < 0 { fail diagnostic(at, "array index too small") }
+    let slot = offset.to_u64()
+    if slot < length {
+        vm.arrays[id][slot] = value
+        return
+    }
+    if slot > length {
+        if offset >= std.i64.MAX / std.mem.size_of<Value>().to_i64() { fail diagnostic(at, "array size too big") }
+        vm.arrays[id].reserve(slot + 1 - length)
+        for _ in length..slot { vm.arrays[id].push(.Nil) }
+    }
+    vm.arrays[id].push(value)
+}
+
+priv fn ruby_array_new(mut vm: RubyVm, args: Vec<Value>, at: Token) -> Value fails { CompileError } {
+    if args.is_empty() { return ruby_array(mut vm, []) }
+    if args.len() > 2 { fail diagnostic(at, "wrong number of arguments to Array.new") }
+    if args.len() == 1 && args[0] is .List(id) {
+        let copy = vm.arrays[id].clone()
+        return ruby_array(mut vm, move copy)
+    }
+    let .Int(count) = args[0] else { fail diagnostic(at, "expected Integer array size") }
+    if count < 0 { fail diagnostic(at, "negative array size") }
+    if count > std.i64.MAX / std.mem.size_of<Value>().to_i64() { fail diagnostic(at, "array size too big") }
+    let item: Value = if args.len() == 2 { args[1] } else { .Nil }
+    let items: Vec<Value> = Vec.with_capacity(count.to_u64())
+    for _ in 0..count.to_u64() { items.push(item) }
+    ruby_array(mut vm, move items)
+}
+
 priv fn ruby_string_of(vm: RubyVm, value: Value, at: Token) -> str fails { CompileError } {
     match value {
         .Int(n) => "$n", .Bool(b) => "$b", .Nil => "",
@@ -211,6 +263,12 @@ priv fn RubyVm.invoke(mut vm: RubyVm, method: u64, message: str, receiver: Value
     if !vm.targets.is_empty() {
         if profile_enter(mut vm, method, message, receiver, args)? is .Some(value) { return value }
         if vm.features.trace { std.sys.Stdio.eprintln("interpret $message version=$method") }
+    }
+    // An alias, super or a redefinition can change where a recursive send
+    // lands. Only direct dispatch under the original name proves self-calls.
+    if vm.bodies[method].series is .Some(series) && message == vm.bodies[method].name &&
+        args.len() == 1 && args[0] is .Int(n) && series_lookup(series, n, vm.stack.len()) is .Some(value) {
+        return value
     }
     let scope = RubyScope { owner: vm.bodies[method].owner, receiver, method: .Some(method), arguments: args.clone() }
     if vm.recorder.active { scope.sample = .Some(profile_observe(mut vm, method, message, receiver, args)) }
@@ -315,6 +373,24 @@ priv fn ruby_super(mut vm: RubyVm, scope: RubyScope, args: Vec<Value>, at: Token
     vm.invoke(parent, "super", scope.receiver, args, at)?
 }
 
+// String#to_i accepts a signed decimal prefix, including digit separators.
+priv fn ruby_decimal(text: str, at: Token) -> Value fails { CompileError } {
+    let i: u64 = 0
+    while i < text.len() && (text.byte(i) == ' ' || (text.byte(i) >= 9 && text.byte(i) <= 13)) { i += 1 }
+    let negative = i < text.len() && text.byte(i) == '-'
+    if negative || (i < text.len() && text.byte(i) == '+') { i += 1 }
+    let start = i
+    while i < text.len() && std.text.is_ascii_digit(text.byte(i)) {
+        i += 1
+        if i + 1 < text.len() && text.byte(i) == '_' && std.text.is_ascii_digit(text.byte(i + 1)) { i += 1 }
+    }
+    if i == start { return .Int(0) }
+    let value = parse_integer_literal(text[if negative { start - 1 } else { start }..i]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail diagnostic(at, "integer overflow"),
+    }
+    .Int(value)
+}
+
 priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
     if name == "inspect" && args.is_empty() {
         if receiver is .Symbol(i) { return ruby_text(mut vm, ":${vm.strings[i]}") }
@@ -322,6 +398,11 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
             let escaped = vm.strings[i].replace("\\", "\\\\").replace("\"", "\\\"")
             return ruby_text(mut vm, "\"$escaped\"")
         }
+    }
+    if name == "to_i" && args.is_empty() {
+        if receiver is .Int(_) { return receiver }
+        if receiver is .Nil { return .Int(0) }
+        if receiver is .Text(i) { return ruby_decimal(vm.strings[i], at)? }
     }
     if receiver is .Int(n) && args.is_empty() {
         if name == "size" { return .Int(8) }
@@ -339,6 +420,7 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
             }
         }
         if vm.spaces[target].name == "Hash" { return .Bool(false) }
+        if vm.spaces[target].name == "Array" { return .Bool(receiver is .List(_)) }
         fail diagnostic(at, "unsupported kind_of? operand")
     }
     if receiver is .Space(id) {
@@ -382,6 +464,7 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
             return ruby_text(mut vm, std.path.normalize(std.path.join(dir, path)))
         }
         if name == "new" && vm.spaces[id].is_class {
+            if owner == "Array" { return ruby_array_new(mut vm, args, at)? }
             if owner == "Pathname" || owner == "Gem::Version" {
                 if args.len() != 1 { fail diagnostic(at, "expected one string argument") }
                 let .Text(index) = args[0] else { fail diagnostic(at, "expected String") }
@@ -447,13 +530,36 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
     if receiver is .List(i) {
         if name == "freeze" && args.is_empty() { vm.frozen_arrays.insert(i, true); return receiver }
         if name == "frozen?" && args.is_empty() { return .Bool(vm.frozen_arrays.contains(i)) }
+        if name == "class" && args.is_empty() { return ruby_constant(vm, 0, "Array", at)? }
+        if name == "push" {
+            ruby_array_mutable(vm, i, at)?
+            vm.arrays[i].append_copy(args)
+            return receiver
+        }
+        if (name == "first" || name == "last" || name == "pop") && args.len() <= 1 {
+            if name == "pop" { ruby_array_mutable(vm, i, at)? }
+            let length = vm.arrays[i].len()
+            if args.is_empty() {
+                if name == "pop" { return vm.arrays[i].try_pop() ?? .Nil }
+                if length == 0 { return .Nil }
+                return vm.arrays[i][if name == "first" { 0 } else { length - 1 }]
+            }
+            let .Int(count) = args[0] else { fail diagnostic(at, "expected Integer count") }
+            if count < 0 { fail diagnostic(at, "negative array size") }
+            let size = std.num.min(length, count.to_u64())
+            let start: u64 = if name == "first" { 0 } else { length - size }
+            let items = vm.arrays[i].slice(start, start + size)
+            if name == "pop" { vm.arrays[i].truncate(start) }
+            return ruby_array(mut vm, move items)
+        }
+        if name == "[]=" && args.len() == 2 && args[0] is .Int(index) {
+            ruby_array_store(mut vm, i, index, args[1], at)?
+            return args[1]
+        }
         if name == "empty?" && args.is_empty() { return .Bool(vm.arrays[i].is_empty()) }
         if (name == "length" || name == "size") && args.is_empty() { return .Int(vm.arrays[i].len().to_i64()) }
         if (name == "[]" || name == "at") && args.len() == 1 && args[0] is .Int(n) {
-            let length = vm.arrays[i].len().to_i64()
-            let index = if n < 0 { n + length } else { n }
-            if index < 0 || index >= length { return .Nil }
-            return vm.arrays[i][index.to_u64()]
+            return ruby_array_load(vm, i, n)
         }
         if name == "include?" && args.len() == 1 {
             for item in vm.arrays[i] {

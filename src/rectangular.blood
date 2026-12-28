@@ -1,0 +1,50 @@
+namespace hgb
+
+@derive(Copy)
+priv struct RectAxis {
+    counter: u64
+    initial: Option<u64>
+    bound: u64
+    ascending: bool
+    local: bool
+}
+
+// Every inner counter has one unconditional reset immediately before its
+// test. A fresh binding is private; a store (including a lifted Ruby local)
+// must expose both the reset on zero trips and the final value on exit.
+priv fn rect_axis(p: Program, types: Vec<Type>, stmts: Vec<Statement>, outer: u64, head: u64, tail: u64) -> Option<RectAxis> {
+    let .While(test_id, until) = stmts[head] else { return .None }
+    let .Binary(op, lhs, rhs) = p.nodes[test_id].expr else { return .None }
+    let .Store(counter, step) = stmts[tail] else { return .None }
+    if !(stmts[tail + 1] is .EndLoop) { return .None }
+    let reversed = reads_slot(p, rhs, counter)
+    if !reversed && !reads_slot(p, lhs, counter) { return .None }
+    let bound = if reversed { lhs } else { rhs }
+    // A strict test and unit step reach the bound without stepping past it.
+    if until { if !(op is .Le | .Ge) { return .None } }
+    else if !(op is .Lt | .Gt) { return .None }
+    let ascending = (op is .Lt | .Le) != (reversed != until)
+    let .Binary(dir, prev, unit) = p.nodes[step].expr else { return .None }
+    if !reads_slot(p, prev, counter) || !(p.nodes[unit].expr is .Integer(1)) { return .None }
+    if dir != (if ascending { Operator.Plus } else { Operator.Minus }) { return .None }
+    let initial: Option<u64> = .None
+    let local = false
+    if head != outer {
+        match stmts[head - 1] {
+            .Bind(id) => { if id != counter { return .None }; initial = .Some(id); local = true },
+            .Store(slot, id) => { if slot != counter { return .None }; initial = .Some(id) },
+            _ => return .None,
+        }
+    }
+    if types[counter] != .Int && !(initial.is_some() && types[counter] == .Maybe) { return .None }
+    .Some(RectAxis { counter, initial, bound, ascending, local })
+}
+
+priv fn rect_invariant(p: Program, types: Vec<Type>, wide: Wide, axes: Vec<RectAxis>, total: u64, id: u64) -> bool {
+    if types[id] != .Int || wide_value(wide, id) { return false }
+    if p.nodes[id].expr is .Integer(_) { return true }
+    let .Read(slot) = p.nodes[id].expr else { return false }
+    if slot == total { return false }
+    for axis in axes { if slot == axis.counter { return false } }
+    true
+}

@@ -2,7 +2,23 @@
 
 See [README.md](README.md) for commands and [PLAN.md](PLAN.md) for the separate Rails verification and boot roadmap. General lowering remains the fallback. Arbitrary-precision arithmetic is selective; inheritance and unrestricted block control flow remain outside the AOT subset.
 
-## RubySpec and native performance after `fbed6b2123`
+## Native comparison, 2026-12-28
+
+Both compilers passed CRuby 4.0.10 preflight on all 75 unmodified [Spinel 2026.12.22.1 programs](https://github.com/matz/spinel/tree/955e161b4b8b7ddd0b366c81505caae6a6588631/benchmark) and the local `arrays`, `loop` and `puts` workloads. All stdout matched byte for byte. Only `bm_sort_by` needed the runner's variable timing check on stderr.
+
+| Paired set | hgb wins | Geometric mean | Median speedup | Sum of hgb medians (ms) | Sum of Spinel medians (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Spinel release | 75/75 | 2.42× | 1.67× | 809.399 | 2446.003 |
+| Local | 3/3 | 4.37× | 3.09× | 3.910 | 20.442 |
+| Combined | 78/78 | 2.48× | 1.74× | 813.308 | 2466.445 |
+
+Apple M5 Pro, Blood 0.0.25, Apple clang 21, Hyperfine 2.0.0. Compilation and output checks finished before serial timing. Each pair used `bench/spinel.rb`'s no-shell measurement, hgb first, three warmups and 15 measured runs per executable, including startup. Speedup is Spinel's median divided by hgb's median.
+
+The complete run had one loss: `bm_setivar_object` (6.118 vs 6.012 ms). After optimizing repeated XOR updates, this was the only program whose generated Blood changed. Both executables were rebuilt, checked against CRuby and remeasured (1.224 vs 5.765 ms). The table uses that pair and retains the other 77 measurements, whose generated Blood was byte-identical.
+
+Nine wins were under 5%. The narrowest, `bm_setivar`, was 6.370 vs 6.392 ms. These are observed median wins, not evidence that all 78 will win on every run.
+
+## Historical RubySpec and native performance after `fbed6b2123`
 
 ### Native Ruby coverage
 

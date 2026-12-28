@@ -102,6 +102,19 @@ Dir.mktmpdir('hgb-text') do |dir|
     text = "α1𝄞"
     puts rotate(text, 9)
     puts rotate("abc", 5)
+    alphabet = "Az09"
+    buf = +""
+    buf << alphabet[-1]
+    buf << alphabet[5 % alphabet.length]
+    other = "éλ"
+    buf << other[-1]
+    puts buf
+    puts other.length
+    changing = "xyz"
+    changing = "界λ"
+    buf << changing[-1]
+    puts changing.length
+    puts buf
     rebound(text)
     result = "start"
     saved = result

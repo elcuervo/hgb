@@ -180,7 +180,7 @@ priv fn blood_runtime_requested(args: Vec<str>) -> bool {
 }
 
 // Recording and running a specialized executable have no Process capability.
-priv fn interpret_blood(path: str, rails: bool, trace: bool, record: str, move targets: Vec<NativeTarget>, request: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+priv fn interpret_blood(path: str, rails: bool, trace: bool, record: str, move targets: Vec<NativeTarget>, request: str, argv: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
     let cwd = if rails { path.clone() } else { std.path.resolve(".")? }
     let entry = if rails { std.path.join(path, "config/environment.rb") } else { path.clone() }
     let vm = RubyVm { features: Features { cwd: move cwd, trace }, targets: move targets }
@@ -195,6 +195,10 @@ priv fn interpret_blood(path: str, rails: bool, trace: bool, record: str, move t
     let at = Token { kind: .Eof, start: 0, end: 0, line: 1, column: 1 }
     try {
         ruby_install_core(mut vm, at)?
+        let values: Vec<Value> = Vec.with_capacity(argv.len())
+        for arg in argv { values.push(ruby_text(mut vm, arg.clone())) }
+        let arguments = ruby_array(mut vm, move values)
+        vm.constants.insert("ARGV", arguments)
         let _ = ruby_load_file(mut vm, std.path.resolve(entry)?, at)?
         if !request.is_empty() { rack_get(mut vm, request, at)? }
         if rails {

@@ -1,0 +1,90 @@
+namespace hgb
+
+// Recognize a binary operation reduced modulo a positive literal, either
+// inline or in a pure two-argument helper. Never drop a receiver expression
+// or a keyword permutation, even if the helper ignores its receiver.
+priv fn residue_op(p: Program, types: Vec<Type>, id: u64, op: Operator) -> Option<(u64, u64, i64)> {
+    if types[id] != .Int { return .None }
+    let body = id
+    let args: Option<(u64, u64)> = .None
+    if p.nodes[id].expr is .Call(_, operands) | .Send(_, operands) {
+        let (f, first) = match p.nodes[id].expr {
+            .Call(target, _) => (target, 0u64),
+            .Send(name, _) => {
+                if !(p.nodes[operands[0]].expr is .Singleton(_)) { return .None }
+                (method_id(p, types, name, operands), 1u64)
+            },
+            _ => return .None,
+        }
+        let fun = p.functions[f]
+        if !fun.statements.is_empty() || !fun.keywords.is_empty() || operands.len() != first + 2 { return .None }
+        let .Binary(.Mod, inner, _) = p.nodes[fun.body].expr else { return .None }
+        let .Binary(_, lhs, rhs) = p.nodes[inner].expr else { return .None }
+        if !reads_slot(p, lhs, fun.params[first]) || !reads_slot(p, rhs, fun.params[first + 1]) { return .None }
+        body = fun.body
+        args = .Some((operands[first], operands[first + 1]))
+    }
+    let .Binary(.Mod, inner, divisor) = p.nodes[body].expr else { return .None }
+    let .Integer(m) = p.nodes[divisor].expr else { return .None }
+    let .Binary(actual, a, b) = p.nodes[inner].expr else { return .None }
+    if actual != op || m < 2 || m > 2147483648 { return .None }
+    let (left, right) = args ?? (a, b)
+    .Some((left, right, m))
+}
+
+// Group four steps of h = ((h*k) % m + a[i]) % m into one remainder.
+// On entry h and all coefficients are residues. Restrict elements to 31
+// bits too: each source multiply and add fits i64, and the expanded sum
+// of four products plus the last element fits u64. Stop *before* the first
+// uncertain group; sparse, negative and tail accesses run the source loop.
+priv fn modular_fold(mut e: Emitter, p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64, condition: u64) -> Option<str> {
+    if at + 3 >= stmts.len() || !(stmts[at + 3] is .EndLoop) { return .None }
+    let .Binary(.Lt, lhs, bound) = p.nodes[condition].expr else { return .None }
+    let .Read(i) = p.nodes[lhs].expr else { return .None }
+    let .Store(h, update) = stmts[at + 1] else { return .None }
+    if i == h || types[i] != .Int || types[h] != .Int || types[bound] != .Int || !increments(p, stmts[at + 2], i) { return .None }
+    let .Some((product, term, m)) = residue_op(p, types, update, .Plus) else { return .None }
+    let .Some((prev, factor, modulus)) = residue_op(p, types, product, .Star) else { return .None }
+    let .Integer(k) = p.nodes[factor].expr else { return .None }
+    if modulus != m || k < 0 || k >= m || !reads_slot(p, prev, h) { return .None }
+    let .Index(base, index) = p.nodes[term].expr else { return .None }
+    let .Read(slot) = p.nodes[base].expr else { return .None }
+    if !reads_slot(p, index, i) || !(types[slot] is .Array | .MaybeArray) { return .None }
+    let array = if e.locals[slot] { "v$slot" } else { "arrays[v$slot]" }
+    let limit = match p.nodes[bound].expr {
+        .Integer(n) => if n > 0 { "${n}i64" } else { return .None },
+        .Read(s) => if s != h && s != i { "v$s" } else { return .None },
+        .Length(a) => if reads_slot(p, a, slot) { "$array.len().to_i64()" } else { return .None },
+        .Field(s, field) => {
+            let .Object(c) = types[s] else { return .None }
+            if e.values[c] { "v$s.f$field" } else { "objects.pool$c[v$s].f$field" }
+        },
+        _ => return .None,
+    }
+    let enabled = e.passes.opts.reduction
+    let apply = choose_pass(mut e.passes, p, condition, "reduction", enabled, true)
+    if e.passes.opts.explain { e.passes.report.push("four-term rolling residue over bounded dense elements\n") }
+    if !apply { return .None }
+    let present = if types[slot] == .MaybeArray { "v$slot != std.u64.MAX && " } else { "" }
+    let k2 = k * k % m
+    let k3 = k2 * k % m
+    let k4 = k3 * k % m
+    .Some("""
+    if ${present}v$i >= 0 && v$i < $limit && v$h.to_u64() < $m {
+        let end = std.num.min($limit.to_u64(), $array.data.len())
+        let pos = v$i.to_u64()
+        while pos + 4 <= end {
+            let a = $array.data[pos].to_u64()
+            let b = $array.data[pos + 1].to_u64()
+            let c = $array.data[pos + 2].to_u64()
+            let d = $array.data[pos + 3].to_u64()
+            if (a | b | c | d) > 2147483647 { break }
+            let head = v$h.to_u64().wrapping_mul($k4).wrapping_add(a.wrapping_mul($k3))
+            let tail = b.wrapping_mul($k2).wrapping_add(c.wrapping_mul($k)).wrapping_add(d)
+            v$h = (head.wrapping_add(tail) % $m).to_i64()
+            pos += 4
+        }
+        v$i = pos.to_i64()
+    }
+    """)
+}

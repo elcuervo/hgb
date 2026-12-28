@@ -169,57 +169,6 @@ priv fn rebind(mut s: Passes, slot: u64, ty: Type) {
     }
 }
 
-@derive(Copy)
-priv struct Recurrence {
-    threshold: i64
-    constant: Option<i64>
-    left: i64
-    right: i64
-    upper: i64
-}
-
-priv fn decrease(p: Program, id: u64, f: u64, param: u64, threshold: i64) -> Option<i64> {
-    let .Call(target, args) = p.nodes[id].expr else { return .None }
-    if target != f || args.len() != 1 { return .None }
-    let .Binary(.Minus, a, b) = p.nodes[args[0]].expr else { return .None }
-    let .Read(src) = p.nodes[a].expr else { return .None }
-    let .Integer(step) = p.nodes[b].expr else { return .None }
-    if src != param || step <= 0 || step > threshold { return .None }
-    .Some(step)
-}
-
-// Certify a closed subdomain of a pure two-child additive recurrence.
-// Inputs above it retain the original recursion and checked addition. At
-// depth d the result is at most max(base) * 2^d. Bound depth as well as
-// value, including the degenerate all-zero recurrence.
-priv fn recurrence(p: Program, index: u64) -> Option<Recurrence> {
-    let f = p.functions[index]
-    if f.params.len() != 1 || !f.statements.is_empty() { return .None }
-    let param = f.params[0]
-    let .Branch(condition, yes, no) = p.nodes[f.body].expr else { return .None }
-    let .Binary(.Lt, a, b) = p.nodes[condition].expr else { return .None }
-    let .Read(src) = p.nodes[a].expr else { return .None }
-    let .Integer(threshold) = p.nodes[b].expr else { return .None }
-    if src != param || threshold < 1 { return .None }
-    let constant: Option<i64> = match p.nodes[yes].expr {
-        .Integer(n) => if n >= 0 { .Some(n) } else { return .None },
-        .Read(slot) => if slot == param { .None } else { return .None },
-        _ => return .None,
-    }
-    let .Binary(.Plus, x, y) = p.nodes[no].expr else { return .None }
-    let .Some(left) = decrease(p, x, index, param, threshold) else { return .None }
-    let .Some(right) = decrease(p, y, index, param, threshold) else { return .None }
-    let step = std.num.min(left, right)
-    let bound = std.num.max(1i64, constant ?? (threshold - 1))
-    let upper = threshold - 1
-    while bound <= 4611686018427387903 && upper <= 9223372036854775807 - step {
-        bound *= 2
-        upper += step
-    }
-    if upper < threshold { return .None }
-    .Some(Recurrence { threshold, constant, left, right, upper })
-}
-
 priv fn emit_worker(mut e: Emitter, p: Program, index: u64) -> Option<i64> {
     let f = p.functions[index]
     if f.params.len() != 1 || !(p.nodes[f.body].expr is .Branch(_, _, _)) { return .None }
@@ -238,15 +187,7 @@ priv fn emit_worker(mut e: Emitter, p: Program, index: u64) -> Option<i64> {
     // threshold keeps large base cases cheap; cap code size for long steps.
     let count = (r.upper - r.threshold).to_u64() + 1
     if count <= 256 {
-        let table: Vec<i64> = Vec.with_capacity(count)
-        for offset in 0..count {
-            let n = r.threshold + offset.to_i64()
-            let a = n - r.left
-            let b = n - r.right
-            let left = if a < r.threshold { r.constant ?? a } else { table[(a - r.threshold).to_u64()] }
-            let right = if b < r.threshold { r.constant ?? b } else { table[(b - r.threshold).to_u64()] }
-            table.push(left + right)
-        }
+        let table = recurrence_table(r, count)
         e.out.push("priv const SERIES_$index: [i64; $count] = ${std.json.encode(table)}\n")
     }
     e.out.push("priv fn bounded$index(n: i64) -> i64 {\n")

@@ -1,0 +1,203 @@
+namespace hgb
+
+// Two lanes, for even and odd values of the induction variable. Index
+// retains its unknown upper bits in both lanes; only bit zero is known.
+// Object references point to distinct, immutable sets of projected fields.
+@derive(Copy)
+priv enum Projected {
+    Int(i64, i64), Index(i64, i64), Bool(bool, bool), Text, Object(u64),
+}
+
+priv fn projected_binary(op: Operator, x: Projected, y: Projected) -> Option<Projected> {
+    if x is .Index(a, b) {
+        if y is .Index(c, d) && op == .Eq { return .Some(.Bool(a == c, b == d)) }
+        let .Int(c, d) = y else { return .None }
+        if c != 1 || d != 1 { return .None }
+        if op == .BitOr { return .Some(.Index(1, 1)) }
+        if op == .BitAnd { return .Some(.Int(a, b)) }
+        if op == .BitXor { return .Some(.Index(a ^ 1, b ^ 1)) }
+        return .None
+    }
+    let .Int(a, b) = x else { return .None }
+    let .Int(c, d) = y else { return .None }
+    if op == .Eq { return .Some(.Bool(a == c, b == d)) }
+    if op == .Plus && (try a.checked_add(c)) is .Ok(even) && (try b.checked_add(d)) is .Ok(odd) {
+        return .Some(.Int(even, odd))
+    }
+    .None
+}
+
+priv struct Projection {
+    fields: Vec<Map<u64, Projected>> = []
+    // Bound recursive calls and expansion of shared subexpressions alike.
+    fuel: u64 = 256
+}
+
+// Only bindings from this invocation are visible. Prove every argument,
+// statement and initializer pure and total, including unused ones. Once
+// that holds, matching keywords in parameter order cannot hide effects.
+priv fn Projection.invoke(mut s: Projection, p: Program, types: Vec<Type>, values: Vec<bool>, env: Map<u64, Projected>, f: u64, args: Vec<u64>) -> Option<Projected> {
+    let method = p.functions[f]
+    if method.name.ends_with("=") || args.len() != method.params.len() { return .None }
+    let frame: Map<u64, Projected> = Map.new()
+    for i in 0..args.len() {
+        let .Some(arg) = argument_at(p, f, args, i) else { return .None }
+        if types[method.params[i]] != types[arg] { return .None }
+        let .Some(value) = s.project(p, types, values, env, arg) else { return .None }
+        frame.insert(method.params[i], value)
+    }
+    for stmt in method.statements {
+        let .Bind(id) = stmt else { return .None }
+        let .Some(value) = s.project(p, types, values, frame, id) else { return .None }
+        frame.insert(id, value)
+    }
+    s.project(p, types, values, frame, method.body)
+}
+
+priv fn Projection.project(mut s: Projection, p: Program, types: Vec<Type>, values: Vec<bool>, env: Map<u64, Projected>, id: u64) -> Option<Projected> {
+    if s.fuel == 0 || !(types[id] is .Int | .Bool | .Text | .Object(_)) { return .None }
+    s.fuel -= 1
+    match p.nodes[id].expr {
+        .Integer(n) => .Some(.Int(n, n)),
+        .Boolean(b) => .Some(.Bool(b, b)),
+        .Text(_) => .Some(.Text),
+        .Read(slot) => env.lookup(slot),
+        .Call(f, args) => s.invoke(p, types, values, env, f, args),
+        .Send(name, args) => {
+            if !(types[args[0]] is .Object(_)) { return .None }
+            s.invoke(p, types, values, env, method_id(p, types, name, args), args)
+        },
+        .New(c, args) => {
+            if !values[c] { return .None }
+            let fields: Map<u64, Projected> = Map.new()
+            for i in 0..args.len() {
+                let field = new_field(p, c, i, args[i])
+                if types[field] != types[args[i]] { return .None }
+                let .Some(value) = s.project(p, types, values, env, args[i]) else { return .None }
+                fields.insert(field, value)
+            }
+            let index = s.fields.len()
+            s.fields.push(move fields)
+            .Some(.Object(index))
+        },
+        .Field(slot, field) => {
+            let .Some(.Object(index)) = env.lookup(slot) else { return .None }
+            s.fields[index].lookup(field)
+        },
+        .Binary(op, lhs, rhs) => {
+            let .Some(x) = s.project(p, types, values, env, lhs) else { return .None }
+            let .Some(y) = s.project(p, types, values, env, rhs) else { return .None }
+            projected_binary(op, x, y)
+        },
+        .Logical(and_op, lhs, rhs) => {
+            let .Some(.Bool(a, b)) = s.project(p, types, values, env, lhs) else { return .None }
+            let .Some(.Bool(c, d)) = s.project(p, types, values, env, rhs) else { return .None }
+            if and_op { .Some(.Bool(a && c, b && d)) } else { .Some(.Bool(a || c, b || d)) }
+        },
+        .Branch(condition, yes, no) => {
+            let .Some(.Bool(a, b)) = s.project(p, types, values, env, condition) else { return .None }
+            let .Some(.Int(x, y)) = s.project(p, types, values, env, yes) else { return .None }
+            let .Some(.Int(u, v)) = s.project(p, types, values, env, no) else { return .None }
+            .Some(.Int(if a { x } else { u }, if b { y } else { v }))
+        },
+        _ => .None,
+    }
+}
+
+// Compose x <- (x XOR i) + 1 for an aligned block of 2^b consecutive i.
+// Low b bits start and end at zero. Their carries occur at 2b-8 odd
+// offsets, then four offsets of parity even, odd, even, odd. Base b=4:
+// offsets 6,11,14,15. To double a block, follow bit b. In the first half
+// it starts at zero and carries on every second carry (b-2 odd offsets).
+// In the second half it starts at zero again but XOR toggles it every
+// step: every second initial carry propagates, then all four final ones.
+// This gives (b-2)+(b-4) initial odd offsets and the same four parities.
+// Thus on the high word all XORs cancel except one before each of the
+// last four carries. Combining the initial positive increments preserves
+// overflow; a sign bit cannot change except by a trapping carry.
+priv fn xor_blocks(total: u64, counter: u64, bound: u64) -> str {
+    let x = "v$total"
+    let i = "v$counter"
+    let stop = "t$bound"
+    """
+    if $i >= 0 && $x >= 0 {
+        while $i < $stop {
+            let left = ($stop - $i).to_u64()
+            let aligned = ($i | $x).to_u64().trailing_zeros()
+            let bits = std.num.min(63u64 - left.leading_zeros(), aligned).to_i64()
+            if bits < 4 { break }
+            let block = 1i64 << bits
+            $x += block * ((bits - 4) * 2)
+            $x = ($x ^ $i) + block
+            $x = ($x ^ $i) + block
+            $x = ($x ^ $i) + block
+            $x = ($x ^ $i) + block
+            $i += block
+        }
+    }
+    while $i < $stop {
+        $x = ($x ^ $i) + 1
+        $i += 1
+    }
+    """
+}
+
+// Bias the signed total into unsigned space. Every step is nonnegative,
+// so overflow of the product or sum implies a checked prefix would trap.
+priv fn parity_steps(total: u64, counter: u64, bound: u64, even: i64, odd: i64) -> str {
+    let pair = even.to_u64() + odd.to_u64()
+    """
+    if v$counter < t$bound {
+        let trips = t$bound.to_u64().wrapping_sub(v$counter.to_u64())
+        let first = if (v$counter & 1) == 0 { ${even}u64 } else { ${odd}u64 }
+        let delta = (trips / 2) * $pair + (trips & 1) * first
+        let result = (v$total ^ std.i64.MIN).to_u64() + delta
+        v$total = result.to_i64() ^ std.i64.MIN
+        v$counter = t$bound
+    }
+    """
+}
+
+priv fn scalar_updates(mut e: Emitter, p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64, condition: u64) -> Option<(u64, u64, str)> {
+    if !(stmts[at] is .While(_, false)) { return .None }
+    let .Binary(.Lt, lhs, bound) = p.nodes[condition].expr else { return .None }
+    let .Read(counter) = p.nodes[lhs].expr else { return .None }
+    if types[counter] != .Int || types[bound] != .Int { return .None }
+    let pos = at + 1
+    while pos < stmts.len() && stmts[pos] is .Bind(_) { pos += 1 }
+    if pos + 2 >= stmts.len() || !(stmts[pos + 2] is .EndLoop) || !increments(p, stmts[pos + 1], counter) { return .None }
+    let .Store(total, update) = stmts[pos] else { return .None }
+    if total == counter || types[total] != .Int || types[update] != .Int { return .None }
+    if !(p.nodes[bound].expr is .Integer(_) || (p.nodes[bound].expr is .Read(slot) && slot != counter && slot != total)) { return .None }
+    let .Binary(.Plus, base, add) = p.nodes[update].expr else { return .None }
+    let xor = p.nodes[base].expr is .Binary(.BitXor, _, _)
+    let term = if xor {
+        let .Binary(_, old, arg) = p.nodes[base].expr else { return .None }
+        if !reads_slot(p, old, total) || !(p.nodes[add].expr is .Integer(1)) { return .None }
+        arg
+    } else {
+        if !reads_slot(p, base, total) || (pos == at + 1 && constant_step(p, add).is_some()) { return .None }
+        add
+    }
+    if types[term] != .Int { return .None }
+    let s = Projection {}
+    let env: Map<u64, Projected> = Map.new()
+    env.insert(counter, .Index(0, 1))
+    for j in at + 1..pos {
+        let .Bind(id) = stmts[j] else { return .None }
+        let .Some(value) = s.project(p, types, e.values, env, id) else { return .None }
+        env.insert(id, value)
+    }
+    let .Some(value) = s.project(p, types, e.values, env, term) else { return .None }
+    if xor {
+        if !(value is .Index(0, 1)) { return .None }
+    } else if !(value is .Int(a, b) && a >= 0 && b >= 0) { return .None }
+    let enabled = e.passes.opts.reduction
+    let apply = choose_pass(mut e.passes, p, condition, "reduction", enabled, true)
+    if e.passes.opts.explain {
+        e.passes.report.push(if xor { "aligned XOR carry blocks, checked increments\n" } else { "nonnegative parity steps, checked prefixes\n" })
+    }
+    if !apply { return .None }
+    let code = if value is .Int(a, b) { parity_steps(total, counter, bound, a, b) } else { xor_blocks(total, counter, bound) }
+    .Some((pos + 2, bound, move code))
+}

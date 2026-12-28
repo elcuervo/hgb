@@ -116,7 +116,7 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
             base = pos
         } else if std.text.is_ascii_digit(c) {
             t.kind = .Number
-            if !runtime && c == '0' && pos < source.len() && (source.byte(pos) is 'b' | 'B' | 'x' | 'X') {
+            if c == '0' && pos < source.len() && (source.byte(pos) is 'b' | 'B' | 'x' | 'X') {
                 let radix: u8 = if source.byte(pos) is 'b' | 'B' { 2 } else { 16 }
                 pos = digit_end(source, pos + 1, radix, t)?
             } else {
@@ -227,14 +227,16 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
                 let exclusive = pos < source.len() && source.byte(pos) == '.'
                 if exclusive { pos += 1 }
                 t.kind = .Range(exclusive)
-            } else if (c == '<' || (!runtime && c == '>')) && next == c {
+            } else if runtime && c == '/' && (tokens.is_empty() || !(tokens[tokens.len() - 1].kind is
+                .Number | .Name | .Constant | .Close | .RightBracket | .RightBrace | .String | .True | .False | .Predicate | .Bang)) {
+                fail diagnostic(t, "unsupported regexp literal")
+            } else if (c == '<' || c == '>') && next == c {
                 pos += 1
-                if !runtime && pos < source.len() && source.byte(pos) == '=' {
+                if pos < source.len() && source.byte(pos) == '=' {
                     t.kind = .Update(if c == '<' { .Left } else { .Right })
                     pos += 1
                 } else { t.kind = if c == '<' { .Append } else { .Op(.Right) } }
-            } else if next == '=' && ((c is '+' | '-' | '*' | '%' | '<' | '>' | '=' | '!') ||
-                (!runtime && (c is '/' | '^' | '&' | '|'))) {
+            } else if next == '=' && (c is '+' | '-' | '*' | '%' | '<' | '>' | '=' | '!' | '/' | '^' | '&' | '|') {
                 t.kind = match c {
                     '+' => .Update(.Plus), '-' => .Update(.Minus), '*' => .Update(.Star), '%' => .Update(.Mod),
                     '/' => .Update(.Div), '^' => .Update(.BitXor), '&' => .Update(.BitAnd), '|' => .Update(.BitOr),
@@ -243,8 +245,6 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
                 }
                 pos += 1
             } else {
-                if runtime && c == '/' { fail diagnostic(t, "unsupported regexp literal or division") }
-                if runtime && (c is '^' | '~' | '|') { fail diagnostic(t, "unexpected character") }
                 t.kind = match c {
                     '+' => .Op(.Plus), '-' => .Op(.Minus), '*' => .Op(.Star), '%' => .Op(.Mod),
                     '/' => .Op(.Div), '^' => .Op(.BitXor), '|' => .Pipe, '~' => .Tilde,

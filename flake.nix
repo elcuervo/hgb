@@ -85,6 +85,7 @@
               install -Dm755 ${name} $out/bin/${name}
             '' + lib.optionalString (name == "hgb") ''
               wrapProgram $out/bin/hgb --prefix PATH : ${lib.makeBinPath [ blood ]} \
+                --set-default BLOOD_CC ${clangStdenv.cc}/bin/clang \
                 --set-default HGB_RUNTIME_SRC ${./src} \
                 --set HGB_RAILS_FRONTEND ${./rails}/extract.rb \
                 --set HGB_RAILS_RUBY ${pkgs.ruby_4_0}/bin/ruby
@@ -130,6 +131,7 @@
             ruby --disable-gems ${./test/workers.rb} hgb
             ruby --disable-gems ${./test/rack.rb} hgb
             ruby --disable-gems ${./test/project.rb} hgb
+            ruby --disable-gems ${./test/native_cache.rb} hgb
             ruby --disable-gems ${./test/syntax.rb} hgb
             ruby --disable-gems ${./test/integers.rb} hgb
             ruby --disable-gems ${./test/float_reads.rb} hgb
@@ -137,10 +139,16 @@
             ruby --disable-gems ${./test/unroll.rb} hgb
             ruby --disable-gems ${./test/scans.rb} hgb
             ruby --disable-gems ${./test/dense.rb} hgb
+            ruby --disable-gems ${./test/dense_sweep.rb} hgb
             ruby --disable-gems ${./test/output.rb} hgb
             ruby --disable-gems ${./test/text_fast.rb} hgb
             ruby --disable-gems ${./test/text_selectors.rb} hgb
             ruby --disable-gems ${./test/iteration.rb} hgb
+            ruby --disable-gems ${./test/affine.rb} hgb
+            ruby --disable-gems ${./test/rectangular.rb} hgb
+            ruby --disable-gems ${./test/scalar_updates.rb} hgb
+            ruby --disable-gems ${./test/runtime_values.rb} "$(type -P hgb)"
+            ruby --disable-gems ${./test/runtime_loops.rb} "$(type -P hgb)"
             ruby --disable-gems ${./test/numeric.rb} hgb
             ruby --disable-gems ${./test/buffers.rb} hgb
             ruby --disable-gems ${./test/value_objects.rb} hgb

@@ -106,6 +106,21 @@ grep -q '^interpret sum ' "$work/log"
 grep -q '^native saved ' "$work/log"
 grep -q '^interpret saved ' "$work/log"
 
+# Arguments belong to this invocation, not to training or code generation.
+cat > "$entry" <<'RUBY'
+puts ARGV.length
+puts ARGV[0].to_i
+puts ARGV[1].to_i
+puts ARGV[-1]
+puts ARGV[99].to_i
+RUBY
+args=(' -9_223_372_036_854_775_808end' '+1_23tail' 'two words')
+ruby --disable-gems "$entry" "${args[@]}" > "$work/ruby"
+PATH='' "$hgb" run "$entry" --runtime blood --profile-out "$work/args.json" -- "${args[@]}" > "$work/plain"
+PATH='' "$exe" --trace -- "${args[@]}" > "$work/out" 2> "$work/log"
+diff -u "$work/ruby" "$work/plain"
+diff -u "$work/ruby" "$work/out"
+
 # A native arithmetic error is terminal, with the same output, source position
 # and frame stack as an interpreted error (including the loop's frame).
 for call in 'sum(2, 9223372036854775807)' 'rem(3, 0)'; do

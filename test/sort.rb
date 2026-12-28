@@ -51,6 +51,12 @@ Dir.mktmpdir('hgb-sort') do |dir|
     p values.sort_by { -_1 }.sort_by { _1 % 2 }
     p [nil, -1, 0, nil, 1].sort_by { _1 || 0 }
     p [9223372036854775807, 0, -9223372036854775808].sort_by { _1 }
+    mixed = Array.new(2048) { (_1 % 103 - 51) * 65536 }
+    mixed[1] = -9223372036854775808
+    mixed[2] = 9223372036854775807
+    p mixed.sort_by { _1 }
+    p mixed[1]
+    p Array.new(1024, -2).sort_by { _1 }[512]
 
     start = now
     ordered = Array.new(512) { 511 - _1 }.sort_by { _1 }

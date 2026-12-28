@@ -174,9 +174,10 @@ priv fn profile_emit(data: RubyProfile) -> str needs { std.sys.Stdio } {
     }
     std.sys.Stdio.eprintln("hgb profile: $count native region(s), ${data.backedges} observed back-edges")
     code.push("pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {\n")
-    code.push("let args = std.os.args()\nif args.len() > 1 || (args.len() == 1 && args[0] != \"--trace\") { std.sys.Stdio.eprintln(\"usage: PROGRAM [--trace]\"); return 2 }\n")
+    code.push("let args = std.os.args()\nlet trace = !args.is_empty() && args[0] == \"--trace\"\nlet first: u64 = if trace { 1 } else { 0 }\n")
+    code.push("if first < args.len() { if ${data.rails} || args[first] != \"--\" { std.sys.Stdio.eprintln(\"usage: PROGRAM [--trace] [-- ARGS...]\"); return 2 }; first += 1 }\n")
     code.push("let targets: Vec<NativeTarget> = []\n")
     code.push(targets)
-    code.push("interpret_blood(${profile_quote(data.entry)}, ${data.rails}, args.len() == 1, \"\", move targets, \"\")?\n}\n")
+    code.push("interpret_blood(${profile_quote(data.entry)}, ${data.rails}, trace, \"\", move targets, \"\", args.view_of()[first..args.len()])?\n}\n")
     move code
 }

@@ -1,0 +1,46 @@
+namespace hgb
+
+// Each coefficient and input is a residue. For m <= 2^32 even the
+// unreduced product plus offset fits u64: (m-1)^2 + (m-1) < m^2.
+// Otherwise the wide quotient fits (it is < m), and adding two residues
+// after division is safe because m is a positive i64.
+priv const AFFINE_SMALL_MAX: u64 = 4294967296
+
+priv fn affine_residue(x: u64, k: u64, c: u64, m: u64) -> u64 {
+    if m <= AFFINE_SMALL_MAX { return (x * k + c) % m }
+    let (_, product) = std.u64.div_rem_wide(std.u64.mul_wide(x, k), m) catch {
+        std.DivByZero { .. } | std.Overflow { .. } => { assert false; return 0 },
+    }
+    (product + c) % m
+}
+
+@derive(Copy)
+priv struct AffineMap { factor: u64, offset: u64, modulus: u64 }
+
+priv fn affine_map(factor: i64, offset: i64, modulus: i64) -> AffineMap {
+    AffineMap { factor: (factor % modulus).to_u64(), offset: (offset % modulus).to_u64(), modulus: modulus.to_u64() }
+}
+
+// f(f(x)) = k^2 * x + (k*c + c). No inverse or prime modulus required.
+priv fn affine_square(f: AffineMap) -> AffineMap {
+    AffineMap {
+        factor: affine_residue(f.factor, f.factor, 0, f.modulus),
+        offset: if f.offset == 0 { 0 } else { affine_residue(f.offset, f.factor, f.offset, f.modulus) },
+        modulus: f.modulus,
+    }
+}
+
+// The caller has executed the first checked update and proven that every
+// subsequent source update fits i64. Only the composed maps need more bits.
+priv fn affine_advance(factor: i64, offset: i64, modulus: i64, first: i64, remaining: u64) -> i64 {
+    if remaining == 0 { return first }
+    let f = affine_map(factor, offset, modulus)
+    let x = first.to_u64()
+    let n = remaining
+    loop {
+        if (n & 1) != 0 { x = affine_residue(x, f.factor, f.offset, f.modulus) }
+        n = n >> 1
+        if n == 0 { return x.to_i64() }
+        f = affine_square(f)
+    }
+}

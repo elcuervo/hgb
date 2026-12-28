@@ -1,0 +1,68 @@
+namespace hgb
+
+// 4096 direct-mapped slots, at most 1 MiB each. The prefix only selects a
+// slot; the tag binds the complete build key to the exact bytes we install.
+priv const NATIVE_SLOT_SIZE: u64 = 1048576
+priv struct NativeCache { path: str, key: [u8; 32] }
+
+priv fn native_cache(code: str, package: str, flags: Vec<str>) -> Option<NativeCache> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("HGB_CACHE") == .Some("0") { return .None }
+    let .Some(root) = std.sys.cache_dir() else { return .None }
+    if !std.path.is_abs(root) { return .None }
+    let dir = std.path.join(root, "hgb")
+    if (try std.sys.Fs.stat(dir)) is .Ok(info) {
+        if info.kind != .Dir || (info.mode & 63u16) != 0 { return .None }
+    } else {
+        let .Ok(_) = try std.sys.Fs.make_dir_all(root) else { return .None }
+        let .Ok(_) = try std.sys.Fs.create_dir_mode(dir, 448u32) else { return .None }
+    }
+
+    let .Some(arch) = std.os.host_arch() else { return .None }
+    let arm = arch == .Aarch64
+    let inputs = "$package${std.json.encode(flags)}\0${std.os.target_os()}\0$arm\0"
+    // Custom standard libraries, toolchain dispatch and profiles can change
+    // underneath their configured paths. Leave those builds to Blood.
+    for pair in std.sys.Env.vars() {
+        let (name, value) = pair
+        if name == "BLOOD_STD_STORE" || name == "BLOOD_TOOLCHAIN" || name == "BLOOD_PGO_USE" || name == "BLOOD_PGO_GENERATE" { return .None }
+        if name.starts_with("BLOOD_") || name.starts_with("NIX_") || name == "PATH" || name == "SDKROOT" ||
+            name == "DEVELOPER_DIR" || name == "MACOSX_DEPLOYMENT_TARGET" || name == "LIBRARY_PATH" || name == "LDFLAGS" {
+            inputs.push("$name=$value\0")
+        }
+    }
+    let cc = std.sys.Env.var_non_empty("BLOOD_RELEASE_CC") ?? std.sys.Env.var_non_empty("BLOOD_CC") ?? "clang"
+    for tool in ["blood", cc] {
+        let .Some(path) = std.sys.which(tool, .BinaryOnly) else { return .None }
+        let .Ok(real) = try std.path.resolve(path) else { return .None }
+        let .Ok(stat) = try std.sys.Fs.stat(real) else { return .None }
+        inputs.push("$real\0${stat.dev}:${stat.inode}:${stat.len}:${stat.modified.ns}:${stat.changed.ns}\0")
+    }
+    let key = std.hash.blake3_keyed(std.hash.blake3(inputs), code)
+    let slot = std.enc.hex_32(key)
+    .Some(NativeCache { path: "$dir/${slot[0..3]}", key })
+}
+
+priv fn cache_native(entry: NativeCache, exe: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(exe, NATIVE_SLOT_SIZE - 32)?
+    let tag = std.hash.blake3_keyed(entry.key, data.view_of())
+    data.push_bytes(tag)
+    std.sys.Fs.write_atomic(entry.path, data.view_of())?
+}
+
+priv fn install_native(entry: NativeCache, output: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded_nofollow(entry.path, NATIVE_SLOT_SIZE) else { return false }
+    if data.len() <= 32 { return false }
+    let end = data.len() - 32
+    let exe = data.view_of()[0..end]
+    if !std.bytes.eq(std.hash.blake3_keyed(entry.key, exe), data.view_of()[end..data.len()]) { return false }
+
+    // A cache failure is a miss, but failure to publish the requested output
+    // is a build error. Never hard-link mutable outputs to the cache.
+    if (try std.sys.Fs.stat(output)) is .Ok(info) && info.kind != .File { fail std.sys.io(.Invalid, output) }
+    let file = std.sys.AtomicFile.create(output, 511u32)?
+    file.write_all(exe) catch {
+        err => { std.sys.AtomicFile.abort(move file); fail move err },
+    }
+    std.sys.AtomicFile.commit(move file)?
+    true
+}

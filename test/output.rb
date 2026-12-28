@@ -8,6 +8,31 @@ Dir.mktmpdir('hgb-output') do |dir|
   source = File.join(dir, 'output.rb')
   exe = File.join(dir, 'output')
   File.write(source, <<~'RUBY')
+    def ratios(x)
+      puts x / 3
+      puts x / 100
+      puts x / 9223372036854775807
+    end
+    ratios(-9223372036854775807 - 1)
+    ratios(-101)
+    ratios(-100)
+    ratios(-99)
+    ratios(-1)
+    ratios(0)
+    ratios(9223372036854775807)
+
+    def scaled(x, y)
+      while x <= 38
+        xx = x * x
+        yy = y * y
+        break if xx + yy > 2000
+        a, b = (xx - yy) / 15, (x * y * 2) / 17
+        putc a
+        putc b
+        x += 1
+      end
+    end
+    scaled(-38, 17)
     def channel(i, mode)
       n = i & 255
       if i == 2
@@ -21,6 +46,21 @@ Dir.mktmpdir('hgb-output') do |dir|
           n = 9223372036854775807 + i
         elsif mode == 5
           n = 1 << (i + 61)
+        elsif mode == 6
+          u = 1
+          while u < 4
+            square = u * u
+            break if square >= 10
+            u = 4294967296
+            n = u * u
+          end
+        elsif mode == 7
+          j = 9223372036854775807
+          while j <= 9223372036854775807
+            j += 1
+            n = j > 0 ? 256 : 65
+            break
+          end
         end
       end
       n
@@ -64,7 +104,7 @@ Dir.mktmpdir('hgb-output') do |dir|
     merged, status = Open3.capture2e(exe, '1', '0', binmode: true)
     raise "#{passes}: interleaving #{merged.inspect}" unless status.success? && merged.end_with?("ABmiddle\nC\0")
 
-    %w[1 2 3 4 5].each do |mode|
+    %w[1 2 3 4 5 6 7].each do |mode|
       actual, errors, native = Open3.capture3(exe, '10', mode, binmode: true)
       # Ruby promotes overflow to bignum before chr rejects it. The typed
       # native subset traps earlier, with the same successful byte prefix.

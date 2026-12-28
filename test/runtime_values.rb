@@ -1,0 +1,156 @@
+# frozen_string_literal: true
+
+require 'open3'
+require 'rbconfig'
+require 'tmpdir'
+
+hgb = File.expand_path(ARGV.fetch(0))
+Dir.mktmpdir do |dir|
+  script = File.join(dir, 'values.rb')
+  run = lambda do |source|
+    File.write(script, source)
+    Open3.capture3({ 'PATH' => '' }, hgb, 'run', script, '--runtime', 'blood')
+  end
+  compare = lambda do |source|
+    actual, errors, status = run.call(source)
+    abort "Blood failed: #{errors}" unless status.success?
+    expected, errors, status = Open3.capture3(RbConfig.ruby, script)
+    abort "CRuby failed: #{errors}" unless status.success?
+    abort "expected #{expected.inspect}, got #{actual.inspect}" unless actual == expected
+  end
+
+  compare.call <<~'RUBY'
+    a = Array.new
+    puts(a.first == nil, a.last == nil, a.pop == nil)
+    a << 3 * 4 + 2 << 1
+    puts a.push(7, 8).join(':')
+    a[-4] = 23
+    a[-1] <<= 1
+    a[6] = 5
+    puts(a.first, a.last, a[4] == nil, a.length, a[-8] == nil)
+    puts a.first(2).join(':')
+    puts a.last(2).join(':')
+    puts a.pop(3).join(':')
+    puts(a.pop, a.length)
+    puts a.pop(99).join(':')
+    puts a.empty?
+    b = Array.new(2, [])
+    b[1] << 42
+    puts b[0].first
+    puts Array.new(3).join(':')
+    c = Array.new(b)
+    c[0] = 5
+    puts b[0].first
+    puts c.first
+    puts c.is_a?(Array)
+    puts c.freeze.frozen?
+  RUBY
+
+  compare.call <<~'RUBY'
+    class Recorder
+      class << self
+        def create(&block)
+          Recorder.new
+        end
+      end
+      def initialize
+        @values = [9]
+        @calls = 0
+      end
+      def values
+        @calls += 1
+        @values
+      end
+      def index
+        @calls *= 2
+        0
+      end
+      def rhs
+        @calls += 3
+        @values[0] = 100
+        @values << 11
+        4
+      end
+      def report
+        puts @calls
+        puts @values.join(':')
+      end
+    end
+    r = Recorder.create
+    r.values[r.index] += r.rhs
+    r.report
+    r.values[r.index] = r.rhs
+    r.report
+    h = {n: 6}
+    h[:n] ^= 3
+    puts h[:n]
+  RUBY
+
+  compare.call <<~'RUBY'
+    puts(-7 / 3, 7 / -3, -7 / -3, -7 % 3, 7 % -3)
+    puts(-0x8000_0000_0000_0000 % -1, -9223372036854775808 / 2)
+    puts(0b1_011 ^ 0x7 | 0B11 & 0XF, ~0xff, -1 << 63, -5 >> 99)
+    puts(3 << 2 + 1, -5 << -1, 2 >> -3, 1 << -9223372036854775808)
+    puts(3 | 1 ^ 2, 3 ^ 4 & 3, 7 & 1 << 2, 16 >> 1 + 1 == 4)
+    puts(-2 ** 2, ~2 ** 2)
+    x = -17
+    x /= 3
+    x %= 7
+    x |= 12
+    x ^= 9
+    x &= 6
+    x <<= 3
+    x >>= 1
+    puts x
+    puts(false && (1 / 0), true || (1 / 0))
+  RUBY
+
+  compare.call <<~'RUBY'
+    def update(values, passes)
+      total = 0
+      while passes > 0
+        i = 0
+        while i < values.length
+          values[i] = values[i] + i
+          total += values[i]
+          values[i] ^= i & 3
+          i += 1
+        end
+        passes -= 1
+      end
+      total
+    end
+    values = []
+    i = 0
+    while i < 128
+      values << i * 3 + 1
+      i += 1
+    end
+    puts update(values, 6)
+    puts values[0]
+    puts values[-1]
+  RUBY
+
+  {
+    'a = [1].freeze' => ['a << 3', 'a.push(4)', 'a.pop', 'a[0] = 2', 'a[-1] += 1'],
+    'a = [].freeze' => ['a.pop', 'a.push', 'a[2] = 9']
+  }.each do |setup, statements|
+    statements.each do |statement|
+      _, errors, status = run.call("#{setup}\n#{statement}\n")
+      abort "#{statement}: #{errors}" if status.success? || !errors.include?('frozen Array')
+    end
+  end
+  {
+    'Array.new(-1)' => 'negative array size',
+    '[0][-2] = 7' => 'index too small',
+    '1 / 0' => 'division by zero',
+    '1 % 0' => 'modulo by zero',
+    '-9223372036854775808 / -1' => 'integer overflow',
+    '1 << 63' => 'integer overflow',
+    '2 >> -64' => 'integer overflow',
+    'r = /ab+c/' => 'unsupported regexp literal'
+  }.each do |source, message|
+    _, errors, status = run.call("#{source}\n")
+    abort "#{source}: #{errors}" if status.success? || !errors.include?(message)
+  end
+end
