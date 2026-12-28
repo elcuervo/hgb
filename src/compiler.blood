@@ -88,7 +88,7 @@ priv fn Emitter.call(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, f: u
     if !p.classes.is_empty() { e.out.push("mut objects, ") }
     for i in 0..args.len() {
         if i > 0 { e.out.push(", ") }
-        let arg = args[i]
+        let .Some(arg) = argument_at(p, f, args, i) else { assert false; return }
         let wrap = types[p.functions[f].params[i]] == .Maybe && types[arg] != .Maybe
         if wrap { e.out.push(".Some(") }
         if p.nodes[arg].expr is .Integer(n) { e.out.push("$n") }
@@ -124,6 +124,36 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
     match p.nodes[id].expr {
         .Integer(n) => e.line("let t$id: i64 = $n"),
         .Nil => e.line("let t$id: Option<i64> = .None"),
+        .Not(arg) => {
+            e.expr(p, types, arg)
+            e.line("let t$id = !${truth(types, arg)}")
+        },
+        .Singleton(_) => e.line("let t$id: u64 = 0"),
+        .Logical(and_op, lhs, rhs) => {
+            e.expr(p, types, lhs)
+            let invert = if and_op { "" } else { "!" }
+            e.line("let t$id: ${type_name(types[id])} = if $invert${truth(types, lhs)} {")
+            e.depth += 1
+            e.expr(p, types, rhs)
+            e.line(converted(types, id, rhs))
+            e.depth -= 1
+            e.line("} else { ${converted(types, id, lhs)} }")
+        },
+        .Generate(count, index, value) => {
+            e.expr(p, types, count)
+            e.line("let count$id = ${as_int(types, count)}")
+            e.line("assert count$id >= 0 && count$id.to_u64() <= ARRAY_MAX")
+            e.line("let t$id = arrays.len()")
+            e.line("arrays.push(array_dense(Vec.with_capacity(count$id.to_u64())))")
+            e.line("for v$index in 0i64..count$id {")
+            e.depth += 1
+            invalidate(mut e.passes)
+            e.expr(p, types, value)
+            e.line("arrays[t$id].push(${optional(types, value)})")
+            e.depth -= 1
+            e.line("}")
+            invalidate(mut e.passes)
+        },
         .IsNil(arg) => {
             e.expr(p, types, arg)
             if types[arg] == .Maybe { e.line("let t$id = t$arg.is_none()") }
@@ -210,6 +240,12 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
         .Binary(op, a, b) => {
             e.expr(p, types, a)
             e.expr(p, types, b)
+            if op == .Left && types[a] == .Array {
+                e.line("arrays[t$a].push(${optional(types, b)})")
+                e.line("let t$id = t$a")
+                invalidate(mut e.passes)
+                return
+            }
             if op == .Mod {
                 let valid = e.passes.facts[a].sign != .Unknown && e.passes.facts[b].sign == .Positive
                 let enabled = e.passes.opts.remainder
@@ -309,7 +345,7 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
 
 priv fn produces_optional(p: Program, types: Vec<Type>, id: u64) -> bool {
     match p.nodes[id].expr {
-        .Nil | .Index(_, _) | .Branch(_, _, _) => true,
+        .Nil | .Index(_, _) | .Branch(_, _, _) | .Logical(_, _, _) => true,
         .Read(src) | .Field(_, src) | .SetField(_, _, src) => types[src] == .Maybe,
         .Call(f, _) => types[p.functions[f].body] == .Maybe,
         .Send(name, args) => types[p.functions[method_id(p, types, name, args)].body] == .Maybe,
@@ -375,6 +411,8 @@ priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                 e.line("if $stop${truth(types, condition)} { break }")
                 loop_guard(mut e.passes, p, condition, until)
             },
+            .Break => e.line("break"),
+            .Next => e.line("continue"),
             .EndLoop | .EndIf => {
                 invalidate(mut e.passes)
                 e.depth -= 1
@@ -471,6 +509,7 @@ priv fn emit_service(p: Program, types: Vec<Type>) -> str {
 
 priv fn emit_service_with(p: Program, types: Vec<Type>, opts: PassOptions) -> str {
     let e = Emitter { arrays: false, passes: Passes { opts, facts: slot_facts(p, types) } }
+    if p.shifts { e.out.push(SHIFT_SUPPORT) }
     if types.contains(.Maybe) { e.out.push(NIL_SUPPORT) }
     e.functions(p, types, true)
     move e.out
@@ -487,6 +526,7 @@ priv fn emit_with(p: Program, types: Vec<Type>, opts: PassOptions) -> str {
 
 priv fn generate(p: Program, types: Vec<Type>, opts: PassOptions) -> Emitter {
     let e = Emitter { arrays: types.contains(.Array), passes: Passes { opts, facts: slot_facts(p, types) } }
+    if p.shifts { e.out.push(SHIFT_SUPPORT) }
     if p.argv { e.out.push(ARG_INT_SUPPORT) }
     if e.arrays || p.argv { e.out.push(INDEX_SUPPORT) }
     if e.arrays || types.contains(.Maybe) { e.out.push(NIL_SUPPORT) }

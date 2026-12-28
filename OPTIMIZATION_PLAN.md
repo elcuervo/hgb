@@ -1,8 +1,32 @@
 # hgb optimization plan
 
-The five optional passes, offline profile builds, batched services, benchmark harness adapter and deployment targets are implemented. See [README.md](README.md) for commands and [PLAN.md](PLAN.md) for the separate Rails verification and boot roadmap. General lowering remains the fallback. The timings below predate the extension to sparse arrays, fixed-layout classes and structs. Bignums, inheritance and unrestricted block control flow remain outside the AOT subset.
+The five optional passes, offline profile builds, batched services, benchmark harness adapter and deployment targets are implemented. See [README.md](README.md) for commands and [PLAN.md](PLAN.md) for the separate Rails verification and boot roadmap. General lowering remains the fallback. Only the historical comparisons predate sparse arrays, fixed-layout classes and structs. Bignums, inheritance and unrestricted block control flow remain outside the AOT subset.
 
-## Post-implementation comparison
+## Compatibility follow-up after `c28ada4378`
+
+Use `bench/spinel.rb` as described in the [README](README.md#loop-array-and-output-benchmarks) with Spinel 2026.12.22.1. CRuby 4.0.10 is the oracle. This is coverage of that release's 75 `benchmark/bm_*.rb` files, **not** overall Ruby compatibility. `--check` accepted 26, up from 18. Native execution matched 25, up from 17; `bm_bigint_fib` still overflowed. The new matches were `getivar_module`, `keyword_args`, `nqueens`, `object_new_no_escape`, `range_each`, `send_bmethod`, `send_cfunc_block` and `setivar_young`. The 500-million-element range used direct execution and stdout comparison rather than `--diff`'s ten-second deadline.
+
+Native process wall time in milliseconds on the M5 Pro, median of 15 runs after three warmups, no shell or compilation. Both native executables had to produce the same output and exit successfully before timing. The last three inputs are local hgb benchmarks. Do not extrapolate short, startup-dominated timings to Rails throughput.
+
+| Input | hgb | Spinel |
+|---|---:|---:|
+| `bm_fib` | 8.976 | 13.708 |
+| `bm_ackermann` | 29.093 | 29.683 |
+| `bm_loops_times` | 27.342 | 17.921 |
+| `bm_nqueens` | 8.565 | 4.934 |
+| `bm_keyword_args` | 1.648 | 1.472 |
+| `bm_send_bmethod` | 1.463 | 1.298 |
+| `bm_inline` | 9.965 | 26.742 |
+| `bm_setivar_young` | 5.623 | 5.737 |
+| `bm_object_new_no_escape` | 5.232 | 1.551 |
+| `bm_sieve` | 20.439 | 8.367 |
+| `arrays` | 4.455 | 3.665 |
+| `loop` | 12.498 | 12.598 |
+| `puts` | 1.680 | 3.523 |
+
+The old dense-array numbers below no longer represent the default compiler. A separate side-by-side check of `bm_loops_times` was 27.141 ms at `c28ada4378` versus 27.001 ms now. The slowdown predates these iterator changes. Next experiments: preserve a dense representation where no alias can create a hole, and avoid pooled allocation of non-escaping instances. Keep sparse reads and writes, alias mutation and constructor effects in the differential tests.
+
+## Historical post-optimization comparison
 
 Same machine, pinned sources and timing protocols as below. `none` disables optional passes on the **current** compiler, not the frontend changes. Native and WASI columns are separate comparisons; numbers are medians in milliseconds. `overflow` is an execution failure, not a timing. `ARGV` is rejected by hgb's WASI frontend, so the corresponding Spinel-only module isn't timed.
 

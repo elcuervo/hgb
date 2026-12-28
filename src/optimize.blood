@@ -84,8 +84,17 @@ priv fn capacity(p: Program, stmts: Vec<Statement>, at: u64, array: u64) -> Opti
     let .Binary(.Lt, a, b) = p.nodes[c].expr else { return .None }
     let .Read(src) = p.nodes[a].expr else { return .None }
     let .Integer(n) = p.nodes[b].expr else { return .None }
-    let .Push(dst, rhs) = stmts[at + 3] else { return .None }
-    if src != i || !(p.nodes[i].expr is .Integer(0)) || n <= 0 || n > 1048576 || dst != array { return .None }
+    let rhs = match stmts[at + 3] {
+        .Push(dst, value) => if dst == array { value } else { return .None },
+        .Evaluate(id) => {
+            let .Binary(.Left, left, value) = p.nodes[id].expr else { return .None }
+            let .Read(dst) = p.nodes[left].expr else { return .None }
+            if dst != array { return .None }
+            value
+        },
+        _ => return .None,
+    }
+    if src != i || !(p.nodes[i].expr is .Integer(0)) || n <= 0 || n > 1048576 { return .None }
     if !increments(p, stmts[at + 4], i) || !(stmts[at + 5] is .EndLoop) { return .None }
     // No user call can observe a partial fill or change the pool.
     for id in c + 1..rhs + 1 {

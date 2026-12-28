@@ -26,7 +26,7 @@ priv fn profile_program(body: ProfileBody) -> Program fails { CompileError } {
                     "undef" | "module" | "class" | "and" { fail diagnostic(token, "runtime keyword") }
             },
             .Op(op) | .Update(op) => {
-                if op is .Div | .BitAnd | .BitOr | .BitXor { fail diagnostic(token, "AOT-only operator") }
+                if op is .Div | .BitAnd | .BitOr | .BitXor | .Left | .Right { fail diagnostic(token, "AOT-only operator") }
             },
             .Def | .End | .While | .Until | .Do | .Return | .Number | .Newline | .Eof | .Comma |
                 .Open | .Close | .Assign => {},

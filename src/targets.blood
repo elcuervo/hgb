@@ -66,6 +66,7 @@ priv fn target_manifest(p: Program, types: Vec<Type>, target: str) -> TargetMani
     // Top-level calls participate in ordinary whole-program inference, but
     // are never emitted as a library initializer or run during compilation.
     for f in p.functions {
+        if !f.keywords.is_empty() { fail diagnostic(p.nodes[f.body].at, "library exports require positional parameters") }
         let method = TargetExport {
             name: f.name.clone(), symbol: "hgb_${f.name}",
             result: target_value(types[f.body], p.nodes[f.body].at, wasm)?,

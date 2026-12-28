@@ -7,12 +7,12 @@ priv struct CompileError {
 }
 
 @derive(Copy, Eq, Show)
-priv enum Operator { Plus, Minus, Star, Div, Mod, BitAnd, BitOr, BitXor, Lt, Le, Gt, Ge, Eq, Ne }
+priv enum Operator { Plus, Minus, Star, Div, Mod, BitAnd, BitOr, BitXor, Left, Right, Lt, Le, Gt, Ge, Eq, Ne }
 
 @derive(Copy, Eq, Show)
 priv enum Kind {
     Name, Constant, Number, String, Words, True, False, Def, If, Else, End, Return, Puts,
-    While, Until, Do, Unless, Then, Elsif, Raise, Pipe, Or, ArrayClass, Argv, Annotation, Arrow,
+    While, Until, Do, Unless, Then, Elsif, Raise, Pipe, Or, And, Break, Next, Range(bool), ArrayClass, Argv, Annotation, Arrow,
     Op(Operator), Assign, Update(Operator), Append, Scope, OrAssign, Instance, Predicate, Bang, Power, Semicolon,
     Open, Close, LeftBracket, RightBracket, LeftBrace, RightBrace, Amp, Tilde, Colon, Dot, Comma, Newline, Eof,
 }
@@ -89,7 +89,8 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
             t.kind = if runtime { keyword(word) } else {
                 match word {
                     "unless" => .Unless, "then" => .Then, "elsif" => .Elsif, "raise" => .Raise,
-                    "break" | "next" | "redo" | "retry" | "yield" | "super" =>
+                    "break" => .Break, "next" => .Next,
+                    "redo" | "retry" | "yield" | "super" =>
                         fail diagnostic(t, "unsupported control flow '$word'"),
                     "_1" | "_2" | "_3" | "_4" | "_5" | "_6" | "_7" | "_8" | "_9" =>
                         fail diagnostic(t, "numbered block parameters are not supported"),
@@ -137,9 +138,20 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
             } else if !runtime && c == '|' && next == '|' {
                 t.kind = .Or
                 pos += 1
-            } else if c == '<' && next == '<' {
-                t.kind = .Append
+            } else if !runtime && c == '&' && next == '&' {
+                t.kind = .And
                 pos += 1
+            } else if !runtime && c == '.' && next == '.' {
+                pos += 1
+                let exclusive = pos < source.len() && source.byte(pos) == '.'
+                if exclusive { pos += 1 }
+                t.kind = .Range(exclusive)
+            } else if (c == '<' || (!runtime && c == '>')) && next == c {
+                pos += 1
+                if !runtime && pos < source.len() && source.byte(pos) == '=' {
+                    t.kind = .Update(if c == '<' { .Left } else { .Right })
+                    pos += 1
+                } else { t.kind = if c == '<' { .Append } else { .Op(.Right) } }
             } else if next == '=' && ((c is '+' | '-' | '*' | '%' | '<' | '>' | '=' | '!') ||
                 (!runtime && (c is '/' | '^' | '&' | '|'))) {
                 t.kind = match c {
@@ -150,7 +162,6 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
                 }
                 pos += 1
             } else {
-                if !runtime && c == '!' { fail diagnostic(t, "unexpected character") }
                 if runtime && c == '/' { fail diagnostic(t, "unsupported regexp literal or division") }
                 if runtime && (c is '^' | '~' | '|') { fail diagnostic(t, "unexpected character") }
                 t.kind = match c {

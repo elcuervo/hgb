@@ -252,13 +252,21 @@ The compiler model uses Blood's `verify` library to exhaustively compare parsing
 - Single- and double-quoted UTF-8 strings without escapes. Double quotes support `#{local}` interpolation for integer, boolean and string locals.
 - Read-only `ARGV.length`, `ARGV.size` and `ARGV[i]` (strings). Negative indices count from the end; missing arguments trap instead of yielding `nil`.
 - Top-level `def` with or without parentheses around parameters. Calls may span lines and stand alone for their side effects. Define methods before calling them. Self-recursion is supported.
-- Decimal separators, integer constants, statement separators, `then`, `elsif`, statement `if`/`unless` and top-level `raise` guards. `Integer#times` supports `do`/`end` or braces, an optional block parameter, block-local names and updates to existing locals. Nonlocal exits are not supported.
+- Decimal separators, integer constants, `<<` and `>>` shifts, statement separators, `then`, `elsif`, statement `if`/`unless` and top-level `raise` guards. `!` tests truthiness; `&&` and `||` short-circuit and return an operand when both operands have compatible types.
+- `Integer#times`, `(first..last).each`, `(first...last).each`, `array.each` and `array.each_with_index` accept braces or `do`/`end`, block-local names, and updates to existing locals. `break` and `next` without values target the innermost loop. `Array.new(n) { |i| expression }` initializes integer elements in index order.
+- Required keyword arguments after positional parameters, `def self.name` on a class or module, and top-level `define_method(:name) { |arg| expression }` without captures. Module instance variables can be initialized before the singleton methods. Scalar library and native Rails signatures remain positional.
 - `ARGV[i].to_i` and `(ARGV[i] || integer_expression).to_i` support signed decimal prefixes and lazy defaults on missing arguments.
 - Methods can assign locals before their result expression. Results can use `if` or `unless` with a boolean condition and an `else` branch, an implicit return, explicit `return`, or a `return value if condition` guard.
 
 Each parameter, field and result has one inferred type: integer, nullable integer, boolean, string, integer array or a particular class. Method calls are resolved at compile time. Array and object assignments preserve identity across calls. Allocated arrays and objects live until program exit; there is no garbage collector.
 
+## Bloodshot short
+
+On Apple Silicon with Xcode command line tools and Ruby, run `nix shell nixpkgs#ffmpeg-headless -c bash video/render.sh`. It uses the pinned Bloodshot 0.1.1 Metal renderer to create `build/film/hgb.mp4`, `poster.png` and the editable `hgb.json`. Edit `video/hgb.rb` to change the cut.
+
 ## Loop, array and output benchmarks
+
+Compare trusted, unmodified Spinel benchmarks on CRuby 4 with `ruby --disable-gems bench/spinel.rb ./hgb /path/to/spinel build/results bm_fib bm_nqueens bm_sieve arrays`. The output directory must not exist. With `blood` and `hyperfine` on PATH, this checks both native executables against CRuby before measuring process wall time (3 warmups, 15 samples, compilation excluded). See `summary.json` and each case's `hyperfine.json`; failed comparisons are not timed.
 
 `bench/puts.rb` prints 50,000 integers. For `puts Array.new(count, value)`, hgb formats one line and repeats it in batches of at most 8 KiB, without allocating the array. Immediate `.length`, `.size` and indexed reads of a filled array also avoid the allocation. Arrays stored in variables or passed to methods retain normal aliasing. Compare output with `hgb --diff bench/puts.rb` before timing with stdout redirected away from the terminal.
 

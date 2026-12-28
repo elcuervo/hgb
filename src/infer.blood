@@ -40,11 +40,27 @@ priv fn Inference.assign(mut s: Inference, dest: u64, src: u64, at: Token) fails
     }
 }
 
+// Evaluate operands in source order. Resolve only the final argument list
+// into signature order so reordered keywords cannot reorder side effects.
+priv fn argument_at(p: Program, f: u64, args: Vec<u64>, i: u64) -> Option<u64> {
+    let positional = args.len() - p.functions[f].keywords.len()
+    if i < positional {
+        if !p.labels.is_empty() && p.labels.contains(args[i]) { return .None }
+        return .Some(args[i])
+    }
+    let label = p.functions[f].keywords[i - positional]
+    for j in positional..args.len() {
+        if p.labels.lookup(args[j]) is .Some(key) && key == label { return .Some(args[j]) }
+    }
+    .None
+}
+
 priv fn Inference.invoke(mut s: Inference, p: Program, id: u64, f: u64, args: Vec<u64>) fails { CompileError } {
     let at = p.nodes[id].at
     if args.len() != p.functions[f].params.len() { fail diagnostic(at, "wrong number of method arguments") }
     for i in 0..args.len() {
-        s.assign(p.functions[f].params[i], args[i], p.nodes[args[i]].at)?
+        let .Some(arg) = argument_at(p, f, args, i) else { fail diagnostic(at, "missing, duplicate or unexpected keyword argument") }
+        s.assign(p.functions[f].params[i], arg, p.nodes[arg].at)?
     }
     s.assign(id, p.functions[f].body, at)?
 }
@@ -65,7 +81,7 @@ priv fn Inference.statements(mut s: Inference, program: Program, stmts: Vec<Stat
                 s.require(index, .Int, program.nodes[index].at)?
                 s.require(value, .Int, program.nodes[value].at)?
             },
-            .Bind(_) | .Print(_) | .Evaluate(_) | .EndLoop => {},
+            .Bind(_) | .Print(_) | .Evaluate(_) | .EndLoop | .Break | .Next => {},
         }
     }
 }
@@ -84,7 +100,14 @@ priv fn infer(program: Program) -> Vec<Type> fails { CompileError } {
             match program.nodes[id].expr {
                 .Param => {},
                 .Nil => s.require(id, .Maybe, at)?,
-                .IsNil(_) => s.require(id, .Bool, at)?,
+                .IsNil(_) | .Not(_) => s.require(id, .Bool, at)?,
+                .Singleton(c) => s.require(id, .Object(c), at)?,
+                .Generate(count, index, value) => {
+                    s.require(count, .Int, at)?
+                    s.require(index, .Int, at)?
+                    s.require(value, .Int, program.nodes[value].at)?
+                    s.require(id, .Array, at)?
+                },
                 .Dup(array) => {
                     s.require(array, .Array, at)?
                     s.require(id, .Array, at)?
@@ -127,6 +150,14 @@ priv fn infer(program: Program) -> Vec<Type> fails { CompileError } {
                     s.require(id, .Int, at)?
                 },
                 .Read(binding) => s.assign(id, binding, at)?,
+                .Binary(.Left, a, b) => {
+                    s.require(b, .Int, at)?
+                    if s.types[a] is .Some(.Array) { s.require(id, .Array, at)? }
+                    else if s.types[a].is_some() || s.types[id] is .Some(.Int) | .Some(.Maybe) {
+                        s.require(a, .Int, at)?
+                        s.require(id, .Int, at)?
+                    } else if s.types[id] is .Some(.Array) { s.require(a, .Array, at)? }
+                },
                 .Binary(op, a, b) => {
                     s.require(a, .Int, at)?
                     s.require(b, .Int, at)?
@@ -150,7 +181,7 @@ priv fn infer(program: Program) -> Vec<Type> fails { CompileError } {
                     s.require(array, .Array, at)?
                     s.require(id, .Int, at)?
                 },
-                .Branch(_, yes, no) => {
+                .Branch(_, yes, no) | .Logical(_, yes, no) => {
                     s.assign(id, yes, program.nodes[yes].at)?
                     s.assign(id, no, program.nodes[no].at)?
                 },
