@@ -146,7 +146,7 @@ Dir.mktmpdir('hgb-syntax') do |dir|
 
   [
     'puts 1__0', 'puts 12_', 'puts 0_7', 'puts 9_223_372_036_854_775_808',
-    'A = 1; A = 2', 'A = ARGV.length', 'A = true', 'A = 2; A += 1',
+    'A = 1; A = 2', 'A = 2; A += 1',
     'true.times { puts 1 }', '2.times', '2.times { |i, j| puts i }',
     '2.times { |i; i| puts i }', '2.times { puts _1 }', 'next',
     'break', 'def bad; 2.times { return 3 }; 4; end',

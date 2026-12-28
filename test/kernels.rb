@@ -83,6 +83,48 @@ Dir.mktmpdir('hgb-kernels') do |dir|
       i += 1
     end
     p total
+    class Link
+      attr_reader :term, :tail
+      def initialize(term, tail)
+        @term = term
+        @tail = tail
+      end
+    end
+    def chain(first, second)
+      a = Link.new(first, Link.new(second, nil))
+      b = Link.new(second, nil)
+      acc = 0
+      6.times do |i|
+        cur = i == 3 ? nil : (i < 2 ? b : a)
+        while cur
+          acc += cur.term
+          cur = cur.tail
+        end
+        p cur.nil?
+        p acc
+      end
+      acc
+    end
+    p chain(7, 5)
+    p chain(-6, 2)
+    class Counter
+      attr_accessor :term, :tail
+      def initialize(n, tail)
+        @term = n
+        @tail = tail
+      end
+    end
+    head = Counter.new(3, Counter.new(1, nil))
+    value = 0
+    4.times do |i|
+      head.term = i
+      it = i < 0 ? nil : head
+      while it
+        value += it.term
+        it = it.tail
+      end
+    end
+    p value
     def tick(a)
       a[0] += 1
       a[0] + 1

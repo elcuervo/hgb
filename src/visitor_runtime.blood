@@ -1,0 +1,163 @@
+namespace hgb
+
+// Closed-world polymorphic programs keep ordinary Ruby method calls in
+// native code. Only their data is tagged. The object handle is the base
+// offset of its fields, never a pointer into a reallocating vector.
+priv const VISITOR_SUPPORT: str = """
+@derive(Copy, Eq)
+priv enum Cell { Nil, Int(i64), Bool(bool), Text(u64), Array(u64), Dict(u64), Object(u64, u64) }
+
+// Most lexical frames have one binding. Keep it inline, borrowing the
+// immutable text handle, and allocate a map only on a second distinct key.
+@derive(Copy)
+priv struct Frame { key: u64 = std.u64.MAX, value: Cell = .Nil, extra: u64 = std.u64.MAX }
+
+@inline
+priv fn number(x: Cell) -> i64 {
+    let .Int(n) = x else { assert false; return 0 }
+    n
+}
+
+@inline
+priv fn text_id(x: Cell) -> u64 {
+    let .Text(id) = x else { assert false; return 0 }
+    id
+}
+
+@inline
+priv fn base(x: Cell) -> u64 {
+    let .Object(_, offset) = x else { assert false; return 0 }
+    offset
+}
+
+@inline
+priv fn truth(x: Cell) -> bool { !(x is .Nil | .Bool(false)) }
+
+priv fn save_text(mut h: Heap, move s: str) -> Cell {
+    let i = h.texts.len()
+    h.texts.push(move s)
+    .Text(i)
+}
+
+priv fn save_array(mut h: Heap, move items: Vec<Cell>) -> Cell {
+    let i = h.arrays.len()
+    h.arrays.push(move items)
+    .Array(i)
+}
+
+priv fn push_item(mut h: Heap, a: Cell, item: Cell) -> Cell {
+    let .Array(i) = a else { assert false; return .Nil }
+    h.arrays[i].push(item)
+    a
+}
+
+@inline
+priv fn cell_length(h: Heap, value: Cell) -> i64 {
+    match value {
+        .Array(i) => h.arrays[i].len().to_i64(),
+        .Dict(i) => {
+            let frame = h.dicts[i]
+            if frame.key == std.u64.MAX { return 0 }
+            if frame.extra == std.u64.MAX { return 1 }
+            1 + h.overflow[frame.extra].len().to_i64()
+        },
+        .Text(i) => text_length(h.texts[i]),
+        _ => { assert false; 0 },
+    }
+}
+
+priv fn cell_read(mut h: Heap, a: Cell, index: Cell) -> Cell {
+    match a {
+        .Array(i) => {
+            let n = number(index)
+            let size = h.arrays[i].len().to_i64()
+            if n >= size || n < -size { return .Nil }
+            h.arrays[i][(if n < 0 { size + n } else { n }).to_u64()]
+        },
+        .Dict(i) => {
+            let frame = h.dicts[i]
+            let key = text_id(index)
+            if frame.key == std.u64.MAX { return .Nil }
+            if frame.key == key || h.texts[frame.key] == h.texts[key] { return frame.value }
+            if frame.extra == std.u64.MAX { return .Nil }
+            h.overflow[frame.extra].lookup(h.texts[key]) ?? Cell.Nil
+        },
+        .Text(i) => {
+            let n = number(index)
+            let length = text_length(h.texts[i])
+            if n >= length || n < -length { return .Nil }
+            let s = text_read(h.texts[i], n)
+            save_text(mut h, move s)
+        },
+        _ => { assert false; .Nil },
+    }
+}
+
+priv fn cell_write(mut h: Heap, a: Cell, index: Cell, value: Cell) {
+    match a {
+        .Dict(i) => {
+            let key = text_id(index)
+            let frame = h.dicts[i]
+            if frame.key == std.u64.MAX || frame.key == key || h.texts[frame.key] == h.texts[key] {
+                h.dicts[i].key = key
+                h.dicts[i].value = value
+                return
+            }
+            if frame.extra == std.u64.MAX {
+                h.dicts[i].extra = h.overflow.len()
+                h.overflow.push(Map.new())
+            }
+            h.overflow[h.dicts[i].extra].insert(h.texts[key].clone(), value)
+        },
+        .Array(i) => {
+            let n = number(index)
+            let pos = if n < 0 { h.arrays[i].len() - n.unsigned_abs() } else { n.to_u64() }
+            while h.arrays[i].len() <= pos { h.arrays[i].push(Cell.Nil) }
+            h.arrays[i][pos] = value
+        },
+        _ => assert false,
+    }
+}
+
+@inline
+priv fn same(h: Heap, x: Cell, y: Cell) -> bool {
+    if x is .Text(a) && y is .Text(b) { return h.texts[a] == h.texts[b] }
+    if x is .Array(_) | .Dict(_) { assert y is .Nil }
+    x == y
+}
+
+@inline
+priv fn ordered(h: Heap, x: Cell, y: Cell) -> i64 {
+    if x is .Text(a) && y is .Text(b) {
+        if h.texts[a] < h.texts[b] { return -1 }
+        if h.texts[a] == h.texts[b] { return 0 }
+        return 1
+    }
+    let a = number(x)
+    let b = number(y)
+    if a < b { -1 } else if a == b { 0 } else { 1 }
+}
+
+@inline
+priv fn cell_add(mut h: Heap, x: Cell, y: Cell) -> Cell {
+    if x is .Text(a) && y is .Text(b) {
+        let text = std.text.concat(h.texts[a], h.texts[b])
+        return save_text(mut h, move text)
+    }
+    .Int(number(x) + number(y))
+}
+
+priv fn cell_show(h: Heap, x: Cell) -> str {
+    match x {
+        .Nil => "", .Bool(b) => std.text.show(b), .Int(n) => std.text.show(n),
+        .Text(i) => h.texts[i].clone(), _ => { assert false; "" },
+    }
+}
+
+priv fn cell_print(h: Heap, x: Cell, debug: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if debug && x is .Text(i) { inspect_text(h.texts[i])?; return }
+    if debug && x is .Nil { puts_text("nil")?; return }
+    puts_text(cell_show(h, x))?
+}
+
+"""

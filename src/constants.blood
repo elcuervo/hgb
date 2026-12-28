@@ -1,0 +1,14 @@
+namespace hgb
+
+// A method can be called while a later constant is still being initialized.
+// Store real types in separate slots; references remain pool handles.
+priv fn emit_constants(mut e: Emitter, p: Program, types: Vec<Type>) {
+    if p.runtime_constants.is_empty() { return }
+    e.out.push("priv struct Constants {\n")
+    for id in p.runtime_constants {
+        let ty = if wide_value(e.wide, id) { "std.bigint.BigInt" } else { type_name(types[id]) }
+        e.out.push("    c$id: Option<$ty> = .None\n")
+    }
+    e.out.push("}\n\n")
+    e.out.push("@inline\npriv fn constant_value<T: std.Clone>(slot: Option<T>) -> T {\n    let .Some(value) = slot else { assert false }\n    value.clone()\n}\n\n")
+}

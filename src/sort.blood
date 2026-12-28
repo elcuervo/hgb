@@ -1,0 +1,15 @@
+namespace hgb
+
+priv const SORT_SUPPORT: str = """
+// Store the yielded value, not its index: the key block may mutate the
+// receiver. Vec.sort_by is stable, so equal keys retain their yield order.
+priv struct KeyedInteger { key: i64, value: Option<i64> }
+
+priv fn sorted_values(move items: Vec<KeyedInteger>) -> RArray {
+    items.sort_by(|a, b| std.Ord.cmp(a.key, b.key))
+    let result = array_dense(Vec.with_capacity(items.len()))
+    for item in items { result.push(item.value) }
+    move result
+}
+
+"""

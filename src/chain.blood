@@ -1,0 +1,65 @@
+namespace hgb
+
+@derive(Copy)
+priv struct Chain { cursor: u64, total: u64, class_id: u64, item: u64, link: u64 }
+
+priv fn chain_field(p: Program, id: u64, cursor: u64, c: u64) -> Option<u64> {
+    let .Send(name, args) = p.nodes[id].expr else { return .None }
+    if args.len() != 1 || !reads_slot(p, args[0], cursor) { return .None }
+    let .Some(index) = p.classes[c].methods.lookup(name) else { return .None }
+    let f = p.functions[index]
+    if !f.statements.is_empty() { return .None }
+    let .Field(slot, field) = p.nodes[f.body].expr else { return .None }
+    if slot == f.params[0] { .Some(field) } else { .None }
+}
+
+// A repeated fold over a nullable linked structure can reuse a previous
+// sum only if both fields are immutable and the pool never reuses handles.
+priv fn chain_fold(p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64, arena: Arena) -> Option<Chain> {
+    if at + 3 >= stmts.len() || !(stmts[at + 3] is .EndLoop) { return .None }
+    let .While(guard, false) = stmts[at] else { return .None }
+    let .Read(cursor) = p.nodes[guard].expr else { return .None }
+    let .MaybeObject(c) = types[cursor] else { return .None }
+    let .Store(total, sum) = stmts[at + 1] else { return .None }
+    let .Store(next, rhs) = stmts[at + 2] else { return .None }
+    if next != cursor || types[total] != .Int { return .None }
+    let .Binary(.Plus, old, term) = p.nodes[sum].expr else { return .None }
+    if !reads_slot(p, old, total) { return .None }
+    let .Some(item) = chain_field(p, term, cursor, c) else { return .None }
+    let .Some(link) = chain_field(p, rhs, cursor, c) else { return .None }
+    if types[item] != .Int || types[link] != .MaybeObject(c) { return .None }
+    for pools in arena.pools.values_view() { if pools.contains(c) { return .None } }
+    for node in p.nodes {
+        if node.expr is .SetField(_, field, _) && (field == item || field == link) { return .None }
+    }
+    .Some(Chain { cursor, total, class_id: c, item, link })
+}
+
+// Cold visits retain the original, individually checked additions. Cache
+// only nonnegative terms with a representable sum. Then every prefix lies
+// between the next starting value and its checked final result.
+priv fn chain_code(id: u64, walk: Chain) -> str {
+    let cursor = "v${walk.cursor}"
+    let total = "v${walk.total}"
+    let pool = "objects.pool${walk.class_id}"
+    """
+    if $cursor == root$id {
+        $total += delta$id
+        $cursor = std.u64.MAX
+    } else {
+        let start$id = $cursor
+        let before$id = $total
+        let positive$id = before$id >= 0
+        while $cursor != std.u64.MAX {
+            let term$id = $pool[$cursor].f${walk.item}
+            positive$id = positive$id && term$id >= 0
+            $total += term$id
+            $cursor = $pool[$cursor].f${walk.link}
+        }
+        if positive$id {
+            root$id = start$id
+            delta$id = $total - before$id
+        }
+    }
+    """
+}

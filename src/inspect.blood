@@ -263,7 +263,7 @@ priv fn inspect_stages(source: str, graph: bool, opts: PassOptions, mut snapshot
             snapshot.nodes[id].folded = .Some(n)
         }
     }
-    let types = infer(p)?
+    let types = program_types(p)?
     for id in 0..snapshot.nodes.len() { snapshot.nodes[id].inferred = ruby_type(types[id]) }
     snapshot.types = type_listing(p, types)
     let generated = generate(p, types, opts)

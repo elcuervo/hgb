@@ -1,0 +1,31 @@
+namespace hgb
+
+// A literal printf format can reuse the native template emitter, including
+// its left-to-right evaluation of embedded expressions and byte escaping.
+priv fn printf_format(p: Program, at: Token, args: Vec<u64>) -> (Vec<str>, Vec<u8>) fails { CompileError } {
+    if args.is_empty() { fail diagnostic(at, "printf requires a format") }
+    let .Text(format) = p.nodes[args[0]].expr else { fail diagnostic(at, "expected literal printf format") }
+    let parts: Vec<str> = []
+    let codes: Vec<u8> = []
+    let start: u64 = 0
+    let pos: u64 = 0
+    let part = ""
+    while pos < format.len() {
+        if format.byte(pos) != '%' { pos += 1; continue }
+        part.push(format[start..pos])
+        pos += 1
+        if pos == format.len() { fail diagnostic(at, "incomplete printf format") }
+        let code = format.byte(pos)
+        pos += 1
+        start = pos
+        if code == '%' { part.push("%"); continue }
+        if !(code is 'd' | 'i' | 's') { fail diagnostic(at, "unsupported printf directive") }
+        parts.push(move part)
+        part = ""
+        codes.push(code)
+    }
+    if codes.len() + 1 != args.len() { fail diagnostic(at, "wrong number of printf arguments") }
+    part.push(format[start..format.len()])
+    parts.push(move part)
+    (move parts, move codes)
+}

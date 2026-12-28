@@ -14,7 +14,11 @@ priv fn isolated_pools(p: Program, types: Vec<Type>, values: Vec<bool>) -> Vec<b
             if object_class(types[field]) is .Some(target) && target != c { isolated[target] = false }
         }
     }
-    for ty in types { if ty is .Objects(c) | Type.MaybeObjects(c) { isolated[c] = false } }
+    for ty in types { if ty is .Objects(c) | Type.MaybeObjects(c) | .Parts(c) | .Part(c) { isolated[c] = false } }
+    // A constant can supply an old receiver through a call with no arguments.
+    for slot in p.runtime_constants {
+        if object_class(types[slot]) is .Some(c) { isolated[c] = false }
+    }
     move isolated
 }
 
@@ -33,6 +37,7 @@ priv fn ArenaLoop.read(mut s: ArenaLoop, types: Vec<Type>, slot: u64) {
 priv fn ArenaLoop.expr(mut s: ArenaLoop, p: Program, types: Vec<Type>, id: u64) {
     match p.nodes[id].expr {
         .Read(slot) | .Field(slot, _) | .Narrow(slot, _) => s.read(types, slot),
+        .Builtin("constant", _) => {},
         .SetField(slot, _, value) => {
             s.read(types, slot)
             s.expr(p, types, value)

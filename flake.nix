@@ -147,6 +147,11 @@
             ruby --disable-gems ${./test/csv.rb} hgb
             ruby --disable-gems ${./test/records.rb} hgb
             ruby --disable-gems ${./test/poly.rb} hgb
+            ruby --disable-gems ${./test/visitors.rb} hgb
+            ruby --disable-gems ${./test/threads.rb} hgb
+            ruby --disable-gems ${./test/modules.rb} hgb
+            ruby --disable-gems ${./test/sort.rb} hgb ${./bench/spinel.rb}
+            ruby --disable-gems ${./test/render.rb} hgb
             ruby --disable-gems ${./test/objects.rb} hgb
             ruby --disable-gems ${./test/sparse.rb} hgb
             bash ${./test/profile.sh} "$(type -P hgb)"

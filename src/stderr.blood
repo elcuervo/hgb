@@ -1,0 +1,23 @@
+namespace hgb
+
+priv const STDERR_SUPPORT: str = """
+priv fn stderr_line(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes(bytes)?
+    if bytes.len == 0 || bytes[bytes.len - 1] != 10 { std.sys.Stdio.write_err_bytes("\\n")? }
+}
+
+"""
+
+priv fn stderr_value(ty: Type, id: u64) -> str {
+    match ty {
+        .Text => "stderr_line(t$id)?",
+        .Buffer => "stderr_line(buffers[t$id].data)?",
+        .Float => "stderr_line(float_text(t$id))?",
+        .Maybe => "stderr_line(maybe_text(t$id))?",
+        .Array => "for i in 0..arrays[t$id].len() { stderr_line(maybe_text(array_at(arrays[t$id], i)))? }",
+        .Floats => "for value in floats[t$id] { stderr_line(float_text(value))? }",
+        .Pair => "stderr_line(maybe_text(t$id.first))?; stderr_line(float_text(t$id.second))?",
+        .Entry => "match t$id { .Text(s) => stderr_line(s)?, .Number(n) => stderr_line(std.text.show(n))?, .Nil => stderr_line(\"\")? }",
+        _ => "stderr_line(std.text.show(t$id))?",
+    }
+}

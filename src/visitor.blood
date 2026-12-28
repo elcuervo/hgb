@@ -1,0 +1,339 @@
+namespace hgb
+
+// A class test may join unrelated layouts at the same parameter, field or
+// return (including a recursive return). Keep the existing monomorphic ABI
+// for ordinary programs; validate the smaller tagged ABI before emission.
+priv fn program_types(p: Program) -> Vec<Type> fails { CompileError } {
+    if !p.visitor || p.threaded {
+        let types = infer(p)?
+        if !p.workers.is_empty() { check_threads(p, types)? }
+        return types
+    }
+    for d in p.declarations {
+        if !(d.ty is .Object(_)) { fail diagnostic(p.nodes[d.id].at, "type annotations require the monomorphic backend") }
+    }
+    let types = Vec.filled(p.nodes.len(), Type.Cell)
+    for id in 0..p.nodes.len() {
+        let at = p.nodes[id].at
+        if p.labels.contains(id) { fail diagnostic(at, "keyword arguments in polymorphic calls are unsupported") }
+        match p.nodes[id].expr {
+            .Call(f, args) => {
+                if p.functions[f].params.len() != args.len() { fail diagnostic(at, "wrong number of method arguments") }
+            },
+            .Send(name, args) => {
+                let valid = for c in p.classes {
+                    if c.methods.lookup(name) is .Some(f) && p.functions[f].params.len() == args.len() { break true }
+                } else { false }
+                if !valid { fail diagnostic(at, "no matching method '$name' for tagged receiver") }
+            },
+            .Builtin(name, _) => {
+                if !(name is "hash" | "slice" | "to_i" | "to_s" | "push") {
+                    fail diagnostic(at, "unsupported operation '$name' on tagged values")
+                }
+            },
+            .Param | .Nil | .Integer(_) | .Text(_) | .Boolean(_) | .Read(_) | .Binary(_, _, _) |
+            .New(_, _) | .Field(_, _) | .SetField(_, _, _) | .Logical(_, _, _) | .Not(_) | .IsNil(_) |
+            .IsA(_, _) | .Narrow(_, _) | .Generate(_, _, _) | .Array(_) | .Index(_, _) | .Length(_) |
+            .Branch(_, _, _) | .Template(_, _) => {},
+            _ => fail diagnostic(at, "unsupported expression in a class-pattern program"),
+        }
+    }
+    check_visitor_statements(p, p.main)?
+    for f in p.functions { check_visitor_statements(p, f.statements)? }
+    move types
+}
+
+priv fn check_visitor_statements(p: Program, stmts: Vec<Statement>) fails { CompileError } {
+    for stmt in stmts {
+        if stmt is .Write(id, _, .Some(_), _) | .Putc(id) | .Raise(id) | .PrintRaw(id) {
+            fail diagnostic(p.nodes[id].at, "unsupported statement in a class-pattern program")
+        }
+    }
+}
+
+priv fn visitor_immutable(stmts: Vec<Statement>) -> bool {
+    for stmt in stmts { if stmt is .Write(_, _, _, _) | .Push(_, _) { return false } }
+    true
+}
+
+// Heap reads in a recursive expression are stable only when no operation
+// in this closed program writes existing storage. Allocation in the caller
+// is harmless: handles are never reused. Only cache a recursive expression
+// over self and one object, with no calls except readers and itself.
+priv fn stable_heap(p: Program) -> bool {
+    if !visitor_immutable(p.main) { return false }
+    for f in p.functions { if !visitor_immutable(f.statements) { return false } }
+    for node in p.nodes {
+        if node.expr is .SetField(_, _, _) | .Builtin("push", _) | .Binary(.Left, _, _) { return false }
+    }
+    true
+}
+
+priv fn visitor_pure(p: Program, f: u64, id: u64, mut recursive: bool) -> bool {
+    match p.nodes[id].expr {
+        .Nil | .Integer(_) | .Boolean(_) | .Read(_) | .Field(_, _) => true,
+        .IsA(a, _) | .IsNil(a) | .Not(a) | .Length(a) => visitor_pure(p, f, a, mut recursive),
+        .Index(a, b) | .Binary(_, a, b) | .Logical(_, a, b) => visitor_pure(p, f, a, mut recursive) && visitor_pure(p, f, b, mut recursive),
+        .Branch(c, a, b) => visitor_pure(p, f, c, mut recursive) && visitor_pure(p, f, a, mut recursive) && visitor_pure(p, f, b, mut recursive),
+        .Send(name, args) => {
+            for c in p.classes {
+                let .Some(target) = c.methods.lookup(name) else { continue }
+                if target == f { recursive = true; continue }
+                let getter = p.functions[target]
+                if !getter.statements.is_empty() || !(p.nodes[getter.body].expr is .Field(_, _)) { return false }
+            }
+            for arg in args { if !visitor_pure(p, f, arg, mut recursive) { return false } }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv struct Visitor {
+    out: str = "namespace program\n\n"
+    offsets: Vec<u64>
+    io: bool = false
+}
+
+priv fn Visitor.line(mut s: Visitor, text: str) { s.out.push(text); s.out.push("\n") }
+
+priv fn Visitor.call(s: Visitor, f: u64, args: Vec<u64>) -> str {
+    let call = "method$f(mut h"
+    for arg in args { call.push(", t$arg") }
+    call.push(if s.io { ")?" } else { ")" })
+    move call
+}
+
+priv fn Visitor.args(mut s: Visitor, p: Program, args: Vec<u64>) {
+    for arg in args { s.expr(p, arg) }
+}
+
+priv fn Visitor.expr(mut s: Visitor, p: Program, id: u64) {
+    let binding = "let t$id = "
+    match p.nodes[id].expr {
+        .Read(slot) | .Narrow(slot, _) => s.line("${binding}v$slot"),
+        .Nil => s.line("${binding}Cell.Nil"),
+        .Boolean(value) => s.line("${binding}Cell.Bool($value)"),
+        .Integer(n) => s.line("${binding}Cell.Int($n)"),
+        .Text(text) => {
+            let q = ""
+            q.push_quoted(text)
+            s.line("${binding}save_text(mut h, ${q.replace("$", "\\x24")})")
+        },
+        .Template(parts, args) => {
+            s.line("let str$id = \"\"")
+            for i in 0..parts.len() {
+                let q = ""
+                q.push_quoted(parts[i])
+                s.line("str$id.push(${q.replace("$", "\\x24")})")
+                if i < args.len() {
+                    s.expr(p, args[i])
+                    s.line("str$id.push(cell_show(h, t${args[i]}))")
+                }
+            }
+            s.line("${binding}save_text(mut h, move str$id)")
+        },
+        .Field(slot, field) => s.line("${binding}h.fields[base(v$slot) + ${s.offsets[field]}]"),
+        .SetField(slot, field, value) => {
+            s.expr(p, value)
+            s.line("h.fields[base(v$slot) + ${s.offsets[field]}] = t$value")
+            s.line("${binding}t$value")
+        },
+        .New(c, args) => {
+            s.args(p, args)
+            s.line("${binding}Cell.Object($c, h.fields.len())")
+            if args.is_empty() { s.line("h.fields.push(Cell.Nil)") }
+            for field in p.classes[c].fields {
+                for i in 0..args.len() {
+                    if new_field(p, c, i, args[i]) == field { s.line("h.fields.push(t${args[i]})"); break }
+                }
+            }
+        },
+        .Send(name, args) => {
+            s.args(p, args)
+            let receiver = args[0]
+            let writer = name.ends_with("=")
+            let result = if writer { "let _ = " } else { binding.clone() }
+            s.line("${result}match t$receiver {")
+            for c in 0..p.classes.len() {
+                let .Some(f) = p.classes[c].methods.lookup(name) else { continue }
+                if p.functions[f].params.len() != args.len() { continue }
+                if p.functions[f].statements.is_empty() && p.nodes[p.functions[f].body].expr is .Field(_, field) {
+                    s.line(".Object($c, pos) => h.fields[pos + ${s.offsets[field]}],")
+                } else { s.line(".Object($c, _) => ${s.call(f, args)},") }
+            }
+            s.line("_ => { assert false; Cell.Nil },\n}")
+            if writer { s.line("${binding}t${args[1]}") }
+        },
+        .Call(f, args) => {
+            s.args(p, args)
+            let call = s.call(f, args)
+            s.line("$binding$call")
+        },
+        .IsA(arg, ty) => {
+            s.expr(p, arg)
+            let pattern = match ty { .Object(c) => ".Object($c, _)", .Int => ".Int(_)", .Text => ".Text(_)", .Array => ".Array(_)", _ => { assert false; "" } }
+            s.line("${binding}Cell.Bool(t$arg is $pattern)")
+        },
+        .IsNil(arg) => { s.expr(p, arg); s.line("${binding}Cell.Bool(t$arg is .Nil)") },
+        .Not(arg) => { s.expr(p, arg); s.line("${binding}Cell.Bool(!truth(t$arg))") },
+        .Branch(cond, a, b) => {
+            s.expr(p, cond)
+            s.line("${binding}if truth(t$cond) {")
+            s.expr(p, a)
+            s.line("t$a\n} else {")
+            s.expr(p, b)
+            s.line("t$b\n}")
+        },
+        .Logical(and_op, a, b) => {
+            s.expr(p, a)
+            let neg = if and_op { "" } else { "!" }
+            s.line("${binding}if ${neg}truth(t$a) {")
+            s.expr(p, b)
+            s.line("t$b\n} else { t$a }")
+        },
+        .Binary(op, a, b) => {
+            s.expr(p, a)
+            s.expr(p, b)
+            let result = match op {
+                .Plus => "cell_add(mut h, t$a, t$b)",
+                .Eq => "Cell.Bool(same(h, t$a, t$b))", .Ne => "Cell.Bool(!same(h, t$a, t$b))",
+                .Lt | .Le | .Gt | .Ge => "Cell.Bool(${binary(op, "ordered(h, t$a, t$b)", "0")})",
+                .Left => "if t$a is .Array(_) { push_item(mut h, t$a, t$b) } else { Cell.Int(integer_shift(number(t$a), number(t$b), true)) }",
+                _ => "Cell.Int(${binary(op, "number(t$a)", "number(t$b)")})",
+            }
+            s.line("$binding$result")
+        },
+        .Index(array, key) => {
+            s.expr(p, array)
+            s.expr(p, key)
+            s.line("${binding}cell_read(mut h, t$array, t$key)")
+        },
+        .Length(a) => { s.expr(p, a); s.line("${binding}Cell.Int(cell_length(h, t$a))") },
+        .Array(items) => {
+            s.args(p, items)
+            s.line("let items$id: Vec<Cell> = []")
+            for item in items { s.line("items$id.push(t$item)") }
+            s.line("${binding}save_array(mut h, move items$id)")
+        },
+        .Generate(n, index, value) => {
+            s.expr(p, n)
+            s.line("assert number(t$n) >= 0\nlet items$id: Vec<Cell> = []\nfor i$id in 0..number(t$n).to_u64() {")
+            s.line("let v$index = Cell.Int(i$id.to_i64())")
+            s.expr(p, value)
+            s.line("items$id.push(t$value)\n}\n${binding}save_array(mut h, move items$id)")
+        },
+        .Builtin("hash", args) => {
+            s.line("${binding}Cell.Dict(h.dicts.len())\nh.dicts.push(Frame {})")
+            let i: u64 = 0
+            while i < args.len() {
+                s.expr(p, args[i]); s.expr(p, args[i + 1])
+                s.line("cell_write(mut h, t$id, t${args[i]}, t${args[i + 1]})")
+                i += 2
+            }
+        },
+        .Builtin(name, args) => {
+            s.args(p, args)
+            let a = args[0]
+            match name {
+                "push" => s.line("${binding}push_item(mut h, t$a, t${args[1]})"),
+                "slice" => {
+                    s.line("let str$id = text_slice(h.texts[text_id(t$a)], number(t${args[1]}), number(t${args[2]}))")
+                    s.line("${binding}save_text(mut h, move str$id)")
+                },
+                "to_i" => s.line("${binding}Cell.Int(argv_integer(h.texts[text_id(t$a)]))"),
+                "to_s" => s.line("let str$id = cell_show(h, t$a)\n${binding}save_text(mut h, move str$id)"),
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+priv fn Visitor.statements(mut s: Visitor, p: Program, stmts: Vec<Statement>) {
+    for stmt in stmts {
+        match stmt {
+            .Bind(id) => { s.expr(p, id); s.line("let v$id = t$id") },
+            .Store(slot, id) => { s.expr(p, id); s.line("v$slot = t$id") },
+            .Evaluate(id) => s.expr(p, id),
+            .While(id, until) => {
+                s.line("while true {")
+                s.expr(p, id)
+                let stop = if until { "" } else { "!" }
+                s.line("if ${stop}truth(t$id) { break }")
+            },
+            .If(id, inverted) => {
+                s.expr(p, id)
+                let neg = if inverted { "!" } else { "" }
+                s.line("if ${neg}truth(t$id) {")
+            },
+            .Else => s.line("} else {"), .EndIf | .EndLoop => s.line("}"),
+            .Break => s.line("break"), .Next => s.line("continue"),
+            .Exit(.None) => s.line("return Cell.Nil"),
+            .Exit(.Some(id)) => { s.expr(p, id); s.line("return t$id") },
+            .Push(slot, value) => { s.expr(p, value); s.line("let _ = push_item(mut h, v$slot, t$value)") },
+            .Write(slot, index, .None, value) => {
+                s.expr(p, index); s.expr(p, value)
+                s.line("cell_write(mut h, v$slot, t$index, t$value)")
+            },
+            .Print(.None) => s.line("puts_text(\"\")?"),
+            .Print(.Some(id)) | .Debug(id) => {
+                s.expr(p, id)
+                let debug = stmt is .Debug(_)
+                s.line("cell_print(h, t$id, $debug)?")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+priv fn visitor_code(p: Program, opts: PassOptions) -> Emitter {
+    let s = Visitor { offsets: Vec.filled(p.nodes.len(), 0u64) }
+    let passes = Passes { opts }
+    let cache = Vec.filled(p.functions.len(), false)
+    for layout in p.classes {
+        for i in 0..layout.fields.len() { s.offsets[layout.fields[i]] = i }
+    }
+    s.line(BUFFER_SUPPORT)
+    s.line(INSPECT_TEXT_SUPPORT)
+    s.line(ARG_INT_SUPPORT)
+    s.line(SHIFT_SUPPORT)
+    s.line(VISITOR_SUPPORT)
+    s.line("priv struct Heap {\nfields: Vec<Cell> = []\ntexts: Vec<str> = []\narrays: Vec<Vec<Cell>> = []\ndicts: Vec<Frame> = []\noverflow: Vec<Map<str, Cell>> = []")
+    let stable = stable_heap(p)
+    for i in 0..p.functions.len() {
+        let f = p.functions[i]
+        for stmt in f.statements { if output_statement(stmt) { s.io = true } }
+        if !stable || f.owner.is_none() || f.params.len() != 2 || !f.statements.is_empty() { continue }
+        let recursive = false
+        if !visitor_pure(p, i, f.body, mut recursive) || !recursive { continue }
+        cache[i] = choose_pass(mut passes, p, f.body, "recursion", opts.recursion, true)
+        if opts.explain { passes.report.push("immutable recursive visitor; key by receiver and argument identity\n") }
+        if cache[i] { s.line("cache$i: Map<u64, Cell> = Map.new()\nowner$i: Cell = .Nil") }
+    }
+    s.line("}")
+    let effects = if s.io { " needs { std.sys.Stdio } fails { std.sys.IoError }" } else { "" }
+    for i in 0..p.functions.len() {
+        let f = p.functions[i]
+        s.out.push("priv fn method$i(mut h: Heap")
+        for arg in f.params { s.out.push(", arg$arg: Cell") }
+        s.line(") -> Cell$effects {")
+        for arg in f.params { s.line("let v$arg = arg$arg") }
+        if cache[i] {
+            let receiver = f.params[0]
+            let arg = f.params[1]
+            s.line("if h.owner$i != v$receiver { h.cache$i = Map.new(); h.owner$i = v$receiver }")
+            s.line("if v$arg is .Object(_, key) && h.cache$i.lookup(key) is .Some(hit) { return hit }")
+        }
+        s.statements(p, f.statements)
+        s.expr(p, f.body)
+        if cache[i] {
+            s.line("if h.owner$i == v${f.params[0]} && v${f.params[1]} is .Object(_, pos) { h.cache$i.insert(pos, t${f.body}) }")
+        }
+        s.line("t${f.body}\n}")
+    }
+    s.line("pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\nlet h = Heap {}")
+    s.statements(p, p.main)
+    s.line("}")
+    Emitter { out: move s.out, arrays: false, passes: move passes }
+}

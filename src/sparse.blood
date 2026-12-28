@@ -19,6 +19,41 @@ priv fn maybe_text(value: Option<i64>) -> str {
 
 """
 
+// Rows share the sparse representation of integer arrays. Only valid
+// pool offsets enter the payload; missing entries use the same nil bitmap.
+priv const ROW_SUPPORT: str = """
+@inline
+priv fn row_handle(id: u64) -> Option<i64> {
+    if id == std.u64.MAX { return .None }
+    .Some(id.to_i64())
+}
+
+@inline
+priv fn row_at(rows: RArray, index: i64) -> u64 {
+    if array_read(rows, index) is .Some(id) { return id.to_u64() }
+    std.u64.MAX
+}
+
+"""
+
+priv const ARRAY_INSPECT_SUPPORT: str = """
+priv fn inspect_row(arrays: Vec<RArray>, row: u64) -> str {
+    if row == std.u64.MAX { return "nil" }
+    inspect_array(arrays[row])
+}
+
+priv fn inspect_array(values: RArray) -> str {
+    let out = "["
+    for i in 0..values.len() {
+        if i > 0 { out.push(", ") }
+        out.push(inspect_integer(array_at(values, i)))
+    }
+    out.push("]")
+    move out
+}
+
+"""
+
 priv const ARRAY_SUPPORT: str = """
 // CRuby limits the size of a 64-bit VALUE array to LONG_MAX / sizeof(VALUE).
 priv const ARRAY_MAX: u64 = 1152921504606846975

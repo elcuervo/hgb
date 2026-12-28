@@ -1,0 +1,79 @@
+namespace hgb
+
+// A worker receives one scalar and has no captured locals. Discover the
+// mutable layouts reachable from constants, including fields and elements.
+// Writes through aliases of these layouts are not safe under snapshotting.
+priv fn share_type(p: Program, types: Vec<Type>, mut shared: Vec<Type>, ty: Type) {
+    if shared.contains(ty) || value_field(ty) || ty == .Text { return }
+    shared.push(ty)
+    match ty {
+        .Rows => share_type(p, types, mut shared, .Array),
+        .MaybeArray => share_type(p, types, mut shared, .Array),
+        .Array => share_type(p, types, mut shared, .MaybeArray),
+        .Objects(c) | Type.MaybeObjects(c) => {
+            if ty == .Objects(c) { shared.push(Type.MaybeObjects(c)) } else { shared.push(.Objects(c)) }
+            share_type(p, types, mut shared, .Object(c))
+        },
+        .Parts(c) | .Part(c) => share_type(p, types, mut shared, .Object(c)),
+        .Object(c) | .MaybeObject(c) => {
+            if ty == .Object(c) { shared.push(.MaybeObject(c)) } else { shared.push(.Object(c)) }
+            for field in p.classes[c].fields { share_type(p, types, mut shared, types[field]) }
+        },
+        Type.Buffers => share_type(p, types, mut shared, .Buffer),
+        _ => {},
+    }
+}
+
+priv fn check_write(p: Program, types: Vec<Type>, shared: Vec<Type>, slot: u64) fails { CompileError } {
+    if shared.contains(types[slot]) || types[slot] == Type.Poly {
+        fail diagnostic(p.nodes[slot].at, "Thread.new requires read-only shared data")
+    }
+}
+
+priv fn check_threads(p: Program, types: Vec<Type>) fails { CompileError } {
+    let mapped = Set.new<u64>()
+    let shared: Vec<Type> = []
+    for id in p.runtime_constants { share_type(p, types, mut shared, types[id]) }
+    if !p.array_constants.is_empty() { share_type(p, types, mut shared, .Array) }
+    for c in 0..p.classes.len() {
+        if p.classes[c].singleton { share_type(p, types, mut shared, .Object(c)) }
+    }
+    for node in p.nodes {
+        match node.expr {
+            .MapRange(_, _, _, index, body) | .Generate(_, index, body) => {
+                if !p.workers.contains(body) { continue }
+                let .New(_, fields) = p.nodes[body].expr else { assert false; return }
+                let .Call(_, args) = p.nodes[fields[0]].expr else { assert false; return }
+                if !reads_slot(p, args[0], index) { fail diagnostic(node.at, "pass the map index to Thread.new") }
+                let _ = mapped.insert(body)
+            },
+            .Binary(.Left, slot, _) | .SetField(slot, _, _) => check_write(p, types, shared, slot)?,
+            .Builtin(name, args) => {
+                if name is "setbyte" | "delete" | "shift" | "pop" | "push" | "reverse!" { check_write(p, types, shared, args[0])? }
+                if (name is "global_set" | "stderr_puts") || name.starts_with("file_") {
+                    fail diagnostic(node.at, "Thread.new cannot share globals or files")
+                }
+            },
+            _ => {},
+        }
+    }
+    for f in p.functions {
+        for stmt in f.statements {
+            if output_statement(stmt) { fail diagnostic(p.nodes[f.body].at, "Thread.new requires methods without output") }
+            if stmt is .Write(slot, _, _, _) | .Push(slot, _) { check_write(p, types, shared, slot)? }
+        }
+    }
+    for id in p.workers.keys_view() {
+        let at = p.nodes[id].at
+        if !mapped.contains(id) { fail diagnostic(at, "Thread.new requires an enclosing range map or Array.new block") }
+        let .Some(f) = p.workers.lookup(id) else { assert false; return }
+        for stmt in p.functions[f].statements {
+            if stmt is .Exit(_) { fail diagnostic(at, "return from a Thread.new block is unsupported") }
+        }
+        let body = p.functions[f].body
+        if types[body] == .Array && p.nodes[body].expr is .Array(_) { continue }
+        if value_field(types[body]) || types[body] == .Text { continue }
+        fail diagnostic(at, "Thread.new must return a scalar, String or fresh integer array")
+    }
+}
+

@@ -53,7 +53,7 @@ priv fn primitive(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
         "even?" => "(${as_int(types, a)} & 1) == 0",
         "odd?" => "(${as_int(types, a)} & 1) != 0",
         "succ" => "${as_int(types, a)} + 1",
-        "chr" => as_int(types, a),
+        "chr" | "decimal" => as_int(types, a),
         "Math.sqrt" => "float_sqrt(${as_float(types, a)})",
         "Math.sin" => "float_sin(${as_float(types, a)})",
         "Math.cos" => "float_cos(${as_float(types, a)})",
@@ -68,6 +68,7 @@ priv fn primitive(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
             else { "${prefix}dict_has(collections, t$a, t${args[1]})" }
         },
         "empty?" => "arrays[t$a].len() == 0",
+        "inspect" => if types[a] == .MaybeArray { "inspect_row(arrays, t$a)" } else { "inspect_array(arrays[t$a])" },
         "slice" => "${string_kind(types[a])}_slice(${string_ref(types, a)}, ${as_int(types, args[1])}, ${as_int(types, args[2])})",
         "strip" => "text_strip(t$a)",
         "bytes" => "${string_kind(types[a])}_bytes(mut arrays, ${string_ref(types, a)})",

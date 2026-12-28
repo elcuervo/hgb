@@ -1,0 +1,62 @@
+namespace hgb
+
+// Ruby's return type changes at zero precision. Keep the native type of
+// the operation distinct from any subsequent widening of its result slot.
+priv fn round_type(p: Program, args: Vec<u64>) -> Type {
+    if args.len() == 2 && p.nodes[args[1]].expr is .Integer(n) && n > 0 { .Float } else { .Int }
+}
+
+priv const ROUND_SUPPORT: str = """
+priv fn round_whole(value: f64, digits: i64) -> i64 {
+    if digits == 0 { return float_integer(value.round()) }
+    let n = float_integer(value)
+    if digits <= -19 {
+        assert digits < -19 || n.unsigned_abs() < 5000000000000000000
+        return 0
+    }
+    let unit: i64 = 1
+    for _ in digits..0i64 { unit *= 10 }
+    let rem = n % unit
+    let base = n - rem
+    if rem >= unit / 2 { base + unit } else if rem <= -(unit / 2) { base - unit } else { base }
+}
+
+// At 15 or more places Ruby rounds the exact binary rational. Write the
+// magnitude as mantissa * 2^-bits, cancel the twos in 10^digits and use
+// the last discarded bit to round ties away from zero.
+priv fn round_exact(value: f64, digits: i64, mantissa: u64, bits: i64) -> f64 {
+    if digits >= bits || digits >= 324 { return value }
+    let scaled = std.bigint.BigInt.from_u64(mantissa).mul(std.bigint.BigInt.from_u64(5).pow(digits.to_u32()))
+    let whole = scaled.shr((bits - digits - 1).to_u64()).add(std.bigint.BigInt.one()).shr(1)
+    if whole.is_zero() { return 0.0 }
+    let text = whole.to_str()
+    text.push("e-")
+    std.text.push_i64(mut text, digits)
+    let .Ok(result) = try std.num.parse_f64(text) else { assert false; return 0.0 }
+    result.copysign(value)
+}
+
+priv fn round_decimal(value: f64, digits: i64) -> f64 {
+    if value == 0.0 || !value.is_finite() { return value }
+    let bits = value.abs().to_bits()
+    let exponent = (bits >> 52).to_i64()
+    let fraction = bits & 4503599627370495
+    // frexp exponent, including subnormals. The bounds avoid overflow of
+    // the scaled value and match Ruby's early return of positive zero.
+    let exp = if exponent == 0 { -1010 - fraction.leading_zeros().to_i64() } else { exponent - 1022 }
+    if digits >= 17 - (if exp > 0 { exp / 4 } else { exp / 3 - 1 }) { return value }
+    if exp < 0 && digits < -(exp / 4) { return 0.0 }
+    if digits >= 15 {
+        if exponent == 0 { return round_exact(value, digits, fraction, 1074) }
+        return round_exact(value, digits, fraction + 4503599627370496, 1075 - exponent)
+    }
+    let scale: f64 = 1.0
+    for _ in 0i64..digits { scale *= 10.0 }
+    let magnitude = value.abs()
+    let rounded = (magnitude * scale).round()
+    // Multiplication can place an exact decimal tie just below the half.
+    if (rounded + 0.5) / scale <= magnitude { rounded += 1.0 }
+    (rounded / scale).copysign(value)
+}
+
+"""

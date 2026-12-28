@@ -1,0 +1,37 @@
+namespace hgb
+
+priv const CHECKSUM_SUPPORT: str = """
+priv fn byte_bounds(n: u64, index: i64, count: Option<i64>) -> (u64, u64) {
+    let at = if index < 0 { n.to_i64() + index } else { index }
+    let length = count ?? 1
+    assert at >= 0 && at.to_u64() <= n && length >= 0
+    let start = at.to_u64()
+    if count.is_none() { assert start < n }
+    let end = if length.to_u64() > n - start { n } else { start + length.to_u64() }
+    (start, end)
+}
+
+priv fn string_sum(bytes: [u8], width: i64) -> i64 {
+    let sum: i64 = 0
+    for byte in bytes { sum += byte.to_i64() }
+    if width <= 0 || width >= 63 { sum } else { sum & ((1i64 << width) - 1) }
+}
+
+priv fn slice_sum(bytes: [u8], index: i64, count: Option<i64>, width: i64) -> i64 {
+    let (start, end) = byte_bounds(bytes.len(), index, count)
+    string_sum(bytes[start..end], width)
+}
+
+priv fn byte_slice(bytes: [u8], index: i64, count: Option<i64>) -> std.bytes.Bytes {
+    let (start, end) = byte_bounds(bytes.len(), index, count)
+    let data = std.bytes.Bytes.with_capacity(end - start)
+    data.push_bytes(bytes[start..end])
+    move data
+}
+
+"""
+
+priv fn byte_data(types: Vec<Type>, id: u64) -> str {
+    if types[id] == .Buffer { "buffers[t$id].data" } else { "t$id" }
+}
+

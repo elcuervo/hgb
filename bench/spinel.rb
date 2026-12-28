@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Only run trusted, deterministic benchmarks. Both compilers get the original file.
+# Only run trusted benchmarks. Both compilers get the original file.
 require 'json'
 require 'open3'
 require 'rbconfig'
@@ -22,14 +22,49 @@ def source_path(name, root)
   end
 end
 
+# Some programs report their own elapsed time. Only allow complete timing
+# records, with identical sizes and order. Do not strip arbitrary numbers or
+# diagnostics, and never classify this comparison as byte-for-byte parity.
+def timing_series(stderr)
+  return if stderr.empty?
+
+  stderr.lines.map do |line|
+    match = /\An=(\d+)\t(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?) ms\n\z/.match(line)
+    return unless match && Float(match[2]).finite?
+
+    match[1]
+  end
+end
+
+def variable_timing?(source, expected, output)
+  return false unless File.basename(source) == 'bm_sort_by.rb'
+
+  sizes = expected[:stdout].scan(/^n=(\d+) checksum=\d+$/).flatten
+  !sizes.empty? && timing_series(expected[:stderr]) == sizes && timing_series(output) == sizes
+end
+
 def preflight(compilers, source, dir)
-  expected = run('CRuby', RbConfig.ruby, '--disable-gems', source, chdir: dir)
+  ruby = [RbConfig.ruby, '--disable-gems', source]
+  expected = run('CRuby', *ruby, chdir: dir)
+  timings = {}
   errors = compilers.filter_map do |name, compiler|
     run("#{name} compile", compiler, source, '-o', File.join(dir, name))
     actual = run(name, "./#{name}", chdir: dir)
     differences = expected.filter_map do |stream, reference|
       output = actual.fetch(stream)
       next if output == reference
+      if stream == :stderr && variable_timing?(source, expected, output)
+        if timings.empty?
+          repeat = run('CRuby', *ruby, chdir: dir)
+          unless repeat[:stdout] == expected[:stdout] && repeat[:stderr] != reference && variable_timing?(source, expected, repeat[:stderr])
+            raise 'stderr mismatch not explained by variable CRuby timing reports'
+          end
+          timings[:ruby] = reference
+          timings[:repeat] = repeat[:stderr]
+        end
+        timings[name] = output
+        next
+      end
 
       offset = 0
       offset += 1 while reference.getbyte(offset) == output.getbyte(offset)
@@ -40,6 +75,7 @@ def preflight(compilers, source, dir)
     e.message
   end
   raise errors.join('; ') unless errors.empty?
+  timings.empty? ? {} : { timing_stderr: timings }
 end
 
 def measure(dir)
@@ -52,6 +88,8 @@ def measure(dir)
     [row.fetch('command'), seconds * 1000]
   end
 end
+
+return unless $PROGRAM_NAME == __FILE__
 
 hgb, root, output, *names = ARGV
 abort "usage: ruby --disable-gems #{$PROGRAM_NAME} HGB SPINEL_ROOT NEW_OUTPUT_DIR (--coverage | CASE ...)" if names.empty?
@@ -77,9 +115,10 @@ if names == ['--coverage']
     stage = 'native'
     dir = File.join(output, name)
     Dir.mkdir(dir)
-    preflight(native, source, dir)
-    puts "match  #{name}"
-    { name:, stage: 'match' }
+    comparison = preflight(native, source, dir)
+    stage = comparison.empty? ? 'match' : 'timing'
+    puts "#{stage}  #{name}"
+    { name:, stage:, **comparison }
   rescue RuntimeError, SystemCallError => e
     warn "#{stage} #{name}: #{e.message}"
     { name:, stage:, error: e.message }
@@ -87,9 +126,10 @@ if names == ['--coverage']
   counts = results.map { |r| r[:stage] }.tally
   total = results.size
   matches = counts.fetch('match', 0)
-  puts "#{total - counts.fetch('check', 0)}/#{total} checked, #{matches}/#{total} native matches (#{(matches * 100.0 / total).round(1)}%)"
+  timed = counts.fetch('timing', 0)
+  puts "#{total - counts.fetch('check', 0)}/#{total} checked, #{matches}/#{total} byte-exact, #{timed} timing-only, #{matches + timed}/#{total} compatible"
   File.write(File.join(output, 'summary.json'), JSON.pretty_generate(ruby: RUBY_DESCRIPTION, results:))
-  exit(matches * 100 >= total * 90)
+  exit(matches + timed == total && timed <= 1)
 end
 
 printf "%-24s %12s %12s\n", 'Native median (ms)', 'hgb', 'Spinel'
@@ -97,12 +137,12 @@ results = names.map do |name|
   source = source_path(name, root)
   dir = File.join(output, name)
   Dir.mkdir(dir)
-  preflight(compilers, source, dir)
+  comparison = preflight(compilers, source, dir)
   times = measure(dir)
   hgb_ms = times.fetch('./hgb')
   spinel_ms = times.fetch('./spinel')
   printf "%-24s %12.3f %12.3f\n", name, hgb_ms, spinel_ms
-  { name:, hgb_ms:, spinel_ms: }
+  { name:, hgb_ms:, spinel_ms:, **comparison }
 rescue RuntimeError, SystemCallError, JSON::ParserError, KeyError => e
   warn "#{name}: #{e.message}"
   { name:, error: e.message }

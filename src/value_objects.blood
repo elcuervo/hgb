@@ -31,6 +31,7 @@ priv fn value_classes(p: Program, types: Vec<Type>) -> Vec<bool> {
     for layout in p.classes { values.push(!layout.singleton) }
     // Nullable references and arrays store pool handles, not inline structs.
     for ty in types {
+        if ty is .Parts(c) | .Part(c) { values[c] = false }
         if ty is .MaybeObject(_) | .Objects(_) | Type.MaybeObjects(_) { keep_identity(mut values, ty) }
     }
     for c in 0..p.classes.len() {

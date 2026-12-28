@@ -2,7 +2,141 @@
 
 See [README.md](README.md) for commands and [PLAN.md](PLAN.md) for the separate Rails verification and boot roadmap. General lowering remains the fallback. Arbitrary-precision arithmetic is selective; inheritance and unrestricted block control flow remain outside the AOT subset.
 
-## Native compatibility after `afbb6fcfb4`
+## Native compatibility after `d8791f4903`
+
+All 75 unmodified [Spinel 2026.12.22.1 programs](https://github.com/matz/spinel/tree/955e161b4b/benchmark) compiled to native Blood executables and matched CRuby 4.0.10 stdout with successful exits. **74/75 matched both streams byte for byte** (98.7%). The 75th, `bm_sort_by`, prints elapsed time to stderr, which differs even between CRuby runs. All 68 previous matches were retained. This is 100% of this corpus under the timing-aware comparison, **not** 100% Ruby support, proof of equivalence or a Rails boot in Blood alone.
+
+| New match | What ran |
+|---|---|
+| `bm_ao_render` | Full binary PPM output, runtime constants, floating-point geometry, explicit writers and parallel field updates |
+| `bm_micro_lisp` | Tokenizer, heterogeneous lists, captured environments and recursive evaluator |
+| `bm_sort_by` | Stable key sort, all three checksums, monotonic timer, rounding and stderr reporting |
+| `bm_stark_field` | Module calls, nested integer arrays and updates, row mapping and inspection |
+| `bm_threaded_render` | Isolated workers, yields, mixed fragment lists and ordered results; byte counts and position-sensitive digests for all 32 workers |
+| `bm_tree_walker` | Class-pattern dispatch, shared environments and recursive arithmetic |
+| `bm_tree_walker_frames` | Mutable local frames, calls, sequencing and heterogeneous results |
+
+`bench/spinel.rb --coverage` now fails on any missing match. Only `bm_sort_by.rb` may use the `timing` stage: require different timing reports from two successful CRuby runs, identical stdout and a complete series of finite nonnegative millisecond readings with sizes in checksum order. Keep the original stderr in `summary.json`. Missing lines, warnings, reordered sizes or any other stderr mismatch fail. `--diff` remains byte-exact. Run in an isolated environment because the corpus opens files in `/tmp`.
+
+### Runtime changes
+
+- Class-pattern programs use native methods and tagged handles. Cache pure recursive visitors by receiver and argument identity only if no code can mutate existing storage. One-binding environments store the first key and value inline; a second distinct key creates the overflow map. This avoids allocating a hash table for every single-argument call.
+- Reuse an immutable linked-chain sum only for the same head and stable pool handles. The first traversal checks every addition. Cache only nonnegative terms with a representable sum; subsequent additions still check overflow. Field writes and pool recycling prevent the transformation.
+- Keep mixed object and text lists live across yields. An object retained through one of these lists must not be recycled at the end of a loop. Thread workers use isolated state and return results in input order; this is not general shared-memory Ruby threading.
+
+The three interpreter programs also matched on Node WASI. Chatwoot and Fizzy helper comparisons passed. The Ledger Rails 8.1.4.1 request tests used embedded CRuby and JRuby, not the standalone AOT backend.
+
+Local optimization probes (15-run medians, both outputs checked against CRuby, measured during development, not isolated from other work):
+
+| Input and baseline | Baseline ms | Optimized ms | Baseline peak MiB | Optimized peak MiB |
+|---|---:|---:|---:|---:|
+| `tree_walker_frames`, depth 19, dictionary per frame vs inline binding | 14.084 | 7.028 | 18.80 | 2.44 |
+| `tree_walker`, 12 rounds, `--passes none` vs recursive cache | 14.048 | 8.841 | 5.75 | 7.67 |
+| `nil_recv_loop`, 40,000 rounds, checkpoint vs linked fold | 124.143 | 5.056 | 1.80 | 1.80 |
+
+Caching visitor results costs additional space; on a tree visited once it may not pay off. The paired comparison below uses the original files, not the smaller probes.
+
+### Paired native measurements
+
+Apple M5 Pro, Blood 0.0.25 vs Spinel 2026.12.22.1, Apple clang 21. Hyperfine 2.0.0, three warmups and 15 runs per executable without a shell. Startup is included and compilation excluded. The comparison checks both binaries against CRuby before measuring. Speedup is Spinel median divided by hgb median, so higher favors hgb. Counts use unrounded measurements.
+
+| Paired set | hgb wins | Geometric mean | Median speedup | Sum of hgb medians (ms) | Sum of Spinel medians (ms) |
+|---|---:|---:|---:|---:|---:|
+| Previous matches, remeasured | 51/68 | 1.92× | 1.35× | 1621.832 | 4213.925 |
+| New matches | 4/7 | 1.25× | 1.10× | 1317.947 | 1217.121 |
+| All pairs | 55/75 | 1.85× | 1.27× | 2939.779 | 5431.046 |
+| Without `range_each` and `histogram` | 53/73 | 1.65× | 1.27× | 2932.909 | 4603.577 |
+| Both medians above 5 ms | 31/39 | 1.62× | 1.38× | 2830.745 | 4255.853 |
+
+At a 1.05× threshold in either direction, 51 pairs favored hgb, 17 favored Spinel, and 7 were close. This threshold describes magnitude, not statistical significance. Startup can dominate short programs; large reductions have disproportionate influence on the geometric mean. Historical runs are not controlled measurements of compiler changes.
+
+| Input | hgb (ms) | Spinel (ms) | Speedup |
+|---|---:|---:|---:|
+| `bm_ackermann` | 55.589 | 57.822 | 1.04× |
+| `bm_ao_render` | 90.413 | 88.641 | 0.98× |
+| `bm_attr_accessor` | 1.276 | 54.224 | 42.49× |
+| `bm_bigint_fib` | 2.515 | 1.541 | 0.61× |
+| `bm_binary_trees` | 3.382 | 3.240 | 0.96× |
+| `bm_csv_build` | 155.858 | 322.971 | 2.07× |
+| `bm_csv_process` | 102.820 | 182.519 | 1.78× |
+| `bm_fannkuch` | 2.112 | 3.491 | 1.65× |
+| `bm_fasta` | 3.717 | 2.152 | 0.58× |
+| `bm_fib` | 2.602 | 24.361 | 9.36× |
+| `bm_gcbench` | 49.100 | 225.052 | 4.58× |
+| `bm_getivar` | 1.181 | 2.788 | 2.36× |
+| `bm_getivar_module` | 1.399 | 2.471 | 1.77× |
+| `bm_handle_read_loop` | 63.040 | 167.337 | 2.65× |
+| `bm_handle_readonly_param` | 21.138 | 63.835 | 3.02× |
+| `bm_hash_delete` | 56.369 | 675.613 | 11.99× |
+| `bm_histogram` | 2.694 | 260.621 | 96.73× |
+| `bm_huffman` | 5.582 | 6.854 | 1.23× |
+| `bm_inline` | 5.460 | 49.335 | 9.04× |
+| `bm_io_wordcount` | 46.058 | 40.347 | 0.88× |
+| `bm_jekyll_lite` | 4.430 | 6.177 | 1.39× |
+| `bm_json_lib_parse` | 34.547 | 38.782 | 1.12× |
+| `bm_json_parse` | 29.289 | 40.533 | 1.38× |
+| `bm_keyword_args` | 1.274 | 1.617 | 1.27× |
+| `bm_life` | 29.099 | 27.843 | 0.96× |
+| `bm_linked_list` | 5.457 | 34.453 | 6.31× |
+| `bm_loops_times` | 17.460 | 25.219 | 1.44× |
+| `bm_mandel_term` | 7.211 | 2.547 | 0.35× |
+| `bm_matmul` | 4.671 | 8.501 | 1.82× |
+| `bm_micro_lisp` | 2.759 | 1.559 | 0.56× |
+| `bm_nbody` | 3.716 | 2.672 | 0.72× |
+| `bm_nested_loop` | 1.643 | 3.233 | 1.97× |
+| `bm_nil_recv_loop` | 1.924 | 109.822 | 57.07× |
+| `bm_nqueens` | 2.907 | 11.045 | 3.80× |
+| `bm_object_new` | 3.576 | 6.127 | 1.71× |
+| `bm_object_new_init` | 3.391 | 2.225 | 0.66× |
+| `bm_object_new_no_escape` | 3.991 | 4.156 | 1.04× |
+| `bm_partial_sums` | 7.886 | 28.302 | 3.59× |
+| `bm_pidigits` | 4.548 | 5.292 | 1.16× |
+| `bm_point_in_polygon` | 88.139 | 149.279 | 1.69× |
+| `bm_poly_cells` | 2.953 | 3.455 | 1.17× |
+| `bm_range_each` | 4.176 | 566.848 | 135.75× |
+| `bm_rbs_items` | 10.693 | 17.332 | 1.62× |
+| `bm_rbs_items_control` | 7.051 | 6.275 | 0.89× |
+| `bm_rbtree` | 18.457 | 17.008 | 0.92× |
+| `bm_reader_index` | 152.175 | 136.612 | 0.90× |
+| `bm_ruby_xor` | 22.214 | 53.633 | 2.41× |
+| `bm_send_bmethod` | 1.295 | 1.365 | 1.05× |
+| `bm_send_cfunc_block` | 1.337 | 35.648 | 26.67× |
+| `bm_send_rubyfunc_block` | 54.992 | 91.703 | 1.67× |
+| `bm_setivar` | 11.400 | 13.079 | 1.15× |
+| `bm_setivar_object` | 8.553 | 11.221 | 1.31× |
+| `bm_setivar_young` | 9.000 | 9.318 | 1.04× |
+| `bm_sieve` | 1.501 | 18.874 | 12.58× |
+| `bm_sinatra_mini` | 1.411 | 1.456 | 1.03× |
+| `bm_so_lists` | 8.013 | 12.998 | 1.62× |
+| `bm_so_mandelbrot` | 39.719 | 16.000 | 0.40× |
+| `bm_sort_by` | 2.918 | 3.390 | 1.16× |
+| `bm_spectral_norm` | 1.725 | 1.850 | 1.07× |
+| `bm_splay` | 7.758 | 8.476 | 1.09× |
+| `bm_stark_field` | 488.830 | 67.660 | 0.14× |
+| `bm_str_concat` | 2.684 | 1.532 | 0.57× |
+| `bm_str_readonly_param` | 3.075 | 2.756 | 0.90× |
+| `bm_structaref` | 4.184 | 6.797 | 1.62× |
+| `bm_structaset` | 7.898 | 11.483 | 1.45× |
+| `bm_sudoku` | 4.860 | 2.892 | 0.60× |
+| `bm_tak` | 20.461 | 21.943 | 1.07× |
+| `bm_tarai` | 17.029 | 17.898 | 1.05× |
+| `bm_template` | 78.450 | 117.035 | 1.49× |
+| `bm_template_render` | 271.722 | 345.568 | 1.27× |
+| `bm_threaded_render` | 694.588 | 763.873 | 1.10× |
+| `bm_throw` | 6.125 | 4.806 | 0.78× |
+| `bm_tree_walker` | 8.284 | 241.241 | 29.12× |
+| `bm_tree_walker_frames` | 30.155 | 50.758 | 1.68× |
+| `bm_wordfreq` | 3.872 | 3.664 | 0.95× |
+
+`bm_threaded_render` was measured separately after building the release compiler’s missing `lib/libspinel_rt_mt.a` with `make lib/libspinel_rt_mt.a`. Both executables passed the same preflight and sampling policy. Use the full release runtime, including its JSON package, before reproducing the run.
+
+### Next performance work
+
+- Start with `bm_stark_field`, the largest absolute loss. Measure generic integer-array allocation, row indirection and checked element access independently. Prototype dense rows only when aliasing, negative indices, sparse extension and `nil` are preserved. Require mixed-shape and shared-row regressions before enabling it.
+- Profile `bm_so_mandelbrot` and `bm_mandel_term` for checked loop and floating-point costs. Do not enable reassociation or approximate math: retain byte-exact rendered output. Measure startup separately for tiny programs such as `bm_micro_lisp`.
+- The threaded test wins on this host, but it does not measure general Ruby scheduling. Track peak memory as well as time when increasing live workers; prove storage can be released before recycling any fragment handles.
+
+## Historical native compatibility at `d8791f4903`
 
 **68 of 75 programs (90.7%)** compiled natively and matched CRuby 4.0.10 on successful exit, stdout and stderr. All 61 previous matches were retained. The `--coverage` gate now requires 90%. This is the unmodified Spinel 2026.12.22.1 (`955e161b4b`) benchmark directory, not RubySpec. The following additions also matched CRuby stdout on Node WASI:
 

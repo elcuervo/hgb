@@ -36,7 +36,7 @@ priv fn check_service_features(p: Program, types: Vec<Type>) fails { CompileErro
     for id in 0..types.len() {
         if types[id] is .Float | .Buffer | .Pair | .Dict | .TextDict | .MixedDict | .Entry | .InputFile | .OutputFile |
             Type.MaybeObjects(_) |
-            .Strings | Type.Buffers | .Objects(_) | .MaybeObject(_) | .MaybeArray ||
+            .Strings | .Rows | Type.Buffers | .Objects(_) | .MaybeObject(_) | .MaybeArray ||
             p.nodes[id].expr is .Builtin(_, _) | .ArrayConstant(_) | .IsA(_, _) {
             fail diagnostic(p.nodes[id].at, "library targets require scalar Integer or bool operations")
         }
@@ -57,6 +57,10 @@ priv fn target_manifest(p: Program, types: Vec<Type>, target: str) -> TargetMani
         }
     }
     for node in p.nodes {
+        // Blood's live WASI clock needs wasi-libc, unlike its Stdio backend.
+        if node.expr is .Builtin("Process.clock_gettime", _) {
+            fail diagnostic(node.at, "target $target does not support Process.clock_gettime")
+        }
         if node.expr is .Builtin("file_read", _) | .Builtin("file_write", _) | .Builtin("file_delete", _) {
             fail diagnostic(node.at, "target $target does not support File operations")
         }

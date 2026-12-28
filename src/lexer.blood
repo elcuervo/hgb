@@ -14,7 +14,7 @@ priv enum Kind {
     Name, Constant, Number, Float, String, Words, True, False, Def, If, Else, End, Return, Puts,
     While, Until, Do, Unless, Then, Elsif, Raise, Pipe, Or, And, Break, Next, Range(bool), ArrayClass, Argv, Annotation, Arrow,
     Op(Operator), Assign, Update(Operator), Append, Scope, OrAssign, Instance, Predicate, Bang, Power, Semicolon,
-    Global, Rocket, Not, Numbered, Yield, StringPart,
+    Global, Rocket, Not, Numbered, Yield, StringPart, WordLogical(bool),
     Open, Close, LeftBracket, RightBracket, LeftBrace, RightBrace, Amp, Tilde, Colon, Dot, Comma, Newline, Eof,
 }
 
@@ -46,13 +46,15 @@ priv fn lex(source: str) -> Vec<Token> fails { CompileError } {
 priv fn parse_integer_literal(text: str) -> i64 fails { std.Malformed, std.Overflow } {
     let negative = text.starts_with("-")
     let first: u64 = if negative { 1 } else { 0 }
-    if text.len() > first + 2 && text.byte(first) == '0' && (text.byte(first + 1) is 'b' | 'B') {
+    if text.len() > first + 2 && text.byte(first) == '0' && (text.byte(first + 1) is 'b' | 'B' | 'x' | 'X') {
+        let base: i64 = if text.byte(first + 1) is 'b' | 'B' { 2 } else { 16 }
         // Accumulate with the requested sign so INT64_MIN is representable.
         let value: i64 = 0
         for i in first + 2..text.len() {
             if text.byte(i) == '_' { continue }
-            value = value.checked_mul(2)?
-            if text.byte(i) == '1' { value = value.checked_add(if negative { -1 } else { 1 })? }
+            let digit = std.num.digit_value(text.byte(i)).to_i64()
+            value = value.checked_mul(base)?
+            value = value.checked_add(if negative { -digit } else { digit })?
         }
         return value
     }
@@ -61,17 +63,19 @@ priv fn parse_integer_literal(text: str) -> i64 fails { std.Malformed, std.Overf
 }
 
 // A separator must occur between two digits in the same part of a literal.
-priv fn digit_end(source: str, first: u64, binary: bool, at: Token) -> u64 fails { CompileError } {
+priv fn digit_end(source: str, first: u64, base: u8, at: Token) -> u64 fails { CompileError } {
     let i = first
     loop {
-        if i == source.len() || !std.text.is_ascii_digit(source.byte(i)) {
+        if i == source.len() || std.num.digit_value(source.byte(i)) >= base {
             fail diagnostic(at, if i == first { "expected digit" } else { "expected digit after numeric separator" })
         }
-        if binary && source.byte(i) > '1' { fail diagnostic(at, "invalid binary digit") }
         i += 1
         if i == source.len() { break }
         if source.byte(i) == '_' { i += 1 }
-        else if !std.text.is_ascii_digit(source.byte(i)) { break }
+        else if std.num.digit_value(source.byte(i)) >= base {
+            if base == 2 && std.text.is_ascii_digit(source.byte(i)) { fail diagnostic(at, "invalid binary digit") }
+            break
+        }
     }
     i
 }
@@ -91,6 +95,12 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
         let t = Token { kind: .Eof, start: pos, end: pos, line, column: pos - base + 1 }
         pos += 1
         if c == ' ' || c == '\t' || c == '\r' { continue }
+        if !runtime && c == '\\' && pos < source.len() && source.byte(pos) == '\n' {
+            pos += 1
+            line += 1
+            base = pos
+            continue
+        }
         if c == '#' {
             if pos == source.len() || source.byte(pos) != ':' {
                 while pos < source.len() && source.byte(pos) != '\n' { pos += 1 }
@@ -106,20 +116,21 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
             base = pos
         } else if std.text.is_ascii_digit(c) {
             t.kind = .Number
-            if !runtime && c == '0' && pos < source.len() && (source.byte(pos) is 'b' | 'B') {
-                pos = digit_end(source, pos + 1, true, t)?
+            if !runtime && c == '0' && pos < source.len() && (source.byte(pos) is 'b' | 'B' | 'x' | 'X') {
+                let radix: u8 = if source.byte(pos) is 'b' | 'B' { 2 } else { 16 }
+                pos = digit_end(source, pos + 1, radix, t)?
             } else {
-                pos = digit_end(source, t.start, false, t)?
+                pos = digit_end(source, t.start, 10, t)?
                 if c == '0' && pos > t.start + 1 { fail diagnostic(t, "leading zeros are not supported") }
                 if !runtime && pos + 1 < source.len() && source.byte(pos) == '.' && std.text.is_ascii_digit(source.byte(pos + 1)) {
                     t.kind = .Float
-                    pos = digit_end(source, pos + 1, false, t)?
+                    pos = digit_end(source, pos + 1, 10, t)?
                 }
                 if !runtime && pos < source.len() && (source.byte(pos) is 'e' | 'E') {
                     t.kind = .Float
                     pos += 1
                     if pos < source.len() && (source.byte(pos) is '+' | '-') { pos += 1 }
-                    pos = digit_end(source, pos, false, t)?
+                    pos = digit_end(source, pos, 10, t)?
                 }
             }
         } else if std.text.is_ascii_alpha(c) || c == '_' {
@@ -129,6 +140,7 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
                 match word {
                     "unless" => .Unless, "then" => .Then, "elsif" => .Elsif, "raise" => .Raise,
                     "break" => .Break, "next" => .Next,
+                    "and" => .WordLogical(true), "or" => .WordLogical(false),
                     "not" => .Not, "yield" => .Yield, "_1" => .Numbered,
                     "redo" | "retry" | "super" =>
                         fail diagnostic(t, "unsupported control flow '$word'"),

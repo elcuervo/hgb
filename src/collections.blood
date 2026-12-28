@@ -8,7 +8,20 @@ priv struct Dict {
     iterators: u64 = 0
 }
 
+priv enum Part { Text(str), Ref(u64) }
+
+priv fn part_object(part: Part) -> u64 {
+    let .Ref(id) = part else { assert false; return 0 }
+    id
+}
+
+priv fn part_text(part: Part) -> str {
+    let .Text(s) = part else { assert false; return "" }
+    s.clone()
+}
+
 priv struct Collections {
+    parts: Vec<Vec<Part>> = []
     mixed: Vec<Map<str, HashEntry>> = []
     strings: Vec<Vec<str>> = []
     buffers: Vec<Vec<u64>> = []
