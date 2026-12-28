@@ -89,7 +89,7 @@ if names == ['--coverage']
   matches = counts.fetch('match', 0)
   puts "#{total - counts.fetch('check', 0)}/#{total} checked, #{matches}/#{total} native matches (#{(matches * 100.0 / total).round(1)}%)"
   File.write(File.join(output, 'summary.json'), JSON.pretty_generate(ruby: RUBY_DESCRIPTION, results:))
-  exit(matches * 100 >= total * 65)
+  exit(matches * 100 >= total * 80)
 end
 
 printf "%-24s %12s %12s\n", 'Native median (ms)', 'hgb', 'Spinel'

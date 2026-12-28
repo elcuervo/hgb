@@ -3,7 +3,7 @@ namespace hgb
 @derive(Copy, Eq)
 priv enum Type {
     Int, Maybe, Float, Bool, Text, Buffer, Array, MaybeArray, Floats, Pair,
-    Object(u64), MaybeObject(u64), Objects(u64), Strings, Dict,
+    Object(u64), MaybeObject(u64), Objects(u64), Strings, Dict, TextDict, InputFile, OutputFile,
 }
 
 priv fn object_class(ty: Type) -> Option<u64> {
@@ -25,6 +25,7 @@ priv fn ruby_type(ty: Type) -> str {
         .Floats => "Array[Float]", .Pair => "[Integer, Float]", .Object(c) => "Object#$c",
         .MaybeObject(c) => "Object#$c?", .MaybeArray => "Array[Integer]?",
         .Objects(c) => "Array[Object#$c]", .Strings => "Array[String]", .Dict => "Hash[String, Integer]",
+        .TextDict => "Hash[String, String]", .InputFile => "readable File", .OutputFile => "writable File",
     }
 }
 
@@ -94,8 +95,8 @@ priv fn Inference.assign(mut s: Inference, dest: u64, src: u64, at: Token) fails
     if s.nil_only[src] { s.require_nil(dest, at)? }
     else if s.types[src] is .Some(ty) { s.require(dest, ty, at)? }
     else if s.types[dest] is .Some(other) {
-        // A push through an alias or parameter can constrain a still-empty [].
-        if other is .Objects(_) | .Strings { s.require(src, other, at)? }
+        // A store through an alias or parameter can constrain an empty [] or {}.
+        if other is .Objects(_) | .Strings | .TextDict { s.require(src, other, at)? }
         else if s.defaults && s.nil_only[dest] { s.require_nil(src, at)? }
         else { s.hint(src, if other == .Maybe { .Int } else { other }) }
     } else if s.waiting.contains(dest) && s.waiting.insert(src) { s.known += 1 }
@@ -119,6 +120,15 @@ priv fn Inference.string(mut s: Inference, id: u64, at: Token) fails { CompileEr
     s.hint(id, .Text)
     if s.checking && s.types[id] is .Some(ty) && !(ty is .Text | .Buffer) {
         fail diagnostic(at, "expected String, got ${ruby_type(ty)}")
+    }
+}
+
+// A fixed representation cannot accept the nullable widening used by local
+// slots. Check only after callers and every store have reached a fixed point.
+priv fn Inference.exact(mut s: Inference, id: u64, expected: Type, at: Token) fails { CompileError } {
+    s.hint(id, expected)
+    if s.checking && s.types[id] is .Some(found) && found != expected {
+        fail diagnostic(at, "incompatible types: expected ${ruby_type(expected)}, got ${ruby_type(found)}")
     }
 }
 
@@ -156,12 +166,13 @@ priv fn Inference.invoke(mut s: Inference, p: Program, id: u64, f: u64, args: Ve
 priv fn builtin_type(name: str) -> Type {
     match name {
         "to_f" | "Math.sqrt" | "Math.sin" | "Math.cos" => .Float,
-        "even?" | "odd?" | "start_with?" | "key?" => .Bool,
+        "even?" | "odd?" | "start_with?" | "key?" | "empty?" | "file_more" => .Bool,
         "split" | "keys" => .Strings,
-        "hash" => .Dict,
-        "key_at" | "to_s" => .Text,
+        "bytes" | "range" | "range_exclusive" | "reverse!" => .Array,
+        "key_at" | "to_s" | "strip" | "slice" | "file_line" => .Text,
         "mutable" | "b" => .Buffer,
-        "getbyte" => .Maybe,
+        "getbyte" | "shift" | "pop" | "file_puts" => .Maybe,
+        "file_read" => .InputFile, "file_write" => .OutputFile,
         _ => .Int,
     }
 }
@@ -170,14 +181,49 @@ priv fn power_type(a: Type, b: Type) -> Type {
     if a == .Float || b == .Float { .Float } else { .Int }
 }
 
+priv fn Inference.dict_value(mut s: Inference, dict: Type, value: u64, at: Token) fails { CompileError } {
+    let elem: Type = if dict == .TextDict { .Text } else { .Int }
+    s.hint(value, elem)
+    if s.checking && s.types[value] != .Some(elem) {
+        fail diagnostic(at, "expected ${ruby_type(elem)} in ${ruby_type(dict)}")
+    }
+}
+
+priv fn Inference.hash(mut s: Inference, p: Program, id: u64, args: Vec<u64>) fails { CompileError } {
+    let at = p.nodes[id].at
+    if args.is_empty() {
+        if s.types[id].is_some() && !(s.types[id] is .Some(.TextDict)) { s.require(id, .Dict, at)? }
+        return
+    }
+    // A later entry or a write can determine the values' representation
+    // before the first entry has a type. Reuse that fact on the next pass.
+    let dict: Option<Type> = if s.types[id] is .Some(.TextDict) { .Some(.TextDict) } else { .None }
+    let i: u64 = 0
+    while i < args.len() {
+        let key = args[i]
+        let value = args[i + 1]
+        s.require(key, .Text, p.nodes[key].at)?
+        if dict.is_none() {
+            s.hint(value, .Int)
+            if s.types[value] is .Some(elem) {
+                dict = .Some(if elem == .Text { .TextDict } else { .Dict })
+            }
+        }
+        if dict is .Some(ty) { s.dict_value(ty, value, p.nodes[value].at)? }
+        i += 2
+    }
+    if dict is .Some(ty) { s.require(id, ty, at)? }
+}
+
 priv fn Inference.builtin(mut s: Inference, p: Program, id: u64, name: str, args: Vec<u64>) fails { CompileError } {
     let at = p.nodes[id].at
-    if name == "hash" { s.require(id, .Dict, at)?; return }
+    if name == "hash" { s.hash(p, id, args)?; return }
     let a = args[0]
     // A method name alone is not a primitive. In particular an attr_reader
     // named b must still use the class layout, not String#b.
     if name is "b" | "bytesize" | "getbyte" | "setbyte" | "to_i" | "to_f" | "to_s" | "succ" |
-               "even?" | "odd?" | "start_with?" | "key?" | "keys" | "split" {
+               "even?" | "odd?" | "start_with?" | "key?" | "keys" | "split" | "strip" | "bytes" |
+               "shift" | "pop" | "reverse!" | "empty?" {
         if !s.checking && !s.defaults && (s.types[a].is_none() || (!s.shaping && s.nil_only[a])) { return }
         if s.types[a] is .Some(ty) && object_class(ty) is .Some(c) {
             let .Some(f) = p.classes[c].methods.lookup(name) else { fail diagnostic(at, "unknown method '$name' on ${p.classes[c].name}") }
@@ -193,20 +239,53 @@ priv fn Inference.builtin(mut s: Inference, p: Program, id: u64, name: str, args
             s.require(a, .Text, at)?
             s.require(args[1], .Text, p.nodes[args[1]].at)?
         },
-        "key?" | "keys" | "key_at" | "value_at" => {
-            s.require(a, .Dict, at)?
+        "key?" | "keys" => {
+            s.hint(a, .Dict)
+            if s.checking && s.types[a] is .Some(ty) && !(ty is .Dict | .TextDict) {
+                fail diagnostic(at, "expected Hash, got ${ruby_type(ty)}")
+            }
             if name == "key?" { s.require(args[1], .Text, p.nodes[args[1]].at)? }
-            else if name != "keys" { s.integer(args[1], p.nodes[args[1]].at)? }
         },
-        "b" | "mutable" | "bytesize" => s.string(a, at)?,
-        "JSON.size" => s.require(a, .Text, p.nodes[a].at)?,
+        "key_at" | "value_at" => {
+            s.require(a, .Dict, at)?
+            s.integer(args[1], p.nodes[args[1]].at)?
+        },
+        "b" | "mutable" | "bytesize" | "bytes" => s.string(a, at)?,
+        "JSON.size" | "strip" | "file_read" | "file_write" | "file_delete" => s.require(a, .Text, p.nodes[a].at)?,
+        "file_puts" => {
+            s.require(a, .OutputFile, at)?
+            s.require(args[1], .Text, p.nodes[args[1]].at)?
+            s.require_nil(id, at)?
+            return
+        },
+        "file_more" | "file_line" => s.require(a, .InputFile, at)?,
+        "file_close" => {
+            if s.checking && !(s.types[a] is .Some(.InputFile) | .Some(.OutputFile)) { fail diagnostic(at, "expected File") }
+        },
+        "global_get" => {},
+        "global_set" => s.exact(args[1], .Int, p.nodes[args[1]].at)?,
+        "range" | "range_exclusive" => {
+            s.integer(a, p.nodes[a].at)?
+            s.integer(args[1], p.nodes[args[1]].at)?
+        },
+        "shift" | "pop" | "reverse!" | "empty?" => s.exact(a, .Array, at)?,
+        "sum" | "count" => {
+            s.exact(a, .Array, at)?
+            s.require(args[1], .Maybe, p.nodes[args[1]].at)?
+            if name == "sum" { s.integer(args[2], p.nodes[args[2]].at)? }
+        },
+        "let" => {
+            s.assign(id, args[1], p.nodes[args[1]].at)?
+            return
+        },
         "start_with?" => {
             s.string(a, at)?
             s.string(args[1], p.nodes[args[1]].at)?
         },
-        "getbyte" => {
+        "getbyte" | "slice" => {
             s.string(a, at)?
             s.integer(args[1], p.nodes[args[1]].at)?
+            if name == "slice" { s.integer(args[2], p.nodes[args[2]].at)? }
         },
         "setbyte" => {
             s.hint(a, .Buffer)
@@ -254,6 +333,8 @@ priv fn expression_type(p: Program, types: Vec<Type>, id: u64) -> Type {
         .ArrayConstant(_) => .Array,
         .Array(_) | .Generate(_, _, _) | .Filled(_, _) | .Dup(_) => if types[id] == .MaybeArray { .Array } else { types[id] },
         .Builtin("power", args) => power_type(types[args[0]], types[args[1]]),
+        .Builtin("hash", _) => types[id],
+        .Builtin("let", args) => types[args[1]],
         .Builtin(name, args) => {
             if !args.is_empty() && object_class(types[args[0]]) is .Some(c) && p.classes[c].methods.lookup(name) is .Some(f) { return types[p.functions[f].body] }
             builtin_type(name)
@@ -271,7 +352,7 @@ priv fn expression_type(p: Program, types: Vec<Type>, id: u64) -> Type {
 }
 
 priv fn dense_array(ty: Type) -> Option<Type> {
-    match ty { .Object(c) => .Some(.Objects(c)), .Text => .Some(.Strings), _ => .None }
+    match ty { .Object(c) | .MaybeObject(c) => .Some(.Objects(c)), .Text => .Some(.Strings), _ => .None }
 }
 
 // First let normal argument flow distinguish an array from a String buffer
@@ -286,6 +367,7 @@ priv fn Inference.append_type(mut s: Inference, array: u64, value: u64, at: Toke
 priv fn Inference.element(mut s: Inference, array: Type, value: u64, op: Option<Operator>, at: Token) fails { CompileError } {
     if array == .Array { s.integer(value, at)?; return }
     if array is .Strings | .Objects(_) {
+        if array is .Objects(c) && s.types[value] == .Some(.MaybeObject(c)) { return }
         let elem: Type = match array { .Objects(c) => .Object(c), _ => .Text }
         s.hint(value, elem)
         if s.checking && s.types[value] != .Some(elem) {
@@ -308,7 +390,10 @@ priv fn Inference.element(mut s: Inference, array: Type, value: u64, op: Option<
 priv fn Inference.binary(mut s: Inference, p: Program, id: u64, op: Operator, a: u64, b: u64) fails { CompileError } {
     let at = p.nodes[id].at
     if op == .Left { s.append_type(a, b, at)? }
-    s.hint(a, .Int)
+    if s.defaults && s.types[a].is_none() && comparison(op) && s.types[b] is .Some(rhs) &&
+       (rhs == .Text || ((op is .Eq | .Ne) && rhs == .Array)) {
+        s.hint(a, rhs)
+    } else { s.hint(a, .Int) }
     let .Some(left) = s.types[a] else { return }
     if op == .Left && (left is .Array | .Floats | .Strings | .Objects(_)) {
         s.element(left, b, .None, p.nodes[b].at)?
@@ -324,6 +409,8 @@ priv fn Inference.binary(mut s: Inference, p: Program, id: u64, op: Operator, a:
               (s.nil_only[a] && s.types[b] is .Some(right) && nullable_reference(right).is_some())) {
         s.require(id, .Bool, at)?
         return
+    } else if (comparison(op) && left == .Text) || ((op is .Eq | .Ne) && left == .Array) {
+        s.exact(b, left, p.nodes[b].at)?
     } else if comparison(op) || float_arithmetic(op) {
         s.numeric(a, at)?
         s.numeric(b, at)?
@@ -380,16 +467,24 @@ priv fn Inference.statements(mut s: Inference, p: Program, stmts: Vec<Statement>
                 if s.types[array] is .Some(ty) { s.element(ty, value, .None, p.nodes[value].at)? }
             },
             .Write(array, index, op, value) => {
-                s.hint(array, .Array)
-                let .Some(ty) = s.types[array] else { continue }
-                if ty == .Dict {
-                    s.require(index, .Text, p.nodes[index].at)?
-                    s.hint(value, .Int)
-                    if s.checking && !(s.types[value] is .Some(.Int)) {
-                        fail diagnostic(p.nodes[value].at, "expected Integer in Hash[String, Integer]")
+                let text_key = s.types[index] is .Some(.Text)
+                if s.shaping && s.types[array].is_none() {
+                    if s.types[index].is_none() || s.types[value].is_none() {
+                        if s.waiting.insert(array) { s.known += 1 }
+                    } else if s.types[value] is .Some(.Text) {
+                        s.require(array, if text_key { .TextDict } else { .Strings }, p.nodes[value].at)?
                     }
+                }
+                s.hint(array, if text_key { .Dict } else { .Array })
+                let .Some(ty) = s.types[array] else { continue }
+                if op.is_some() && (ty is .Strings | .TextDict) {
+                    fail diagnostic(p.nodes[value].at, "compound assignment is not supported on ${ruby_type(ty)}")
+                }
+                if ty is .Dict | .TextDict {
+                    s.require(index, .Text, p.nodes[index].at)?
+                    s.dict_value(ty, value, p.nodes[value].at)?
                 } else {
-                    if ty is .Objects(_) | .Strings { fail diagnostic(p.nodes[value].at, "indexed assignment is not supported on ${ruby_type(ty)}") }
+                    if ty is .Objects(_) { fail diagnostic(p.nodes[value].at, "indexed assignment is not supported on ${ruby_type(ty)}") }
                     s.integer(index, p.nodes[index].at)?
                     s.element(ty, value, op, p.nodes[value].at)?
                 }
@@ -397,11 +492,11 @@ priv fn Inference.statements(mut s: Inference, p: Program, stmts: Vec<Statement>
             .Print(.Some(value)) | .Debug(value) => {
                 if s.types[value] is .Some(ty) {
                     if object_class(ty).is_some() { fail diagnostic(p.nodes[value].at, "object printing is not supported") }
-                    if ty is .MaybeArray | .Objects(_) | .Strings | .Dict {
+                    if ty is .MaybeArray | .Objects(_) | .Strings | .Dict | .TextDict {
                         fail diagnostic(p.nodes[value].at, "printing ${ruby_type(ty)} is not supported")
                     }
                 }
-                if stmt is .Debug(_) && s.types[value] is .Some(.Text) | .Some(.Buffer) {
+                if stmt is .Debug(_) && s.types[value] is .Some(.Buffer) {
                     fail diagnostic(p.nodes[value].at, "String inspection is not supported")
                 }
             },
@@ -481,7 +576,7 @@ priv fn Inference.node(mut s: Inference, p: Program, id: u64) fails { CompileErr
                     fail diagnostic(at, "array interpolation is not supported")
                 }
                 if object_class(ty).is_some() { fail diagnostic(at, "object interpolation is not supported") }
-                if ty == .Dict { fail diagnostic(at, "Hash interpolation is not supported") }
+                if ty is .Dict | .TextDict { fail diagnostic(at, "Hash interpolation is not supported") }
                 if ty == .Buffer { fail diagnostic(at, "mutable String interpolation is not supported") }
             }
             s.require(id, .Text, at)?
@@ -499,22 +594,29 @@ priv fn Inference.node(mut s: Inference, p: Program, id: u64) fails { CompileErr
         .ArrayConstant(_) => s.require(id, .Array, at)?,
         .Array(items) => s.array(p, id, items)?,
         .Index(array, index) => {
-            s.hint(array, .Array)
+            if s.defaults && s.types[index] is .Some(.Text) {
+                s.hint(array, if s.types[id] is .Some(.Text) { .TextDict } else { .Dict })
+            } else { s.hint(array, .Array) }
             let .Some(ty) = s.types[array] else { return }
             if !s.checking && s.nil_only[array] { return }
-            if ty == .Dict { s.require(index, .Text, p.nodes[index].at)? }
+            if ty is .Dict | .TextDict { s.require(index, .Text, p.nodes[index].at)? }
             else { s.integer(index, at)? }
             let result: Type = match ty {
                 .Array | .MaybeArray | .Dict => .Maybe,
-                .Floats => .Float, .Strings => .Text, .Objects(c) => .MaybeObject(c),
+                .Floats => .Float, .Strings | .TextDict | .Text | .Buffer => .Text, .Objects(c) => .MaybeObject(c),
                 _ => fail diagnostic(at, "expected Array, got ${ruby_type(ty)}"),
             }
             s.require(id, result, at)?
         },
         .Length(arg) => {
             s.hint(arg, .Array)
-            if s.checking && s.types[arg] is .Some(ty) && !(ty is .Text | .Buffer | .Array | .MaybeArray | .Floats | .Objects(_) | .Strings | .Dict) {
-                fail diagnostic(at, "expected Array or String, got ${ruby_type(ty)}")
+            if s.checking && s.types[arg] is .Some(ty) {
+                if !(ty is .Text | .Buffer | .Array | .MaybeArray | .Floats | .Objects(_) | .Strings | .Dict | .TextDict) {
+                    fail diagnostic(at, "expected Array or String, got ${ruby_type(ty)}")
+                }
+                if (ty is .Text | .Buffer | .TextDict) && p.iterations.contains(id) {
+                    fail diagnostic(at, "iteration is not supported on ${ruby_type(ty)}")
+                }
             }
             s.require(id, .Int, at)?
         },
@@ -536,7 +638,15 @@ priv fn Inference.node(mut s: Inference, p: Program, id: u64) fails { CompileErr
     }
 }
 
-// Each update adds a possible value to a slot. Resolve untyped [] appends
+priv fn empty_collection(expr: Expr) -> Option<Type> {
+    match expr {
+        .Array(items) => if items.is_empty() { .Some(.Array) } else { .None },
+        .Builtin("hash", args) => if args.is_empty() { .Some(.Dict) } else { .None },
+        _ => .None,
+    }
+}
+
+// Each update adds a possible value to a slot. Resolve untyped [] and {} stores
 // before falling back to Integer/Array defaults. Rechecking the fixed point
 // rejects conflicting stores or callers, never coercing them.
 priv fn infer(program: Program) -> Vec<Type> fails { CompileError } {
@@ -552,18 +662,20 @@ priv fn infer(program: Program) -> Vec<Type> fails { CompileError } {
         if before != s.known { continue }
         if !s.defaults && s.types.contains(.None) {
             if !s.shaping { s.shaping = true; continue }
-            // Seed independent [] before those whose appends depend on
+            // Seed independent collections before those whose stores depend on
             // them (e.g. out.push(input[0].to_s)). Propagate these defaults
             // through callers before treating an ambiguous << as a shift.
             let delayed: Vec<u64> = []
             for id in 0..program.nodes.len() {
-                if s.types[id].is_none() && program.nodes[id].expr is .Array(items) && items.is_empty() {
+                if s.types[id].is_none() && empty_collection(program.nodes[id].expr) is .Some(ty) {
                     if s.waiting.contains(id) { delayed.push(id) }
-                    else { s.require(id, .Array, program.nodes[id].at)? }
+                    else { s.require(id, ty, program.nodes[id].at)? }
                 }
             }
             if before == s.known {
-                for id in delayed { s.require(id, .Array, program.nodes[id].at)? }
+                for id in delayed {
+                    if empty_collection(program.nodes[id].expr) is .Some(ty) { s.require(id, ty, program.nodes[id].at)? }
+                }
                 if before == s.known { s.defaults = true }
             }
             s.waiting = Set.new()

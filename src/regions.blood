@@ -53,6 +53,37 @@ priv fn fixed_prefixes(p: Program, types: Vec<Type>, locals: Vec<bool>) -> Vec<b
     move fixed
 }
 
+@derive(Copy)
+priv struct Drain { source: u64, dest: u64, reverse: bool }
+
+// The only observable changes in a complete drain are to these two array
+// identities. Require a live emptiness test and one unconditional transfer.
+priv fn drain_loop(p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64) -> Option<Drain> {
+    if at + 2 >= stmts.len() || !(stmts[at + 2] is .EndLoop) { return .None }
+    let .While(condition, until) = stmts[at] else { return .None }
+    let guard = condition
+    if !until {
+        let .Not(id) = p.nodes[condition].expr else { return .None }
+        guard = id
+    }
+    let .Builtin("empty?", args) = p.nodes[guard].expr else { return .None }
+    let .Read(source) = p.nodes[args[0]].expr else { return .None }
+    if types[source] != .Array { return .None }
+    let (dest, value) = match stmts[at + 1] {
+        .Push(slot, rhs) => (slot, rhs),
+        .Evaluate(id) => {
+            let .Binary(.Left, lhs, rhs) = p.nodes[id].expr else { return .None }
+            let .Read(slot) = p.nodes[lhs].expr else { return .None }
+            (slot, rhs)
+        },
+        _ => return .None,
+    }
+    if types[dest] != .Array || dest == source { return .None }
+    let .Builtin(name, operands) = p.nodes[value].expr else { return .None }
+    if !(name is "pop" | "shift") || !reads_slot(p, operands[0], source) { return .None }
+    .Some(Drain { source, dest, reverse: name == "pop" })
+}
+
 priv struct Reduction {
     index: u64
     array: u64

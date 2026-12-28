@@ -34,7 +34,8 @@ priv fn target_value(ty: Type, at: Token, wasm: bool) -> TargetValue fails { Com
 // The import-free service backend has no mutable pools or numeric runtime.
 priv fn check_service_features(p: Program, types: Vec<Type>) fails { CompileError } {
     for id in 0..types.len() {
-        if types[id] is .Float | .Buffer | .Pair | .Dict | .Strings | .Objects(_) | .MaybeObject(_) | .MaybeArray ||
+        if types[id] is .Float | .Buffer | .Pair | .Dict | .TextDict | .InputFile | .OutputFile |
+            .Strings | .Objects(_) | .MaybeObject(_) | .MaybeArray ||
             p.nodes[id].expr is .Builtin(_, _) | .ArrayConstant(_) {
             fail diagnostic(p.nodes[id].at, "library targets require scalar Integer or bool operations")
         }
@@ -52,6 +53,11 @@ priv fn target_manifest(p: Program, types: Vec<Type>, target: str) -> TargetMani
             if node.expr is .Arg(_) | .ArgInt(_, _) | .ArgCount | .Builtin("Integer", _) {
                 fail diagnostic(node.at, "target $target does not support ARGV")
             }
+        }
+    }
+    for node in p.nodes {
+        if node.expr is .Builtin("file_read", _) | .Builtin("file_write", _) | .Builtin("file_delete", _) {
+            fail diagnostic(node.at, "target $target does not support File operations")
         }
     }
     if target == "wasi" {

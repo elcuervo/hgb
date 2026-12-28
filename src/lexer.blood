@@ -14,6 +14,7 @@ priv enum Kind {
     Name, Constant, Number, Float, String, Words, True, False, Def, If, Else, End, Return, Puts,
     While, Until, Do, Unless, Then, Elsif, Raise, Pipe, Or, And, Break, Next, Range(bool), ArrayClass, Argv, Annotation, Arrow,
     Op(Operator), Assign, Update(Operator), Append, Scope, OrAssign, Instance, Predicate, Bang, Power, Semicolon,
+    Global, Rocket, Not, Numbered, Yield,
     Open, Close, LeftBracket, RightBracket, LeftBrace, RightBrace, Amp, Tilde, Colon, Dot, Comma, Newline, Eof,
 }
 
@@ -125,9 +126,10 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
                 match word {
                     "unless" => .Unless, "then" => .Then, "elsif" => .Elsif, "raise" => .Raise,
                     "break" => .Break, "next" => .Next,
-                    "redo" | "retry" | "yield" | "super" =>
+                    "not" => .Not, "yield" => .Yield, "_1" => .Numbered,
+                    "redo" | "retry" | "super" =>
                         fail diagnostic(t, "unsupported control flow '$word'"),
-                    "_1" | "_2" | "_3" | "_4" | "_5" | "_6" | "_7" | "_8" | "_9" =>
+                    "_2" | "_3" | "_4" | "_5" | "_6" | "_7" | "_8" | "_9" =>
                         fail diagnostic(t, "numbered block parameters are not supported"),
                     _ => keyword(word),
                 }
@@ -155,7 +157,13 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
             t.kind = .String
         } else {
             let next: u8 = if pos < source.len() { source.byte(pos) } else { 0 }
-            if runtime && c == '%' && next == 'w' && pos + 1 < source.len() && source.byte(pos + 1) == '(' {
+            if !runtime && c == '$' && (std.text.is_ascii_alpha(next) || next == '_') {
+                while pos < source.len() && (std.text.is_ascii_alnum(source.byte(pos)) || source.byte(pos) == '_') { pos += 1 }
+                t.kind = .Global
+            } else if !runtime && c == '=' && next == '>' {
+                t.kind = .Rocket
+                pos += 1
+            } else if runtime && c == '%' && next == 'w' && pos + 1 < source.len() && source.byte(pos + 1) == '(' {
                 pos += 2
                 while pos < source.len() && source.byte(pos) != ')' {
                     if source.byte(pos) is '\\' | '(' { fail diagnostic(t, "unsupported word list escape or nesting") }

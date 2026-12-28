@@ -2,7 +2,109 @@
 
 See [README.md](README.md) for commands and [PLAN.md](PLAN.md) for the separate Rails verification and boot roadmap. General lowering remains the fallback. Arbitrary-precision arithmetic is selective; inheritance and unrestricted block control flow remain outside the AOT subset.
 
-## Native compatibility after `9d30340783`
+## Native compatibility after `57d386f249`
+
+**61 of 75 (81.3%)** unmodified `benchmark/bm_*.rb` programs from Spinel 2026.12.22.1 (`955e161b4b`) compiled to native executables and matched CRuby 4.0.10 on exit success, stdout and stderr. No previous matches were lost. The remaining 14 were rejected before code generation. The `--coverage` minimum is 80% (60 programs). This is coverage of a specific benchmark release, not a percentage of the Ruby specification.
+
+| New matches | Compiler changes |
+|---|---|
+| `bm_template`, `bm_json_parse`, `bm_huffman` | UTF-8 indexing and slicing, byte arrays, ordered string maps and string-array writes |
+| `bm_fasta` | Integer globals and string constants |
+| `bm_life`, `bm_throw` | Nested value blocks, `sum`, `count`, `_1` and statically resolved tail `yield` |
+| `bm_so_lists` | Integer ranges, deque operations, array equality and loop-local visibility |
+| `bm_io_wordcount` | Native file blocks, line iteration, `strip`, output and deletion |
+
+### Optimization decisions
+
+- `recursion` tabulates up to 256 **non-base** inputs of a proven closed, nonnegative additive recurrence. The base interval is computed directly; negative and unproven inputs keep the general method. This avoids exponential recomputation without caching arbitrary calls.
+- `reduction` can reuse the result of an invariant scalar kernel across a loop when its only writes are to local, non-escaping scratch. The first call stays behind the entry test. Per-iteration arithmetic remains checked; argument changes, output, calls from the kernel and writes through aliases veto reuse.
+- Integer arrays drain by moving a head index and offsetting sparse keys. Repeated `shift` no longer requires moving the remaining dense entries. Reversal of a sparse array does not materialize missing elements.
+- `reduction` can transfer a whole backing store to an empty destination for a complete `shift` or `pop` drain. Array identities stay in place. Nonempty destinations retain ordered element transfers.
+- `local` can append to a text accumulator after evaluating the right-hand side. Indexing and slicing borrow text when the subscript cannot change the receiver. Single-character ASCII comparisons test the leading byte at a checked character position, not a byte offset.
+
+The five new programs that require neither `ARGV` nor filesystem access (`life`, `json_parse`, `throw`, `so_lists`, `template`) also matched CRuby stdout on Node WASI. The native file subset reads UTF-8 snapshots and does not provide a general `IO` implementation. The Rails tests use embedded Ruby hosts, not standalone Rails AOT.
+
+### Native measurements
+
+Apple M5 Pro, Blood 0.0.25, Spinel 2026.12.22.1, CRuby 4.0.10, Hyperfine 2.0.0. All 61 pairs passed preflight against the original source before timing. No shell, three warmups, 15 timed runs per executable; startup included, compilation excluded. Speedup is Spinel median divided by hgb median. Counts use unrounded times.
+
+| Paired set | hgb wins | Geometric mean | Median speedup | Sum of hgb medians (ms) | Sum of Spinel medians (ms) |
+|---|---:|---:|---:|---:|---:|
+| Previous 53, remeasured | 37/53 | 1.77× | 1.08× | 650.541 | 1707.768 |
+| Newly supported | 6/8 | 1.19× | 1.06× | 92.815 | 125.039 |
+| All matches | 43/61 | 1.68× | 1.08× | 743.355 | 1832.807 |
+| Without `range_each` and `histogram` | 41/59 | 1.46× | 1.07× | 739.969 | 1480.426 |
+| Both medians above 5 ms | 20/26 | 1.33× | 1.08× | 664.975 | 1286.022 |
+
+With a 1.05× threshold in either direction, 34 favored hgb, 14 favored Spinel and 13 were close. In particular `life` was within 0.2%. The geometric mean is sensitive to large loop reductions; absolute times also varied across runs on this shared machine. Use the paired results, not changes in historical absolute times, to compare compilers. These results do not measure Rails throughput.
+
+| Input | hgb (ms) | Spinel (ms) | Speedup |
+|---|---:|---:|---:|
+| `bm_ackermann` | 29.308 | 29.708 | 1.01× |
+| `bm_attr_accessor` | 1.198 | 23.854 | 19.91× |
+| `bm_bigint_fib` | 1.450 | 1.305 | 0.90× |
+| `bm_binary_trees` | 1.795 | 2.657 | 1.48× |
+| `bm_csv_process` | 75.320 | 265.515 | 3.53× |
+| `bm_fannkuch` | 4.017 | 4.285 | 1.07× |
+| `bm_fasta` | 4.295 | 4.384 | 1.02× |
+| `bm_fib` | 1.192 | 20.177 | 16.93× |
+| `bm_gcbench` | 87.453 | 392.448 | 4.49× |
+| `bm_getivar` | 1.264 | 1.428 | 1.13× |
+| `bm_getivar_module` | 1.251 | 1.416 | 1.13× |
+| `bm_handle_read_loop` | 43.688 | 127.461 | 2.92× |
+| `bm_handle_readonly_param` | 8.944 | 28.347 | 3.17× |
+| `bm_histogram` | 2.257 | 131.436 | 58.23× |
+| `bm_huffman` | 5.682 | 4.443 | 0.78× |
+| `bm_inline` | 3.721 | 29.037 | 7.80× |
+| `bm_io_wordcount` | 17.747 | 17.522 | 0.99× |
+| `bm_json_lib_parse` | 16.414 | 18.660 | 1.14× |
+| `bm_json_parse` | 13.215 | 20.431 | 1.55× |
+| `bm_keyword_args` | 1.453 | 1.432 | 0.99× |
+| `bm_life` | 12.445 | 12.466 | 1.00× |
+| `bm_linked_list` | 3.350 | 16.836 | 5.03× |
+| `bm_loops_times` | 6.600 | 18.126 | 2.75× |
+| `bm_mandel_term` | 3.708 | 1.740 | 0.47× |
+| `bm_matmul` | 3.257 | 3.524 | 1.08× |
+| `bm_nbody` | 1.495 | 1.375 | 0.92× |
+| `bm_nested_loop` | 1.465 | 1.368 | 0.93× |
+| `bm_nil_recv_loop` | 56.210 | 30.677 | 0.55× |
+| `bm_nqueens` | 2.274 | 5.053 | 2.22× |
+| `bm_object_new` | 1.952 | 1.834 | 0.94× |
+| `bm_object_new_init` | 1.536 | 1.812 | 1.18× |
+| `bm_object_new_no_escape` | 1.638 | 1.681 | 1.03× |
+| `bm_partial_sums` | 3.090 | 9.915 | 3.21× |
+| `bm_pidigits` | 1.370 | 1.513 | 1.10× |
+| `bm_range_each` | 1.129 | 220.946 | 195.68× |
+| `bm_rbs_items` | 3.186 | 6.503 | 2.04× |
+| `bm_rbs_items_control` | 2.871 | 2.669 | 0.93× |
+| `bm_rbtree` | 7.902 | 12.633 | 1.60× |
+| `bm_reader_index` | 102.518 | 97.785 | 0.95× |
+| `bm_ruby_xor` | 19.407 | 37.917 | 1.95× |
+| `bm_send_bmethod` | 1.439 | 1.274 | 0.89× |
+| `bm_send_cfunc_block` | 1.196 | 30.243 | 25.29× |
+| `bm_send_rubyfunc_block` | 31.090 | 33.072 | 1.06× |
+| `bm_setivar` | 7.740 | 7.973 | 1.03× |
+| `bm_setivar_object` | 8.820 | 8.594 | 0.97× |
+| `bm_setivar_young` | 6.878 | 7.003 | 1.02× |
+| `bm_sieve` | 10.686 | 9.417 | 0.88× |
+| `bm_so_lists` | 6.552 | 11.858 | 1.81× |
+| `bm_so_mandelbrot` | 34.721 | 14.107 | 0.41× |
+| `bm_spectral_norm` | 1.841 | 1.695 | 0.92× |
+| `bm_splay` | 6.894 | 7.615 | 1.10× |
+| `bm_str_concat` | 1.231 | 1.268 | 1.03× |
+| `bm_str_readonly_param` | 2.327 | 2.059 | 0.88× |
+| `bm_structaref` | 1.461 | 2.401 | 1.64× |
+| `bm_structaset` | 5.672 | 5.673 | 1.00× |
+| `bm_sudoku` | 4.318 | 2.379 | 0.55× |
+| `bm_tak` | 9.429 | 10.271 | 1.09× |
+| `bm_tarai` | 7.618 | 8.112 | 1.06× |
+| `bm_template` | 31.702 | 52.634 | 1.66× |
+| `bm_throw` | 1.177 | 1.301 | 1.11× |
+| `bm_wordfreq` | 1.491 | 1.542 | 1.03× |
+
+Next priorities: reduce per-byte output costs while preserving writes before traps, track read-only array arguments across calls, and extend typed hashes to deletion and heterogeneous values. Keep both raw output streams in the gate, including for workloads that print timing information.
+
+## Historical native compatibility at `57d386f249`
 
 **53 of 75 (70.7%)** unmodified Spinel 2026.12.22.1 programs matched CRuby 4.0.10, including every previous match. All 53 accepted files ran successfully with byte-identical stdout and stderr. The other 22 failed the front end. The `--coverage` threshold is now 65% (49 files). This is benchmark coverage, not a Ruby conformance percentage.
 

@@ -108,10 +108,103 @@ priv fn utf8_length(bytes: [u8]) -> i64 {
     n
 }
 
-priv fn text_length(s: str) -> i64 { utf8_length(s) }
+priv fn text_length(s: str) -> i64 { s.char_count().to_i64() }
 
 priv fn buffer_length(b: Buffer) -> i64 {
     if b.binary { b.data.len().to_i64() } else { utf8_length(b.data) }
+}
+
+// A slice may run past the end, but its starting position must exist.
+// Scan only the prefix requested, not the whole string for each read.
+@inline
+priv fn string_advance(bytes: [u8], binary: bool, at: u64, count: u64, clip: bool) -> u64 {
+    if clip && count >= bytes.len() - at { return bytes.len() }
+    assert count <= bytes.len() - at
+    let end = at + count
+    if binary || std.bytes.is_ascii(bytes[at..end]) { return end }
+    let pos = at
+    for _ in 0..count {
+        if pos == bytes.len() {
+            assert clip
+            break
+        }
+        pos += std.bytes.utf8_step(bytes, pos) ?? 1
+    }
+    pos
+}
+
+// Count from the right for negative indices. Only step over a whole
+// scalar if it ends here; an invalid trailing byte stands on its own.
+priv fn string_back(bytes: [u8], binary: bool, count: u64) -> u64 {
+    assert count <= bytes.len()
+    let start = bytes.len() - count
+    if binary || std.bytes.is_ascii(bytes[start..bytes.len()]) { return start }
+    let pos = bytes.len()
+    for _ in 0..count {
+        assert pos > 0
+        let i = pos - 1
+        while i > 0 && pos - i < 4 && (bytes[i] & 192) == 128 { i -= 1 }
+        if i + 1 == pos || (std.bytes.utf8_step(bytes, i) ?? 1) == pos - i {
+            pos = i
+        } else { pos -= 1 }
+    }
+    pos
+}
+
+@inline
+priv fn string_start(bytes: [u8], binary: bool, i: i64) -> u64 {
+    if i < 0 { return string_back(bytes, binary, i.unsigned_abs()) }
+    string_advance(bytes, binary, 0, i.to_u64(), false)
+}
+
+@inline
+priv fn text_byte_at(s: str, i: i64) -> u8 {
+    let at = string_start(s, false, i)
+    assert at < s.len()
+    s.byte(at)
+}
+
+@inline
+priv fn text_read(s: str, i: i64) -> str {
+    let at = string_start(s, false, i)
+    assert at < s.len()
+    let lead = s.byte(at)
+    if lead < 128 { return std.text.from_scalar(lead.to_u32()) }
+    s[at..at + std.text.scalar_len(lead)].clone()
+}
+
+priv fn text_slice(s: str, start: i64, count: i64) -> str {
+    assert count >= 0
+    let at = string_start(s, false, start)
+    let end = string_advance(s, false, at, count.to_u64(), true)
+    s[at..end].clone()
+}
+
+// A buffer can contain malformed UTF-8, but the extracted Text must be
+// representable. Validate only the selected bytes, never rewrite them.
+priv fn buffer_text(b: Buffer, at: u64, end: u64) -> str {
+    std.bytes.to_str(b.data.view_of()[at..end]) catch { std.Malformed { .. } => { assert false; "" } }
+}
+
+@inline
+priv fn buffer_read(b: Buffer, i: i64) -> str {
+    let at = string_start(b.data, b.binary, i)
+    assert at < b.data.len()
+    let lead = b.data.view_of()[at]
+    if lead < 128 { return std.text.from_scalar(lead.to_u32()) }
+    let width = if b.binary { 1u64 } else { std.bytes.utf8_step(b.data, at) ?? 1 }
+    buffer_text(b, at, at + width)
+}
+
+priv fn buffer_slice(b: Buffer, start: i64, count: i64) -> str {
+    assert count >= 0
+    let at = string_start(b.data, b.binary, start)
+    let end = string_advance(b.data, b.binary, at, count.to_u64(), true)
+    buffer_text(b, at, end)
+}
+
+priv fn text_strip(s: str) -> str {
+    s.trim_bytes(|b| b == 0 || b == 32 || (b >= 9 && b <= 13))
 }
 
 @inline
@@ -159,5 +252,21 @@ priv fn putc_bytes(bytes: [u8], binary: bool) needs { std.sys.Stdio } fails { st
 priv fn putc_text(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { putc_bytes(s, false)? }
 
 priv fn putc_buffer(b: Buffer) needs { std.sys.Stdio } fails { std.sys.IoError } { putc_bytes(b.data, b.binary)? }
+
+"""
+
+priv const BYTES_SUPPORT: str = """
+priv fn string_bytes(mut arrays: Vec<RArray>, bytes: [u8]) -> u64 {
+    assert bytes.len() <= ARRAY_MAX
+    let id = arrays.len()
+    arrays.push(array_dense(Vec.from_fn(bytes.len(), |i| bytes[i].to_i64())))
+    id
+}
+
+@inline
+priv fn text_bytes(mut arrays: Vec<RArray>, s: str) -> u64 { string_bytes(mut arrays, s) }
+
+@inline
+priv fn buffer_bytes(mut arrays: Vec<RArray>, b: Buffer) -> u64 { string_bytes(mut arrays, b.data) }
 
 """

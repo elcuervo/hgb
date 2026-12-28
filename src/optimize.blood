@@ -234,8 +234,25 @@ priv fn emit_worker(mut e: Emitter, p: Program, index: u64) -> Option<i64> {
     if !selected { return .None }
     let .Some(r) = proof else { return .None }
     let base = if r.constant is .Some(n) { "$n" } else { "n" }
+    // Tabulate only the proven non-base interval. Indexing relative to the
+    // threshold keeps large base cases cheap; cap code size for long steps.
+    let count = (r.upper - r.threshold).to_u64() + 1
+    if count <= 256 {
+        let table: Vec<i64> = Vec.with_capacity(count)
+        for offset in 0..count {
+            let n = r.threshold + offset.to_i64()
+            let a = n - r.left
+            let b = n - r.right
+            let left = if a < r.threshold { r.constant ?? a } else { table[(a - r.threshold).to_u64()] }
+            let right = if b < r.threshold { r.constant ?? b } else { table[(b - r.threshold).to_u64()] }
+            table.push(left + right)
+        }
+        e.out.push("priv const SERIES_$index: [i64; $count] = ${std.json.encode(table)}\n")
+    }
     e.out.push("priv fn bounded$index(n: i64) -> i64 {\n")
     e.out.push("    if n < ${r.threshold} { return $base }\n")
-    e.out.push("    bounded$index(n - ${r.left}).wrapping_add(bounded$index(n - ${r.right}))\n}\n\n")
+    if count <= 256 { e.out.push("    SERIES_$index[(n - ${r.threshold}).to_u64()]\n") }
+    else { e.out.push("    bounded$index(n - ${r.left}).wrapping_add(bounded$index(n - ${r.right}))\n") }
+    e.out.push("}\n\n")
     .Some(r.upper)
 }

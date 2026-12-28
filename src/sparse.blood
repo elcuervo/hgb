@@ -23,14 +23,16 @@ priv const ARRAY_SUPPORT: str = """
 // CRuby limits the size of a 64-bit VALUE array to LONG_MAX / sizeof(VALUE).
 priv const ARRAY_MAX: u64 = 1152921504606846975
 
-// data is a contiguous prefix. Its nil flags stay unallocated until the
-// first nil. Beyond that prefix only non-nil entries need storage, even
-// when a distant assignment grows the logical length by billions.
+// data[head..] is a contiguous prefix; holes is empty until the first nil.
+// Beyond it only non-nil entries need storage. Their keys are logical indices
+// plus origin (mod 2^64), so shifting never needs to rekey the sparse tail.
 priv struct RArray {
     size: u64
     data: Vec<i64> = []
     holes: Vec<bool> = []
+    head: u64 = 0
     tail: Map<u64, i64> = Map.new()
+    origin: u64 = 0
 }
 
 priv fn array_dense(move data: Vec<i64>) -> RArray {
@@ -43,21 +45,43 @@ priv fn array_filled(count: u64, value: Option<i64>) -> RArray {
     RArray { size: count }
 }
 
+priv fn array_range(first: i64, last: i64, exclusive: bool) -> RArray {
+    if last < first { return array_dense([]) }
+    // A range crossing zero can span more than i64.MAX, even before
+    // counting the inclusive endpoint.
+    let distance = if first < 0 && last >= 0 { first.unsigned_abs() + last.to_u64() }
+        else { (last - first).to_u64() }
+    let extra: u64 = if exclusive { 0 } else { 1 }
+    assert distance <= ARRAY_MAX - extra
+    let count = distance + extra
+    let data: Vec<i64> = Vec.with_capacity(count)
+    for i in 0..count { data.push(first + i.to_i64()) }
+    array_dense(move data)
+}
+
 @inline
 priv fn RArray.len(a: RArray) -> u64 { a.size }
+
+@inline
+priv fn RArray.dense_len(a: RArray) -> u64 { a.data.len() - a.head }
 
 priv fn RArray.reserve(mut a: RArray, count: u64) { a.data.reserve(count) }
 
 @inline
 priv fn array_at(a: RArray, index: u64) -> Option<i64> {
-    if index >= a.data.len() { return a.tail.lookup(index) }
-    if !a.holes.is_empty() && a.holes[index] { return .None }
-    .Some(a.data[index])
+    if index >= a.dense_len() { return a.tail.lookup(a.origin.wrapping_add(index)) }
+    let pos = a.head + index
+    if !a.holes.is_empty() && a.holes[pos] { return .None }
+    .Some(a.data[pos])
 }
 
 @inline
 priv fn array_read(a: RArray, i: i64) -> Option<i64> {
-    if i >= 0 && i.to_u64() < a.data.len() && a.holes.is_empty() { return .Some(a.data[i.to_u64()]) }
+    // A nonnegative i64 plus the head (bounded by ARRAY_MAX) fits u64.
+    if i >= 0 {
+        let pos = a.head.wrapping_add(i.to_u64())
+        if pos < a.data.len() && a.holes.is_empty() { return .Some(a.data[pos]) }
+    }
     array_read_slow(a, i)
 }
 
@@ -66,9 +90,16 @@ priv fn array_read_slow(a: RArray, i: i64) -> Option<i64> {
     array_at(a, array_index(a.size, i))
 }
 
+priv fn RArray.compact(mut a: RArray) {
+    a.data.drop_front(a.head)
+    a.holes.drop_front(a.head)
+    a.head = 0
+}
 
 @inline
 priv fn RArray.append_dense(mut a: RArray, value: Option<i64>) {
+    // Charge each moved item to a previous shift. A pure drain never copies.
+    if a.head > 0 && a.head >= a.dense_len() { a.compact() }
     a.data.push(value ?? 0)
     if !a.holes.is_empty() {
         a.holes.push(value.is_none())
@@ -81,9 +112,95 @@ priv fn RArray.append_dense(mut a: RArray, value: Option<i64>) {
 @inline
 priv fn RArray.push(mut a: RArray, value: Option<i64>) {
     assert a.size < ARRAY_MAX
-    if a.size == a.data.len() { a.append_dense(value) }
-    else if value is .Some(n) { a.tail.insert(a.size, n) }
+    if a.size == a.dense_len() { a.append_dense(value) }
+    else if value is .Some(n) { a.tail.insert(a.origin.wrapping_add(a.size), n) }
     a.size += 1
+}
+
+@inline
+priv fn array_shift(mut a: RArray) -> Option<i64> {
+    if a.size == 0 { return .None }
+    let value = if a.head < a.data.len() {
+        let pos = a.head
+        a.head += 1
+        if !a.holes.is_empty() && a.holes[pos] { .None } else { .Some(a.data[pos]) }
+    } else { a.tail.remove(a.origin) }
+    a.origin = a.origin.wrapping_add(1)
+    a.size -= 1
+    value
+}
+
+@inline
+priv fn array_pop(mut a: RArray) -> Option<i64> {
+    if a.size == 0 { return .None }
+    a.size -= 1
+    if a.size >= a.dense_len() { return a.tail.remove(a.origin.wrapping_add(a.size)) }
+    let value = a.data.try_pop()
+    if !a.holes.is_empty() && a.holes.try_pop() == .Some(true) { return .None }
+    value
+}
+
+priv fn array_reverse(mut a: RArray) {
+    if a.size < 2 { return }
+    if a.size == a.dense_len() {
+        if a.head > 0 { a.compact() }
+        a.data.reverse()
+        a.holes.reverse()
+        return
+    }
+    // A dense prefix may become a distant suffix. Do not visit the gaps.
+    let last = a.size - 1
+    let reversed: Map<u64, i64> = Map.new()
+    for i in 0..a.dense_len() {
+        if array_at(a, i) is .Some(n) { reversed.insert(last - i, n) }
+    }
+    for i in 0..a.tail.len() {
+        let index = a.tail.keys_view()[i].wrapping_sub(a.origin)
+        reversed.insert(last - index, a.tail.values_view()[i])
+    }
+    a = RArray { size: a.size, tail: move reversed }
+}
+
+// Exchange storage, never handles: existing aliases must see the emptied
+// source and populated destination. For a nonempty destination (including
+// self-aliases) retain the original operation order and size checks.
+priv fn array_drain(mut arrays: Vec<RArray>, src: u64, dst: u64, reverse: bool) {
+    if arrays[src].size == 0 { return }
+    if arrays[dst].size == 0 {
+        let data = std.mem.replace(mut arrays[src], RArray { size: 0 })
+        if reverse { array_reverse(mut data) }
+        arrays[dst] = move data
+        return
+    }
+    while arrays[src].size != 0 {
+        let item = if reverse { array_pop(mut arrays[src]) } else { array_shift(mut arrays[src]) }
+        arrays[dst].push(item)
+    }
+}
+
+// a has the longer dense prefix. Count b's sparse entries already
+// compared there, then check the remaining entries without scanning nils.
+priv fn array_equal_sparse(a: RArray, b: RArray) -> bool {
+    let covered: u64 = 0
+    for i in 0..a.dense_len() {
+        let value = array_at(a, i)
+        if value != array_at(b, i) { return false }
+        if i >= b.dense_len() && value.is_some() { covered += 1 }
+    }
+    if covered + a.tail.len() != b.tail.len() { return false }
+    for i in 0..a.tail.len() {
+        let index = a.tail.keys_view()[i].wrapping_sub(a.origin)
+        if array_at(b, index) != .Some(a.tail.values_view()[i]) { return false }
+    }
+    true
+}
+
+priv fn array_equal(a: RArray, b: RArray) -> bool {
+    if a.size != b.size { return false }
+    if a.head == 0 && b.head == 0 && a.size == a.data.len() && b.size == b.data.len()
+        && a.holes.is_empty() && b.holes.is_empty() { return a.data == b.data }
+    if a.dense_len() < b.dense_len() { return array_equal_sparse(b, a) }
+    array_equal_sparse(a, b)
 }
 
 priv fn array_literal(items: Vec<Option<i64>>) -> RArray {
@@ -95,25 +212,26 @@ priv fn array_literal(items: Vec<Option<i64>>) -> RArray {
 @inline
 priv fn array_set(mut a: RArray, index: u64, value: Option<i64>) {
     assert index < a.size
-    if index < a.data.len() {
-        if value is .Some(n) { a.data[index] = n }
+    if index < a.dense_len() {
+        let pos = a.head + index
+        if value is .Some(n) { a.data[pos] = n }
         else if a.holes.is_empty() { a.holes = Vec.filled(a.data.len(), false) }
-        if !a.holes.is_empty() { a.holes[index] = value.is_none() }
-    } else if index == a.data.len() {
+        if !a.holes.is_empty() { a.holes[pos] = value.is_none() }
+    } else if index == a.dense_len() {
         // Sequential initialization of Array.new(n) builds a dense prefix.
-        let _ = a.tail.remove(index)
+        let _ = a.tail.remove(a.origin.wrapping_add(index))
         a.append_dense(value)
     } else if value is .Some(n) {
-        a.tail.insert(index, n)
+        a.tail.insert(a.origin.wrapping_add(index), n)
     } else {
-        let _ = a.tail.remove(index)
+        let _ = a.tail.remove(a.origin.wrapping_add(index))
     }
 }
 
 @inline
 priv fn array_write(mut a: RArray, i: i64, value: Option<i64>) {
-    if i >= 0 && i.to_u64() < a.data.len() && a.holes.is_empty() && value is .Some(n) {
-        a.data[i.to_u64()] = n
+    if i >= 0 && i.to_u64() < a.dense_len() && a.holes.is_empty() && value is .Some(n) {
+        a.data[a.head + i.to_u64()] = n
         return
     }
     array_write_slow(mut a, i, value)
@@ -126,7 +244,7 @@ priv fn array_write_slow(mut a: RArray, i: i64, value: Option<i64>) {
     else if index == a.size { a.push(value) }
     else {
         assert index < ARRAY_MAX
-        if value is .Some(n) { a.tail.insert(index, n) }
+        if value is .Some(n) { a.tail.insert(a.origin.wrapping_add(index), n) }
         a.size = index + 1
     }
 }

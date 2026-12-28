@@ -1,0 +1,64 @@
+namespace hgb
+
+// A closed scalar kernel may read its arguments and allocate private
+// scratch. No operation inside it may observe a different invocation.
+// In particular, reject calls (including recursive calls), globals, pool
+// mutations through aliases and even otherwise pure output expressions.
+priv fn kernel_value(p: Program, types: Vec<Type>, id: u64) -> bool {
+    match p.nodes[id].expr {
+        .Integer(_) | .Boolean(_) | .Nil => true,
+        .Read(slot) => types[slot] is .Int | .Maybe | .Bool | .Array,
+        .Not(arg) | .IsNil(arg) | .Length(arg) => kernel_value(p, types, arg),
+        .Binary(_, a, b) => types[a] != .Array && kernel_value(p, types, a) && kernel_value(p, types, b),
+        .Index(a, b) | .Logical(_, a, b) => kernel_value(p, types, a) && kernel_value(p, types, b),
+        .Branch(c, a, b) => kernel_value(p, types, c) && kernel_value(p, types, a) && kernel_value(p, types, b),
+        _ => false,
+    }
+}
+
+priv fn private_kernel(p: Program, types: Vec<Type>, locals: Vec<bool>, f: Function) -> bool {
+    if f.owner.is_some() || types[f.body] != .Int || !kernel_value(p, types, f.body) { return false }
+    for stmt in f.statements {
+        match stmt {
+            .Bind(id) => {
+                if p.nodes[id].expr is .Filled(count, value) {
+                    if types[id] != .Array || !locals[id] || !kernel_value(p, types, count) || !kernel_value(p, types, value) { return false }
+                } else if !kernel_value(p, types, id) { return false }
+            },
+            .Store(_, id) | .If(id, _) | .While(id, _) | .Exit(.Some(id)) => {
+                if !kernel_value(p, types, id) { return false }
+            },
+            .Write(slot, sub, _, value) => {
+                if types[slot] != .Array || !locals[slot] || !kernel_value(p, types, sub) || !kernel_value(p, types, value) { return false }
+            },
+            .EndIf | .Else | .EndLoop | .Next | .Break => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct InvariantCall { counter: u64, total: u64, term: u64 }
+
+// Exact two-store loop. Arguments are invariant and the test cannot mutate
+// them. Run the first call only once we know there is a first iteration.
+// Keep the original order of checked additions and condition evaluation.
+priv fn invariant_call(p: Program, types: Vec<Type>, locals: Vec<bool>, stmts: Vec<Statement>, at: u64) -> Option<InvariantCall> {
+    if at + 3 >= stmts.len() || !(stmts[at + 3] is .EndLoop) { return .None }
+    let .While(test_id, false) = stmts[at] else { return .None }
+    if types[test_id] != .Bool || !kernel_value(p, types, test_id) { return .None }
+    let .Store(total, update) = stmts[at + 1] else { return .None }
+    let .Store(counter, _) = stmts[at + 2] else { return .None }
+    if total == counter || types[total] != .Int || types[counter] != .Int || !increments(p, stmts[at + 2], counter) { return .None }
+    let .Binary(.Plus, old, term) = p.nodes[update].expr else { return .None }
+    if !reads_slot(p, old, total) { return .None }
+    let .Call(f, args) = p.nodes[term].expr else { return .None }
+    for arg in args {
+        if p.nodes[arg].expr is .Integer(_) | .Boolean(_) { continue }
+        let .Read(slot) = p.nodes[arg].expr else { return .None }
+        if slot == total || slot == counter || !(types[slot] is .Int | .Array | .Bool) { return .None }
+    }
+    if !private_kernel(p, types, locals, p.functions[f]) { return .None }
+    .Some(InvariantCall { counter, total, term })
+}

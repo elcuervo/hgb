@@ -49,8 +49,15 @@ priv fn primitive(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
             "float_power(${as_float(types, a)}, ${as_float(types, args[1])})"
         } else { "integer_power(${as_int(types, a)}, ${as_int(types, args[1])})" },
         "to_s" => if types[a] == .Maybe { "maybe_text(t$a)" } else { "std.text.show(t$a)" },
-        "key?" => "dict_has(collections, t$a, t${args[1]})",
-        "keys" => "dict_keys(mut collections, t$a)",
+        "key?" | "keys" => {
+            let prefix = if types[a] == .TextDict { "text_" } else { "" }
+            if name == "keys" { "${prefix}dict_keys(mut collections, t$a)" }
+            else { "${prefix}dict_has(collections, t$a, t${args[1]})" }
+        },
+        "empty?" => "arrays[t$a].len() == 0",
+        "slice" => "${string_kind(types[a])}_slice(${string_ref(types, a)}, ${as_int(types, args[1])}, ${as_int(types, args[2])})",
+        "strip" => "text_strip(t$a)",
+        "bytes" => "${string_kind(types[a])}_bytes(mut arrays, ${string_ref(types, a)})",
         "key_at" => "dict_key_at(collections, t$a, ${as_int(types, args[1])})",
         "value_at" => "dict_value_at(collections, t$a, ${as_int(types, args[1])})",
         "split" => "text_split(mut collections, t$a, t${args[1]})",

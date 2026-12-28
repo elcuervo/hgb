@@ -11,6 +11,7 @@ priv struct Dict {
 priv struct Collections {
     strings: Vec<Vec<str>> = []
     dicts: Vec<Dict> = []
+    text_dicts: Vec<Map<str, str>> = []
 }
 
 @inline
@@ -33,6 +34,14 @@ priv fn strings_at(items: Vec<str>, i: i64) -> str {
 
 @inline
 priv fn strings_read(c: Collections, id: u64, i: i64) -> str { strings_at(c.strings[id], i) }
+
+@inline
+priv fn strings_write(mut items: Vec<str>, i: i64, move value: str) {
+    // Appending is dense, but a gap would introduce unrepresentable nils.
+    assert i >= -items.len().to_i64() && i <= items.len().to_i64()
+    let at = array_index(items.len(), i)
+    if at == items.len() { items.push(move value) } else { items[at] = move value }
+}
 
 // Ruby's single-space delimiter also treats vertical tab as whitespace.
 @inline
@@ -114,6 +123,33 @@ priv fn dict_key_at(c: Collections, id: u64, i: i64) -> str {
 @inline
 priv fn dict_value_at(c: Collections, id: u64, i: i64) -> i64 {
     c.dicts[id].entries.values_view()[i.to_u64()]
+}
+
+priv fn text_dict_new(mut c: Collections) -> u64 {
+    let id = c.text_dicts.len()
+    c.text_dicts.push(Map.new())
+    id
+}
+
+@inline
+priv fn text_dict_length(c: Collections, id: u64) -> i64 { c.text_dicts[id].len().to_i64() }
+
+@inline
+priv fn text_dict_has(c: Collections, id: u64, key: str) -> bool { c.text_dicts[id].contains(key) }
+
+@inline
+priv fn text_dict_read(c: Collections, id: u64, key: str) -> str {
+    c.text_dicts[id].get(key) catch { std.NotFound { .. } => { assert false; "" } }
+}
+
+@inline
+priv fn text_dict_write(mut c: Collections, id: u64, move key: str, move value: str) {
+    c.text_dicts[id].insert(move key, move value)
+}
+
+priv fn text_dict_keys(mut c: Collections, id: u64) -> u64 {
+    let keys = c.text_dicts[id].keys()
+    strings_new(mut c, move keys)
 }
 
 """
