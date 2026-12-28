@@ -1,0 +1,67 @@
+namespace hgb
+
+@derive(Copy)
+priv struct Preheader { condition: u64, split: u64, end: u64 }
+
+// A repeated scan of immutable inputs into fresh, private scratch can run
+// once. Reject calls, mutation through aliases, and any dependence on a
+// scalar updated in the consuming suffix. Indexing and math may trap; the
+// entry guard keeps even those effects in their original first iteration.
+priv fn scan_operand(p: Program, types: Vec<Type>, changed: Vec<u64>, id: u64) -> bool {
+    match p.nodes[id].expr {
+        .Integer(_) | .Float(_) => true,
+        .Read(slot) => !changed.contains(slot) && (types[slot] is .Int | .Maybe | .Float | .Array | .Floats),
+        .Length(array) => scan_operand(p, types, changed, array),
+        .Index(array, index) => scan_operand(p, types, changed, array) && scan_operand(p, types, changed, index),
+        .Binary(op, lhs, rhs) => !(op is .Left | .Right) && scan_operand(p, types, changed, lhs) && scan_operand(p, types, changed, rhs),
+        _ => false,
+    }
+}
+
+priv fn invariant_scan(p: Program, types: Vec<Type>, locals: Vec<bool>, stmts: Vec<Statement>, at: u64) -> Option<Preheader> {
+    let .While(condition, false) = stmts[at] else { return .None }
+    let .Binary(_, a, b) = p.nodes[condition].expr else { return .None }
+    if !scalar_term(p, types, a) || !scalar_term(p, types, b) { return .None }
+    let start = at + 1
+    let inner = start
+    while stmts[inner] is .Bind(_) { inner += 1 }
+    if inner == start || !(stmts[inner] is .While(_, _)) { return .None }
+    let split = inner + 1
+    while stmts[split] is .Write(_, _, _, _) | .Store(_, _) | .Bind(_) { split += 1 }
+    if !(stmts[split] is .EndLoop) { return .None }
+    split += 1
+    // The suffix may only observe scratch. It cannot overwrite any of the
+    // scratch bindings, leak references, or change the scanned arrays.
+    let changed: Vec<u64> = []
+    let end = split
+    while stmts[end] is .Store(slot, rhs) {
+        if !(types[slot] is .Int | .Float | .Maybe) || !scan_operand(p, types, [], rhs) { return .None }
+        changed.push(slot)
+        end += 1
+    }
+    if changed.is_empty() || !(stmts[end] is .EndLoop) { return .None }
+    let private_slots: Vec<u64> = []
+    let writes = false
+    for pos in start..(split - 1) {
+        match stmts[pos] {
+            .Bind(id) => {
+                if changed.contains(id) { return .None }
+                if p.nodes[id].expr is .Filled(n, fill) {
+                    if !locals[id] || !scan_operand(p, types, changed, n) || !scan_operand(p, types, changed, fill) { return .None }
+                } else if !(types[id] is .Int | .Maybe | .Float) || !scan_operand(p, types, changed, id) { return .None }
+                private_slots.push(id)
+            },
+            .While(guard, _) => { if !scan_operand(p, types, changed, guard) { return .None } },
+            .Store(slot, rhs) => {
+                if !private_slots.contains(slot) || !scan_operand(p, types, changed, rhs) { return .None }
+            },
+            .Write(slot, index, _, rhs) => {
+                if !private_slots.contains(slot) || !locals[slot] || !scan_operand(p, types, changed, index) || !scan_operand(p, types, changed, rhs) { return .None }
+                writes = true
+            },
+            _ => return .None,
+        }
+    }
+    if !writes { return .None }
+    .Some(Preheader { condition, split, end })
+}

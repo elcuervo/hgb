@@ -10,6 +10,7 @@ priv struct PassOptions {
     values: bool = true
     local: bool = true
     reduction: bool = true
+    arena: bool = true
     limit: u64 = 18446744073709551615
     explain: bool = false
 }
@@ -18,7 +19,7 @@ priv fn pass_selection(names: str) -> Option<PassOptions> {
     if names == "all" { return .Some(PassOptions {}) }
     let opts = PassOptions {
         reserve: false, bounds: false, forward: false, remainder: false, recursion: false,
-        values: false, local: false, reduction: false,
+        values: false, local: false, reduction: false, arena: false,
     }
     if names != "none" {
         for name in std.text.split(names, ",") {
@@ -31,6 +32,7 @@ priv fn pass_selection(names: str) -> Option<PassOptions> {
                 "values" => opts.values = true,
                 "local" => opts.local = true,
                 "reduction" => opts.reduction = true,
+                "arena" => opts.arena = true,
                 _ => return .None,
             }
         }

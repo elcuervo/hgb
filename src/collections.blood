@@ -1,0 +1,119 @@
+namespace hgb
+
+priv const COLLECTION_SUPPORT: str = """
+// Map preserves insertion order on replacement. No removal, so its dense
+// keys and values can be indexed directly without snapshotting each loop.
+priv struct Dict {
+    entries: Map<str, i64> = Map.new()
+    iterators: u64 = 0
+}
+
+priv struct Collections {
+    strings: Vec<Vec<str>> = []
+    dicts: Vec<Dict> = []
+}
+
+@inline
+priv fn strings_new(mut c: Collections, move items: Vec<str>) -> u64 {
+    let id = c.strings.len()
+    c.strings.push(move items)
+    id
+}
+
+@inline
+priv fn strings_length(c: Collections, id: u64) -> i64 { c.strings[id].len().to_i64() }
+
+// Dense text arrays cannot represent nil. Trap on a missing read rather
+// than manufacturing an empty string.
+@inline
+priv fn strings_at(items: Vec<str>, i: i64) -> str {
+    assert i >= -items.len().to_i64() && i < items.len().to_i64()
+    items[array_index(items.len(), i)].clone()
+}
+
+@inline
+priv fn strings_read(c: Collections, id: u64, i: i64) -> str { strings_at(c.strings[id], i) }
+
+// Ruby's single-space delimiter also treats vertical tab as whitespace.
+@inline
+priv fn split_space(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+
+priv fn split_parts(s: str, delim: str) -> Vec<str> {
+    if s.is_empty() { return [] }
+    if delim.is_empty() {
+        let chars: Vec<str> = []
+        let i: u64 = 0
+        while i < s.len() {
+            let end = i + std.text.decode_char(s, i).len
+            chars.push(s[i..end].clone())
+            i = end
+        }
+        return move chars
+    }
+    if delim == " " {
+        let words: Vec<str> = []
+        let i: u64 = 0
+        while i < s.len() {
+            while i < s.len() && split_space(s.byte(i)) { i += 1 }
+            let start = i
+            while i < s.len() && !split_space(s.byte(i)) { i += 1 }
+            if start < i { words.push(s[start..i].clone()) }
+        }
+        return move words
+    }
+    let parts = s.split(delim)
+    let n = parts.len()
+    while n > 0 && parts[n - 1].is_empty() { n -= 1 }
+    if n < parts.len() { parts.truncate(n) }
+    move parts
+}
+
+priv fn text_split(mut c: Collections, s: str, delim: str) -> u64 {
+    strings_new(mut c, split_parts(s, delim))
+}
+
+priv fn dict_new(mut c: Collections) -> u64 {
+    let id = c.dicts.len()
+    c.dicts.push(Dict {})
+    id
+}
+
+@inline
+priv fn dict_length(c: Collections, id: u64) -> i64 { c.dicts[id].entries.len().to_i64() }
+
+@inline
+priv fn dict_has(c: Collections, id: u64, key: str) -> bool { c.dicts[id].entries.contains(key) }
+
+@inline
+priv fn dict_read(c: Collections, id: u64, key: str) -> Option<i64> { c.dicts[id].entries.lookup(key) }
+
+@inline
+priv fn dict_write(mut c: Collections, id: u64, key: str, value: i64) {
+    // Existing values can change during iteration, even via another handle.
+    if c.dicts[id].entries.modify(key, |mut old| { old = value }) { return }
+    assert c.dicts[id].iterators == 0
+    c.dicts[id].entries.insert(key.clone(), value)
+}
+
+priv fn dict_keys(mut c: Collections, id: u64) -> u64 {
+    let keys = c.dicts[id].entries.keys()
+    strings_new(mut c, move keys)
+}
+
+@inline
+priv fn dict_begin(mut c: Collections, id: u64) { c.dicts[id].iterators += 1 }
+
+@inline
+priv fn dict_end(mut c: Collections, id: u64) { c.dicts[id].iterators -= 1 }
+
+@inline
+priv fn dict_key_at(c: Collections, id: u64, i: i64) -> str {
+    c.dicts[id].entries.keys_view()[i.to_u64()].clone()
+}
+
+@inline
+priv fn dict_value_at(c: Collections, id: u64, i: i64) -> i64 {
+    c.dicts[id].entries.values_view()[i.to_u64()]
+}
+
+"""

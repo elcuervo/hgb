@@ -1,8 +1,99 @@
 # hgb optimization plan
 
-See [README.md](README.md) for commands and [PLAN.md](PLAN.md) for the separate Rails verification and boot roadmap. General lowering remains the fallback. Bignums, inheritance and unrestricted block control flow remain outside the AOT subset.
+See [README.md](README.md) for commands and [PLAN.md](PLAN.md) for the separate Rails verification and boot roadmap. General lowering remains the fallback. Arbitrary-precision arithmetic is selective; inheritance and unrestricted block control flow remain outside the AOT subset.
 
-## Native compatibility and speed after value and loop specialization
+## Native compatibility after `9d30340783`
+
+**53 of 75 (70.7%)** unmodified Spinel 2026.12.22.1 programs matched CRuby 4.0.10, including every previous match. All 53 accepted files ran successfully with byte-identical stdout and stderr. The other 22 failed the front end. The `--coverage` threshold is now 65% (49 files). This is benchmark coverage, not a Ruby conformance percentage.
+
+| Newly matched programs (omit `bm_`) | Relevant compiler support |
+|---|---|
+| `linked_list`, `binary_trees`, `gcbench`, `nil_recv_loop`, `rbtree`, `splay` | Recursive nullable class fields, checked receivers, integer powers and branch results |
+| `rbs_items`, `rbs_items_control`, `nbody` | Object arrays, instance method signatures, shared fallback arrays and floating-point constants |
+| `csv_process`, `wordfreq` | Ordered String-to-Integer hashes, string arrays, splitting and conversion |
+| `bigint_fib`, `pidigits` | Growing integer recurrences and Blood big integers |
+
+### What the compiler can skip
+
+- `reduction` replaces literal-range sums of nonnegative terms, including periodic floor remainders, with a checked addition. The compiler sums complete cycles and at most two partial cycles. If the proof overflows or the body can exit early, it keeps the loop.
+- `local` and `reduction` together run an invariant scan into private scratch once, **only after the outer loop's entry test succeeds**. The consuming loop can read the results but cannot change the scan's inputs. Calls and possible mutation through aliases prevent the transformation.
+- `arena` rewinds isolated object pools only on successful loop re-entry. Objects created before the loop and results from the last iteration remain live. Incoming handles, possible cross-pool capture and paths bypassing a required reset block reuse. This is not a general garbage collector.
+
+WASI on Node matched CRuby output for `bigint_fib`, `histogram`, `range_each` and `gcbench`. The Chatwoot and Fizzy helper comparisons and the separate Rails host tests passed; this does not imply that hgb can AOT-compile a complete Rails application.
+
+### Native measurements
+
+Apple M5 Pro, Blood 0.0.25, Spinel 2026.12.22.1 (`955e161b4b`), Hyperfine 2.0.0. All 53 pairs passed the CRuby output gate before timing. Three warmups and 15 runs per executable, no shell or compilation, process startup included. Speedup = Spinel median / hgb median; higher favors hgb. Aggregates use unrounded medians.
+
+| Paired set | hgb wins | Geometric mean | Median speedup | Sum of hgb medians (ms) | Sum of Spinel medians (ms) |
+|---|---:|---:|---:|---:|---:|
+| Previous 40, remeasured | 21/40 | 1.63× | 1.01× | 395.965 | 908.005 |
+| Newly supported | 7/13 | 1.45× | 1.29× | 147.259 | 304.487 |
+| All matches | 28/53 | 1.58× | 1.01× | 543.224 | 1212.492 |
+| Without `range_each` and `histogram` | 26/51 | 1.34× | 1.01× | 539.910 | 861.921 |
+| Both medians above 5 ms | 17/22 | 1.31× | 1.09× | 472.195 | 704.088 |
+
+Large wins skew the mean. With a 1.05× threshold in either direction, 22 favored hgb, 22 favored Spinel and 9 were close. Short runs include startup noise. The historical 40-case comparison below had more individual wins but less aggregate speedup. Treat these as results on this machine, not estimates of Rails throughput.
+
+| Input | hgb (ms) | Spinel (ms) | Speedup |
+|---|---:|---:|---:|
+| `bm_ackermann` | 31.035 | 31.451 | 1.01× |
+| `bm_attr_accessor` | 1.241 | 23.752 | 19.14× |
+| `bm_bigint_fib` | 1.521 | 1.368 | 0.90× |
+| `bm_binary_trees` | 1.830 | 2.687 | 1.47× |
+| `bm_csv_process` | 47.783 | 90.424 | 1.89× |
+| `bm_fannkuch` | 1.773 | 1.502 | 0.85× |
+| `bm_fib` | 9.169 | 13.669 | 1.49× |
+| `bm_gcbench` | 33.598 | 129.853 | 3.86× |
+| `bm_getivar` | 1.450 | 1.295 | 0.89× |
+| `bm_getivar_module` | 1.498 | 1.284 | 0.86× |
+| `bm_handle_read_loop` | 31.796 | 92.874 | 2.92× |
+| `bm_handle_readonly_param` | 8.202 | 27.941 | 3.41× |
+| `bm_histogram` | 2.211 | 131.168 | 59.33× |
+| `bm_inline` | 3.457 | 26.779 | 7.75× |
+| `bm_json_lib_parse` | 17.418 | 18.879 | 1.08× |
+| `bm_keyword_args` | 1.608 | 1.418 | 0.88× |
+| `bm_linked_list` | 3.154 | 16.573 | 5.25× |
+| `bm_loops_times` | 6.637 | 17.973 | 2.71× |
+| `bm_mandel_term` | 3.845 | 1.759 | 0.46× |
+| `bm_matmul` | 3.295 | 3.449 | 1.05× |
+| `bm_nbody` | 1.521 | 1.434 | 0.94× |
+| `bm_nested_loop` | 1.525 | 1.306 | 0.86× |
+| `bm_nil_recv_loop` | 35.381 | 30.476 | 0.86× |
+| `bm_nqueens` | 7.848 | 4.956 | 0.63× |
+| `bm_object_new` | 1.925 | 1.804 | 0.94× |
+| `bm_object_new_init` | 1.972 | 1.826 | 0.93× |
+| `bm_object_new_no_escape` | 1.770 | 1.657 | 0.94× |
+| `bm_partial_sums` | 3.046 | 9.848 | 3.23× |
+| `bm_pidigits` | 1.447 | 1.407 | 0.97× |
+| `bm_range_each` | 1.103 | 219.403 | 198.85× |
+| `bm_rbs_items` | 3.051 | 6.448 | 2.11× |
+| `bm_rbs_items_control` | 3.155 | 2.543 | 0.81× |
+| `bm_rbtree` | 7.413 | 12.519 | 1.69× |
+| `bm_reader_index` | 100.142 | 98.051 | 0.98× |
+| `bm_ruby_xor` | 19.036 | 37.424 | 1.97× |
+| `bm_send_bmethod` | 1.466 | 1.389 | 0.95× |
+| `bm_send_cfunc_block` | 1.223 | 29.999 | 24.54× |
+| `bm_send_rubyfunc_block` | 30.901 | 31.058 | 1.01× |
+| `bm_setivar` | 5.646 | 5.695 | 1.01× |
+| `bm_setivar_object` | 5.651 | 5.719 | 1.01× |
+| `bm_setivar_young` | 5.704 | 5.685 | 1.00× |
+| `bm_sieve` | 13.158 | 8.416 | 0.64× |
+| `bm_so_mandelbrot` | 35.004 | 13.973 | 0.40× |
+| `bm_spectral_norm` | 1.862 | 1.685 | 0.90× |
+| `bm_splay` | 5.615 | 7.249 | 1.29× |
+| `bm_str_concat` | 1.527 | 1.320 | 0.86× |
+| `bm_str_readonly_param` | 2.230 | 1.969 | 0.88× |
+| `bm_structaref` | 1.562 | 2.476 | 1.59× |
+| `bm_structaset` | 5.906 | 6.527 | 1.11× |
+| `bm_sudoku` | 4.121 | 2.394 | 0.58× |
+| `bm_tak` | 9.332 | 10.223 | 1.10× |
+| `bm_tarai` | 7.671 | 8.010 | 1.04× |
+| `bm_wordfreq` | 1.792 | 1.505 | 0.84× |
+
+Next: narrow checks on nullable receivers after a dominating guard, measure output buffering that preserves pre-trap bytes, and extend key/value handling to hash literals and deletion. Keep the full corpus and previous matches in scope when comparing revisions.
+
+## Historical native compatibility and speed at `9d30340783`
 
 `bench/spinel.rb ./hgb /path/to/spinel build/coverage --coverage` (run with CRuby 4.0.10) checked all 75 unmodified `benchmark/bm_*.rb` files in Spinel 2026.12.22.1 (`955e161b4b`). **40 of 75 (53.3%)** ran natively with successful exit and byte-identical stdout and stderr, up from 25. All previous matches remain. Another 34 failed the front end; `bm_bigint_fib` passed `--check` but overflowed signed 64-bit arithmetic. This is not Ruby specification or Rails compatibility coverage.
 

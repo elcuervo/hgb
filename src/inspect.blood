@@ -42,6 +42,7 @@ priv fn refs(ids: Vec<u64>) -> str {
 priv fn expression_label(p: Program, id: u64) -> str {
     match p.nodes[id].expr {
         .Integer(n) => "Integer  $n",
+        .ArrayConstant(index) => "Array constant  $index",
         .Float(n) => "Float  $n",
         .Builtin(name, args) => "Builtin  $name(${refs(args)})",
         .Nil => "Nil",
@@ -172,6 +173,7 @@ priv fn describe(p: Program, source: str, id: u64) -> Expression {
     node.label = match p.nodes[id].expr {
         .Param => "parameter $token",
         .Integer(n) => "$n",
+        .ArrayConstant(_) => "constant $token",
         .Float(n) => n.clone(),
         .Builtin(name, args) => { node.inputs = args.clone(); name.clone() },
         .Nil => "nil",

@@ -15,6 +15,63 @@ Dir.mktmpdir('hgb-iteration') do |dir|
   end
 
   compare.call(<<~'RUBY')
+    total = -11
+    (-19..11).each { |i| total += i % 4 }
+    puts total
+    (5...59).each { |i| total += i % 7 }
+    puts total
+    10.times { |i| total += i }
+    puts total
+    (6..6).each { |i| total += i % 1 }
+    (5...5).each { |i| total += i }
+    (11..5).each { |i| total += i }
+    puts total
+    (9223372036854775805..9223372036854775807).each { |i| total += i % 3 }
+    puts total
+    (1..7).each { |i| total += i % 9223372036854775807 }
+    puts total
+    (1..7).each { |i| total += i % -3 }
+    puts total
+    (1..20).each { |i| total += i; break if i == 4 }
+    puts total
+  RUBY
+
+  compare.call(<<~'RUBY')
+    def repeated(data, size, rounds)
+      r = 0
+      total = 0
+      while r < rounds
+        scratch = Array.new(size, 0)
+        j = 0
+        while j < data.length
+          scratch[j % size] += data[j]
+          j += 1
+        end
+        total += scratch[r % size]
+        r += 1
+      end
+      total
+    end
+    values = [-7, 6, 1, 10, 3]
+    puts repeated(values, -1, 0)
+    puts repeated(values, 3, 1)
+    puts repeated(values, 2, 7)
+    i = 0
+    result = 0
+    while i < 5
+      bins = Array.new(2, 1)
+      j = 0
+      while j < 5
+        bins[j % 2] += values[j] * i
+        j += 1
+      end
+      result += bins[i % 2]
+      i += 1
+    end
+    puts result
+  RUBY
+
+  compare.call(<<~'RUBY')
     def record(log, x)
       log << x
       x

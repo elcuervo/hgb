@@ -170,7 +170,7 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
             } else if c == '*' && next == '*' {
                 t.kind = .Power
                 pos += 1
-            } else if runtime && c == ':' && next == ':' {
+            } else if c == ':' && next == ':' {
                 t.kind = .Scope
                 pos += 1
             } else if runtime && c == '|' && next == '|' && pos + 1 < source.len() && source.byte(pos + 1) == '=' {

@@ -35,7 +35,7 @@ priv fn primitive(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
         },
         "bytesize" => if types[a] == .Buffer { "buffers[t$a].data.len().to_i64()" } else { "t$a.len().to_i64()" },
         "to_i" => match types[a] {
-            .Float => "float_integer(t$a)", .Maybe => "(t$a ?? 0)", _ => "t$a",
+            .Float => "float_integer(t$a)", .Maybe => "(t$a ?? 0)", .Text => "argv_integer(t$a)", _ => "t$a",
         },
         "to_f" => if types[a] == .Maybe { "(t$a ?? 0).to_f64()" } else { as_float(types, a) },
         "even?" => "(${as_int(types, a)} & 1) == 0",
@@ -45,11 +45,53 @@ priv fn primitive(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
         "Math.sqrt" => "float_sqrt(${as_float(types, a)})",
         "Math.sin" => "float_sin(${as_float(types, a)})",
         "Math.cos" => "float_cos(${as_float(types, a)})",
-        "power" => "float_power(${as_float(types, a)}, ${as_float(types, args[1])})",
+        "power" => if types[a] == .Float || types[args[1]] == .Float {
+            "float_power(${as_float(types, a)}, ${as_float(types, args[1])})"
+        } else { "integer_power(${as_int(types, a)}, ${as_int(types, args[1])})" },
+        "to_s" => if types[a] == .Maybe { "maybe_text(t$a)" } else { "std.text.show(t$a)" },
+        "key?" => "dict_has(collections, t$a, t${args[1]})",
+        "keys" => "dict_keys(mut collections, t$a)",
+        "key_at" => "dict_key_at(collections, t$a, ${as_int(types, args[1])})",
+        "value_at" => "dict_value_at(collections, t$a, ${as_int(types, args[1])})",
+        "split" => "text_split(mut collections, t$a, t${args[1]})",
         "JSON.size" => "json_size(t$a)",
         _ => { assert false; "" },
     }
 }
+
+priv const REF_SUPPORT: str = """
+@inline
+priv fn require_ref(id: u64) -> u64 {
+    assert id != std.u64.MAX
+    id
+}
+
+"""
+
+priv const OBJECT_ARRAY_SUPPORT: str = """
+@inline
+priv fn object_at(items: Vec<u64>, index: i64) -> u64 {
+    if index < -items.len().to_i64() || index >= items.len().to_i64() { return std.u64.MAX }
+    items[array_index(items.len(), index)]
+}
+
+"""
+
+priv const INT_POWER_SUPPORT: str = """
+priv fn integer_power(base: i64, exponent: i64) -> i64 {
+    assert exponent >= 0
+    let power = base
+    let n = exponent
+    let result: i64 = 1
+    while n > 0 {
+        if (n & 1) != 0 { result *= power }
+        n = n >> 1
+        if n > 0 { power *= power }
+    }
+    result
+}
+
+"""
 
 priv const FLOAT_ARRAY_SUPPORT: str = """
 // Dense Float arrays have no nil representation. A missing read or gap is

@@ -1,0 +1,246 @@
+namespace hgb
+
+// Track dependence on one value at loop entry. A constant increment or a
+// change of sign carries it once; feeding two dependent terms into an add,
+// or scaling one, can grow its magnitude on every trip. Truncating operations
+// (masks, remainders, division) do not establish a growth cycle.
+@derive(Copy, Eq)
+priv enum Carry { None, Once, Growing }
+
+priv fn join_carry(a: Carry, b: Carry) -> Carry {
+    if a == .Growing || b == .Growing { return .Growing }
+    if a == .Once || b == .Once { .Once } else { .None }
+}
+
+priv fn carried(p: Program, flow: Vec<Carry>, id: u64) -> Carry {
+    match p.nodes[id].expr {
+        .Read(slot) => flow[slot],
+        .Binary(op, a, b) => {
+            if !(op is .Plus | .Minus | .Star | .Left | .Right) { return .None }
+            let x = carried(p, flow, a)
+            if op is .Left | .Right {
+                if x == .None { return .None }
+                let .Integer(n) = p.nodes[b].expr else { return .None }
+                if n == 0 { return x }
+                return if (op == .Left) == (n > 0) { .Growing } else { .None }
+            }
+            let y = carried(p, flow, b)
+            if x != .None && y != .None {
+                if op == .Minus && p.nodes[a].expr is .Read(i) && p.nodes[b].expr is .Read(j) && i == j { return .None }
+                return .Growing
+            }
+            let source = join_carry(x, y)
+            if source == .None || op != .Star { return source }
+            let factor = if x == .None { a } else { b }
+            if p.nodes[factor].expr is .Integer(k) {
+                if k == 0 { return .None }
+                if k == 1 || k == -1 { return source }
+            }
+            .Growing
+        },
+        .Builtin("to_i", args) | .Builtin("succ", args) => carried(p, flow, args[0]),
+        .Builtin("power", args) => {
+            let base = carried(p, flow, args[0])
+            if base == .None { return .None }
+            if p.nodes[args[1]].expr is .Integer(n) && n <= 1 { return if n == 1 { base } else { .None } }
+            .Growing
+        },
+        .Branch(_, a, b) => join_carry(carried(p, flow, a), carried(p, flow, b)),
+        _ => .None,
+    }
+}
+
+// Only slots defined before the loop can carry values across its back edge.
+// Replay assignments in order (ordinary stores kill the previous value) and
+// merge the back edge until no more incoming dependencies can be discovered.
+// In particular, adding an independent induction variable isn't a cycle
+// through that variable, but rotating two terms through temporaries can be.
+priv fn growth_slots(p: Program, types: Vec<Type>, stmts: Vec<Statement>, mut slots: Vec<bool>) {
+    let flow: Vec<Carry> = []
+    let roots: Vec<u64> = []
+    let header: Vec<Carry> = []
+    for start in 0..stmts.len() {
+        let .While(cond, _) = stmts[start] else { continue }
+        let end = start + 1
+        let depth: u64 = 0
+        roots.clear()
+        header.clear()
+        loop {
+            match stmts[end] {
+                .While(_, _) => depth += 1,
+                .EndLoop => { if depth == 0 { break }; depth -= 1 },
+                .Store(slot, _) => {
+                    if slot < cond && types[slot] == .Int && !roots.contains(slot) {
+                        roots.push(slot)
+                        header.push(.None)
+                    }
+                },
+                _ => {},
+            }
+            end += 1
+        }
+        if roots.is_empty() { continue }
+        if flow.is_empty() { flow = Vec.filled(types.len(), .None) }
+        for root in roots {
+            if !slots.is_empty() && slots[root] { continue }
+            for i in 0..roots.len() { header[i] = if roots[i] == root { .Once } else { .None } }
+            loop {
+                for i in 0..roots.len() { flow[roots[i]] = header[i] }
+                for at in start + 1..end {
+                    match stmts[at] {
+                        .If(_, _) | .While(_, _) => depth += 1,
+                        .EndIf | .EndLoop => depth -= 1,
+                        .Bind(id) => flow[id] = carried(p, flow, id),
+                        .Store(slot, value) => {
+                            let next = carried(p, flow, value)
+                            flow[slot] = if depth == 0 { next } else { join_carry(flow[slot], next) }
+                        },
+                        _ => {},
+                    }
+                }
+                if flow[root] == .Growing {
+                    if slots.is_empty() { slots = Vec.filled(types.len(), false) }
+                    slots[root] = true
+                    break
+                }
+                let changed = false
+                for i in 0..roots.len() {
+                    let next = join_carry(header[i], flow[roots[i]])
+                    if header[i] != next { header[i] = next; changed = true }
+                }
+                if !changed { break }
+            }
+        }
+        for slot in roots { flow[slot] = .None }
+        for at in start + 1..end { if stmts[at] is .Bind(id) { flow[id] = .None } }
+    }
+}
+
+// A binding and its initializer share an ID, but not necessarily a width.
+// Widen forward from growth cycles, never backward into their scalar inputs.
+priv struct Wide {
+    slots: Vec<bool> = []
+    values: Vec<bool> = []
+}
+
+priv fn wide_slot(w: Wide, id: u64) -> bool { !w.slots.is_empty() && w.slots[id] }
+priv fn wide_value(w: Wide, id: u64) -> bool { !w.values.is_empty() && w.values[id] }
+priv fn wide_convert(w: Wide, id: u64) -> str {
+    if w.values[id] { "t$id" } else { "std.bigint.BigInt.from_i64(t$id)" }
+}
+
+// Only these consumers accept an unbounded Integer. Array elements, indices,
+// object fields and arguments retain their checked machine representation.
+priv fn wide_uses(types: Vec<Type>, stmts: Vec<Statement>, mut accepts: Vec<bool>, mut stores: Vec<Statement>) {
+    for stmt in stmts {
+        match stmt {
+            .Bind(id) => {
+                if types[id] == .Int { accepts[id] = true; stores.push(.Store(id, id)) }
+            },
+            .Store(slot, value) => {
+                if types[slot] == .Int { accepts[value] = true; stores.push(stmt) }
+            },
+            .Print(.Some(id)) | .Debug(id) | .Evaluate(id) | .If(id, _) | .While(id, _) => accepts[id] = true,
+            _ => {},
+        }
+    }
+}
+
+priv fn declared_result(p: Program, body: u64) -> bool {
+    for d in p.declarations { if d.id == body { return true } }
+    false
+}
+
+priv fn infer_wide(p: Program, types: Vec<Type>) -> Wide {
+    let w = Wide {}
+    growth_slots(p, types, p.main, mut w.slots)
+    for f in p.functions {
+        if !declared_result(p, f.body) { growth_slots(p, types, f.statements, mut w.slots) }
+    }
+    if w.slots.is_empty() { return w }
+    w.values = Vec.filled(types.len(), false)
+    let accepts = Vec.filled(types.len(), false)
+    let stores: Vec<Statement> = []
+    wide_uses(types, p.main, mut accepts, mut stores)
+    for f in p.functions {
+        if declared_result(p, f.body) { continue }
+        wide_uses(types, f.statements, mut accepts, mut stores)
+        if f.owner.is_none() && types[f.body] == .Int {
+            accepts[f.body] = for stmt in f.statements { if stmt is .Exit(_) { break false } } else { true }
+        }
+    }
+    for id in 0..types.len() {
+        match p.nodes[id].expr {
+            .Binary(op, a, b) => {
+                if (types[a] is .Int | .Maybe) && (types[b] is .Int | .Maybe) {
+                    accepts[a] = true
+                    accepts[b] = !(op is .Left | .Right)
+                }
+            },
+            .Branch(condition, a, b) => {
+                accepts[condition] = true
+                if types[id] == .Int { accepts[a] = true; accepts[b] = true }
+            },
+            .Builtin(name, args) => {
+                if name is "to_s" | "to_f" | "to_i" | "even?" | "odd?" | "succ" ||
+                        (name == "power" && (types[args[1]] is .Int | .Maybe)) { accepts[args[0]] = true }
+            },
+            .IsNil(id) | .Not(id) => accepts[id] = true,
+            _ => {},
+        }
+    }
+    loop {
+        let changed = false
+        for id in 0..types.len() {
+            if !accepts[id] || types[id] != .Int || w.values[id] { continue }
+            let wide = match p.nodes[id].expr {
+                .Read(slot) => w.slots[slot],
+                .Binary(_, a, b) | .Branch(_, a, b) => w.values[a] || w.values[b],
+                .Builtin(name, args) => (name is "to_i" | "succ" | "power") && w.values[args[0]],
+                .Call(f, _) => w.values[p.functions[f].body],
+                _ => false,
+            }
+            if wide { w.values[id] = true; changed = true }
+        }
+        for stmt in stores {
+            if stmt is .Store(slot, value) && w.values[value] && !w.slots[slot] {
+                w.slots[slot] = true
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    w
+}
+
+priv const WIDE_SUPPORT: str = """
+priv fn wide_checked(x: std.bigint.BigInt) -> i64 {
+    x.to_i64_checked() catch { std.Overflow { .. } => { assert false; 0 } }
+}
+
+// Blood truncates toward zero; Ruby rounds down and gives the remainder
+// the divisor's sign. Correct both from the same division, including -1.
+priv fn wide_div(a: std.bigint.BigInt, b: std.bigint.BigInt, modulo: bool) -> std.bigint.BigInt {
+    let (q, r) = a.div_rem(b) catch { std.DivByZero { .. } => { assert false; return std.bigint.BigInt.zero() } }
+    if !r.is_zero() && a.is_neg() != b.is_neg() {
+        if modulo { return r.add(b) }
+        return q.sub(std.bigint.BigInt.one())
+    }
+    if modulo { r } else { q }
+}
+
+priv fn wide_shift(x: std.bigint.BigInt, n: i64, left: bool) -> std.bigint.BigInt {
+    if left == (n < 0) { x.shr(n.unsigned_abs()) } else { x.shl(n.unsigned_abs()) }
+}
+
+"""
+
+priv fn wide_binary(op: Operator, a: str, b: str) -> str {
+    match op {
+        .Plus => "$a.add($b)", .Minus => "$a.sub($b)", .Star => "$a.mul($b)",
+        .BitAnd => "$a.bit_and($b)", .BitOr => "$a.bit_or($b)", .BitXor => "$a.bit_xor($b)",
+        .Div | .Mod => "wide_div($a, $b, ${op == .Mod})",
+        .Left | .Right => "wide_shift($a, $b, ${op == .Left})",
+        _ => binary(op, a, b),
+    }
+}

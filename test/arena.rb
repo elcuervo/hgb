@@ -1,0 +1,121 @@
+# frozen_string_literal: true
+
+require 'open3'
+require 'tmpdir'
+
+hgb = ARGV.fetch(0)
+Dir.mktmpdir('hgb-arena') do |dir|
+  file = File.join(dir, 'arena.rb')
+  compare = lambda do |pools, source|
+    File.write(file, source)
+    report, status = Open3.capture2e(hgb, '--inspect', '--optimizations', file, '--passes', 'arena')
+    applied = report.lines.grep(/^arena:\d+ .*\bapply\b/)
+    raise report unless status.success? && applied.map { |line| line.split(': ').last.split }.sort == pools.sort
+
+    %w[none arena].each do |passes|
+      out, status = Open3.capture2e(hgb, '--diff', file, '--passes', passes)
+      raise "#{passes}: #{out}" unless status.success? && out.include?('native output matches CRuby')
+    end
+  end
+
+  # The prefix, last iteration and zero-trip result must all remain live.
+  # The inner list-building loop carries a handle; only the outer loop may
+  # reclaim the list, after proving that head is killed on every entry.
+  compare.call([%w[Tree], %w[Link]], <<~'RUBY')
+    Tree = Struct.new(:value, :left, :right)
+    def build(depth, n)
+      if depth == 0
+        Tree.new(n, nil, nil)
+      else
+        Tree.new(n, build(depth - 1, n + 1), build(depth - 1, n + 2))
+      end
+    end
+    def batch(count)
+      tree = build(1, -10)
+      original = tree
+      i = 0
+      while i < count
+        tree = build(3, i)
+        tree.left.value = i * 2
+        i += 1
+      end
+      puts original.left.value
+      tree
+    end
+    puts batch(0).right.value
+    puts batch(5).left.value
+
+    Link = Struct.new(:value, :tail)
+    head = nil
+    round = 0
+    while round < 4
+      head = nil
+      i = 0
+      while i < 6
+        head = Link.new(i + round, head)
+        i += 1
+      end
+      round += 1
+    end
+    puts head.tail.tail.value
+  RUBY
+
+  # Mutation through a helper links each new node to an old object. This
+  # blocks the node pool but not an independent pool in the very same loop.
+  compare.call([%w[Ticket]], <<~'RUBY')
+    Node = Struct.new(:value, :tail)
+    Ticket = Struct.new(:number)
+    def attach(root, n)
+      root.tail = Node.new(n, root.tail)
+    end
+    root = Node.new(-1, nil)
+    i = 0
+    while i < 4
+      fresh = Ticket.new(i + 10)
+      attach(root, fresh.number)
+      i += 1
+    end
+    puts root.tail.value
+    puts root.tail.tail.tail.value
+
+    keep = Ticket.new(-1)
+    i = 0
+    while i < 4
+      if i == 0
+        keep = Ticket.new(i)
+      end
+      Ticket.new(i + 10)
+      i += 1
+    end
+    puts keep.number
+    i = 0
+    while i < 4
+      break if i == 2
+      keep = Ticket.new(i)
+      i += 1
+    end
+    puts keep.number
+  RUBY
+
+  # Neither of these pools is isolated: an older object of another class
+  # or an array could retain a handle even with no loop-carried local.
+  compare.call([], <<~'RUBY')
+    Item = Struct.new(:value)
+    Box = Struct.new(:item)
+    Key = Struct.new(:value)
+    box = Box.new(Item.new(-1))
+    keys = []
+    i = 0
+    while i < 4
+      item = Item.new(i)
+      if i == 0
+        box.item = item
+      end
+      keys << Key.new(i)
+      i += 1
+    end
+    puts box.item.value
+    puts keys[0].value
+    puts keys[2].value
+  RUBY
+end

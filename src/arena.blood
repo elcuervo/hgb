@@ -1,0 +1,151 @@
+namespace hgb
+
+priv struct Arena { pools: Map<u64, Vec<u64>> = Map.new() }
+
+// Analyze each pool separately. In an isolated pool the only possible roots
+// are local slots: neither a singleton, a different class nor an array can
+// hold a handle. Consequently a call given only fresh handles can access only
+// fresh objects in this pool, even through recursive calls and field writers.
+priv fn isolated_pools(p: Program, types: Vec<Type>, values: Vec<bool>) -> Vec<bool> {
+    let isolated: Vec<bool> = []
+    for c in 0..p.classes.len() { isolated.push(!values[c] && !p.classes[c].singleton) }
+    for c in 0..p.classes.len() {
+        for field in p.classes[c].fields {
+            if object_class(types[field]) is .Some(target) && target != c { isolated[target] = false }
+        }
+    }
+    for ty in types { if ty is .Objects(c) { isolated[c] = false } }
+    move isolated
+}
+
+priv struct ArenaLoop {
+    fresh: Vec<u64> = []
+    blocked: Vec<bool>
+    candidates: Vec<bool>
+}
+
+priv fn ArenaLoop.read(mut s: ArenaLoop, types: Vec<Type>, slot: u64) {
+    if object_class(types[slot]) is .Some(c) && !s.fresh.contains(slot) { s.blocked[c] = true }
+}
+
+// Inspect *all* ways to get an old handle, including implicit receivers and
+// the arguments of calls whose result is discarded or of a different type.
+priv fn ArenaLoop.expr(mut s: ArenaLoop, p: Program, types: Vec<Type>, id: u64) {
+    match p.nodes[id].expr {
+        .Read(slot) | .Field(slot, _) => s.read(types, slot),
+        .SetField(slot, _, value) => {
+            s.read(types, slot)
+            s.expr(p, types, value)
+        },
+        .Template(_, slots) => { for slot in slots { s.read(types, slot) } },
+        .New(_, args) | .Call(_, args) | .Send(_, args) | .Builtin(_, args) => {
+            if object_class(types[id]) is .Some(c) { s.candidates[c] = true }
+            for arg in args { s.expr(p, types, arg) }
+        },
+        .Branch(condition, yes, no) => {
+            s.expr(p, types, condition)
+            s.expr(p, types, yes)
+            s.expr(p, types, no)
+        },
+        .Binary(_, a, b) | .Logical(_, a, b) | .ArgInt(a, b) | .Index(a, b) | .Filled(a, b) | .Generate(a, _, b) => {
+            s.expr(p, types, a)
+            s.expr(p, types, b)
+        },
+        .Arg(a) | .Length(a) | .IsNil(a) | .Dup(a) | .Not(a) => s.expr(p, types, a),
+        .Array(items) => { for item in items { s.expr(p, types, item) } },
+        .Param | .Integer(_) | .Float(_) | .Boolean(_) | .Text(_) | .Nil | .Singleton(_) | .ArgCount | .ArrayConstant(_) => {},
+    }
+}
+
+// A Bind is lexical. A Store can survive a backedge or be observed after
+// the loop, so require an unconditional kill before any read or conditional
+// write to its slot. A transfer could bypass that kill; skip such loops.
+priv fn ArenaLoop.body(mut s: ArenaLoop, p: Program, types: Vec<Type>, stmts: Vec<Statement>, start: u64) -> bool {
+    let depth: u64 = 0
+    for i in start..stmts.len() {
+        match stmts[i] {
+            .Bind(id) => {
+                s.expr(p, types, id)
+                if object_class(types[id]).is_some() { s.fresh.push(id) }
+            },
+            .Store(slot, value) => {
+                s.expr(p, types, value)
+                if depth != 0 { s.read(types, slot) }
+                else if object_class(types[slot]).is_some() { s.fresh.push(slot) }
+            },
+            .Evaluate(id) | .Print(.Some(id)) | .Debug(id) | .Putc(id) | .Raise(id) => s.expr(p, types, id),
+            .Push(slot, value) => {
+                s.read(types, slot)
+                s.expr(p, types, value)
+            },
+            .Write(slot, index, _, value) => {
+                s.read(types, slot)
+                s.expr(p, types, index)
+                s.expr(p, types, value)
+            },
+            .While(id, _) | .If(id, _) => {
+                s.expr(p, types, id)
+                depth += 1
+            },
+            .EndLoop | .EndIf => {
+                if depth == 0 { return true }
+                depth -= 1
+            },
+            .Else | .Print(.None) => {},
+            .Break | .Next | .Exit(_) => return false,
+        }
+    }
+    false
+}
+
+priv fn Arena.scan(mut a: Arena, p: Program, types: Vec<Type>, isolated: Vec<bool>, stmts: Vec<Statement>, mut passes: Passes) {
+    for at in 0..stmts.len() {
+        let .While(condition, _) = stmts[at] else { continue }
+        // The test runs before the rewind. Keep only scalar tests which
+        // cannot allocate, retain a handle or mutate a previous iteration.
+        let .Binary(_, lhs, rhs) = p.nodes[condition].expr else { continue }
+        if !scalar_term(p, types, lhs) || !scalar_term(p, types, rhs) { continue }
+        let s = ArenaLoop { blocked: Vec.filled(isolated.len(), false), candidates: Vec.filled(isolated.len(), false) }
+        if !s.body(p, types, stmts, at + 1) || !s.candidates.contains(true) { continue }
+        let pools: Vec<u64> = []
+        for c in 0..isolated.len() {
+            if isolated[c] && s.candidates[c] && !s.blocked[c] { pools.push(c) }
+        }
+        let enabled = passes.opts.arena
+        let apply = choose_pass(mut passes, p, condition, "arena", enabled, !pools.is_empty())
+        if passes.opts.explain {
+            if pools.is_empty() { passes.report.push("requires isolated pools with no incoming handles") }
+            else {
+                passes.report.push("iteration-local pools:")
+                for c in pools { passes.report.push(" ${p.classes[c].name}") }
+            }
+            passes.report.push("\n")
+        }
+        if apply { a.pools.insert(condition, move pools) }
+    }
+}
+
+priv fn object_arena(p: Program, types: Vec<Type>, values: Vec<bool>, mut passes: Passes) -> Arena {
+    if !passes.opts.arena && !passes.opts.explain { return Arena {} }
+    let isolated = isolated_pools(p, types, values)
+    if !passes.opts.explain && !isolated.contains(true) { return Arena {} }
+    let a = Arena {}
+    for f in p.functions { a.scan(p, types, isolated, f.statements, mut passes) }
+    a.scan(p, types, isolated, p.main, mut passes)
+    move a
+}
+
+priv fn emit_arena(mut e: Emitter, condition: u64, reset: bool) {
+    let .Some(pools) = e.arena.pools.get_view(condition) else { return }
+    for c in pools {
+        for _ in 0..e.depth { e.out.push("    ") }
+        if reset { e.out.push("objects.pool$c.truncate(mark${condition}_$c)\n") }
+        else { e.out.push("let mark${condition}_$c = objects.pool$c.len()\n") }
+    }
+}
+
+priv fn arena_mark(mut e: Emitter, condition: u64) { emit_arena(mut e, condition, false) }
+
+// Rewind only on *successful* re-entry: both a zero-trip loop and a loop's
+// final iteration leave the right handles available to following statements.
+priv fn arena_reset(mut e: Emitter, condition: u64) { emit_arena(mut e, condition, true) }

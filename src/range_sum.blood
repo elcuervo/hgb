@@ -1,0 +1,73 @@
+namespace hgb
+
+@derive(Copy)
+priv struct RangeSum { total: u64, delta: i64, counter: u64, last: i64, end: u64 }
+
+// Sum n successive nonnegative integers. Divide the even factor first;
+// a failed proof leaves the original, individually checked operations.
+priv fn consecutive(first: i64, n: i64) -> i64 fails { std.Overflow } {
+    if n == 0 { return 0 }
+    let prior = n - 1
+    let triangle = if n % 2 == 0 { (n / 2).checked_mul(prior)? } else { n.checked_mul(prior / 2)? }
+    first.checked_mul(n)?.checked_add(triangle)?
+}
+
+// For a positive divisor, Ruby's floor remainder is nonnegative even
+// for a negative range start. Peel the partial cycle at either end.
+priv fn periodic_delta(first: i64, n: i64, period: i64) -> i64 fails { std.Overflow } {
+    if period == 0 { return consecutive(first, n)? }
+    let residue = first.rem_floor(period)
+    let head = std.num.min(n, period - residue)
+    let remaining = n - head
+    let cycles = remaining / period
+    let middle = if cycles == 0 { 0i64 } else { consecutive(0, period)?.checked_mul(cycles)? }
+    let tail = consecutive(0, remaining % period)?
+    consecutive(residue, head)?.checked_add(middle)?.checked_add(tail)?
+}
+
+priv fn reads_slot(p: Program, id: u64, slot: u64) -> bool {
+    p.nodes[id].expr is .Read(source) && source == slot
+}
+
+// Recognize the normalized range iterator, not the Ruby source spelling.
+// No effects, calls, rebinding of the limit, or exits except the exact
+// inclusive-range guard. Every partial sum lies between the two endpoints.
+priv fn range_sum(p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64) -> Option<RangeSum> {
+    if at < 2 || at + 4 >= stmts.len() { return .None }
+    let .Bind(counter) = stmts[at - 2] else { return .None }
+    let .Bind(bound) = stmts[at - 1] else { return .None }
+    let .Integer(first) = p.nodes[counter].expr else { return .None }
+    let .Integer(last) = p.nodes[bound].expr else { return .None }
+    if first > last || types[counter] != .Int || types[bound] != .Int { return .None }
+    let .While(condition, false) = stmts[at] else { return .None }
+    let .Binary(cmp, lhs, rhs) = p.nodes[condition].expr else { return .None }
+    if !(cmp is .Lt | .Le) || !reads_slot(p, lhs, counter) || !reads_slot(p, rhs, bound) { return .None }
+    let .Bind(item) = stmts[at + 1] else { return .None }
+    if !reads_slot(p, item, counter) || types[item] != .Int { return .None }
+    let .Store(total, value) = stmts[at + 2] else { return .None }
+    if total == counter || total == bound || total == item || types[total] != .Int { return .None }
+    let .Binary(.Plus, prev, term) = p.nodes[value].expr else { return .None }
+    if !reads_slot(p, prev, total) { return .None }
+    let period: i64 = 0
+    if p.nodes[term].expr is .Binary(.Mod, a, b) {
+        let .Integer(divisor) = p.nodes[b].expr else { return .None }
+        if divisor <= 0 || !reads_slot(p, a, item) { return .None }
+        period = divisor
+    } else if first < 0 || !reads_slot(p, term, item) { return .None }
+    let pos = at + 3
+    let .Ok(n) = try last.checked_sub(first) else { return .None }
+    let count = n
+    if cmp == .Le {
+        if pos + 4 >= stmts.len() { return .None }
+        let .If(check, false) = stmts[pos] else { return .None }
+        let .Binary(.Eq, x, y) = p.nodes[check].expr else { return .None }
+        if !reads_slot(p, x, counter) || !reads_slot(p, y, bound) { return .None }
+        if !(stmts[pos + 1] is .Break) || !(stmts[pos + 2] is .EndIf) { return .None }
+        if count == std.i64.MAX { return .None }
+        count += 1
+        pos += 3
+    }
+    if !increments(p, stmts[pos], counter) || !(stmts[pos + 1] is .EndLoop) { return .None }
+    let .Ok(delta) = try periodic_delta(first, count, period) else { return .None }
+    .Some(RangeSum { total, delta, counter, last, end: pos + 1 })
+}

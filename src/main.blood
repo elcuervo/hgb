@@ -60,6 +60,7 @@ priv fn compiler_args(args: Vec<str>) -> Option<Command> {
             cmd.opts.values = selected.values
             cmd.opts.local = selected.local
             cmd.opts.reduction = selected.reduction
+            cmd.opts.arena = selected.arena
         } else if flag == "--limit" {
             cmd.opts.limit = std.num.parse_u64(args[pos]) catch {
                 std.Malformed { .. } | std.Overflow { .. } => return .None,

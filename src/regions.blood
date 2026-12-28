@@ -7,7 +7,8 @@ namespace hgb
 priv fn collect_local_arrays(mut candidates: Vec<bool>, p: Program, types: Vec<Type>, stmts: Vec<Statement>) {
     for stmt in stmts {
         match stmt {
-            .Bind(id) => candidates[id] = (types[id] is .Array | .Floats) && p.nodes[id].expr is .Filled(_, _),
+            .Bind(id) => candidates[id] = ((types[id] is .Array | .Floats) && p.nodes[id].expr is .Filled(_, _)) ||
+                (types[id] == .Strings && p.nodes[id].expr is .Builtin("split", _)),
             .Store(slot, _) | .Push(slot, _) => candidates[slot] = false,
             _ => {},
         }
@@ -32,7 +33,7 @@ priv fn local_arrays(p: Program, types: Vec<Type>, mut passes: Passes) -> Vec<bo
     for id in 0..types.len() {
         if !candidates[id] { continue }
         candidates[id] = choose_pass(mut passes, p, id, "local", enabled, true)
-        if passes.opts.explain { passes.report.push("fresh array, only indexed or measured, no alias or rebind\n") }
+        if passes.opts.explain { passes.report.push("fresh array, no alias or rebind\n") }
     }
     move candidates
 }
