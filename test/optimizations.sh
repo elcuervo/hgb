@@ -91,10 +91,10 @@ for passes in none reserve bounds forward remainder recursion all; do
   "$hgb" --diff "$src" --passes "$passes"
 done
 "$hgb" --diff "$src" --limit 2
-# Sparse reads/writes and i64 overflow are outside the CRuby contract.
+# Negative underflow writes, nil arithmetic and i64 overflow trap.
 # Compare both exit status and output up to the first failure.
 ulimit -c 0
-for expr in 'puts a[3]' 'a[3] = 4' 'puts a[-2]' 'puts x * 2' 'puts x % z'; do
+for expr in 'puts a[3] + 1' 'a[-2] = 4' 'puts x * 2' 'puts x % z'; do
   printf 'a = [1]\nx = 9223372036854775807\nz = 0\nputs 17\n%s\nputs 42\n' "$expr" > "$dir/trap.rb"
   for passes in none all; do
     "$hgb" "$dir/trap.rb" --passes "$passes" -o "$dir/$passes"
@@ -115,8 +115,8 @@ RUBY
 "$hgb" --diff "$dir/seeds.rb" -- -9223372036854775808 -1
 "$hgb" --diff "$dir/seeds.rb" -- 9223372036854775807 -3
 "$hgb" --diff "$dir/seeds.rb" -- -42 11
-# A Ruby-compatible nil read vs a deliberate hgb trap is not an optimization bug.
-printf 'puts ARGV[0]\na = []\nputs a[0]\n' > "$dir/mismatch.rb"
+# CRuby promotes past i64 while both hgb configurations trap.
+printf 'puts ARGV[0]\nx = 9223372036854775807\nputs x + 1\n' > "$dir/mismatch.rb"
 if "$hgb" --diff "$dir/mismatch.rb" --bisect "$dir/repro" -- 'two words' 2> "$dir/diagnostic"; then exit 1; fi
 cmp "$dir/repro/input.rb" "$dir/mismatch.rb"
 grep -q 'two words' "$dir/repro/command.json"

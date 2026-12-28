@@ -25,8 +25,11 @@ priv fn profile_program(body: ProfileBody) -> Program fails { CompileError } {
                     "private" | "public" | "private_constant" | "attr_reader" | "alias" | "alias_method" |
                     "undef" | "module" | "class" | "and" { fail diagnostic(token, "runtime keyword") }
             },
+            .Op(op) | .Update(op) => {
+                if op is .Div | .BitAnd | .BitOr | .BitXor { fail diagnostic(token, "AOT-only operator") }
+            },
             .Def | .End | .While | .Until | .Do | .Return | .Number | .Newline | .Eof | .Comma |
-                .Open | .Close | .Op(_) | .Update(_) | .Assign => {},
+                .Open | .Close | .Assign => {},
             _ => fail diagnostic(token, "not an integer region"),
         }
     }
@@ -36,7 +39,10 @@ priv fn profile_program(body: ProfileBody) -> Program fails { CompileError } {
     }
     for id in program.functions[0].params { program.declarations.push(Declaration { id, ty: .Int }) }
     program.declarations.push(Declaration { id: program.functions[0].body, ty: .Int })
-    let _ = infer(program)?
+    let types = infer(program)?
+    for stmt in program.functions[0].statements {
+        if stmt is .While(cond, _) && types[cond] != .Bool { fail diagnostic(at, "not a boolean loop guard") }
+    }
     move program
 }
 

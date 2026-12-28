@@ -1,14 +1,14 @@
 namespace hgb
 
-// One dense object with two names (a and b). Three actions can grow the
-// largest root to six elements or print three lines. No heap per transition.
+// Two aliases and three actions. Each write can add a gap and a value.
+// The enumerated payloads are 1..3 and 7..9; -1 denotes a missing element.
 @derive(Copy, Eq, Hash)
-priv enum ArrayTrap { None, Underflow, Bounds }
+priv enum ArrayTrap { None, Underflow }
 
 @derive(Eq, Hash)
 priv struct ArrayObservation {
     len: u64
-    data: [i64; 6] = [1, 2, 3, 0, 0, 0]
+    data: [i64; 9] = [1, 2, 3, 0, 0, 0, 0, 0, 0]
     output: [i64; 3] = [0, 0, 0]
     printed: u64 = 0
     trap: ArrayTrap = .None
@@ -20,8 +20,7 @@ priv enum ArrayOperation { Read(i64), Write(i64), Push, Length }
 @derive(Copy)
 priv struct ArrayAction { slot: u64, op: ArrayOperation }
 
-// Reference: normalize in signed arithmetic, then perform the ordinary
-// dense operation. Underflow in array_index is distinct from a vector trap.
+// Reference: normalize the signed index, then read nil or extend with nil.
 priv fn ordinary_array_step(mut a: ArrayObservation, action: ArrayAction, value: i64) {
     let i = match action.op {
         .Push => {
@@ -37,17 +36,16 @@ priv fn ordinary_array_step(mut a: ArrayObservation, action: ArrayAction, value:
         .Read(i) | .Write(i) => i,
     }
     if i < 0 { i += a.len.to_i64() }
+    if action.op is .Read(_) {
+        a.output[a.printed] = if i < 0 || i >= a.len.to_i64() { -1 } else { a.data[i.to_u64()] }
+        a.printed += 1
+        return
+    }
     if i < 0 { a.trap = .Underflow; return }
     let index = i.to_u64()
-    if index > a.len || (index == a.len && action.op is .Read(_)) {
-        a.trap = .Bounds
-    } else if action.op is .Read(_) {
-        a.output[a.printed] = a.data[index]
-        a.printed += 1
-    } else {
-        a.data[index] = value
-        if index == a.len { a.len += 1 }
-    }
+    while a.len < index { a.data[a.len] = -1; a.len += 1 }
+    a.data[index] = value
+    if index == a.len { a.len += 1 }
 }
 
 @derive(Copy, Eq, Hash)
@@ -79,18 +77,21 @@ priv fn candidate_array_step(mut a: ArrayObservation, mut f: ArrayFacts, action:
         .Push => f.cached_len.to_i64(),
         .Read(i) | .Write(i) => i,
     }
-    if raw < 0 && raw.unsigned_abs() > f.cached_len { a.trap = .Underflow; return }
-    let index = if raw < 0 { f.cached_len - raw.unsigned_abs() } else { raw.to_u64() }
+    let before = raw < 0 && raw.unsigned_abs() > f.cached_len
+    let index = if before { f.cached_len } else if raw < 0 { f.cached_len - raw.unsigned_abs() } else { raw.to_u64() }
     if action.op is .Read(_) {
-        if index >= f.cached_len { a.trap = .Bounds; return }
         let fact = f.stores[action.slot]
-        if raw >= 0 && fact is .Some(store) && store.version == f.content_version && store.index == index {
+        if index >= f.cached_len {
+            a.output[a.printed] = -1
+        } else if raw >= 0 && fact is .Some(store) && store.version == f.content_version && store.index == index {
             a.output[a.printed] = store.value
         } else {
             a.output[a.printed] = a.data[index]
         }
         a.printed += 1
         f.stores = [.None, .None]
+    } else if before {
+        a.trap = .Underflow
     } else if index < f.cached_len {
         a.data[index] = value
         // The mutant only breaks the direct store, not the negative fallback.
@@ -98,13 +99,12 @@ priv fn candidate_array_step(mut a: ArrayObservation, mut f: ArrayFacts, action:
         if raw >= 0 {
             f.stores[action.slot] = .Some(ArrayStoreFact { version: f.content_version, index, value })
         }
-    } else if index == f.cached_len {
-        a.data[a.len] = value
-        a.len += 1
+    } else {
+        for i in f.cached_len..index { a.data[i] = -1 }
+        a.data[index] = value
+        a.len = index + 1
         f.length_version += 1
         f.content_version += 1
-    } else {
-        a.trap = .Bounds
     }
 }
 
@@ -155,7 +155,7 @@ impl verify.Model<ArrayCase, ArrayAction> for ArrayModel {
 
     fn check(_m: Self, s: ArrayCase, mut broken: Vec<verify.FailureId>) {
         if s.ordinary != s.candidate {
-            broken.push(verify.FailureId.invariant("dense array", .Custom("different data, length, output or trap")))
+            broken.push(verify.FailureId.invariant("nullable array", .Custom("different data, length, output or trap")))
         }
     }
 }

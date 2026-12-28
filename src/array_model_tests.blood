@@ -1,9 +1,9 @@
 namespace hgb
 
-test "array model matches every dense prefix and catches a missing store invalidation" {
+test "array model matches sparse growth and catches a missing store invalidation" {
     explore_arrays(false).verdict.assert_proved()
     let mutant = explore_arrays(true)
-    verify.breaks("stale store", mutant.verdict, op: .Some("dense array")).assert_caught()
+    verify.breaks("stale store", mutant.verdict, op: .Some("nullable array")).assert_caught()
     let .Violated { witness: .Trace { steps, .. }, .. } = mutant.verdict else { assert false; return }
     assert steps.len() == 3
     assert steps[0].op is .Write(i) && steps[1].op is .Write(j) && steps[2].op is .Read(k) && i == j && j == k
@@ -41,15 +41,16 @@ test "array model recomputes negative indices and length after growth" {
     assert s.facts.length_version == 2 && s.facts.content_version == 2
 }
 
-test "array model preserves output before underflow and sparse traps" {
-    let traps = [ArrayOperation.Read(-3), .Write(-3), .Read(2), .Write(3)]
-    for op in traps {
-        let s = array_trace(2, [
-            ArrayAction { slot: 0, op: .Read(-1) }, ArrayAction { slot: 1, op: .Read(-2) },
-            ArrayAction { slot: 1, op },
-        ], false)
-        assert s.ordinary == s.candidate && s.ordinary.output == [2, 1, 0] && s.ordinary.printed == 2
-        let expected = if op is .Read(-3) | .Write(-3) { ArrayTrap.Underflow } else { ArrayTrap.Bounds }
-        assert s.ordinary.trap == expected && s.ordinary.len == 2
-    }
+test "array model reads holes as nil and traps only on writes before the start" {
+    let gaps = array_trace(2, [
+        ArrayAction { slot: 0, op: .Write(3) }, ArrayAction { slot: 1, op: .Read(-2) },
+        ArrayAction { slot: 0, op: .Read(3) },
+    ], false)
+    assert gaps.ordinary == gaps.candidate && gaps.candidate.len == 4 && gaps.candidate.output == [-1, 7, 0]
+    let s = array_trace(2, [
+        ArrayAction { slot: 0, op: .Read(-3) }, ArrayAction { slot: 1, op: .Read(2) },
+        ArrayAction { slot: 1, op: .Write(-3) },
+    ], false)
+    assert s.ordinary == s.candidate && s.ordinary.output == [-1, -1, 0] && s.ordinary.printed == 2
+    assert s.ordinary.trap == .Underflow && s.ordinary.len == 2
 }

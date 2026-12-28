@@ -138,7 +138,7 @@ Dir.mktmpdir('hgb-syntax') do |dir|
     '2.times { |i; i| puts i }', '2.times { puts _1 }', '2.times { next }',
     '2.times { break }', 'def bad; 2.times { return 3 }; 4; end',
     '2.times do |i| puts i }', '2.times { |i| x = i }; puts x',
-    'if false then x = 1 end; puts x', 'if 1 then puts 1 end',
+    'if false then x = 1 end; puts x',
     'unless true then puts 1 elsif false then puts 2 end',
     'def bad(x); if x then 1 end; end', 'def bad(x); raise "unsupported"; 1; end',
     'def bad(x); if x then return 1 if false; 2 end; 3; end',

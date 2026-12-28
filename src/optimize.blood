@@ -89,7 +89,7 @@ priv fn capacity(p: Program, stmts: Vec<Statement>, at: u64, array: u64) -> Opti
     if !increments(p, stmts[at + 4], i) || !(stmts[at + 5] is .EndLoop) { return .None }
     // No user call can observe a partial fill or change the pool.
     for id in c + 1..rhs + 1 {
-        if p.nodes[id].expr is .Call(_, _) { return .None }
+        if p.nodes[id].expr is .Call(_, _) | .Send(_, _) | .SetField(_, _, _) { return .None }
     }
     .Some(n.to_u64())
 }

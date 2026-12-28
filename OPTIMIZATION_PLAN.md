@@ -1,6 +1,6 @@
 # hgb optimization plan
 
-The five optional passes, offline profile builds, batched services, benchmark harness adapter and deployment targets are implemented. See [README.md](README.md) for commands and [PLAN.md](PLAN.md) for the separate Rails verification and boot roadmap. General lowering remains the fallback. Sparse arrays, bignums, general classes and unrestricted block control flow remain outside the AOT subset.
+The five optional passes, offline profile builds, batched services, benchmark harness adapter and deployment targets are implemented. See [README.md](README.md) for commands and [PLAN.md](PLAN.md) for the separate Rails verification and boot roadmap. General lowering remains the fallback. The timings below predate the extension to sparse arrays, fixed-layout classes and structs. Bignums, inheritance and unrestricted block control flow remain outside the AOT subset.
 
 ## Post-implementation comparison
 

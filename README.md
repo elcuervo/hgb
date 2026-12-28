@@ -245,9 +245,10 @@ The compiler model uses Blood's `verify` library to exhaustively compare parsing
 ## Ruby subset
 
 - Top-level `puts` with zero or one argument, assignments, blank lines and `#` comments.
-- Decimal signed 64-bit integers, `+`, `-`, `*`, `%`, parentheses, and integer comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`). Literal arithmetic is checked and folded during compilation.
-- Boolean literals `true` and `false`. Nested `while` and `until` loops with boolean conditions. Initialize loop-carried locals before the loop. Both locals and indexed elements support `+=`, `-=`, `*=` and `%=`.
-- Dense integer arrays: `[]`, `[1, 2]`, `Array.new(count, value)`, `a[i]`, `a[i] = value`, `a << value`, `a.push(value)`, `.length` and `.size`. Negative indices count from the end. Assigning at the length appends. Out-of-range reads and sparse writes trap rather than producing `nil`.
+- Decimal signed 64-bit integers, `+`, `-`, `*`, floor division `/`, `%`, `~`, `&`, `|`, `^`, parentheses, and integer comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`). Literal arithmetic is checked and folded during compilation. Division by zero and integer overflow are errors, not promotion to bignums.
+- Boolean literals `true` and `false`, nullable integers, `nil`, `.nil?` and chained local assignment. Conditions treat only `nil` and `false` as false. Nested `while` and `until` loops; initialize loop-carried locals before the loop. Locals and indexed elements support arithmetic and bitwise compound assignments.
+- Integer arrays with holes: `[]`, `[1, nil]`, `Array.new(count, value)`, `Array.new(count)`, `a[i]`, `a[i] = value`, `a << value`, `a.push(value)`, `.dup`, `.length` and `.size`. Negative indices count from the end. Missing reads return `nil`; a distant write extends the array, leaving `nil` in the gap. Writing before the start or using a missing value in arithmetic traps. `--inspect` reports indexed reads as `Integer?`; an unguarded read cannot satisfy a declared `Integer` result.
+- Fixed-layout classes and positional `Struct.new(:x, :y)` with all arguments supplied. Define `initialize` with unconditional `@field = expression` assignments before methods that use those fields. Instance methods support `self`, implicit receivers, field updates, `attr_reader`, `attr_writer` and `attr_accessor` on initialized fields. Call methods with parentheses when passing arguments. No inheritance, reopening or dynamically added fields. Use executable or WASI targets for classes, not scalar library exports.
 - Single- and double-quoted UTF-8 strings without escapes. Double quotes support `#{local}` interpolation for integer, boolean and string locals.
 - Read-only `ARGV.length`, `ARGV.size` and `ARGV[i]` (strings). Negative indices count from the end; missing arguments trap instead of yielding `nil`.
 - Top-level `def` with or without parentheses around parameters. Calls may span lines and stand alone for their side effects. Define methods before calling them. Self-recursion is supported.
@@ -255,7 +256,7 @@ The compiler model uses Blood's `verify` library to exhaustively compare parsing
 - `ARGV[i].to_i` and `(ARGV[i] || integer_expression).to_i` support signed decimal prefixes and lazy defaults on missing arguments.
 - Methods can assign locals before their result expression. Results can use `if` or `unless` with a boolean condition and an `else` branch, an implicit return, explicit `return`, or a `return value if condition` guard.
 
-Each parameter and result has one concrete type: integer, boolean, string or integer array. Array assignments and method calls share the same mutable array. Arrays live until program exit; allocating fresh arrays repeatedly in a loop retains them. There is no dynamic dispatch, arbitrary-precision arithmetic or garbage collection.
+Each parameter, field and result has one inferred type: integer, nullable integer, boolean, string, integer array or a particular class. Method calls are resolved at compile time. Array and object assignments preserve identity across calls. Allocated arrays and objects live until program exit; there is no garbage collector.
 
 ## Loop, array and output benchmarks
 

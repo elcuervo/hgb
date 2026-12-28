@@ -1,0 +1,14 @@
+namespace hgb
+
+priv fn binary(op: Operator, a: str, b: str) -> str {
+    let symbol = match op {
+        .Plus => "+", .Minus => "-", .Star => "*",
+        .BitAnd => "&", .BitOr => "|", .BitXor => "^",
+        .Lt => "<", .Le => "<=", .Gt => ">", .Ge => ">=", .Eq => "==", .Ne => "!=",
+        // Blood's div_floor checks zero and MIN / -1. Unlike division,
+        // Ruby's remainder for MIN % -1 fits i64 and must not trap.
+        .Div => return "$a.div_floor($b)",
+        .Mod => return "if $b == -1 { 0i64 } else { $a.rem_floor($b) }",
+    }
+    "$a $symbol $b"
+}

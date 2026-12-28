@@ -129,6 +129,9 @@
             ruby --disable-gems ${./test/rails.rb} hgb ${./rails}/replay.rb
             ruby --disable-gems ${./test/project.rb} hgb
             ruby --disable-gems ${./test/syntax.rb} hgb
+            ruby --disable-gems ${./test/integers.rb} hgb
+            ruby --disable-gems ${./test/objects.rb} hgb
+            ruby --disable-gems ${./test/sparse.rb} hgb
             bash ${./test/profile.sh} "$(type -P hgb)"
             bash ${./test/blood_boot.sh} "$(type -P hgb)"
             bash ${./test/optimizations.sh} "$(type -P hgb)"

@@ -42,6 +42,13 @@ priv fn refs(ids: Vec<u64>) -> str {
 priv fn expression_label(p: Program, id: u64) -> str {
     match p.nodes[id].expr {
         .Integer(n) => "Integer  $n",
+        .Nil => "Nil",
+        .IsNil(arg) => "Nil?  #$arg",
+        .Dup(arg) => "Dup  #$arg",
+        .New(c, args) => "New  ${p.classes[c].name}(${refs(args)})",
+        .Field(slot, field) => "Field  #$slot.@#$field",
+        .SetField(slot, field, value) => "Set  #$slot.@#$field = #$value",
+        .Send(name, args) => "Send  $name(${refs(args)})",
         .Boolean(value) => "Boolean  $value",
         .Text(s) => {
             let out = "String  "
@@ -153,6 +160,13 @@ priv fn describe(p: Program, source: str, id: u64) -> Expression {
     node.label = match p.nodes[id].expr {
         .Param => "parameter $token",
         .Integer(n) => "$n",
+        .Nil => "nil",
+        .IsNil(arg) => { node.inputs = [arg]; "nil?" },
+        .Dup(arg) => { node.inputs = [arg]; "dup" },
+        .New(c, args) => { node.inputs = args.clone(); "${p.classes[c].name}.new" },
+        .Field(slot, field) => { node.inputs = [slot, field]; "field" },
+        .SetField(slot, field, value) => { node.inputs = [slot, field, value]; "set field" },
+        .Send(name, args) => { node.inputs = args.clone(); ".$name" },
         .Boolean(value) => "$value",
         .Text(_) => "string",
         .Template(_, ids) => {

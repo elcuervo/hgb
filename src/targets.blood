@@ -48,6 +48,9 @@ priv fn target_manifest(p: Program, types: Vec<Type>, target: str) -> TargetMani
             trap: "nonzero WASI exit or WebAssembly.RuntimeError; start a new instance",
         }
     }
+    if !p.classes.is_empty() {
+        fail CompileError { line: 1, column: 1, message: "library targets do not support object pools" }
+    }
     if p.functions.is_empty() {
         fail CompileError { line: 1, column: 1, message: "library targets require at least one def" }
     }
