@@ -14,16 +14,17 @@ priv fn compile_service(move source: str, dir: str) -> u8 needs { std.sys.Fs, st
     let service = parse_service(move source)?
     let checked = check_program(move service.program)?
     let program = move checked.program
-    if !program.main.is_empty() || program.argv || checked.types.contains(.Array) {
+    if !program.main.is_empty() || program.argv || checked.types.contains(.Array) || checked.types.contains(.Floats) {
         fail CompileError { line: 1, column: 1, message: "Rails native services cannot use top-level code, ARGV or arrays" }
     }
+    check_service_features(program, checked.types)?
     let regions = batch_regions(program, checked.types)
     let symbols: Vec<str> = []
     let methods: Vec<NativeMethod> = []
     for i in 0..program.functions.len() {
         let f = program.functions[i]
         for stmt in f.statements {
-            if stmt is .Print(_) | .Raise(_) {
+            if output_statement(stmt) {
                 fail diagnostic(program.nodes[f.body].at, "Rails native services cannot perform I/O or raise")
             }
         }

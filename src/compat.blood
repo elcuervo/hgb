@@ -1,16 +1,16 @@
 namespace hgb
 
 // Compare streams without trimming, splitting UTF-8 or dumping a large output.
-priv fn difference(expected: str, actual: str) -> Option<str> {
-    if expected == actual { return .None }
+priv fn difference(expected: [u8], actual: [u8]) -> Option<str> {
     let i: u64 = 0
     let line: u64 = 1
-    while i < expected.len() && i < actual.len() && expected.byte(i) == actual.byte(i) {
-        if expected.byte(i) == '\n' { line += 1 }
+    while i < expected.len() && i < actual.len() && expected[i] == actual[i] {
+        if expected[i] == '\n' { line += 1 }
         i += 1
     }
-    let want = if i == expected.len() { "EOF" } else { "${expected.byte(i)}" }
-    let got = if i == actual.len() { "EOF" } else { "${actual.byte(i)}" }
+    if i == expected.len() && i == actual.len() { return .None }
+    let want = if i == expected.len() { "EOF" } else { "${expected[i]}" }
+    let got = if i == actual.len() { "EOF" } else { "${actual[i]}" }
     .Some("line $line, byte ${i + 1}: CRuby $want, native $got")
 }
 
@@ -22,7 +22,7 @@ priv fn exit_label(status: std.sys.Exit) -> str {
     }
 }
 
-priv fn oracle(script: str, args: Vec<str>, first: u64, preload: Option<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+priv fn oracle(script: str, args: Vec<str>, first: u64, preload: Option<str>) -> std.sys.BytesOutput needs { std.sys.Process } fails { std.sys.IoError } {
     let ruby = std.sys.command("ruby")
     std.sys.arg(mut ruby, "--disable-gems")
     std.sys.arg(mut ruby, "--enable-frozen-string-literal")
@@ -35,7 +35,7 @@ priv fn oracle(script: str, args: Vec<str>, first: u64, preload: Option<str>) ->
     std.sys.arg(mut ruby, script)
     for i in first..args.len() { std.sys.arg(mut ruby, args[i]) }
     std.sys.timeout(mut ruby, 10000000000)
-    std.sys.Process.run_status(ruby)?
+    std.sys.run_bytes(ruby, 0)?
 }
 
 // Project comparisons run the original dependency graph, never the
@@ -45,13 +45,19 @@ priv fn compare_files(exe: str, script: str, label: str, args: Vec<str>, first: 
     compare_output(exe, label, expected, args, first)?
 }
 
-priv fn compare_output(exe: str, label: str, expected: std.sys.Output, args: Vec<str>, first: u64) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn compare_output(exe: str, label: str, expected: std.sys.BytesOutput, args: Vec<str>, first: u64) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let native = std.sys.command(exe)
     for i in first..args.len() { std.sys.arg(mut native, args[i]) }
     std.sys.timeout(mut native, 10000000000)
-    let actual = std.sys.Process.run_status(native)?
+    let actual = std.sys.run_bytes(native, 0)?
+    if expected.timed_out || actual.timed_out || expected.truncated || actual.truncated {
+        std.sys.Stdio.eprintln("$label: comparison timed out or exceeded output limit")
+        return 1
+    }
     if !(expected.status is .Code(0)) || !(actual.status is .Code(0)) {
-        std.sys.Stdio.eprintln("$label: CRuby ${exit_label(expected.status)}, native ${exit_label(actual.status)}\n${expected.stderr}${actual.stderr}")
+        let ruby_err = std.sys.decode_utf8_lossy(expected.stderr)
+        let native_err = std.sys.decode_utf8_lossy(actual.stderr)
+        std.sys.Stdio.eprintln("$label: CRuby ${exit_label(expected.status)}, native ${exit_label(actual.status)}\n$ruby_err$native_err")
         return 1
     }
     if difference(expected.stdout, actual.stdout) is .Some(detail) {
@@ -138,4 +144,8 @@ test "CRuby comparisons preserve trailing whitespace and report byte differences
     assert difference("one\ntwo\n", "one\ntwo") == .Some("line 2, byte 8: CRuby 10, native EOF")
     assert difference("", " ") == .Some("line 1, byte 1: CRuby EOF, native 32")
     assert difference("café", "cafe") == .Some("line 1, byte 4: CRuby 195, native 101")
+    let invalid: Vec<u8> = [255, 0, 10]
+    assert difference(invalid, invalid).is_none()
+    let other: Vec<u8> = [254, 0, 10]
+    assert difference(invalid, other) == .Some("line 1, byte 1: CRuby 255, native 254")
 }

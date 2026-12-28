@@ -21,11 +21,14 @@ reject_target() {
 for target in cdylib wasm wasi; do
   reject_target "$target" ARGV $'def count()\n  ARGV.length\nend\nputs count()'
   reject_target "$target" ARGV $'def seed()\n  ARGV[0].to_i\nend\nputs seed()'
+  reject_target "$target" ARGV 'puts Integer(ARGV[0] || 7)'
 done
 for target in cdylib wasm; do
   reject_target "$target" 'at least one def' 'puts 1'
   reject_target "$target" 'Integer or bool' $'def identity(x)\n  x\nend\nputs identity("text")'
   reject_target "$target" 'arrays' $'def size()\n  [1].length\nend'
+  reject_target "$target" 'I/O' $'def noisy()\n  putc 65\n  1\nend'
+  reject_target "$target" 'Integer or bool' $'def fraction()\n  0.5\nend'
 done
 
 # Inference needs the calls to identity and choose. If top-level code runs,

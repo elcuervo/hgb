@@ -7,13 +7,19 @@ priv struct PassOptions {
     forward: bool = true
     remainder: bool = true
     recursion: bool = true
+    values: bool = true
+    local: bool = true
+    reduction: bool = true
     limit: u64 = 18446744073709551615
     explain: bool = false
 }
 
 priv fn pass_selection(names: str) -> Option<PassOptions> {
     if names == "all" { return .Some(PassOptions {}) }
-    let opts = PassOptions { reserve: false, bounds: false, forward: false, remainder: false, recursion: false }
+    let opts = PassOptions {
+        reserve: false, bounds: false, forward: false, remainder: false, recursion: false,
+        values: false, local: false, reduction: false,
+    }
     if names != "none" {
         for name in std.text.split(names, ",") {
             match name {
@@ -22,6 +28,9 @@ priv fn pass_selection(names: str) -> Option<PassOptions> {
                 "forward" => opts.forward = true,
                 "remainder" => opts.remainder = true,
                 "recursion" => opts.recursion = true,
+                "values" => opts.values = true,
+                "local" => opts.local = true,
+                "reduction" => opts.reduction = true,
                 _ => return .None,
             }
         }

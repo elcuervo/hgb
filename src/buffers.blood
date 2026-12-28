@@ -1,0 +1,163 @@
+namespace hgb
+
+priv const BUFFER_SUPPORT: str = """
+// A handle indexes the shared pool, never the backing storage. setbyte can
+// invalidate UTF-8, so only borrow bytes, even for a non-binary string.
+priv struct Buffer {
+    data: std.bytes.Bytes
+    binary: bool
+}
+
+priv fn repeat_bytes(bytes: [u8], count: i64) -> std.bytes.Bytes {
+    assert count >= 0
+    if count == 0 || bytes.len() == 0 { return std.bytes.Bytes.new() }
+    assert count.to_u64() <= 9223372036854775807u64 / bytes.len()
+    let size = bytes.len() * count.to_u64()
+    let data = std.bytes.Bytes.with_capacity(size)
+    if bytes.len() == 1 {
+        data.resize(size, bytes[0])
+    } else {
+        data.push_bytes(bytes)
+        let extra = size - bytes.len()
+        if extra > 0 {
+            let _ = data.write_spare(extra, |mut w| { w.copy_within(bytes.len(), extra) })
+        }
+    }
+    move data
+}
+
+priv fn text_repeat(mut buffers: Vec<Buffer>, s: str, count: i64, binary: bool) -> u64 {
+    let id = buffers.len()
+    buffers.push(Buffer { data: repeat_bytes(s, count), binary })
+    id
+}
+
+priv fn buffer_repeat(mut buffers: Vec<Buffer>, src: u64, count: i64, binary: bool) -> u64 {
+    let id = buffers.len()
+    let data = repeat_bytes(buffers[src].data, count)
+    let raw = binary || buffers[src].binary
+    buffers.push(Buffer { data: move data, binary: raw })
+    id
+}
+
+// ASCII bytes are compatible with both UTF-8 and ASCII-8BIT. Otherwise
+// the encoding follows the non-ASCII operand, or the operation fails.
+@inline
+priv fn string_encoding(a: [u8], binary: bool, b: [u8], other: bool) -> bool {
+    if binary == other || std.bytes.is_ascii(b) { return binary }
+    assert std.bytes.is_ascii(a)
+    other
+}
+
+@inline
+priv fn append_text(mut buffers: Vec<Buffer>, id: u64, s: str) -> u64 {
+    let raw = string_encoding(buffers[id].data, buffers[id].binary, s, false)
+    buffers[id].binary = raw
+    buffers[id].data.push_str(s)
+    id
+}
+
+priv fn append_buffer(mut buffers: Vec<Buffer>, id: u64, src: u64) -> u64 {
+    if id == src {
+        let n = buffers[id].data.len()
+        if n > 0 {
+            let _ = buffers[id].data.write_spare(n, |mut w| { w.copy_within(n, n) })
+        }
+    } else {
+        let raw = string_encoding(buffers[id].data, buffers[id].binary, buffers[src].data, buffers[src].binary)
+        // Detach only the destination so the source can be borrowed in place.
+        let data = std.mem.take(mut buffers[id].data)
+        data.push_bytes(buffers[src].data)
+        buffers[id].data = move data
+        buffers[id].binary = raw
+    }
+    id
+}
+
+@inline
+priv fn string_getbyte(bytes: [u8], i: i64) -> Option<i64> {
+    let index = if i < 0 { bytes.len().to_i64() + i } else { i }
+    if index < 0 || index >= bytes.len().to_i64() { return .None }
+    .Some(bytes[index.to_u64()].to_i64())
+}
+
+@inline
+priv fn text_getbyte(s: str, i: i64) -> Option<i64> { string_getbyte(s, i) }
+
+@inline
+priv fn buffer_getbyte(b: Buffer, i: i64) -> Option<i64> { string_getbyte(b.data, i) }
+
+@inline
+priv fn buffer_setbyte(mut buffers: Vec<Buffer>, id: u64, i: i64, value: i64) -> i64 {
+    let n = buffers[id].data.len().to_i64()
+    let index = if i < 0 { n + i } else { i }
+    assert index >= 0 && index < n
+    buffers[id].data.set(index.to_u64(), (value & 255).to_u8())
+    value
+}
+
+// Invalid UTF-8 bytes each count as one character in Ruby.
+priv fn utf8_length(bytes: [u8]) -> i64 {
+    if std.bytes.is_ascii(bytes) { return bytes.len().to_i64() }
+    let n: i64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        i += std.bytes.utf8_step(bytes, i) ?? 1
+        n += 1
+    }
+    n
+}
+
+priv fn text_length(s: str) -> i64 { utf8_length(s) }
+
+priv fn buffer_length(b: Buffer) -> i64 {
+    if b.binary { b.data.len().to_i64() } else { utf8_length(b.data) }
+}
+
+@inline
+priv fn text_starts_text(s: str, prefix: str) -> bool { s.starts_with(prefix) }
+
+@inline
+priv fn buffer_starts_text(b: Buffer, prefix: str) -> bool {
+    let _ = string_encoding(b.data, b.binary, prefix, false)
+    std.bytes.starts_with(b.data, prefix)
+}
+
+priv fn string_starts_buffer(bytes: [u8], binary: bool, prefix: Buffer) -> bool {
+    let _ = string_encoding(bytes, binary, prefix.data, prefix.binary)
+    if !std.bytes.starts_with(bytes, prefix.data) { return false }
+    // A byte-mutated prefix may end partway through a UTF-8 scalar.
+    let end = prefix.data.len()
+    if binary || end == bytes.len() || (bytes[end] & 192) != 128 { return true }
+    let i = end
+    while i > 0 && end - i < 3 {
+        i -= 1
+        if (bytes[i] & 192) != 128 { return (std.bytes.utf8_step(bytes, i) ?? 1) <= end - i }
+    }
+    true
+}
+
+priv fn text_starts_buffer(s: str, prefix: Buffer) -> bool { string_starts_buffer(s, false, prefix) }
+
+priv fn buffer_starts_buffer(b: Buffer, prefix: Buffer) -> bool { string_starts_buffer(b.data, b.binary, prefix) }
+
+priv fn puts_bytes(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if bytes.len() > 0 { std.sys.Stdio.write_out(bytes)? }
+    if bytes.len() == 0 || bytes[bytes.len() - 1] != 10 { std.sys.Stdio.write_out("\\n")? }
+}
+
+priv fn puts_text(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { puts_bytes(s)? }
+
+priv fn puts_buffer(b: Buffer) needs { std.sys.Stdio } fails { std.sys.IoError } { puts_bytes(b.data)? }
+
+priv fn putc_bytes(bytes: [u8], binary: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if bytes.len() == 0 { return }
+    let width = if binary { 1u64 } else { std.bytes.utf8_step(bytes, 0) ?? 1 }
+    std.sys.Stdio.write_out(bytes[0..width])?
+}
+
+priv fn putc_text(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { putc_bytes(s, false)? }
+
+priv fn putc_buffer(b: Buffer) needs { std.sys.Stdio } fails { std.sys.IoError } { putc_bytes(b.data, b.binary)? }
+
+"""

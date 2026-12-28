@@ -1,0 +1,185 @@
+namespace hgb
+
+// An Array.new bound once and used only as an index/length receiver or
+// assignment destination cannot escape. Preserve RArray's exact sparse and
+// negative-index semantics, but reclaim it at lexical scope exit rather than
+// retaining each iteration's storage in the program-wide reference pool.
+priv fn collect_local_arrays(mut candidates: Vec<bool>, p: Program, types: Vec<Type>, stmts: Vec<Statement>) {
+    for stmt in stmts {
+        match stmt {
+            .Bind(id) => candidates[id] = (types[id] is .Array | .Floats) && p.nodes[id].expr is .Filled(_, _),
+            .Store(slot, _) | .Push(slot, _) => candidates[slot] = false,
+            _ => {},
+        }
+    }
+}
+
+priv fn local_arrays(p: Program, types: Vec<Type>, mut passes: Passes) -> Vec<bool> {
+    let candidates = Vec.filled(types.len(), false)
+    collect_local_arrays(mut candidates, p, types, p.main)
+    for f in p.functions { collect_local_arrays(mut candidates, p, types, f.statements) }
+    let receiver = Vec.filled(types.len(), false)
+    for node in p.nodes {
+        match node.expr {
+            .Index(id, _) | .Length(id) => receiver[id] = true,
+            _ => {},
+        }
+    }
+    for id in 0..types.len() {
+        if !receiver[id] && p.nodes[id].expr is .Read(slot) { candidates[slot] = false }
+    }
+    let enabled = passes.opts.local
+    for id in 0..types.len() {
+        if !candidates[id] { continue }
+        candidates[id] = choose_pass(mut passes, p, id, "local", enabled, true)
+        if passes.opts.explain { passes.report.push("fresh array, only indexed or measured, no alias or rebind\n") }
+    }
+    move candidates
+}
+
+// Compound arithmetic requires an existing integer and cannot grow a
+// non-aliased array. A plain assignment anywhere invalidates this proof:
+// it could create a hole or write nil even in a branch we haven't visited.
+priv fn fixed_prefixes(p: Program, types: Vec<Type>, locals: Vec<bool>) -> Vec<bool> {
+    let fixed = Vec.filled(types.len(), false)
+    for id in 0..types.len() {
+        if locals[id] && p.nodes[id].expr is .Filled(_, fill) && types[fill] == .Int { fixed[id] = true }
+    }
+    for stmt in p.main { if stmt is .Write(slot, _, .None, _) { fixed[slot] = false } }
+    for f in p.functions {
+        for stmt in f.statements { if stmt is .Write(slot, _, .None, _) { fixed[slot] = false } }
+    }
+    move fixed
+}
+
+priv struct Reduction {
+    index: u64
+    array: u64
+    counter: u64
+    step: u64
+    op: Operator
+    rhs: u64
+    alias: Option<u64>
+    end: u64
+}
+
+// No calls, aliases, reads of the destination or effects in the term. Keep
+// checked operations in the same order; in particular don't reassociate sums.
+priv fn scalar_term(p: Program, types: Vec<Type>, id: u64) -> bool {
+    if types[id] != .Int { return false }
+    match p.nodes[id].expr {
+        .Integer(_) | .Read(_) => true,
+        .Binary(_, a, b) => scalar_term(p, types, a) && scalar_term(p, types, b),
+        _ => false,
+    }
+}
+
+priv fn reduction(p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64) -> Option<Reduction> {
+    if at + 3 >= stmts.len() { return .None }
+    let .While(cond, false) = stmts[at] else { return .None }
+    let .Binary(relation, lhs, bound) = p.nodes[cond].expr else { return .None }
+    if !(relation is .Lt | .Le) || !scalar_term(p, types, bound) { return .None }
+    let .Read(counter) = p.nodes[lhs].expr else { return .None }
+    if types[counter] != .Int { return .None }
+    let pos = at + 1
+    let alias: Option<u64> = .None
+    if stmts[pos] is .Bind(id) {
+        let .Read(slot) = p.nodes[id].expr else { return .None }
+        if slot != counter || pos + 3 >= stmts.len() { return .None }
+        alias = .Some(id)
+        pos += 1
+    }
+    let .Write(array, sub, update, value) = stmts[pos] else { return .None }
+    let .Read(index) = p.nodes[sub].expr else { return .None }
+    if index == counter || alias == .Some(index) || types[index] != .Int || types[array] != .Array { return .None }
+    let .Store(dst, step) = stmts[pos + 1] else { return .None }
+    if dst != counter || !increments(p, stmts[pos + 1], counter) || !(stmts[pos + 2] is .EndLoop) { return .None }
+    let rhs = value
+    let op = if update is .Some(k) { k } else {
+        let .Binary(k, read, term) = p.nodes[value].expr else { return .None }
+        let .Index(base, i) = p.nodes[read].expr else { return .None }
+        let .Read(a) = p.nodes[base].expr else { return .None }
+        let .Read(j) = p.nodes[i].expr else { return .None }
+        if a != array || j != index { return .None }
+        rhs = term
+        k
+    }
+    if !scalar_term(p, types, rhs) { return .None }
+    .Some(Reduction { index, array, counter, step, op, rhs, alias, end: pos + 2 })
+}
+
+// Prove a step constant without invoking user code. Every argument must be
+// literal, including unused parameters; the body is one pure expression.
+// No recursion through calls, and overflow means "keep the original loop".
+priv fn literal_result(p: Program, id: u64, f: u64, args: Vec<u64>) -> Option<i64> {
+    match p.nodes[id].expr {
+        .Integer(n) => .Some(n),
+        .Read(slot) => {
+            for i in 0..args.len() {
+                if p.functions[f].params[i] != slot { continue }
+                let .Some(arg) = argument_at(p, f, args, i) else { return .None }
+                let .Integer(n) = p.nodes[arg].expr else { return .None }
+                return .Some(n)
+            }
+            .None
+        },
+        .Binary(op, a, b) => {
+            let .Some(x) = literal_result(p, a, f, args) else { return .None }
+            let .Some(y) = literal_result(p, b, f, args) else { return .None }
+            let result = try {
+                match op {
+                    .Plus => x.checked_add(y)?,
+                    .Minus => x.checked_sub(y)?,
+                    .Star => x.checked_mul(y)?,
+                    _ => return .None,
+                }
+            }
+            if result is .Ok(n) { .Some(n) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn constant_step(p: Program, id: u64) -> Option<i64> {
+    if p.nodes[id].expr is .Integer(n) { return .Some(n) }
+    let .Call(f, args) = p.nodes[id].expr else { return .None }
+    if !p.functions[f].statements.is_empty() { return .None }
+    for arg in args { if !(p.nodes[arg].expr is .Integer(_)) { return .None } }
+    literal_result(p, p.functions[f].body, f, args)
+}
+
+@derive(Copy)
+priv struct Progression { counter: u64, bound: i64, total: u64, delta: i64, end: u64 }
+
+// For a nonnegative induction variable and same-sign steps, every partial
+// sum lies between the starting and final values. A single checked add
+// therefore traps iff an original update would. The delta product itself
+// must fit for the maximum possible trip count, independent of the start.
+priv fn progression(p: Program, types: Vec<Type>, facts: Vec<SlotFact>, stmts: Vec<Statement>, at: u64) -> Option<Progression> {
+    let .While(cond, false) = stmts[at] else { return .None }
+    let .Binary(.Lt, lhs, rhs) = p.nodes[cond].expr else { return .None }
+    let .Read(counter) = p.nodes[lhs].expr else { return .None }
+    let .Integer(bound) = p.nodes[rhs].expr else { return .None }
+    if bound <= 0 || facts[counter].sign == .Unknown { return .None }
+    let delta: i64 = 0
+    let total = counter
+    for pos in at + 1..stmts.len() {
+        if increments(p, stmts[pos], counter) {
+            if total == counter || pos + 1 >= stmts.len() || !(stmts[pos + 1] is .EndLoop) { return .None }
+            if (try delta.checked_mul(bound)) is .Err(_) { return .None }
+            return .Some(Progression { counter, bound, total, delta, end: pos + 1 })
+        }
+        if stmts[pos] is .Evaluate(id) && constant_step(p, id).is_some() { continue }
+        let .Store(slot, expr) = stmts[pos] else { return .None }
+        if slot == counter || types[slot] != .Int || (total != counter && total != slot) { return .None }
+        let .Binary(.Plus, prev, term) = p.nodes[expr].expr else { return .None }
+        let .Read(src) = p.nodes[prev].expr else { return .None }
+        if src != slot || types[term] != .Int { return .None }
+        let .Some(n) = constant_step(p, term) else { return .None }
+        if (n < 0 && delta > 0) || (n > 0 && delta < 0) { return .None }
+        let .Ok(sum) = try delta.checked_add(n) else { return .None }
+        total = slot
+        delta = sum
+    }
+    .None
+}

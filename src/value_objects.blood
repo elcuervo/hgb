@@ -1,0 +1,64 @@
+namespace hgb
+
+// Only self-contained, Copy payloads. A pool index is Copy in Blood but
+// denotes shared mutable state in Ruby, so it is not a scalar field here.
+priv fn value_field(ty: Type) -> bool {
+    ty is .Int | .Maybe | .Bool | .Float
+}
+
+priv fn keep_identity(mut values: Vec<bool>, ty: Type) {
+    if ty is .Object(c) { values[c] = false }
+}
+
+priv fn output_identities(mut values: Vec<bool>, types: Vec<Type>, stmts: Vec<Statement>) {
+    for stmt in stmts {
+        match stmt {
+            .Print(.Some(id)) | .Debug(id) => keep_identity(mut values, types[id]),
+            _ => {},
+        }
+    }
+}
+
+// Inferred Object(c) is monomorphic across assignments, branches, method
+// arguments (including self), and returns. Inspect every body, including
+// generated writers: a mutation through *any* alias vetoes the whole class.
+// Calls are closed over this program; an object may pass through a factory
+// or reader without exposing its identity outside that closed set of uses.
+priv fn value_classes(p: Program, types: Vec<Type>) -> Vec<bool> {
+    if p.classes.is_empty() { return [] }
+    let values: Vec<bool> = []
+    // Singleton expressions refer to the unique instance at pool index zero.
+    for layout in p.classes { values.push(!layout.singleton) }
+    for c in 0..p.classes.len() {
+        for field in p.classes[c].fields {
+            let ty = types[field]
+            // Text can be omitted only if no method reads or writes it. Its
+            // initializer still runs in source order before the New node.
+            if !value_field(ty) && ty != .Text { values[c] = false }
+            // A field captures its argument beyond the current call. Other
+            // supported containers are restricted to numeric elements.
+            keep_identity(mut values, ty)
+        }
+    }
+    for node in p.nodes {
+        match node.expr {
+            .SetField(slot, _, _) => keep_identity(mut values, types[slot]),
+            .Field(slot, field) => {
+                if types[field] == .Text { keep_identity(mut values, types[slot]) }
+            },
+            // Unlike statically resolved Send and Call, these operations
+            // have no Ruby method body in the program to analyze.
+            .Binary(_, a, b) => {
+                keep_identity(mut values, types[a])
+                keep_identity(mut values, types[b])
+            },
+            .Builtin(_, args) | .Template(_, args) => {
+                for arg in args { keep_identity(mut values, types[arg]) }
+            },
+            _ => {},
+        }
+    }
+    output_identities(mut values, types, p.main)
+    for f in p.functions { output_identities(mut values, types, f.statements) }
+    values
+}

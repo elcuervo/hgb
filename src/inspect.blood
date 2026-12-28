@@ -42,6 +42,8 @@ priv fn refs(ids: Vec<u64>) -> str {
 priv fn expression_label(p: Program, id: u64) -> str {
     match p.nodes[id].expr {
         .Integer(n) => "Integer  $n",
+        .Float(n) => "Float  $n",
+        .Builtin(name, args) => "Builtin  $name(${refs(args)})",
         .Nil => "Nil",
         .IsNil(arg) => "Nil?  #$arg",
         .Not(arg) => "Not  #$arg",
@@ -86,6 +88,10 @@ priv fn statement_listing(stmts: Vec<Statement>, mut out: str) {
             .Evaluate(id) => out.push("Evaluate  #$id"),
             .Print(.None) => out.push("Puts"),
             .Print(.Some(value)) => out.push("Puts  #$value"),
+            .Debug(value) => out.push("P  #$value"),
+            .Putc(value) => out.push("Putc  #$value"),
+            .Exit(.Some(value)) => out.push("Return  #$value"),
+            .Exit(.None) => out.push("Return"),
             .While(c, until) => {
                 let keyword = if until { "Until" } else { "While" }
                 out.push("$keyword  #$c")
@@ -166,6 +172,8 @@ priv fn describe(p: Program, source: str, id: u64) -> Expression {
     node.label = match p.nodes[id].expr {
         .Param => "parameter $token",
         .Integer(n) => "$n",
+        .Float(n) => n.clone(),
+        .Builtin(name, args) => { node.inputs = args.clone(); name.clone() },
         .Nil => "nil",
         .IsNil(arg) => { node.inputs = [arg]; "nil?" },
         .Not(arg) => { node.inputs = [arg]; "!" },

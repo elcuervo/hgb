@@ -26,7 +26,7 @@ nix run . -- examples/fib.rb
 ./hgb --diff bench/arrays.rb --bisect build/repro
 ```
 
-`--passes` takes `all` (default), `none`, or a comma-separated subset of `reserve`, `bounds`, `forward`, `remainder`, `recursion`. It controls the optional passes, not literal folding or immediate `Array.new` consumers. `--limit N` enables the first N eligible decisions in emission order. Inspection includes the source token, decision ID, assumptions and rejection reasons. Its bounded alias model is separate from the actual program.
+`--passes` takes `all` (default), `none`, or a comma-separated subset of `reserve`, `bounds`, `forward`, `remainder`, `recursion`, `values`, `local`, `reduction`. The last three pass immutable scalar objects by value, reclaim non-escaping filled arrays at scope exit, and reduce loops. `reduction` can keep an unobserved array element in a scalar or collapse same-sign constant additions when the induction range proves the combined step fits. Literal folding and immediate `Array.new` consumers are independent of these switches. `--limit N` enables the first N eligible decisions in emission order. Inspection includes the source token, decision ID, assumptions and rejection reasons. Its bounded alias model is separate from the actual program.
 
 `--diff FILE [--bisect NEW_DIRECTORY] [-- ARGS...]` compares one snapshot with CRuby. A mismatch saves the snapshot, invocation and decision log when bisection is requested. If the zero-pass baseline agrees, bisection identifies adjacent passing and failing prefixes. Rerun those limits to confirm: nondeterminism or interacting passes can produce multiple boundaries. Use only trusted, deterministic, side-effect-free inputs; generated executables can be run more than once. See [the optimization plan](OPTIMIZATION_PLAN.md).
 
@@ -210,7 +210,7 @@ puts append(numbers, 3)
 
 `hgb --check examples/typed.rb` parses, folds and checks the program without emitting code, running it or invoking Blood. Use `--inspect` to see the resulting signatures.
 
-Optional `#:` comments use a subset of inline RBS notation. Put a signature before a top-level `def` or a type after a local assignment. The four types are `Integer`, `String`, `bool` and `Array[Integer]`. A signature constrains every call and the method body, even if there are no callers. An assignment annotation checks that value, not future rebindings of the name. Annotations never coerce values or add runtime checks. CRuby treats them as comments.
+Optional `#:` comments use a subset of inline RBS notation. Put a signature before a top-level `def` or a type after a local assignment. The types are `Integer`, `Float`, `String`, `bool`, `Array[Integer]` and `Array[Float]`. A signature constrains every call and the method body, even if there are no callers. An assignment annotation checks that value, not future rebindings of the name. Annotations never coerce values or add runtime checks. CRuby treats them as comments.
 
 ## Compare native code with CRuby
 
@@ -244,27 +244,30 @@ The compiler model uses Blood's `verify` library to exhaustively compare parsing
 
 ## Ruby subset
 
-- Top-level `puts` with zero or one argument, assignments, blank lines and `#` comments.
+- `puts` with zero or one argument, numeric and array `p`, `putc` and `print integer.chr`. Parallel assignment supports matching lists of locals and expressions. Endless methods, ternaries and early returns in loops are supported; iterator blocks cannot return from their enclosing method.
+- Binary64 arithmetic, mixed numeric comparisons, floating-point powers, `to_i`, `to_f`, `Math.sqrt`, `Math.sin` and `Math.cos`. Dense `Array[Float]` supports indexing, updates, generation and appending. Missing reads and writes leaving holes trap instead of representing `nil`. A two-element `[Integer, Float]` result can be printed, not used as a general heterogeneous array.
 - Decimal signed 64-bit integers, `+`, `-`, `*`, floor division `/`, `%`, `~`, `&`, `|`, `^`, parentheses, and integer comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`). Literal arithmetic is checked and folded during compilation. Division by zero and integer overflow are errors, not promotion to bignums.
 - Boolean literals `true` and `false`, nullable integers, `nil`, `.nil?` and chained local assignment. Conditions treat only `nil` and `false` as false. Nested `while` and `until` loops; initialize loop-carried locals before the loop. Locals and indexed elements support arithmetic and bitwise compound assignments.
 - Integer arrays with holes: `[]`, `[1, nil]`, `Array.new(count, value)`, `Array.new(count)`, `a[i]`, `a[i] = value`, `a << value`, `a.push(value)`, `.dup`, `.length` and `.size`. Negative indices count from the end. Missing reads return `nil`; a distant write extends the array, leaving `nil` in the gap. Writing before the start or using a missing value in arithmetic traps. `--inspect` reports indexed reads as `Integer?`; an unguarded read cannot satisfy a declared `Integer` result.
 - Fixed-layout classes and positional `Struct.new(:x, :y)` with all arguments supplied. Define `initialize` with unconditional `@field = expression` assignments before methods that use those fields. Instance methods support `self`, implicit receivers, field updates, `attr_reader`, `attr_writer` and `attr_accessor` on initialized fields. Call methods with parentheses when passing arguments. No inheritance, reopening or dynamically added fields. Use executable or WASI targets for classes, not scalar library exports.
-- Single- and double-quoted UTF-8 strings without escapes. Double quotes support `#{local}` interpolation for integer, boolean and string locals.
+- Quoted UTF-8 strings, common escapes and double-quoted `#{local}` interpolation. Use `+"..."`, `.dup`, `.b` or repetition to get mutable strings. `<<` and `setbyte` mutate the shared buffer. `bytesize`, `getbyte`, `length` and `start_with?` distinguish bytes from characters. `require 'json'` supports `JSON.parse(text).size` and `.length` via Blood's JSON parser, not arbitrary JSON object access.
 - Read-only `ARGV.length`, `ARGV.size` and `ARGV[i]` (strings). Negative indices count from the end; missing arguments trap instead of yielding `nil`.
 - Top-level `def` with or without parentheses around parameters. Calls may span lines and stand alone for their side effects. Define methods before calling them. Self-recursion is supported.
 - Decimal separators, integer constants, `<<` and `>>` shifts, statement separators, `then`, `elsif`, statement `if`/`unless` and top-level `raise` guards. `!` tests truthiness; `&&` and `||` short-circuit and return an operand when both operands have compatible types.
 - `Integer#times`, `(first..last).each`, `(first...last).each`, `array.each` and `array.each_with_index` accept braces or `do`/`end`, block-local names, and updates to existing locals. `break` and `next` without values target the innermost loop. `Array.new(n) { |i| expression }` initializes integer elements in index order.
 - Required keyword arguments after positional parameters, `def self.name` on a class or module, and top-level `define_method(:name) { |arg| expression }` without captures. Module instance variables can be initialized before the singleton methods. Scalar library and native Rails signatures remain positional.
-- `ARGV[i].to_i` and `(ARGV[i] || integer_expression).to_i` support signed decimal prefixes and lazy defaults on missing arguments.
+- `ARGV[i].to_i` and `(ARGV[i] || integer_expression).to_i` support signed decimal prefixes and lazy defaults on missing arguments. `Integer(ARGV[i] || integer_expression)` instead validates the whole argument, including base prefixes.
 - Methods can assign locals before their result expression. Results can use `if` or `unless` with a boolean condition and an `else` branch, an implicit return, explicit `return`, or a `return value if condition` guard.
 
-Each parameter, field and result has one inferred type: integer, nullable integer, boolean, string, integer array or a particular class. Method calls are resolved at compile time. Array and object assignments preserve identity across calls. Allocated arrays and objects live until program exit; there is no garbage collector.
+Each parameter, field and result has one inferred type. Method calls are resolved at compile time. Mutable string, array and object assignments preserve identity across calls. Pool allocations live until program exit; there is no garbage collector. These features apply to AOT executables, not the separate Blood interpreter or Rails service ABI.
 
 ## Bloodshot short
 
 On Apple Silicon with Xcode command line tools and Ruby, run `nix shell nixpkgs#ffmpeg-headless -c bash video/render.sh`. It uses the pinned Bloodshot 0.1.1 Metal renderer to create `build/film/hgb.mp4`, `poster.png` and the editable `hgb.json`. Edit `video/hgb.rb` to change the cut.
 
 ## Loop, array and output benchmarks
+
+For **native output coverage**, run `ruby --disable-gems bench/spinel.rb ./hgb /path/to/spinel build/coverage --coverage`. This runs trusted code without a timeout. It checks every `benchmark/bm_*.rb` and compares accepted programs with CRuby 4, including exit success and both raw output streams. `summary.json` distinguishes rejected files from execution failures. The command exits unsuccessfully below 50% native matches. This measures a benchmark corpus, not a percentage of the Ruby specification.
 
 Compare trusted, unmodified Spinel benchmarks on CRuby 4 with `ruby --disable-gems bench/spinel.rb ./hgb /path/to/spinel build/results bm_fib bm_nqueens bm_sieve arrays`. The output directory must not exist. With `blood` and `hyperfine` on PATH, this checks both native executables against CRuby before measuring process wall time (3 warmups, 15 samples, compilation excluded). See `summary.json` and each case's `hyperfine.json`; failed comparisons are not timed.
 

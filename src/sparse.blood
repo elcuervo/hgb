@@ -7,6 +7,11 @@ priv fn require_int(value: Option<i64>) -> i64 {
     value ?? 0
 }
 
+priv fn inspect_integer(value: Option<i64>) -> str {
+    if value is .Some(n) { return std.text.show(n) }
+    "nil"
+}
+
 priv fn maybe_text(value: Option<i64>) -> str {
     if value is .Some(n) { return std.text.show(n) }
     ""
@@ -38,8 +43,6 @@ priv fn array_filled(count: u64, value: Option<i64>) -> RArray {
     RArray { size: count }
 }
 
-priv fn array_dup(a: RArray) -> RArray { a.clone() }
-
 @inline
 priv fn RArray.len(a: RArray) -> u64 { a.size }
 
@@ -54,6 +57,11 @@ priv fn array_at(a: RArray, index: u64) -> Option<i64> {
 
 @inline
 priv fn array_read(a: RArray, i: i64) -> Option<i64> {
+    if i >= 0 && i.to_u64() < a.data.len() && a.holes.is_empty() { return .Some(a.data[i.to_u64()]) }
+    array_read_slow(a, i)
+}
+
+priv fn array_read_slow(a: RArray, i: i64) -> Option<i64> {
     if i < -a.size.to_i64() || i >= a.size.to_i64() { return .None }
     array_at(a, array_index(a.size, i))
 }
@@ -102,7 +110,16 @@ priv fn array_set(mut a: RArray, index: u64, value: Option<i64>) {
     }
 }
 
+@inline
 priv fn array_write(mut a: RArray, i: i64, value: Option<i64>) {
+    if i >= 0 && i.to_u64() < a.data.len() && a.holes.is_empty() && value is .Some(n) {
+        a.data[i.to_u64()] = n
+        return
+    }
+    array_write_slow(mut a, i, value)
+}
+
+priv fn array_write_slow(mut a: RArray, i: i64, value: Option<i64>) {
     assert i >= -a.size.to_i64()
     let index = array_index(a.size, i)
     if index < a.size { array_set(mut a, index, value) }
@@ -120,6 +137,15 @@ priv fn puts_repeated(count: u64, line: str) needs { std.sys.Stdio } fails { std
     for _ in 0..count / batch { std.sys.Stdio.write_out(chunk)? }
     let tail = count % batch
     if tail > 0 { std.sys.Stdio.write_out(chunk[0..tail * line.len()])? }
+}
+
+priv fn debug_array(values: RArray) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("[")?
+    for i in 0..values.len() {
+        if i > 0 { std.sys.Stdio.write_out(", ")? }
+        std.sys.Stdio.write_out(inspect_integer(array_at(values, i)))?
+    }
+    std.sys.Stdio.write_out("]\\n")?
 }
 
 priv fn puts_array(values: RArray) needs { std.sys.Stdio } fails { std.sys.IoError } {

@@ -1,8 +1,70 @@
 # hgb optimization plan
 
-The five optional passes, offline profile builds, batched services, benchmark harness adapter and deployment targets are implemented. See [README.md](README.md) for commands and [PLAN.md](PLAN.md) for the separate Rails verification and boot roadmap. General lowering remains the fallback. Only the historical comparisons predate sparse arrays, fixed-layout classes and structs. Bignums, inheritance and unrestricted block control flow remain outside the AOT subset.
+See [README.md](README.md) for commands and [PLAN.md](PLAN.md) for the separate Rails verification and boot roadmap. General lowering remains the fallback. Bignums, inheritance and unrestricted block control flow remain outside the AOT subset.
 
-## Compatibility follow-up after `c28ada4378`
+## Native compatibility and speed after value and loop specialization
+
+`bench/spinel.rb ./hgb /path/to/spinel build/coverage --coverage` (run with CRuby 4.0.10) checked all 75 unmodified `benchmark/bm_*.rb` files in Spinel 2026.12.22.1 (`955e161b4b`). **40 of 75 (53.3%)** ran natively with successful exit and byte-identical stdout and stderr, up from 25. All previous matches remain. Another 34 failed the front end; `bm_bigint_fib` passed `--check` but overflowed signed 64-bit arithmetic. This is not Ruby specification or Rails compatibility coverage.
+
+The 15 additions exercise byte strings, floating-point math and arrays, numeric pair results, byte output, parallel assignment, method control flow and JSON size queries. The `values` pass avoids the object pool when mutation and object identity are unobservable. `local` reclaims non-escaping arrays and specializes dense updates. `reduction` handles invariant indexed updates, monotone sums and dead Float accumulators. It preserves potentially trapping calculations and calls with effects. The partial sums benchmark only prints two sums, so the optimized executable need not compute every unobserved intermediate. Small positive powers of fractions can also round to zero; the fast path requires a proven underflow bound.
+
+### Paired native wall times
+
+Apple M5 Pro, Blood 0.0.25, Spinel 2026.12.22.1, Hyperfine 2.0.0. Each pair passed the CRuby 4.0.10 output gate before timing. Medians in milliseconds, three warmups then 15 runs, no shell or compilation, startup included. Speedup is Spinel time divided by hgb time; above 1 favors hgb. Counts use unrounded values. The last three local workloads are **excluded** from the 40-file corpus comparison.
+
+- All 40 compatible Spinel programs: **27 wins, 1.36× geometric mean**, 1.07× median speedup. Summing one median per program gives 889.585 ms vs 979.255 ms. With a 5% speedup threshold in either direction, 21 favored hgb, 9 favored Spinel, and 10 were close.
+- `bm_send_cfunc_block` iterates an empty array and `bm_attr_accessor` repeatedly reads a constant field. Excluding these two outsized wins leaves 1.17× geometric mean. For the 20 cases where both medians exceeded 5 ms the summed times were within 1%.
+- The previous 13-case selection (including the three local inputs) went from 6 wins and 0.90× to 10 wins and 1.37×. The 15 newly compatible files alone had 8 wins and 1.11×. Short timings are sensitive to process startup. These results do not measure Rails throughput.
+
+| Input | hgb (ms) | Spinel (ms) | Speedup |
+|---|---:|---:|---:|
+| `bm_ackermann` | 32.759 | 35.944 | 1.10× |
+| `bm_attr_accessor` | 1.184 | 25.446 | 21.48× |
+| `bm_fannkuch` | 1.719 | 1.458 | 0.85× |
+| `bm_fib` | 9.815 | 15.364 | 1.57× |
+| `bm_getivar` | 1.301 | 1.277 | 0.98× |
+| `bm_getivar_module` | 1.219 | 1.224 | 1.00× |
+| `bm_handle_read_loop` | 36.957 | 105.568 | 2.86× |
+| `bm_handle_readonly_param` | 9.960 | 32.760 | 3.29× |
+| `bm_histogram` | 204.480 | 130.873 | 0.64× |
+| `bm_inline` | 4.243 | 30.224 | 7.12× |
+| `bm_json_lib_parse` | 16.207 | 18.428 | 1.14× |
+| `bm_keyword_args` | 1.246 | 1.478 | 1.19× |
+| `bm_loops_times` | 7.761 | 21.869 | 2.82× |
+| `bm_mandel_term` | 3.779 | 1.778 | 0.47× |
+| `bm_matmul` | 3.280 | 3.648 | 1.11× |
+| `bm_nested_loop` | 1.236 | 1.235 | 1.00× |
+| `bm_nqueens` | 8.844 | 5.608 | 0.63× |
+| `bm_object_new` | 1.667 | 1.812 | 1.09× |
+| `bm_object_new_init` | 1.761 | 1.857 | 1.05× |
+| `bm_object_new_no_escape` | 1.457 | 1.747 | 1.20× |
+| `bm_partial_sums` | 3.095 | 9.968 | 3.22× |
+| `bm_range_each` | 263.117 | 233.457 | 0.89× |
+| `bm_reader_index` | 104.048 | 98.484 | 0.95× |
+| `bm_ruby_xor` | 22.789 | 43.515 | 1.91× |
+| `bm_send_bmethod` | 1.158 | 1.200 | 1.04× |
+| `bm_send_cfunc_block` | 1.168 | 33.243 | 28.47× |
+| `bm_send_rubyfunc_block` | 33.467 | 33.370 | 1.00× |
+| `bm_setivar` | 5.861 | 6.059 | 1.03× |
+| `bm_setivar_object` | 5.872 | 6.020 | 1.03× |
+| `bm_setivar_young` | 6.577 | 7.314 | 1.11× |
+| `bm_sieve` | 15.899 | 10.514 | 0.66× |
+| `bm_so_mandelbrot` | 35.889 | 14.094 | 0.39× |
+| `bm_spectral_norm` | 1.750 | 1.668 | 0.95× |
+| `bm_str_concat` | 1.361 | 1.403 | 1.03× |
+| `bm_str_readonly_param` | 2.147 | 2.443 | 1.14× |
+| `bm_structaref` | 1.202 | 2.732 | 2.27× |
+| `bm_structaset` | 7.590 | 7.778 | 1.02× |
+| `bm_sudoku` | 4.089 | 2.453 | 0.60× |
+| `bm_tak` | 11.356 | 12.771 | 1.12× |
+| `bm_tarai` | 10.274 | 11.168 | 1.09× |
+| `arrays` | 4.931 | 4.342 | 0.88× |
+| `loop` | 14.347 | 15.511 | 1.08× |
+| `puts` | 1.293 | 3.558 | 2.75× |
+
+Next priorities: reduce repeated index normalization in histograms, batch byte output without losing data on traps, and tighten shift and array bounds proofs in search loops. Keep the negative-index, sparse aliasing, overflow and observable-output tests as gates.
+
+## Historical compatibility follow-up after `c28ada4378`
 
 Use `bench/spinel.rb` as described in the [README](README.md#loop-array-and-output-benchmarks) with Spinel 2026.12.22.1. CRuby 4.0.10 is the oracle. This is coverage of that release's 75 `benchmark/bm_*.rb` files, **not** overall Ruby compatibility. `--check` accepted 26, up from 18. Native execution matched 25, up from 17; `bm_bigint_fib` still overflowed. The new matches were `getivar_module`, `keyword_args`, `nqueens`, `object_new_no_escape`, `range_each`, `send_bmethod`, `send_cfunc_block` and `setivar_young`. The 500-million-element range used direct execution and stdout comparison rather than `--diff`'s ten-second deadline.
 

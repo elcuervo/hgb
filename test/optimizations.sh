@@ -87,7 +87,65 @@ puts update(values, values)
 puts values.length
 RUBY
 done
-for passes in none reserve bounds forward remainder recursion all; do
+cat >> "$src" <<'RUBY'
+def difference(left:, right:)
+  left - right
+end
+def run(start)
+  n = 2
+  total = start
+  while n < 7
+    total += difference(right: 2, left: 5)
+    total += 4
+    n += 1
+  end
+  puts n
+  total
+end
+puts run(-35)
+puts run(9223372036854775772)
+n = 7
+while n < 3
+  n += 1
+end
+puts n
+def accumulate(values, index, count)
+  i = 0
+  while i < count
+    values[index] += (i % 5) - 1
+    i += 1
+  end
+  i
+end
+values = Array.new(4, 3)
+other = values
+puts accumulate(values, -1, 14)
+puts accumulate(values, 999, 0)
+puts other[-1]
+counts = Array.new(3, 2)
+counts[-1] += counts[0]
+counts[1] *= counts[-1]
+puts counts[-1]
+puts counts[1]
+idx = 1
+3.times do |round|
+  local = Array.new(4, round)
+  5.times { |i| local[idx] = local[idx] ^ i }
+  local[12] = 42
+  puts local[-1]
+  puts local.length
+  puts local[idx]
+  puts local[9].nil?
+end
+# The index changes on every iteration and the RHS observes the array.
+i = 0
+while i < 4
+  other[i] += values[0]
+  i += 1
+end
+puts other
+RUBY
+for passes in none reserve bounds forward remainder recursion local reduction all; do
   "$hgb" --diff "$src" --passes "$passes"
 done
 "$hgb" --diff "$src" --limit 2
@@ -115,6 +173,30 @@ RUBY
 "$hgb" --diff "$dir/seeds.rb" -- -9223372036854775808 -1
 "$hgb" --diff "$dir/seeds.rb" -- 9223372036854775807 -3
 "$hgb" --diff "$dir/seeds.rb" -- -42 11
+cat > "$dir/float.rb" <<'RUBY'
+def change()
+  puts 17
+  2
+end
+bins = Array.new(2, 3)
+bins[-3] += change()
+puts 42
+RUBY
+for passes in none local; do
+  "$hgb" "$dir/float.rb" --passes "$passes" -o "$dir/$passes"
+  if "$dir/$passes" > "$dir/output" 2>"$dir/error"; then exit 1; fi
+  printf '17\n' | cmp - "$dir/output"
+done
+# Opposite signs cannot be collapsed even if the net change is zero.
+for delta in 'total += 2' 'total += 2; total += -2'; do
+  printf 'total = 9223372036854775806\ni = 0\nwhile i < 2\n  %s\n  i += 1\nend\nputs total\n' "$delta" > "$dir/overflow.rb"
+  for passes in none reduction; do
+    "$hgb" "$dir/overflow.rb" --passes "$passes" -o "$dir/$passes"
+    if "$dir/$passes" > "$dir/output" 2>"$dir/error"; then exit 1; fi
+    grep -q integer_overflow "$dir/error"
+    test ! -s "$dir/output"
+  done
+done
 # CRuby promotes past i64 while both hgb configurations trap.
 printf 'puts ARGV[0]\nx = 9223372036854775807\nputs x + 1\n' > "$dir/mismatch.rb"
 if "$hgb" --diff "$dir/mismatch.rb" --bisect "$dir/repro" -- 'two words' 2> "$dir/diagnostic"; then exit 1; fi

@@ -54,7 +54,7 @@ def measure(dir)
 end
 
 hgb, root, output, *names = ARGV
-abort "usage: ruby --disable-gems #{$PROGRAM_NAME} HGB SPINEL_ROOT NEW_OUTPUT_DIR CASE ..." if names.empty?
+abort "usage: ruby --disable-gems #{$PROGRAM_NAME} HGB SPINEL_ROOT NEW_OUTPUT_DIR (--coverage | CASE ...)" if names.empty?
 abort 'run with CRuby 4' unless RUBY_ENGINE == 'ruby' && RUBY_VERSION.start_with?('4.')
 root = File.expand_path(root)
 compilers = { 'hgb' => File.expand_path(hgb), 'spinel' => File.join(root, 'bin', 'spinel') }
@@ -62,6 +62,34 @@ begin
   Dir.mkdir(output)
 rescue SystemCallError => e
   abort "cannot create new output directory: #{e.message}"
+end
+
+# Coverage always uses every release file. Do not require Spinel itself to
+# compile them, or silently exclude a case that fails the CRuby oracle.
+if names == ['--coverage']
+  sources = Dir[File.join(root, 'benchmark', 'bm_*.rb')]
+  abort 'no benchmark/bm_*.rb files found' if sources.empty?
+  native = compilers.slice('hgb')
+  results = sources.map do |source|
+    name = File.basename(source, '.rb')
+    stage = 'check'
+    run('check', native['hgb'], '--check', source)
+    stage = 'native'
+    dir = File.join(output, name)
+    Dir.mkdir(dir)
+    preflight(native, source, dir)
+    puts "match  #{name}"
+    { name:, stage: 'match' }
+  rescue RuntimeError, SystemCallError => e
+    warn "#{stage} #{name}: #{e.message}"
+    { name:, stage:, error: e.message }
+  end
+  counts = results.map { |r| r[:stage] }.tally
+  total = results.size
+  matches = counts.fetch('match', 0)
+  puts "#{total - counts.fetch('check', 0)}/#{total} checked, #{matches}/#{total} native matches (#{(matches * 100.0 / total).round(1)}%)"
+  File.write(File.join(output, 'summary.json'), JSON.pretty_generate(ruby: RUBY_DESCRIPTION, results:))
+  exit(matches * 2 >= total)
 end
 
 printf "%-24s %12s %12s\n", 'Native median (ms)', 'hgb', 'Spinel'

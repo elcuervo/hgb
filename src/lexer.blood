@@ -11,7 +11,7 @@ priv enum Operator { Plus, Minus, Star, Div, Mod, BitAnd, BitOr, BitXor, Left, R
 
 @derive(Copy, Eq, Show)
 priv enum Kind {
-    Name, Constant, Number, String, Words, True, False, Def, If, Else, End, Return, Puts,
+    Name, Constant, Number, Float, String, Words, True, False, Def, If, Else, End, Return, Puts,
     While, Until, Do, Unless, Then, Elsif, Raise, Pipe, Or, And, Break, Next, Range(bool), ArrayClass, Argv, Annotation, Arrow,
     Op(Operator), Assign, Update(Operator), Append, Scope, OrAssign, Instance, Predicate, Bang, Power, Semicolon,
     Open, Close, LeftBracket, RightBracket, LeftBrace, RightBrace, Amp, Tilde, Colon, Dot, Comma, Newline, Eof,
@@ -43,8 +43,36 @@ priv fn lex(source: str) -> Vec<Token> fails { CompileError } {
 }
 
 priv fn parse_integer_literal(text: str) -> i64 fails { std.Malformed, std.Overflow } {
+    let negative = text.starts_with("-")
+    let first: u64 = if negative { 1 } else { 0 }
+    if text.len() > first + 2 && text.byte(first) == '0' && (text.byte(first + 1) is 'b' | 'B') {
+        // Accumulate with the requested sign so INT64_MIN is representable.
+        let value: i64 = 0
+        for i in first + 2..text.len() {
+            if text.byte(i) == '_' { continue }
+            value = value.checked_mul(2)?
+            if text.byte(i) == '1' { value = value.checked_add(if negative { -1 } else { 1 })? }
+        }
+        return value
+    }
     if !text.contains("_") { return std.num.parse_i64(text)? }
     std.num.parse_i64(text.replace("_", ""))?
+}
+
+// A separator must occur between two digits in the same part of a literal.
+priv fn digit_end(source: str, first: u64, binary: bool, at: Token) -> u64 fails { CompileError } {
+    let i = first
+    loop {
+        if i == source.len() || !std.text.is_ascii_digit(source.byte(i)) {
+            fail diagnostic(at, if i == first { "expected digit" } else { "expected digit after numeric separator" })
+        }
+        if binary && source.byte(i) > '1' { fail diagnostic(at, "invalid binary digit") }
+        i += 1
+        if i == source.len() { break }
+        if source.byte(i) == '_' { i += 1 }
+        else if !std.text.is_ascii_digit(source.byte(i)) { break }
+    }
+    i
 }
 
 // The AOT parser must still reject runtime-only syntax during lexing.
@@ -73,16 +101,23 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
             line += 1
             base = pos
         } else if std.text.is_ascii_digit(c) {
-            while pos < source.len() {
-                if std.text.is_ascii_digit(source.byte(pos)) { pos += 1; continue }
-                if source.byte(pos) != '_' { break }
-                if pos + 1 >= source.len() || !std.text.is_ascii_digit(source.byte(pos + 1)) {
-                    fail diagnostic(t, "expected digit after numeric separator")
-                }
-                pos += 2
-            }
-            if c == '0' && pos > t.start + 1 { fail diagnostic(t, "leading zeros are not supported") }
             t.kind = .Number
+            if !runtime && c == '0' && pos < source.len() && (source.byte(pos) is 'b' | 'B') {
+                pos = digit_end(source, pos + 1, true, t)?
+            } else {
+                pos = digit_end(source, t.start, false, t)?
+                if c == '0' && pos > t.start + 1 { fail diagnostic(t, "leading zeros are not supported") }
+                if !runtime && pos + 1 < source.len() && source.byte(pos) == '.' && std.text.is_ascii_digit(source.byte(pos + 1)) {
+                    t.kind = .Float
+                    pos = digit_end(source, pos + 1, false, t)?
+                }
+                if !runtime && pos < source.len() && (source.byte(pos) is 'e' | 'E') {
+                    t.kind = .Float
+                    pos += 1
+                    if pos < source.len() && (source.byte(pos) is '+' | '-') { pos += 1 }
+                    pos = digit_end(source, pos, false, t)?
+                }
+            }
         } else if std.text.is_ascii_alpha(c) || c == '_' {
             while pos < source.len() && (std.text.is_ascii_alnum(source.byte(pos)) || source.byte(pos) == '_') { pos += 1 }
             let word = source[t.start..pos]
@@ -102,6 +137,12 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
             while pos < source.len() && source.byte(pos) != c {
                 let b = source.byte(pos)
                 if b == '\n' { fail diagnostic(t, "unterminated string") }
+                if !runtime && b == '\\' {
+                    pos += 1
+                    if pos == source.len() || (source.byte(pos) is '\n' | '\r') { fail diagnostic(t, "unterminated string") }
+                    pos += 1
+                    continue
+                }
                 if b == '\\' || b == 0 || b == '\r' { fail diagnostic(t, "unsupported string character or escape") }
                 if c == '"' && b == '#' && pos + 1 < source.len() {
                     let next = source.byte(pos + 1)
@@ -126,7 +167,7 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
             } else if annotation && c == '-' && next == '>' {
                 t.kind = .Arrow
                 pos += 1
-            } else if runtime && c == '*' && next == '*' {
+            } else if c == '*' && next == '*' {
                 t.kind = .Power
                 pos += 1
             } else if runtime && c == ':' && next == ':' {

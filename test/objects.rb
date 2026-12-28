@@ -7,6 +7,19 @@ hgb = ARGV.fetch(0)
 Dir.mktmpdir('hgb-objects') do |dir|
   file = File.join(dir, 'objects.rb')
   File.write(file, <<~'RUBY')
+    class SampleData
+      attr_accessor :b
+      def initialize(n)
+        @b = n
+      end
+      def to_f
+        @b * 0.5
+      end
+    end
+    item = SampleData.new(41)
+    item.b += 1
+    puts item.b
+    puts item.to_f
     class Point
       attr_reader :x
       attr_accessor :y

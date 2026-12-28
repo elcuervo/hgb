@@ -57,6 +57,9 @@ priv fn compiler_args(args: Vec<str>) -> Option<Command> {
             cmd.opts.forward = selected.forward
             cmd.opts.remainder = selected.remainder
             cmd.opts.recursion = selected.recursion
+            cmd.opts.values = selected.values
+            cmd.opts.local = selected.local
+            cmd.opts.reduction = selected.reduction
         } else if flag == "--limit" {
             cmd.opts.limit = std.num.parse_u64(args[pos]) catch {
                 std.Malformed { .. } | std.Overflow { .. } => return .None,

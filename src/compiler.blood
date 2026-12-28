@@ -3,7 +3,8 @@ namespace hgb
 priv fn type_name(ty: Type) -> str {
     match ty {
         .Int => "i64", .Maybe => "Option<i64>", .Bool => "bool", .Text => "str",
-        .Array | .Object(_) => "u64",
+        .Array | .Object(_) | .Buffer | .Floats => "u64",
+        .Float => "f64", .Pair => "NumericPair",
     }
 }
 
@@ -16,7 +17,9 @@ priv fn optional(types: Vec<Type>, id: u64) -> str {
 }
 
 priv fn converted(types: Vec<Type>, slot: u64, value: u64) -> str {
-    if types[slot] == .Maybe { optional(types, value) } else { "t$value" }
+    match types[slot] {
+        .Maybe => optional(types, value), .Float => as_float(types, value), _ => "t$value",
+    }
 }
 
 priv fn truth(types: Vec<Type>, id: u64) -> str {
@@ -47,8 +50,26 @@ priv fn array_index(len: u64, i: i64) -> u64 {
 priv struct Emitter {
     out: str = "namespace program\n\n"
     arrays: bool
+    floats: bool = false
+    buffers: bool = false
+    io: bool = false
+    objects: bool = false
+    values: Vec<bool> = []
+    locals: Vec<bool> = []
+    fixed: Vec<bool> = []
+    dead: Vec<bool> = []
+    result: Type = .Int
     depth: u64 = 0
     passes: Passes = Passes {}
+}
+
+priv fn Emitter.array(e: Emitter, slot: u64) -> str {
+    if e.locals[slot] { "v$slot" } else { "arrays[v$slot]" }
+}
+
+priv fn Emitter.storage(e: Emitter, ty: Type) -> str {
+    if ty is .Object(c) && e.values[c] { return "Instance$c" }
+    type_name(ty)
 }
 
 priv fn Emitter.indent(mut e: Emitter) {
@@ -85,7 +106,9 @@ priv fn Emitter.call(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, f: u
     e.out.push("let t$id = ${aot_symbol(p, f)}(")
     if p.argv { e.out.push("argv, ") }
     if e.arrays { e.out.push("mut arrays, ") }
-    if !p.classes.is_empty() { e.out.push("mut objects, ") }
+    if e.floats { e.out.push("mut floats, ") }
+    if e.buffers { e.out.push("mut buffers, ") }
+    if e.objects { e.out.push("mut objects, ") }
     for i in 0..args.len() {
         if i > 0 { e.out.push(", ") }
         let .Some(arg) = argument_at(p, f, args, i) else { assert false; return }
@@ -95,17 +118,24 @@ priv fn Emitter.call(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, f: u
         else { e.out.push("t$arg") }
         if wrap { e.out.push(")") }
     }
-    e.out.push(")\n")
+    e.out.push(if e.io { ")?\n" } else { ")\n" })
 }
 
 priv fn Emitter.pool_types(mut e: Emitter, p: Program, types: Vec<Type>) {
     for c in 0..p.classes.len() {
+        if e.values[c] { e.line("@derive(Copy)") }
         e.line("priv struct Instance$c {")
-        for field in p.classes[c].fields { e.line("    f$field: ${type_name(types[field])}") }
+        for field in p.classes[c].fields {
+            if e.values[c] && !value_field(types[field]) { continue }
+            e.line("    f$field: ${e.storage(types[field])}")
+        }
         e.line("}")
     }
+    if !e.objects { return }
     e.line("priv struct Objects {")
-    for c in 0..p.classes.len() { e.line("    pool$c: Vec<Instance$c> = []") }
+    for c in 0..p.classes.len() {
+        if !e.values[c] { e.line("    pool$c: Vec<Instance$c> = []") }
+    }
     e.line("}")
 }
 
@@ -123,6 +153,17 @@ priv fn Emitter.fill_args(mut e: Emitter, p: Program, types: Vec<Type>, count: u
 priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
     match p.nodes[id].expr {
         .Integer(n) => e.line("let t$id: i64 = $n"),
+        .Float(n) => e.line("let t$id: f64 = $n"),
+        .Builtin("Integer", args) => e.argument(p, types, id, args[0], args[1], "strict_integer"),
+        .Builtin(name, args) => {
+            if types[args[0]] is .Object(_) {
+                e.call(p, types, id, method_id(p, types, name, args), args)
+                return
+            }
+            for arg in args { e.expr(p, types, arg) }
+            e.line("let t$id = ${primitive(types, name, args)}")
+            if name == "chr" { e.line("assert t$id >= 0 && t$id <= 255") }
+        },
         .Nil => e.line("let t$id: Option<i64> = .None"),
         .Not(arg) => {
             e.expr(p, types, arg)
@@ -132,7 +173,7 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
         .Logical(and_op, lhs, rhs) => {
             e.expr(p, types, lhs)
             let invert = if and_op { "" } else { "!" }
-            e.line("let t$id: ${type_name(types[id])} = if $invert${truth(types, lhs)} {")
+            e.line("let t$id: ${e.storage(types[id])} = if $invert${truth(types, lhs)} {")
             e.depth += 1
             e.expr(p, types, rhs)
             e.line(converted(types, id, rhs))
@@ -143,13 +184,19 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
             e.expr(p, types, count)
             e.line("let count$id = ${as_int(types, count)}")
             e.line("assert count$id >= 0 && count$id.to_u64() <= ARRAY_MAX")
-            e.line("let t$id = arrays.len()")
-            e.line("arrays.push(array_dense(Vec.with_capacity(count$id.to_u64())))")
+            if types[id] == .Floats {
+                e.line("let t$id = floats.len()")
+                e.line("floats.push(Vec.with_capacity(count$id.to_u64()))")
+            } else {
+                e.line("let t$id = arrays.len()")
+                e.line("arrays.push(array_dense(Vec.with_capacity(count$id.to_u64())))")
+            }
             e.line("for v$index in 0i64..count$id {")
             e.depth += 1
             invalidate(mut e.passes)
             e.expr(p, types, value)
-            e.line("arrays[t$id].push(${optional(types, value)})")
+            if types[id] == .Floats { e.line("floats[t$id].push(t$value)") }
+            else { e.line("arrays[t$id].push(${optional(types, value)})") }
             e.depth -= 1
             e.line("}")
             invalidate(mut e.passes)
@@ -161,26 +208,37 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
         },
         .Dup(arg) => {
             e.expr(p, types, arg)
-            e.line("let t$id = arrays.len()")
-            e.line("let copy$id = array_dup(arrays[t$arg])")
-            e.line("arrays.push(move copy$id)")
+            if types[id] == .Buffer {
+                let result = repeat_string(types, arg, "1", false)
+                e.line("let t$id = $result")
+            } else {
+                let pool = if types[id] == .Floats { "floats" } else { "arrays" }
+                e.line("let t$id = $pool.len()")
+                e.line("let copy$id = $pool[t$arg].clone()")
+                e.line("$pool.push(move copy$id)")
+            }
         },
         .New(c, args) => {
             for arg in args { e.expr(p, types, arg) }
-            e.line("let t$id = objects.pool$c.len()")
-            e.line("objects.pool$c.push(Instance$c {")
+            if e.values[c] { e.line("let t$id = Instance$c {") }
+            else {
+                e.line("let t$id = objects.pool$c.len()")
+                e.line("objects.pool$c.push(Instance$c {")
+            }
             for i in 0..args.len() {
                 let field = p.classes[c].fields[i]
+                if e.values[c] && !value_field(types[field]) { continue }
                 let val = converted(types, field, args[i])
                 let prefix = if types[field] == .Text { "move " } else { "" }
                 e.line("    f$field: $prefix$val,")
             }
-            e.line("})")
+            e.line(if e.values[c] { "}" } else { "})" })
         },
         .Field(slot, field) => {
             let .Object(c) = types[slot] else { assert false; return }
             let suffix = if types[field] == .Text { ".clone()" } else { "" }
-            e.line("let t$id = objects.pool$c[v$slot].f$field$suffix")
+            let receiver = if e.values[c] { "v$slot" } else { "objects.pool$c[v$slot]" }
+            e.line("let t$id = $receiver.f$field$suffix")
         },
         .SetField(slot, field, value) => {
             let .Object(c) = types[slot] else { assert false; return }
@@ -205,6 +263,7 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
                 if i > 0 {
                     let slot = bindings[i - 1]
                     if types[slot] == .Maybe { literal.push("\x24{maybe_text(v$slot)}") }
+                    else if types[slot] == .Float { literal.push("\x24{float_text(v$slot)}") }
                     else { literal.push("\x24{v$slot}") }
                 }
                 let quoted = ""
@@ -215,20 +274,7 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
             e.line("let t$id = $literal\"")
         },
         .ArgCount => e.line("let t$id = argv.len().to_i64()"),
-        .ArgInt(index, fallback) => {
-            e.expr(p, types, index)
-            e.line("let index$id = ${as_int(types, index)}")
-            e.line("let t$id = if index$id >= -argv.len().to_i64() && index$id < argv.len().to_i64() {")
-            e.depth += 1
-            e.line("argv_integer(argv[array_index(argv.len(), index$id)])")
-            e.depth -= 1
-            e.line("} else {")
-            e.depth += 1
-            e.expr(p, types, fallback)
-            e.line(as_int(types, fallback))
-            e.depth -= 1
-            e.line("}")
-        },
+        .ArgInt(index, fallback) => e.argument(p, types, id, index, fallback, "argv_integer"),
         .Arg(index) => {
             e.expr(p, types, index)
             e.line("let t$id = argv[array_index(argv.len(), ${as_int(types, index)})].clone()")
@@ -240,6 +286,35 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
         .Binary(op, a, b) => {
             e.expr(p, types, a)
             e.expr(p, types, b)
+            if types[a] == .Buffer && op == .Left {
+                e.line("let t$id = append_${string_kind(types[b])}(mut buffers, t$a, t$b)")
+                return
+            }
+            if types[a] is .Text | .Buffer && op == .Star {
+                e.line("let t$id = ${repeat_string(types, a, as_int(types, b), false)}")
+                return
+            }
+            if op == .Left && types[a] == .Floats {
+                e.line("floats[t$a].push(t$b)")
+                e.line("let t$id = t$a")
+                return
+            }
+            if types[a] == .Float || types[b] == .Float {
+                let result = if op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge && types[a] != types[b] {
+                    let n = if types[a] == .Float { b } else { a }
+                    let f = if n == a { b } else { a }
+                    let cmp = "compare_integer(${as_int(types, n)}, t$f)"
+                    let ordered = if n == a { binary(op, cmp, "0") } else { binary(op, "0", cmp) }
+                    let unordered = op == .Ne
+                    "if t$f != t$f { $unordered } else { $ordered }"
+                } else { float_binary(op, as_float(types, a), as_float(types, b)) }
+                if op is .Eq | .Ne && (types[a] == .Maybe || types[b] == .Maybe) {
+                    let nullable = if types[a] == .Maybe { a } else { b }
+                    let absent = op == .Ne
+                    e.line("let t$id = if t$nullable.is_none() { $absent } else { $result }")
+                } else { e.line("let t$id = $result") }
+                return
+            }
             if op == .Left && types[a] == .Array {
                 e.line("arrays[t$a].push(${optional(types, b)})")
                 e.line("let t$id = t$a")
@@ -265,6 +340,20 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
             e.line("let t$id = $expr")
         },
         .Array(items) => {
+            if types[id] == .Pair {
+                for item in items { e.expr(p, types, item) }
+                e.line("let t$id = NumericPair { first: ${optional(types, items[0])}, second: t${items[1]} }")
+                return
+            }
+            if types[id] == .Floats {
+                e.operands(p, types, items)
+                e.line("let t$id = floats.len()")
+                e.indent()
+                e.out.push("floats.push([")
+                e.list(p, items)
+                e.out.push("])\n")
+                return
+            }
             e.operands(p, types, items)
             e.line("let t$id = arrays.len()")
             e.indent()
@@ -285,10 +374,24 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
         },
         .Filled(count, fill) => {
             e.fill_args(p, types, count, fill)
+            if types[id] == .Floats {
+                e.line("let t$id = floats.len()")
+                e.line("floats.push(Vec.filled(count$count.to_u64(), t$fill))")
+                return
+            }
             e.line("let t$id = arrays.len()")
             e.line("arrays.push(array_filled(count$count.to_u64(), ${optional(types, fill)}))")
         },
         .Index(array, index) => {
+            if types[array] == .Floats {
+                let pool = if p.nodes[array].expr is .Read(slot) && e.locals[slot] { "v$slot" } else {
+                    e.expr(p, types, array)
+                    "floats[t$array]"
+                }
+                e.expr(p, types, index)
+                e.line("let t$id = $pool[array_index($pool.len(), ${as_int(types, index)})]")
+                return
+            }
             if p.nodes[array].expr is .Filled(count, fill) {
                 e.fill_args(p, types, count, fill)
                 e.expr(p, types, index)
@@ -297,6 +400,7 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
                 return
             }
             if p.nodes[array].expr is .Read(slot) {
+                let pool = e.array(slot)
                 let access = array_access(e.passes, p, slot, index)
                 if forwarded(mut e.passes, p, id, access) is .Some(value) {
                     e.line("let t$id = stored$value")
@@ -304,7 +408,12 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
                 }
                 if direct_access(mut e.passes, p, id, access) {
                     e.expr(p, types, index)
-                    e.line("let t$id = array_at(arrays[v$slot], ${as_int(types, index)}.to_u64())")
+                    e.line("let t$id = array_at($pool, ${as_int(types, index)}.to_u64())")
+                    return
+                }
+                if e.locals[slot] {
+                    e.expr(p, types, index)
+                    e.line("let t$id = array_read($pool, ${as_int(types, index)})")
                     return
                 }
             }
@@ -318,13 +427,21 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
                 e.line("let t$id = count$count")
                 return
             }
+            if (types[array] is .Array | .Floats) && p.nodes[array].expr is .Read(slot) && e.locals[slot] {
+                e.line("let t$id = v$slot.len().to_i64()")
+                return
+            }
             e.expr(p, types, array)
-            e.line("let t$id = arrays[t$array].len().to_i64()")
+            match types[array] {
+                .Buffer | .Text => e.line("let t$id = ${string_kind(types[array])}_length(${string_ref(types, array)})"),
+                .Floats => e.line("let t$id = floats[t$array].len().to_i64()"),
+                _ => e.line("let t$id = arrays[t$array].len().to_i64()"),
+            }
         },
         .Call(f, args) => e.call(p, types, id, f, args),
         .Branch(condition, yes, no) => {
             e.expr(p, types, condition)
-            e.line("let t$id: ${type_name(types[id])} = if ${truth(types, condition)} {")
+            e.line("let t$id: ${e.storage(types[id])} = if ${truth(types, condition)} {")
             e.depth += 1
             e.expr(p, types, yes)
             e.line(converted(types, id, yes))
@@ -343,29 +460,73 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
     }
 }
 
-priv fn produces_optional(p: Program, types: Vec<Type>, id: u64) -> bool {
-    match p.nodes[id].expr {
-        .Nil | .Index(_, _) | .Branch(_, _, _) | .Logical(_, _, _) => true,
-        .Read(src) | .Field(_, src) | .SetField(_, _, src) => types[src] == .Maybe,
-        .Call(f, _) => types[p.functions[f].body] == .Maybe,
-        .Send(name, args) => types[p.functions[method_id(p, types, name, args)].body] == .Maybe,
-        _ => false,
-    }
+priv fn Emitter.argument(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, index: u64, fallback: u64, parse_int: str) {
+    e.expr(p, types, index)
+    e.line("let index$id = ${as_int(types, index)}")
+    e.line("let t$id = if index$id >= -argv.len().to_i64() && index$id < argv.len().to_i64() {")
+    e.depth += 1
+    e.line("$parse_int(argv[array_index(argv.len(), index$id)])")
+    e.depth -= 1
+    e.line("} else {")
+    e.depth += 1
+    e.expr(p, types, fallback)
+    e.line(as_int(types, fallback))
+    e.depth -= 1
+    e.line("}")
+}
+
+// Promote the invariant element to a register only on loop entry. A zero-trip
+// loop must not even check its index. The carried value remains optional until
+// after the first RHS, preserving nil and arithmetic traps in source order.
+priv fn Emitter.reduce(mut e: Emitter, p: Program, types: Vec<Type>, condition: u64, r: Reduction) {
+    let array = e.array(r.array)
+    let index = "v${r.index}"
+    e.expr(p, types, condition)
+    e.line("if t$condition {")
+    e.depth += 1
+    e.line("let carry = array_read($array, $index)")
+    e.line("while true {")
+    e.depth += 1
+    if r.alias is .Some(slot) { e.line("let v$slot = v${r.counter}") }
+    e.expr(p, types, r.rhs)
+    let value = binary(r.op, "require_int(carry)", "t${r.rhs}")
+    e.line("carry = .Some($value)")
+    e.expr(p, types, r.step)
+    e.line("v${r.counter} = t${r.step}")
+    e.expr(p, types, condition)
+    e.line("if !t$condition { break }")
+    e.depth -= 1
+    e.line("}")
+    e.line("array_write(mut $array, $index, carry)")
+    e.depth -= 1
+    e.line("}")
+    invalidate(mut e.passes)
 }
 
 priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: Vec<Statement>) {
+    let skip: u64 = 0
     for at in 0..stmts.len() {
+        if at < skip { continue }
         match stmts[at] {
             .Evaluate(id) => {
                 e.expr(p, types, id)
                 e.line("let _ = t$id")
             },
             .Bind(id) => {
+                if !e.dead.is_empty() && e.dead[id] { continue }
+                if (e.arrays || e.floats) && e.locals[id] && p.nodes[id].expr is .Filled(count, fill) {
+                    e.fill_args(p, types, count, fill)
+                    if types[id] == .Floats { e.line("let v$id = Vec.filled(count$count.to_u64(), t$fill)") }
+                    else { e.line("let v$id = array_filled(count$count.to_u64(), ${optional(types, fill)})") }
+                    continue
+                }
                 e.expr(p, types, id)
-                // Only the binding can widen when a loop later stores nil.
-                // The first expression may still produce a plain integer.
-                if types[id] == .Maybe && !produces_optional(p, types, id) {
+                // A loop-carried binding can be wider than its initializer.
+                let initial = expression_type(p, types, id)
+                if types[id] == .Maybe && initial == .Int {
                     e.line("let v$id: Option<i64> = .Some(t$id)")
+                } else if types[id] == .Float && initial == .Int {
+                    e.line("let v$id = t$id.to_f64()")
                 } else { e.line("let v$id = t$id") }
                 if p.nodes[id].expr is .Array(items) && items.is_empty() {
                     let count = capacity(p, stmts, at, id)
@@ -380,6 +541,7 @@ priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                 }
             },
             .Store(slot, value) => {
+                if !e.dead.is_empty() && e.dead[slot] { continue }
                 e.expr(p, types, value)
                 e.line("v$slot = ${converted(types, slot, value)}")
                 rebind(mut e.passes, slot, types[slot])
@@ -404,6 +566,31 @@ priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
             },
             .While(condition, until) => {
                 invalidate(mut e.passes)
+                if progression(p, types, e.passes.facts, stmts, at) is .Some(series) {
+                    let enabled = e.passes.opts.reduction
+                    let apply = choose_pass(mut e.passes, p, condition, "reduction", enabled, true)
+                    if e.passes.opts.explain { e.passes.report.push("monotone steps, checked delta for at most ${series.bound} iterations\n") }
+                    if apply {
+                        let i = series.counter
+                        let end = series.bound
+                        e.line("if v$i < $end {")
+                        e.line("    v${series.total} += ($end - v$i) * (${series.delta})")
+                        e.line("    v$i = $end")
+                        e.line("}")
+                        skip = series.end + 1
+                        continue
+                    }
+                }
+                if e.arrays && reduction(p, types, stmts, at) is .Some(r) {
+                    let enabled = e.passes.opts.reduction
+                    let apply = choose_pass(mut e.passes, p, condition, "reduction", enabled, true)
+                    if e.passes.opts.explain { e.passes.report.push("stable element, scalar term, no intervening observer\n") }
+                    if apply {
+                        e.reduce(p, types, condition, r)
+                        skip = r.end + 1
+                        continue
+                    }
+                }
                 e.line("while true {")
                 e.depth += 1
                 e.expr(p, types, condition)
@@ -420,17 +607,52 @@ priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
             },
             .Push(array, value) => {
                 e.expr(p, types, value)
-                e.line("arrays[v$array].push(${optional(types, value)})")
+                match types[array] {
+                    .Buffer => e.line("let _ = append_${string_kind(types[value])}(mut buffers, v$array, t$value)"),
+                    .Floats => e.line("floats[v$array].push(t$value)"),
+                    _ => e.line("arrays[v$array].push(${optional(types, value)})"),
+                }
                 invalidate(mut e.passes)
             },
             .Write(array, index, op, value) => {
                 e.expr(p, types, index)
+                if types[array] == .Floats {
+                    let pool = if e.locals[array] { "v$array" } else { "floats[v$array]" }
+                    let at_index = as_int(types, index)
+                    if op is .Some(k) {
+                        // Resolve negative indices and read the old value before
+                        // the RHS: a call can append to this array through an alias.
+                        e.line("let pos$value = array_index($pool.len(), $at_index)")
+                        e.line("let old$value = $pool[pos$value]")
+                        e.expr(p, types, value)
+                        let rhs = float_binary(k, "old$value", as_float(types, value))
+                        if e.locals[array] { e.line("$pool[pos$value] = $rhs") }
+                        else { e.line("float_write(mut $pool, $at_index, $rhs)") }
+                    } else {
+                        e.expr(p, types, value)
+                        e.line("float_write(mut $pool, $at_index, t$value)")
+                    }
+                    continue
+                }
+                if e.fixed[array] && op is .Some(k) {
+                    // No other code can mutate this array. Delay the actual
+                    // load until after the RHS so missing elements still trap
+                    // *after* its effects, but validate the index type now.
+                    e.line("let index$value = ${as_int(types, index)}")
+                    e.expr(p, types, value)
+                    e.line("let pos$value = array_index(v$array.data.len(), index$value)")
+                    let term = binary(k, "v$array.data[pos$value]", as_int(types, value))
+                    e.line("v$array.data[pos$value] = $term")
+                    invalidate(mut e.passes)
+                    continue
+                }
+                let pool = e.array(array)
                 if op.is_some() {
                     let before = array_access(e.passes, p, array, index)
                     if forwarded(mut e.passes, p, index, before) is .Some(old) {
                         e.line("let old$value = stored$old")
                     } else {
-                        e.line("let old$value = array_read(arrays[v$array], ${as_int(types, index)})")
+                        e.line("let old$value = array_read($pool, ${as_int(types, index)})")
                     }
                 }
                 e.expr(p, types, value)
@@ -442,33 +664,71 @@ priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                 } else { optional(types, value) }
                 e.line("let stored$value: Option<i64> = $rhs")
                 if direct {
-                    e.line("array_set(mut arrays[v$array], ${as_int(types, index)}.to_u64(), stored$value)")
+                    e.line("array_set(mut $pool, ${as_int(types, index)}.to_u64(), stored$value)")
                 } else {
-                    e.line("array_write(mut arrays[v$array], ${as_int(types, index)}, stored$value)")
+                    e.line("array_write(mut $pool, ${as_int(types, index)}, stored$value)")
                 }
                 record_write(mut e.passes, access, value)
             },
-            .Print(.None) => e.line("std.sys.Stdio.write_out(\"\\n\")?"),
-            .Print(.Some(id)) => {
-                if p.nodes[id].expr is .Filled(count, fill) {
-                    e.fill_args(p, types, count, fill)
-                    let text = if types[fill] == .Maybe { "maybe_text(t$fill)" } else { "t$fill" }
-                    e.line("if count$count > 0 { puts_repeated(count$count.to_u64(), \"\x24{$text}\\n\")? }")
-                    continue
-                }
+            .Exit(.None) => e.line("return .None"),
+            .Exit(.Some(id)) => {
                 e.expr(p, types, id)
-                if types[id] == .Array {
-                    e.line("puts_array(arrays[t$id])?")
-                } else if types[id] == .Maybe {
-                    e.line("std.sys.Stdio.write_out(\"\x24{maybe_text(t$id)}\\n\")?")
-                } else if types[id] == .Text {
-                    e.line("std.sys.Stdio.write_out(t$id)?")
-                    e.line("if !t$id.ends_with(\"\\n\") { std.sys.Stdio.write_out(\"\\n\")? }")
-                } else {
-                    e.line("std.sys.Stdio.write_out(\"\x24t$id\\n\")?")
-                }
+                if e.result == .Maybe && types[id] == .Int { e.line("return .Some(t$id)") }
+                else if e.result == .Float { e.line("return ${as_float(types, id)}") }
+                else { e.line("return t$id") }
             },
+            .Putc(id) => {
+                e.expr(p, types, id)
+                if types[id] == .Text { e.line("putc_text(t$id)?") }
+                else if types[id] == .Buffer { e.line("putc_buffer(buffers[t$id])?") }
+                else { e.line("putc_byte(${as_int(types, id)})?") }
+            },
+            .Print(.None) => e.line("std.sys.Stdio.write_out(\"\\n\")?"),
+            .Print(.Some(id)) => e.print_value(p, types, id, false),
+            .Debug(id) => e.print_value(p, types, id, true),
         }
+    }
+}
+
+priv fn Emitter.print_value(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, debug: bool) {
+    if !debug && p.nodes[id].expr is .Filled(count, fill) {
+        e.fill_args(p, types, count, fill)
+        let text = match types[fill] {
+            .Maybe => "maybe_text(t$fill)", .Float => "float_text(t$fill)", _ => "t$fill",
+        }
+        e.line("if count$count > 0 { puts_repeated(count$count.to_u64(), \"\x24{$text}\\n\")? }")
+        return
+    }
+    e.expr(p, types, id)
+    match types[id] {
+        .Array => {
+            if debug { e.line("debug_array(arrays[t$id])?") }
+            else { e.line("puts_array(arrays[t$id])?") }
+        },
+        .Floats => {
+            if debug { e.line("std.sys.Stdio.write_out(\"[\")?") }
+            e.line("for i in 0..floats[t$id].len() {")
+            e.depth += 1
+            if debug { e.line("if i > 0 { std.sys.Stdio.write_out(\", \")? }") }
+            e.line("std.sys.Stdio.write_out(float_text(floats[t$id][i]))?")
+            if !debug { e.line("std.sys.Stdio.write_out(\"\\n\")?") }
+            e.depth -= 1
+            e.line("}")
+            if debug { e.line("std.sys.Stdio.write_out(\"]\\n\")?") }
+        },
+        .Pair => {
+            let text = if debug { "[\x24{inspect_integer(t$id.first)}, \x24{float_text(t$id.second)}]" }
+                else { "\x24{maybe_text(t$id.first)}\\n\x24{float_text(t$id.second)}" }
+            e.line("std.sys.Stdio.write_out(\"$text\\n\")?")
+        },
+        .Maybe => {
+            if debug { e.line("if t$id.is_none() { std.sys.Stdio.write_out(\"nil\")? }") }
+            e.line("std.sys.Stdio.write_out(\"\x24{maybe_text(t$id)}\\n\")?")
+        },
+        .Text => e.line("puts_text(t$id)?"),
+        .Buffer => e.line("puts_buffer(buffers[t$id])?"),
+        .Float => e.line("std.sys.Stdio.write_out(\"\x24{float_text(t$id)}\\n\")?"),
+        _ => e.line("std.sys.Stdio.write_out(\"\x24t$id\\n\")?"),
     }
 }
 
@@ -476,20 +736,25 @@ priv fn Emitter.functions(mut e: Emitter, p: Program, types: Vec<Type>, export: 
     for index in 0..p.functions.len() {
         let f = p.functions[index]
         invalidate(mut e.passes)
-        let worker: Option<i64> = if f.params.len() == 1 && types[f.params[0]] == .Maybe { .None }
+        e.result = types[f.body]
+        let worker: Option<i64> = if f.params.len() == 1 && types[f.params[0]] != .Int { .None }
             else { emit_worker(mut e, p, index) }
         if export { e.out.push("@export(\"hgb_${f.name}\")\npub ") }
         else { e.out.push("priv ") }
         e.out.push("fn ${aot_symbol(p, index)}(")
         if p.argv { e.out.push("argv: Vec<str>, ") }
         if e.arrays { e.out.push("mut arrays: Vec<RArray>, ") }
-        if !p.classes.is_empty() { e.out.push("mut objects: Objects, ") }
+        if e.floats { e.out.push("mut floats: Vec<Vec<f64>>, ") }
+        if e.buffers { e.out.push("mut buffers: Vec<Buffer>, ") }
+        if e.objects { e.out.push("mut objects: Objects, ") }
         for i in 0..f.params.len() {
             if i > 0 { e.out.push(", ") }
             let id = f.params[i]
-            e.out.push("arg$id: ${type_name(types[id])}")
+            e.out.push("arg$id: ${e.storage(types[id])}")
         }
-        e.out.push(") -> ${type_name(types[f.body])} {\n")
+        e.out.push(") -> ${e.storage(types[f.body])}")
+        if e.io { e.out.push(" needs { std.sys.Stdio } fails { std.sys.IoError }") }
+        e.out.push(" {\n")
         e.depth = 1
         if worker is .Some(limit) {
             let arg = f.params[0]
@@ -498,7 +763,11 @@ priv fn Emitter.functions(mut e: Emitter, p: Program, types: Vec<Type>, export: 
         for param in f.params { e.expr(p, types, param) }
         e.statements(p, types, f.statements)
         e.expr(p, types, f.body)
-        e.line("t${f.body}")
+        let body = f.body
+        let initial = expression_type(p, types, body)
+        if e.result == .Maybe && initial == .Int { e.line(".Some(t$body)") }
+        else if e.result == .Float && initial == .Int { e.line("t$body.to_f64()") }
+        else { e.line("t$body") }
         e.out.push("}\n\n")
     }
 }
@@ -525,20 +794,54 @@ priv fn emit_with(p: Program, types: Vec<Type>, opts: PassOptions) -> str {
 }
 
 priv fn generate(p: Program, types: Vec<Type>, opts: PassOptions) -> Emitter {
-    let e = Emitter { arrays: types.contains(.Array), passes: Passes { opts, facts: slot_facts(p, types) } }
+    let e = Emitter {
+        arrays: types.contains(.Array), floats: types.contains(.Floats), buffers: types.contains(.Buffer),
+        passes: Passes { opts, facts: slot_facts(p, types) },
+    }
+    for f in p.functions {
+        for stmt in f.statements { if output_statement(stmt) { e.io = true } }
+    }
+    if !p.classes.is_empty() {
+        e.values = value_classes(p, types)
+        for c in 0..p.classes.len() {
+            let .Some(constructor) = p.classes[c].constructor else { continue }
+            let id = p.functions[constructor].body
+            let valid = e.values[c]
+            e.values[c] = choose_pass(mut e.passes, p, id, "values", opts.values, valid)
+            if opts.explain {
+                let reason = if valid { "immutable, identity unobserved" } else { "requires object identity or non-Copy fields" }
+                e.passes.report.push("${p.classes[c].name}: $reason\n")
+            }
+        }
+        e.objects = e.values.contains(false)
+    }
+    if e.arrays || e.floats { e.locals = local_arrays(p, types, mut e.passes) }
+    if e.arrays { e.fixed = fixed_prefixes(p, types, e.locals) }
+    if types.contains(.Float) {
+        e.dead = dead_floats(p, types, mut e.passes)
+        e.out.push(FLOAT_SUPPORT)
+    }
+    if types.contains(.Pair) { e.line("@derive(Copy)\npriv struct NumericPair { first: Option<i64>, second: f64 }") }
+    if has_builtin(p, "Integer") { e.out.push(STRICT_INT_SUPPORT) }
+    if has_builtin(p, "JSON.size") { e.out.push(JSON_SUPPORT) }
+    if types.contains(.Text) || e.buffers { e.out.push(BUFFER_SUPPORT) }
+    if e.io || (for stmt in p.main { if stmt is .Putc(_) { break true } } else { false }) { e.out.push(PUTC_SUPPORT) }
     if p.shifts { e.out.push(SHIFT_SUPPORT) }
     if p.argv { e.out.push(ARG_INT_SUPPORT) }
-    if e.arrays || p.argv { e.out.push(INDEX_SUPPORT) }
-    if e.arrays || types.contains(.Maybe) { e.out.push(NIL_SUPPORT) }
+    if e.arrays || e.floats || p.argv { e.out.push(INDEX_SUPPORT) }
+    if e.arrays || e.floats || types.contains(.Maybe) || types.contains(.Pair) { e.out.push(NIL_SUPPORT) }
     if !p.classes.is_empty() { e.pool_types(p, types) }
-    if e.arrays { e.out.push(ARRAY_SUPPORT) }
+    if e.arrays || e.floats { e.out.push(ARRAY_SUPPORT) }
+    if e.floats { e.out.push(FLOAT_ARRAY_SUPPORT) }
     e.functions(p, types, false)
     let env = if p.argv { ", std.sys.Env" } else { "" }
     e.out.push("pub fn main() needs { std.sys.Stdio$env } fails { std.sys.IoError } {\n")
     e.depth = 1
     if p.argv { e.line("let argv = std.os.args()") }
     if e.arrays { e.line("let arrays: Vec<RArray> = []") }
-    if !p.classes.is_empty() { e.line("let objects = Objects {}") }
+    if e.floats { e.line("let floats: Vec<Vec<f64>> = []") }
+    if e.buffers { e.line("let buffers: Vec<Buffer> = []") }
+    if e.objects { e.line("let objects = Objects {}") }
     invalidate(mut e.passes)
     e.statements(p, types, p.main)
     e.out.push("}\n")

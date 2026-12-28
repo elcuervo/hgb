@@ -50,6 +50,19 @@ Dir.mktmpdir('hgb-syntax') do |dir|
       end
     end
 
+    def swap_until(a, b)
+      while a < b
+        a, b = b, a
+        putc 65
+        return a if b < 2
+      end
+      b
+    end
+    p swap_until(1, 2)
+    puts swap_until(4, 5)
+    print 0b1111_1111.chr
+    putc 256
+    p 2.even? ? 2.succ : 4
     def expected; EXPECTED; end
     puts expected()
     puts ack(2, 4)
@@ -142,7 +155,7 @@ Dir.mktmpdir('hgb-syntax') do |dir|
     'unless true then puts 1 elsif false then puts 2 end',
     'def bad(x); if x then 1 end; end', 'def bad(x); raise "unsupported"; 1; end',
     'def bad(x); if x then return 1 if false; 2 end; 3; end',
-    'puts (ARGV[0] || true).to_i', 'puts (ARGV[0] || 1)', 'puts (1 || 2).to_i'
+    'puts (ARGV[0] || true).to_i', 'puts (ARGV[0] || 1)'
   ].each do |invalid|
     File.write(source, invalid)
     output, status = Open3.capture2e(hgb, '--check', source)

@@ -1,0 +1,81 @@
+namespace hgb
+
+// Keep conversions at the consuming operation: (i / j).to_f must still
+// perform Ruby integer division, even in a floating-point expression.
+priv fn as_float(types: Vec<Type>, id: u64) -> str {
+    if types[id] == .Float { "t$id" } else { "${as_int(types, id)}.to_f64()" }
+}
+
+priv fn float_binary(op: Operator, a: str, b: str) -> str {
+    if op == .Div { "$a / $b" } else { binary(op, a, b) }
+}
+
+priv fn string_ref(types: Vec<Type>, id: u64) -> str {
+    if types[id] == .Buffer { "buffers[t$id]" } else { "t$id" }
+}
+
+priv fn string_kind(ty: Type) -> str {
+    if ty == .Buffer { "buffer" } else { "text" }
+}
+
+priv fn repeat_string(types: Vec<Type>, id: u64, count: str, binary: bool) -> str {
+    "${string_kind(types[id])}_repeat(mut buffers, t$id, $count, $binary)"
+}
+
+// Arguments are already evaluated left-to-right, before any pool borrow.
+priv fn primitive(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
+    let a = args[0]
+    match name {
+        "mutable" | "b" => repeat_string(types, a, "1", name == "b"),
+        "getbyte" => "${string_kind(types[a])}_getbyte(${string_ref(types, a)}, ${as_int(types, args[1])})",
+        "setbyte" => "buffer_setbyte(mut buffers, t$a, ${as_int(types, args[1])}, ${as_int(types, args[2])})",
+        "start_with?" => {
+            let b = args[1]
+            "${string_kind(types[a])}_starts_${string_kind(types[b])}(${string_ref(types, a)}, ${string_ref(types, b)})"
+        },
+        "bytesize" => if types[a] == .Buffer { "buffers[t$a].data.len().to_i64()" } else { "t$a.len().to_i64()" },
+        "to_i" => match types[a] {
+            .Float => "float_integer(t$a)", .Maybe => "(t$a ?? 0)", _ => "t$a",
+        },
+        "to_f" => if types[a] == .Maybe { "(t$a ?? 0).to_f64()" } else { as_float(types, a) },
+        "even?" => "(${as_int(types, a)} & 1) == 0",
+        "odd?" => "(${as_int(types, a)} & 1) != 0",
+        "succ" => "${as_int(types, a)} + 1",
+        "chr" => as_int(types, a),
+        "Math.sqrt" => "float_sqrt(${as_float(types, a)})",
+        "Math.sin" => "float_sin(${as_float(types, a)})",
+        "Math.cos" => "float_cos(${as_float(types, a)})",
+        "power" => "float_power(${as_float(types, a)}, ${as_float(types, args[1])})",
+        "JSON.size" => "json_size(t$a)",
+        _ => { assert false; "" },
+    }
+}
+
+priv const FLOAT_ARRAY_SUPPORT: str = """
+// Dense Float arrays have no nil representation. A missing read or gap is
+// outside this typed subset; trap rather than return an invented zero.
+priv fn float_write(mut a: Vec<f64>, i: i64, value: f64) {
+    let at = array_index(a.len(), i)
+    if at == a.len() { a.push(value) } else { a[at] = value }
+}
+
+"""
+
+priv const PUTC_SUPPORT: str = """
+priv fn putc_byte(value: i64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let one: [u8; 1] = [(value & 255).to_u8()]
+    std.sys.Stdio.write_out(one[0..1])?
+}
+
+"""
+
+priv fn output_statement(stmt: Statement) -> bool {
+    stmt is .Putc(_) | .Print(_) | .Debug(_) | .Raise(_)
+}
+
+priv fn has_builtin(p: Program, name: str) -> bool {
+    for node in p.nodes {
+        if node.expr is .Builtin(key, _) && key == name { return true }
+    }
+    false
+}
