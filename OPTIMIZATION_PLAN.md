@@ -2,7 +2,123 @@
 
 See [README.md](README.md) for commands and [PLAN.md](PLAN.md) for the separate Rails verification and boot roadmap. General lowering remains the fallback. Arbitrary-precision arithmetic is selective; inheritance and unrestricted block control flow remain outside the AOT subset.
 
-## Native compatibility after `57d386f249`
+## Native compatibility after `afbb6fcfb4`
+
+**68 of 75 programs (90.7%)** compiled natively and matched CRuby 4.0.10 on successful exit, stdout and stderr. All 61 previous matches were retained. The `--coverage` gate now requires 90%. This is the unmodified Spinel 2026.12.22.1 (`955e161b4b`) benchmark directory, not RubySpec. The following additions also matched CRuby stdout on Node WASI:
+
+| New match | Ruby constructs exercised |
+|---|---|
+| `bm_csv_build` | `%w`, expression interpolation, string replacement, mutable buffer arrays and `print` |
+| `bm_hash_delete` | Mixed string and integer hash entries, lookup by mutable key, ordered deletion and reinsertion |
+| `bm_jekyll_lite` | `String#index` with offsets, optional results and arrays stored in fields |
+| `bm_point_in_polygon` | Constructor calls, chained float appends, `Math::PI`, predicates, boolean equality and multiple `p` arguments |
+| `bm_poly_cells` | Tagged integer, string and integer-array values across fields and calls; `is_a?` narrowing |
+| `bm_sinatra_mini` | Top-level helper dispatch from instance methods and log appends |
+| `bm_template_render` | Fixed symbol-keyed records, range `map` and object-array `sum` |
+
+These are standalone programs, not Rails or full framework boots. The seven remaining rejections are `ao_render`, `micro_lisp`, `sort_by`, `stark_field`, `threaded_render`, `tree_walker` and `tree_walker_frames`. The `sort_by` program prints elapsed time on stderr. Supporting its syntax alone would not give deterministic byte parity; keep that stream in the comparison.
+
+### AOT optimizations
+
+- For a repeated scan into fresh local scratch, prove that every loop-carried result is reset before use and the trip counter is otherwise unobserved. Keep the original entry guard, execute the body once, and restore the counter to its exclusive bound. Preserve the original loop for dependent sums, external writes and unknown effects.
+- A fresh mutable string used only as a hash key can remain local text. Forward a matching delete/reinsert pair only when nothing between them can observe the map or change the key or value. An already-last entry stays in place; otherwise preserve reinsertion order. An absent key is reinserted with `nil`.
+- Append a checked character from immutable text directly to a buffer. Read a string array element’s length without cloning its contents. Keep temporary string arrays local to iterations only when no field or loop-carried slot can retain them.
+
+On the same host, comparing `afbb6fcfb4` and the new compiler using smaller inputs (15-run medians, both outputs checked against CRuby):
+
+| Controlled input | Before (ms) | After (ms) | Speedup |
+|---|---:|---:|---:|
+| Sieve, 150 passes | 4.080 | 1.179 | 3.46× |
+| Huffman, 100,000 characters | 3.676 | 3.230 | 1.14× |
+
+### Paired native measurements
+
+Apple M5 Pro, Blood 0.0.25 vs Spinel 2026.12.22.1, Apple clang 21. Hyperfine 2.0.0, three warmups and 15 runs per executable without a shell. Startup is included and compilation excluded. The comparison checks both binaries against CRuby before measuring. Speedup is Spinel median divided by hgb median, so higher favors hgb. Counts use unrounded measurements.
+
+| Paired set | hgb wins | Geometric mean | Median speedup | Sum of hgb medians (ms) | Sum of Spinel medians (ms) |
+|---|---:|---:|---:|---:|---:|
+| Previous matches, remeasured | 43/61 | 1.72× | 1.11× | 886.966 | 1927.849 |
+| New matches | 3/7 | 1.53× | 0.93× | 352.834 | 1129.955 |
+| All pairs | 46/68 | 1.70× | 1.11× | 1239.800 | 3057.803 |
+| Without `range_each` and `histogram` | 44/66 | 1.50× | 1.10× | 1235.913 | 2625.656 |
+| Both medians above 5 ms | 27/33 | 1.44× | 1.15× | 1166.584 | 2413.856 |
+
+At a 1.05× threshold in either direction, 39 pairs favored hgb, 15 favored Spinel, and 14 were close. This threshold describes magnitude, not statistical significance. Startup can dominate short programs; large reductions have disproportionate influence on the geometric mean. Historical runs are not controlled measurements of compiler changes.
+
+| Input | hgb (ms) | Spinel (ms) | Speedup |
+|---|---:|---:|---:|
+| `bm_ackermann` | 53.363 | 55.808 | 1.05× |
+| `bm_attr_accessor` | 2.907 | 43.231 | 14.87× |
+| `bm_bigint_fib` | 1.304 | 1.483 | 1.14× |
+| `bm_binary_trees` | 5.688 | 6.682 | 1.17× |
+| `bm_csv_build` | 151.277 | 227.698 | 1.51× |
+| `bm_csv_process` | 78.858 | 151.548 | 1.92× |
+| `bm_fannkuch` | 1.412 | 1.518 | 1.08× |
+| `bm_fasta` | 1.982 | 2.361 | 1.19× |
+| `bm_fib` | 1.154 | 20.819 | 18.05× |
+| `bm_gcbench` | 46.581 | 248.615 | 5.34× |
+| `bm_getivar` | 1.443 | 1.417 | 0.98× |
+| `bm_getivar_module` | 1.401 | 1.396 | 1.00× |
+| `bm_handle_read_loop` | 50.220 | 152.772 | 3.04× |
+| `bm_handle_readonly_param` | 15.854 | 46.836 | 2.95× |
+| `bm_hash_delete` | 41.883 | 704.443 | 16.82× |
+| `bm_histogram` | 2.567 | 150.491 | 58.62× |
+| `bm_huffman` | 6.024 | 5.786 | 0.96× |
+| `bm_inline` | 3.900 | 31.073 | 7.97× |
+| `bm_io_wordcount` | 29.472 | 19.164 | 0.65× |
+| `bm_jekyll_lite` | 1.523 | 1.416 | 0.93× |
+| `bm_json_lib_parse` | 17.506 | 20.060 | 1.15× |
+| `bm_json_parse` | 14.820 | 23.484 | 1.58× |
+| `bm_keyword_args` | 1.416 | 1.630 | 1.15× |
+| `bm_life` | 18.992 | 21.064 | 1.11× |
+| `bm_linked_list` | 5.186 | 28.689 | 5.53× |
+| `bm_loops_times` | 11.151 | 35.261 | 3.16× |
+| `bm_mandel_term` | 6.048 | 2.912 | 0.48× |
+| `bm_matmul` | 6.676 | 7.821 | 1.17× |
+| `bm_nbody` | 1.286 | 1.670 | 1.30× |
+| `bm_nested_loop` | 2.562 | 1.401 | 0.55× |
+| `bm_nil_recv_loop` | 82.363 | 41.978 | 0.51× |
+| `bm_nqueens` | 2.462 | 6.161 | 2.50× |
+| `bm_object_new` | 1.867 | 1.869 | 1.00× |
+| `bm_object_new_init` | 1.912 | 1.822 | 0.95× |
+| `bm_object_new_no_escape` | 1.665 | 1.831 | 1.10× |
+| `bm_partial_sums` | 3.052 | 10.982 | 3.60× |
+| `bm_pidigits` | 1.481 | 1.417 | 0.96× |
+| `bm_point_in_polygon` | 41.781 | 31.947 | 0.76× |
+| `bm_poly_cells` | 1.475 | 1.369 | 0.93× |
+| `bm_range_each` | 1.319 | 281.656 | 213.59× |
+| `bm_rbs_items` | 3.272 | 7.058 | 2.16× |
+| `bm_rbs_items_control` | 3.293 | 3.030 | 0.92× |
+| `bm_rbtree` | 9.737 | 14.376 | 1.48× |
+| `bm_reader_index` | 174.363 | 189.207 | 1.09× |
+| `bm_ruby_xor` | 30.470 | 52.866 | 1.74× |
+| `bm_send_bmethod` | 1.478 | 1.394 | 0.94× |
+| `bm_send_cfunc_block` | 1.261 | 38.205 | 30.29× |
+| `bm_send_rubyfunc_block` | 35.820 | 35.879 | 1.00× |
+| `bm_setivar` | 6.121 | 6.288 | 1.03× |
+| `bm_setivar_object` | 6.141 | 6.255 | 1.02× |
+| `bm_setivar_young` | 6.175 | 6.292 | 1.02× |
+| `bm_sieve` | 1.346 | 9.232 | 6.86× |
+| `bm_sinatra_mini` | 1.710 | 1.389 | 0.81× |
+| `bm_so_lists` | 8.083 | 12.850 | 1.59× |
+| `bm_so_mandelbrot` | 36.808 | 14.886 | 0.40× |
+| `bm_spectral_norm` | 1.840 | 2.449 | 1.33× |
+| `bm_splay` | 7.076 | 7.580 | 1.07× |
+| `bm_str_concat` | 1.404 | 1.329 | 0.95× |
+| `bm_str_readonly_param` | 2.313 | 2.110 | 0.91× |
+| `bm_structaref` | 1.396 | 2.420 | 1.73× |
+| `bm_structaset` | 5.941 | 5.927 | 1.00× |
+| `bm_sudoku` | 4.465 | 2.410 | 0.54× |
+| `bm_tak` | 9.526 | 10.533 | 1.11× |
+| `bm_tarai` | 7.789 | 8.006 | 1.03× |
+| `bm_template` | 31.656 | 51.562 | 1.63× |
+| `bm_template_render` | 113.185 | 161.694 | 1.43× |
+| `bm_throw` | 1.610 | 1.350 | 0.84× |
+| `bm_wordfreq` | 1.692 | 1.647 | 0.97× |
+
+Next: profile nullable receiver checks (`nil_recv_loop`), per-byte output (`so_mandelbrot`) and line allocation (`io_wordcount`). For compatibility, extend guard-based narrowing to unions of user classes and class-pattern `case` before targeting the tree walkers.
+
+## Historical native compatibility at `afbb6fcfb4`
 
 **61 of 75 (81.3%)** unmodified `benchmark/bm_*.rb` programs from Spinel 2026.12.22.1 (`955e161b4b`) compiled to native executables and matched CRuby 4.0.10 on exit success, stdout and stderr. No previous matches were lost. The remaining 14 were rejected before code generation. The `--coverage` minimum is 80% (60 programs). This is coverage of a specific benchmark release, not a percentage of the Ruby specification.
 

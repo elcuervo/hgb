@@ -140,7 +140,7 @@ priv fn wide_uses(types: Vec<Type>, stmts: Vec<Statement>, mut accepts: Vec<bool
             .Store(slot, value) => {
                 if types[slot] == .Int { accepts[value] = true; stores.push(stmt) }
             },
-            .Print(.Some(id)) | .Debug(id) | .Evaluate(id) | .If(id, _) | .While(id, _) => accepts[id] = true,
+            .Print(.Some(id)) | .PrintRaw(id) | .Debug(id) | .Evaluate(id) | .If(id, _) | .While(id, _) => accepts[id] = true,
             _ => {},
         }
     }
@@ -185,6 +185,7 @@ priv fn infer_wide(p: Program, types: Vec<Type>) -> Wide {
                 if name is "to_s" | "to_f" | "to_i" | "even?" | "odd?" | "succ" ||
                         (name == "power" && (types[args[1]] is .Int | .Maybe)) { accepts[args[0]] = true }
             },
+            .Template(_, args) => { for arg in args { accepts[arg] = true } },
             .IsNil(id) | .Not(id) => accepts[id] = true,
             _ => {},
         }

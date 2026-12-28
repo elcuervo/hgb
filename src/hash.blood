@@ -1,0 +1,77 @@
+namespace hgb
+
+priv fn dict_prefix(ty: Type) -> str {
+    match ty { .TextDict => "text_", .MixedDict => "mixed_", _ => "" }
+}
+
+priv fn entry_value(ty: Type, id: u64) -> str {
+    match ty {
+        .Int => "HashEntry.Number(t$id)", .Maybe => "entry_optional(t$id)",
+        .Text => "HashEntry.Text(move t$id)", .Entry => "t$id",
+        _ => { assert false; "" },
+    }
+}
+
+priv fn dict_type(ty: Type) -> bool { ty is .Dict | .TextDict | .MixedDict }
+
+priv fn key_bindings(p: Program, types: Vec<Type>, stmts: Vec<Statement>, mut slots: Vec<bool>, mut uses: Vec<bool>) {
+    for stmt in stmts {
+        match stmt {
+            .Bind(id) => {
+                if p.nodes[id].expr is .Builtin("mutable", args) && types[args[0]] == .Text { slots[id] = true }
+            },
+            .Store(id, _) => slots[id] = false,
+            .Write(array, key, _, _) => if dict_type(types[array]) { uses[key] = true },
+            _ => {},
+        }
+    }
+}
+
+// A fresh unary-plus string read only as a hash key never exposes identity
+// or mutable bytes. Keep its source text scoped to the binding instead of
+// retaining another buffer in the program pool on every iteration.
+priv fn immutable_keys(p: Program, types: Vec<Type>, mut passes: Passes) -> Vec<bool> {
+    let slots = Vec.filled(types.len(), false)
+    let uses = Vec.filled(types.len(), false)
+    key_bindings(p, types, p.main, mut slots, mut uses)
+    for f in p.functions { key_bindings(p, types, f.statements, mut slots, mut uses) }
+    for node in p.nodes {
+        match node.expr {
+            .Index(dict, key) => if dict_type(types[dict]) { uses[key] = true },
+            .Builtin("delete", args) | .Builtin("key?", args) => if dict_type(types[args[0]]) { uses[args[1]] = true },
+            .Template(_, args) => { for arg in args { slots[arg] = false } },
+            _ => {},
+        }
+    }
+    for id in 0..types.len() {
+        if !uses[id] && p.nodes[id].expr is .Read(slot) { slots[slot] = false }
+    }
+    let enabled = passes.opts.local
+    for id in 0..slots.len() {
+        if !slots[id] { continue }
+        slots[id] = choose_pass(mut passes, p, id, "local", enabled, true)
+        if passes.opts.explain { passes.report.push("fresh string used exclusively as a hash key\n") }
+    }
+    move slots
+}
+
+// The write must restore exactly the removed value under the same key.
+// Permit one intervening scalar arithmetic store, but no method dispatch,
+// hash observations, side effects on aliases or rebinding of the operands.
+priv fn touch_end(p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64, id: u64) -> Option<u64> {
+    let .Builtin("delete", args) = p.nodes[id].expr else { return .None }
+    if types[args[0]] != .MixedDict { return .None }
+    let .Read(dict) = p.nodes[args[0]].expr else { return .None }
+    let .Read(key) = p.nodes[args[1]].expr else { return .None }
+    let end = at + 1
+    if end < stmts.len() && stmts[end] is .Store(dst, rhs) {
+        if types[dst] != .Int { return .None }
+        let .Binary(op, a, b) = p.nodes[rhs].expr else { return .None }
+        if !float_arithmetic(op) || !reads_slot(p, a, dst) || !reads_slot(p, b, id) { return .None }
+        end += 1
+    }
+    if end >= stmts.len() { return .None }
+    let .Write(target, index, .None, value) = stmts[end] else { return .None }
+    if target != dict || !reads_slot(p, index, key) || !reads_slot(p, value, id) { return .None }
+    .Some(end)
+}

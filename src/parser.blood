@@ -8,7 +8,9 @@ priv enum Expr {
     Template(Vec<str>, Vec<u64>), Arg(u64), ArgInt(u64, u64), ArgCount,
     Array(Vec<u64>), ArrayConstant(u64), Filled(u64, u64), Index(u64, u64), Length(u64),
     Nil, IsNil(u64), Dup(u64),
+    IsA(u64, Type), Narrow(u64, Type),
     Logical(bool, u64, u64), Not(u64), Singleton(u64), Generate(u64, u64, u64),
+    MapRange(u64, u64, bool, u64, u64),
     New(u64, Vec<u64>), Send(str, Vec<u64>), Field(u64, u64), SetField(u64, u64, u64),
 }
 
@@ -16,7 +18,7 @@ priv struct Node { at: Token, expr: Expr }
 
 @derive(Copy)
 priv enum Statement {
-    Bind(u64), Store(u64, u64), Print(Option<u64>), Debug(u64), Putc(u64), Exit(Option<u64>), Evaluate(u64),
+    Bind(u64), Store(u64, u64), Print(Option<u64>), PrintRaw(u64), Debug(u64), Putc(u64), Exit(Option<u64>), Evaluate(u64),
     While(u64, bool), EndLoop, Break, Next, If(u64, bool), Else, EndIf, Raise(u64),
     Push(u64, u64), Write(u64, u64, Option<Operator>, u64),
 }
@@ -64,11 +66,14 @@ priv struct Parser {
     yields: Map<u64, bool> = Map.new()
     numbered: Numbered = Numbered {}
     tail_start: Option<u64> = .None
+    action_start: u64 = 0
     methods: Map<str, u64> = Map.new()
     constants: Map<str, u64> = Map.new()
     classes: Map<str, u64> = Map.new()
     owner: Option<u64> = .None
     receiver_slot: Option<u64> = .None
+    initializing: bool = false
+    implicit_calls: Map<u64, u64> = Map.new()
     loops: Vec<Option<Advance>> = []
     loop_locals: Map<u64, LoopLocal> = Map.new()
     escaped: Vec<LoopLocal> = []
@@ -207,42 +212,48 @@ priv fn string_piece(source: str, begin: u64, end: u64, single: bool, at: Token)
     out.to_str() catch { std.Malformed { .. } => fail diagnostic(at, "string literal is not valid UTF-8") }
 }
 
-// Only local reads are interpolated. Store their bindings, not their names:
-// loop-carried variables must be read when the string is constructed.
 priv fn Parser.string(mut p: Parser, at: Token) -> u64 fails { CompileError } {
-    let start = at.start + 1
-    let end = at.end - 1
-    let single = p.source.byte(at.start) == '\''
-    if single || !p.source[start..end].contains("#{") {
-        let text = string_piece(p.source, start, end, single, at)?
-        return p.node(at, .Text(move text))
-    }
+    let part = at
     let segments: Vec<str> = []
-    let bindings: Vec<u64> = []
-    let i = start
-    while i + 1 < end {
-        if p.source.byte(i) == '\\' { i += 2; continue }
-        if p.source.byte(i) != '#' || p.source.byte(i + 1) != '{' { i += 1; continue }
-        segments.push(string_piece(p.source, start, i, false, at)?)
-        i += 2
-        let name = i
-        while i < end && (std.text.is_ascii_alnum(p.source.byte(i)) || p.source.byte(i) == '_') { i += 1 }
-        if i == end || p.source.byte(i) != '}' { fail diagnostic(at, "expected interpolation of a local variable") }
-        let key = p.source[name..i]
-        if key == "_1" { bindings.push(p.numbered_binding(at)?) }
-        else {
-            if p.files.contains(key) { fail diagnostic(at, "cannot interpolate a file handle") }
-            let .Some(id) = p.locals.lookup(key) else { fail diagnostic(at, "unknown interpolation local '$key'") }
-            p.use_local(id)
-            bindings.push(id)
-        }
-        i += 1
-        start = i
+    let values: Vec<u64> = []
+    while p.source.byte(part.end - 1) == '{' {
+        segments.push(string_piece(p.source, part.start + 1, part.end - 2, false, part)?)
+        values.push(p.expression(1)?)
+        part = token_expect(mut p, .StringPart, "expected '}' after interpolation")?
     }
-    let tail = string_piece(p.source, start, end, false, at)?
-    if bindings.is_empty() { return p.node(at, .Text(move tail)) }
+    let tail = string_piece(p.source, part.start + 1, part.end - 1, p.source.byte(at.start) == '\'', part)?
+    if values.is_empty() { return p.node(at, .Text(move tail)) }
     segments.push(move tail)
-    p.node(at, .Template(move segments, move bindings))
+    p.node(at, .Template(move segments, move values))
+}
+
+priv fn word_space(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+
+priv fn Parser.words(mut p: Parser, at: Token) -> u64 fails { CompileError } {
+    let open = p.source.byte(at.start + 2)
+    let close = p.source.byte(at.end - 1)
+    let i = at.start + 3
+    let items: Vec<u64> = []
+    while i < at.end - 1 {
+        if word_space(p.source.byte(i)) { i += 1; continue }
+        let word = std.bytes.Bytes.new()
+        while i < at.end - 1 && !word_space(p.source.byte(i)) {
+            let c = p.source.byte(i)
+            i += 1
+            if c == '\\' {
+                let next = p.source.byte(i)
+                if word_space(next) || next == open || next == close || next == '\\' {
+                    word.push_byte(next)
+                    i += 1
+                    continue
+                }
+            }
+            word.push_byte(c)
+        }
+        let text = word.to_str() catch { std.Malformed { .. } => fail diagnostic(at, "invalid word") }
+        items.push(p.node(at, .Text(move text)))
+    }
+    p.node(at, .Array(move items))
 }
 
 // Replace the unconsumed argument read, rather than indexing ARGV before
@@ -269,6 +280,11 @@ priv fn Parser.class_builtin(mut p: Parser, t: Token) -> u64 fails { CompileErro
         let fallback = p.operand(1)?
         let _ = token_expect(mut p, .Close, "expected ')'")?
         return p.node(t, .Builtin("Integer", [index, fallback]))
+    }
+    if name == "Math" && token_take(mut p, .Scope) {
+        let field = token_expect(mut p, .Constant, "expected Math constant")?
+        if p.source[field.start..field.end] != "PI" { fail diagnostic(field, "unsupported Math constant") }
+        return p.node(t, .Float("3.141592653589793"))
     }
     if name == "JSON" && !p.json { fail diagnostic(t, "require 'json' before using JSON") }
     let _ = token_expect(mut p, .Dot, "expected class method")?
@@ -299,6 +315,7 @@ priv fn Parser.primary(mut p: Parser) -> u64 fails { CompileError } {
     if token_take(mut p, .LeftBrace) {
         let pairs: Vec<u64> = []
         while token_take(mut p, .Newline) {}
+        if token_peek(p).kind is .Name | .Colon { return p.record(t)? }
         while !token_take(mut p, .RightBrace) {
             let key = token_expect(mut p, .String, "expected string key in hash")?
             pairs.push(p.string(key)?)
@@ -337,9 +354,15 @@ priv fn Parser.primary(mut p: Parser) -> u64 fails { CompileError } {
             p.pos += 1
             let end = p.operand(1)?
             let _ = token_expect(mut p, .Close, "expected ')' after range")?
-            let _ = token_expect(mut p, .Dot, "expected .to_a on range")?
-            let method = token_expect(mut p, .Name, "expected .to_a on range")?
-            if p.source[method.start..method.end] != "to_a" { fail diagnostic(method, "expected .to_a on range") }
+            let _ = token_expect(mut p, .Dot, "expected .to_a or .map on range")?
+            let method = token_expect(mut p, .Name, "expected .to_a or .map on range")?
+            if p.source[method.start..method.end] == "map" {
+                p.empty_parens()?
+                let param = p.node(method, .Param)
+                let body = p.block_body(param, false)?
+                return p.node(t, .MapRange(id, end, exclusive, param, body))
+            }
+            if p.source[method.start..method.end] != "to_a" { fail diagnostic(method, "expected .to_a or .map on range") }
             p.empty_parens()?
             return p.node(t, .Builtin(if exclusive { "range_exclusive" } else { "range" }, [id, end]))
         }
@@ -390,6 +413,7 @@ priv fn Parser.primary(mut p: Parser) -> u64 fails { CompileError } {
     }
     if token_take(mut p, .True) || token_take(mut p, .False) { return p.node(t, .Boolean(t.kind == .True)) }
     if token_take(mut p, .String) { return p.string(t)? }
+    if token_take(mut p, .Words) { return p.words(t)? }
     if token_take(mut p, .Argv) {
         p.program.argv = true
         if token_take(mut p, .LeftBracket) {
@@ -418,6 +442,7 @@ priv fn Parser.primary(mut p: Parser) -> u64 fails { CompileError } {
         let name = p.source[t.start..t.end].clone()
         if p.files.contains(name) { fail diagnostic(t, "file handle cannot be used as a value") }
         if name == "nil" { return p.node(t, .Nil) }
+        if token_peek(p).start == t.end && token_take(mut p, .Predicate) { name.push("?") }
         let parens = token_take(mut p, .Open)
         if !parens && p.locals.lookup(name) is .Some(id) {
             p.use_local(id)
@@ -426,6 +451,7 @@ priv fn Parser.primary(mut p: Parser) -> u64 fails { CompileError } {
         if p.receiver_slot is .Some(slot) {
             let receiver = p.node(t, .Read(slot))
             if name == "self" && !parens { return receiver }
+            if p.owner is .Some(c) && p.methods.contains(name) { p.implicit_calls.insert(receiver, c) }
             return p.send(t, receiver, move name, parens)?
         }
         let .Some(f) = p.methods.lookup(name) else {
@@ -496,11 +522,75 @@ priv fn precedence(k: Operator) -> u64 {
     }
 }
 
+// A predicate names a class, not an expression to look up or evaluate.
+priv fn Parser.type_test(mut p: Parser, at: Token, arg: u64) -> u64 fails { CompileError } {
+    let _ = token_expect(mut p, .Open, "expected '(' after is_a?")?
+    let t = token_peek(p)
+    let name = p.source[t.start..t.end]
+    if p.constants.contains(name) || p.classes.contains(name) { fail diagnostic(t, "expected a primitive class") }
+    let ty: Type = match name {
+        "String" => .Text, "Integer" => .Int, "Array" => .Array,
+        _ => fail diagnostic(t, "is_a? expects String, Integer or Array"),
+    }
+    p.pos += 1
+    let _ = token_expect(mut p, .Close, "expected ')' after class name")?
+    p.node(at, .IsA(arg, ty))
+}
+
+// Only locals are stable across calls made in the arm. Do not treat a later
+// field read or a repeated call as the value tested by the predicate.
+@derive(Copy)
+priv struct Guard { at: Token, slot: u64, ty: Type }
+
+priv fn Parser.guard(p: Parser, condition: u64, inverted: bool) -> Option<Guard> {
+    let id = condition
+    let negative = inverted
+    while p.program.nodes[id].expr is .Not(inner) { id = inner; negative = !negative }
+    if negative { return .None }
+    let .IsA(arg, ty) = p.program.nodes[id].expr else { return .None }
+    let .Read(slot) = p.program.nodes[arg].expr else { return .None }
+    let at = p.program.nodes[arg].at
+    if p.locals.lookup(p.source[at.start..at.end]) != .Some(slot) { return .None }
+    .Some(Guard { at, slot, ty })
+}
+
+priv fn Parser.narrow(mut p: Parser, g: Guard) -> u64 {
+    let id = p.node(g.at, .Narrow(g.slot, g.ty))
+    p.locals.insert(p.source[g.at.start..g.at.end].clone(), id)
+    id
+}
+
+priv fn Parser.bind_guard(mut p: Parser, mut stmts: Vec<Statement>, condition: u64, inverted: bool) {
+    if p.guard(condition, inverted) is .Some(g) { stmts.push(.Bind(p.narrow(g))) }
+}
+
+priv fn Parser.guarded_body(mut p: Parser, mut stmts: Vec<Statement>, top: bool, condition: u64, inverted: bool, shared: bool) fails { CompileError } {
+    let header = stmts.len() - 1
+    let guard = p.guard(condition, inverted)
+    if guard is .Some(g) { stmts.push(.Bind(p.narrow(g))) }
+    if shared { p.loop_body(mut stmts, top, header)? } else { p.scoped_body(mut stmts, top)? }
+    if guard is .Some(g) { p.locals.insert(p.source[g.at.start..g.at.end].clone(), g.slot) }
+}
+
+priv fn Parser.guarded_operand(mut p: Parser, condition: u64, inverted: bool, level: u64) -> u64 fails { CompileError } {
+    let .Some(g) = p.guard(condition, inverted) else { return p.operand(level)? }
+    let id = p.narrow(g)
+    let body = p.operand(level)?
+    p.locals.insert(p.source[g.at.start..g.at.end].clone(), g.slot)
+    p.node(g.at, .Builtin("let", [id, body]))
+}
+
 priv fn Parser.receiver(mut p: Parser) -> u64 fails { CompileError } {
     let lhs = p.primary()?
     while token_peek(p).kind is .LeftBracket | .Dot {
         let at = token_peek(p)
         if token_take(mut p, .LeftBracket) {
+            if token_peek(p).kind == .Colon {
+                let symbol = p.symbol()?
+                let _ = token_expect(mut p, .RightBracket, "expected ']' after record key")?
+                lhs = p.node(at, .Send(":${p.source[symbol.start..symbol.end]}", [lhs]))
+                continue
+            }
             let index = p.expression(1)?
             if token_take(mut p, .Comma) {
                 let count = p.operand(1)?
@@ -517,6 +607,8 @@ priv fn Parser.receiver(mut p: Parser) -> u64 fails { CompileError } {
             if name == "reverse" && token_peek(p).start == method.end && token_take(mut p, .Bang) { name.push("!") }
             if token_peek(p).kind is .Assign | .Update(_) {
                 lhs = p.send(method, lhs, move name, false)?
+            } else if name == "is_a?" {
+                lhs = p.type_test(at, lhs)?
             } else if name == "nil?" {
                 p.empty_parens()?
                 lhs = p.node(at, .IsNil(lhs))
@@ -542,11 +634,16 @@ priv fn Parser.receiver(mut p: Parser) -> u64 fails { CompileError } {
             } else if name is "to_f" | "to_i" | "to_s" | "keys" | "even?" | "odd?" | "succ" | "bytesize" | "b" {
                 p.empty_parens()?
                 lhs = p.node(at, .Builtin(move name, [lhs]))
-            } else if name is "getbyte" | "setbyte" | "start_with?" | "split" | "key?" | "has_key?" {
+            } else if name == "delete" && token_take(mut p, .Open) {
+                let key = p.expression(1)?
+                let _ = token_expect(mut p, .Close, "expected ')' after delete key")?
+                lhs = p.node(at, .Builtin("delete", [lhs, key]))
+            } else if (name is "getbyte" | "setbyte" | "start_with?" | "split" | "key?" | "has_key?") ||
+                      ((name is "include?" | "index" | "gsub") && token_peek(p).kind == .Open) {
                 if name == "has_key?" { name = "key?" }
                 let _ = token_expect(mut p, .Open, "expected '('")?
                 let args = p.argument_list(.Close, [lhs])?
-                let arity: u64 = if name == "setbyte" { 3 } else { 2 }
+                let arity: u64 = if (name is "setbyte" | "gsub") || (name == "index" && args.len() == 3) { 3 } else { 2 }
                 if args.len() != arity { fail diagnostic(method, "wrong number of arguments") }
                 for i in 1..args.len() {
                     if p.program.labels.contains(args[i]) { fail diagnostic(method, "expected positional argument") }
@@ -611,15 +708,15 @@ priv fn Parser.binary_tail(mut p: Parser, first: u64, min: u64) -> u64 fails { C
         let level: u64 = if at.kind == .And { 2 } else { 1 }
         if level < min || (at.kind == .Or && p.program.nodes[lhs].expr is .Arg(_)) { break }
         p.pos += 1
-        let rhs = p.operand(level + 1)?
+        let rhs = p.guarded_operand(lhs, at.kind == .Or, level + 1)?
         lhs = p.node(at, .Logical(at.kind == .And, lhs, rhs))
     }
     if min == 1 && token_peek(p).kind == .Predicate {
         let at = token_peek(p)
         p.pos += 1
-        let yes = p.operand(1)?
+        let yes = p.guarded_operand(lhs, false, 1)?
         let _ = token_expect(mut p, .Colon, "expected ':' in conditional expression")?
-        let no = p.operand(1)?
+        let no = p.guarded_operand(lhs, true, 1)?
         lhs = p.node(at, .Branch(lhs, yes, no))
     }
     lhs
@@ -794,9 +891,28 @@ priv fn Parser.action(mut p: Parser, mut stmts: Vec<Statement>, stmt: Statement)
     if !p.modifier() { stmts.push(stmt); return }
     let unless = token_peek(p).kind == .Unless
     p.pos += 1
+    let end = p.program.nodes.len()
     let condition = p.expression(1)?
     stmts.push(.If(condition, unless))
-    stmts.push(stmt)
+    // Postfix guards are parsed after their body. Redirect just that
+    // statement's reads, not the test itself or a later use of the slot.
+    let action = stmt
+    if p.guard(condition, unless) is .Some(g) {
+        let narrowed = p.node(g.at, .Narrow(g.slot, g.ty))
+        stmts.push(.Bind(narrowed))
+        for i in p.action_start..end {
+            if p.program.nodes[i].expr is .Read(slot) && slot == g.slot {
+                p.program.nodes[i].expr = .Read(narrowed)
+            } else if p.program.nodes[i].expr is .Template(_, bindings) && bindings.contains(g.slot) {
+                let .Template(parts, ids) = std.mem.replace(mut p.program.nodes[i].expr, .Nil) else { assert false; return }
+                for j in 0..ids.len() { if ids[j] == g.slot { ids[j] = narrowed } }
+                p.program.nodes[i].expr = .Template(move parts, move ids)
+            }
+        }
+        if stmt is .Push(slot, value) && slot == g.slot { action = .Push(narrowed, value) }
+        if stmt is .Write(slot, index, op, value) && slot == g.slot { action = .Write(narrowed, index, op, value) }
+    }
+    stmts.push(action)
     stmts.push(.EndIf)
 }
 
@@ -811,8 +927,7 @@ priv fn Parser.scoped_body(mut p: Parser, mut stmts: Vec<Statement>, top: bool) 
 // Ruby while/until bodies, unlike iterator blocks, share the enclosing
 // scope. Remember direct assignments, but only widen a slot to include nil
 // when a later statement actually uses it outside the loop.
-priv fn Parser.loop_body(mut p: Parser, mut stmts: Vec<Statement>, top: bool) fails { CompileError } {
-    let header = stmts.len() - 1
+priv fn Parser.loop_body(mut p: Parser, mut stmts: Vec<Statement>, top: bool, header: u64) fails { CompileError } {
     let outer = p.locals.clone()
     let bindings: Vec<LoopLocal> = []
     while !statement_end(token_peek(p).kind) {
@@ -856,19 +971,20 @@ priv fn Parser.lift_locals(mut p: Parser, mut stmts: Vec<Statement>, begin: u64)
 priv fn Parser.effect_if(mut p: Parser, mut stmts: Vec<Statement>, top: bool) fails { CompileError } {
     let unless = token_peek(p).kind == .Unless
     let depth: u64 = 0
+    let condition: u64 = 0
     loop {
         p.pos += 1
-        let condition = p.condition()?
+        condition = p.condition()?
         stmts.push(.If(condition, unless))
         depth += 1
-        p.scoped_body(mut stmts, top)?
+        p.guarded_body(mut stmts, top, condition, unless, false)?
         if token_peek(p).kind != .Elsif || unless { break }
         stmts.push(.Else)
     }
     if token_take(mut p, .Else) {
         p.separators()
         stmts.push(.Else)
-        p.scoped_body(mut stmts, top)?
+        p.guarded_body(mut stmts, top, condition, !unless, false)?
     }
     let _ = token_expect(mut p, .End, "expected end of conditional")?
     for _ in 0..depth { stmts.push(.EndIf) }
@@ -1024,20 +1140,46 @@ priv fn Parser.output_command(p: Parser) -> bool {
 priv fn Parser.output(mut p: Parser, mut stmts: Vec<Statement>) fails { CompileError } {
     let t = token_peek(p)
     p.pos += 1
-    let value = p.expression(1)?
     let command = p.source[t.start..t.end]
+    if command == "p" {
+        let args: Vec<u64> = []
+        if token_peek(p).start == t.end && token_take(mut p, .Open) {
+            args = p.arguments(.Close)?
+            for arg in args { if p.program.labels.contains(arg) { fail diagnostic(t, "expected positional argument") } }
+        } else {
+            args.push(p.expression(1)?)
+            while token_take(mut p, .Comma) { args.push(p.operand(1)?) }
+        }
+        if args.len() == 1 { p.action(mut stmts, .Debug(args[0]))?; return }
+        if args.is_empty() { fail diagnostic(t, "expected an argument to p") }
+        let guarded = p.modifier()
+        if guarded {
+            let inverted = token_peek(p).kind == .Unless
+            p.pos += 1
+            stmts.push(.If(p.expression(1)?, inverted))
+        }
+        // Ruby evaluates the whole argument list before inspecting any value.
+        for arg in args { stmts.push(.Bind(arg)) }
+        for arg in args { stmts.push(.Debug(p.node(t, .Read(arg)))) }
+        if guarded { stmts.push(.EndIf) }
+        return
+    }
+    let value = p.expression(1)?
     if command == "print" {
         // Keep chr's range check separate from putc's low-byte semantics.
-        let .Send(method, args) = std.mem.replace(mut p.program.nodes[value].expr, .Nil) else {
-            fail diagnostic(t, "expected print value.chr")
+        if !(p.program.nodes[value].expr is .Send("chr", _)) {
+            p.action(mut stmts, .PrintRaw(value))?
+            return
         }
-        if method != "chr" || args.len() != 1 { fail diagnostic(t, "expected print value.chr") }
+        let .Send(method, args) = std.mem.replace(mut p.program.nodes[value].expr, .Nil) else { assert false; return }
+        if args.len() != 1 { fail diagnostic(t, "expected print value.chr") }
         p.program.nodes[value].expr = .Builtin(move method, move args)
     }
-    p.action(mut stmts, if command == "p" { .Debug(value) } else { .Putc(value) })?
+    p.action(mut stmts, .Putc(value))?
 }
 
 priv fn Parser.statement(mut p: Parser, mut stmts: Vec<Statement>, scoped: bool, top: bool) fails { CompileError } {
+    p.action_start = p.program.nodes.len()
     let t = token_peek(p)
     if t.kind == .Constant && p.source[t.start..t.end] == "File" && !p.classes.contains("File") && !p.constants.contains("File") {
         p.file_statement(mut stmts, top)?
@@ -1068,14 +1210,14 @@ priv fn Parser.statement(mut p: Parser, mut stmts: Vec<Statement>, scoped: bool,
         p.separators()
         stmts.push(.While(condition, t.kind == .Until))
         p.loops.push(.None)
-        if scoped { p.scoped_body(mut stmts, top)? } else { p.loop_body(mut stmts, top)? }
+        p.guarded_body(mut stmts, top, condition, t.kind == .Until, !scoped)?
         let _ = p.loops.try_pop()
         let _ = token_expect(mut p, .End, "expected end of loop")?
         stmts.push(.EndLoop)
     } else if p.modifier() {
         p.effect_if(mut stmts, top)?
     } else if !top && token_take(mut p, .Return) {
-        if p.owner.is_some() && p.receiver_slot.is_none() { fail diagnostic(t, "cannot return from an initializer") }
+        if p.initializing { fail diagnostic(t, "cannot return from an initializer") }
         for step in p.loops {
             if step.is_some() { fail diagnostic(t, "return from an iterator is unsupported") }
         }
@@ -1134,7 +1276,7 @@ priv fn Parser.arm_effect(p: Parser, nodes: u64, stmts: Vec<Statement>, begin: u
     }
     for i in nodes..p.program.nodes.len() {
         if p.program.nodes[i].expr is .Call(_, _) | .Send(_, _) | .SetField(_, _, _) | .Builtin("setbyte", _) |
-            .Builtin("shift", _) | .Builtin("pop", _) | .Builtin("reverse!", _) | .Builtin("global_set", _) | .Binary(.Left, _, _) {
+            .Builtin("push", _) | .Builtin("shift", _) | .Builtin("pop", _) | .Builtin("reverse!", _) | .Builtin("delete", _) | .Builtin("global_set", _) | .Binary(.Left, _, _) {
             return true
         }
     }
@@ -1152,6 +1294,7 @@ priv fn Parser.result_if(mut p: Parser, mut stmts: Vec<Statement>) -> u64 fails 
     stmts.push(.If(condition, at.kind == .Unless))
     let begin = stmts.len()
     let nodes = p.program.nodes.len()
+    p.bind_guard(mut stmts, condition, at.kind == .Unless)
     let yes = p.method_body(mut stmts)?
     p.locals = move outer
     stmts.push(.Exit(.Some(yes)))
@@ -1159,6 +1302,7 @@ priv fn Parser.result_if(mut p: Parser, mut stmts: Vec<Statement>) -> u64 fails 
     if at.kind != .Unless && token_peek(p).kind == .Elsif { return p.result_if(mut stmts)? }
     let no = if token_take(mut p, .Else) {
         p.separators()
+        p.bind_guard(mut stmts, condition, at.kind != .Unless)
         p.method_body(mut stmts)?
     } else {
         if !p.arm_effect(nodes, stmts, begin) { fail diagnostic(token_peek(p), "expected else") }
@@ -1240,6 +1384,7 @@ priv fn Parser.method_statements(mut p: Parser, mut stmts: Vec<Statement>) -> u6
             continue
         }
         if (t.kind is .While | .Until | .If | .Unless | .Puts | .Return | .Not) || p.is_assignment() || p.starts_range() || p.output_command() {
+            let begin = stmts.len()
             p.statement(mut stmts, false, false)?
             if result_end(token_peek(p).kind) {
                 let last = stmts[stmts.len() - 1]
@@ -1262,9 +1407,16 @@ priv fn Parser.method_statements(mut p: Parser, mut stmts: Vec<Statement>) -> u6
                     stmts.truncate(stmts.len() - 1)
                     return value
                 }
-                if t.kind is .While | .Until | .Puts | .Return { return p.node(t, .Nil) }
+                if t.kind is .While | .Until | .Puts | .Return || last is .PrintRaw(_) { return p.node(t, .Nil) }
                 if last is .Debug(value) | .Putc(value) {
                     if p.source[t.start..t.end] == "print" { return p.node(t, .Nil) }
+                    if last is .Debug(_) && stmts.len() > begin + 1 {
+                        let items: Vec<u64> = []
+                        for i in begin..stmts.len() {
+                            if stmts[i] is .Bind(arg) { items.push(p.node(t, .Read(arg))) }
+                        }
+                        return p.node(t, .Array(move items))
+                    }
                     // p and putc return the same object they printed.
                     stmts[stmts.len() - 1] = .Bind(value)
                     let read = p.node(t, .Read(value))
@@ -1275,6 +1427,7 @@ priv fn Parser.method_statements(mut p: Parser, mut stmts: Vec<Statement>) -> u6
             continue
         }
         p.tail_start = .Some(t.start)
+        p.action_start = p.program.nodes.len()
         let first = p.receiver()?
         if token_peek(p).kind == .Dot {
             let begin = stmts.len()
@@ -1361,6 +1514,7 @@ priv fn Parser.function(mut p: Parser, service: bool) fails { CompileError } {
     }
     let t = token_expect(mut p, .Name, "expected method name")?
     let name = p.source[t.start..t.end].clone()
+    if !service && token_peek(p).start == t.end && token_take(mut p, .Predicate) { name.push("?") }
     let outer = std.mem.replace(mut p.locals, Map.new())
     let params: Vec<u64> = []
     let keywords: Vec<str> = []
@@ -1416,6 +1570,7 @@ priv fn Parser.function(mut p: Parser, service: bool) fails { CompileError } {
         else if endless { p.operand(1)? }
         else { p.method_body(mut statements)? }
     p.lift_locals(mut statements, begin)
+    if constructor && p.receiver_slot is .Some(slot) { p.bind_receiver(slot, mut statements) }
     p.receiver_slot = .None
     p.owner = original
     p.program.functions[f].statements = move statements
@@ -1514,6 +1669,26 @@ priv fn parse_tokens(move source: str, move tokens: Vec<Token>) -> Program fails
             p.statement(mut statements, false, true)?
         }
     }
+    // Resolve bare calls only after all methods and generated readers
+    // are known. Explicit receivers never fall back to a top-level def.
+    if !p.implicit_calls.is_empty() {
+        for id in 0..p.program.nodes.len() {
+            let .Send(name, args) = p.program.nodes[id].expr else { continue }
+            let .Some(c) = p.implicit_calls.lookup(args[0]) else { continue }
+            if p.program.classes[c].methods.contains(name) {
+                if p.program.nodes[args[0]].expr is .Read(slot) && p.program.nodes[slot].expr is .New(_, fields) &&
+                   !fields.is_empty() && args[0] < fields[fields.len() - 1] {
+                    fail diagnostic(p.program.nodes[id].at, "finish initializing fields before using self")
+                }
+                continue
+            }
+            let .Some(f) = p.methods.lookup(name) else { continue }
+            if p.yields.contains(f) { fail diagnostic(p.program.nodes[id].at, "expected a block") }
+            let .Send(_, values) = std.mem.replace(mut p.program.nodes[id].expr, .Nil) else { assert false; continue }
+            values.drop_front(1)
+            p.program.nodes[id].expr = .Call(f, move values)
+        }
+    }
     p.lift_locals(mut statements, 0)
     p.program.main = move statements
     move p.program
@@ -1524,6 +1699,7 @@ priv fn parse_tokens(move source: str, move tokens: Vec<Token>) -> Program fails
 // establish the entire layout before an instance can escape.
 priv struct Layout {
     name: str
+    record: bool = false
     singleton: bool = false
     meta: Option<u64> = .None
     constructor: Option<u64> = .None
@@ -1560,6 +1736,9 @@ priv fn Parser.send(mut p: Parser, at: Token, receiver: u64, move name: str, par
         name.push("=")
         args.push(p.node(at, .Binary(op, old, delta)))
     }
+    if name == "push" && args.len() == 2 && !p.program.labels.contains(args[1]) && !p.implicit_calls.contains(receiver) {
+        return p.node(at, .Builtin(move name, move args))
+    }
     p.node(at, .Send(move name, move args))
 }
 
@@ -1595,9 +1774,27 @@ priv fn Parser.add_field(mut p: Parser, c: u64, t: Token) fails { CompileError }
     p.program.classes[c].fields.push(slot)
 }
 
+// Insert the allocation just after the last field binding, once loop-local
+// lifting has finished using statement positions. All later effects and
+// the final return use this same receiver, even if a method mutates it.
+priv fn Parser.bind_receiver(p: Parser, slot: u64, mut statements: Vec<Statement>) {
+    let .New(_, args) = p.program.nodes[slot].expr else { assert false; return }
+    let first = statements.len()
+    if args.is_empty() { first = 0 }
+    else {
+        let .Read(last) = p.program.nodes[args[args.len() - 1]].expr else { assert false; return }
+        while first > 0 {
+            if statements[first - 1] is .Bind(field) && field == last { break }
+            first -= 1
+        }
+    }
+    statements.insert(first, .Bind(slot)) catch { std.NotFound { .. } => assert false }
+}
+
 priv fn Parser.initializer(mut p: Parser, at: Token, mut statements: Vec<Statement>, endless: bool) -> u64 fails { CompileError } {
     let .Some(c) = p.owner else { fail diagnostic(at, "expected enclosing class") }
     let args: Vec<u64> = []
+    p.initializing = true
     let grouped = endless && token_take(mut p, .Open)
     if grouped { p.separators() }
     while token_peek(p).kind != .End && !(grouped && token_peek(p).kind == .Close) {
@@ -1605,6 +1802,9 @@ priv fn Parser.initializer(mut p: Parser, at: Token, mut statements: Vec<Stateme
         // Fields are bound as locals until the completed object can escape.
         // Interim statements may therefore read or mutate initialized handles.
         if !endless && (token_peek(p).kind != .Instance || p.tokens[p.pos + 1].kind != .Name || p.tokens[p.pos + 2].kind != .Assign) {
+            if p.receiver_slot.is_none() && !p.program.classes[c].singleton {
+                p.receiver_slot = .Some(p.node(at, .Param))
+            }
             p.statement(mut statements, false, false)?
             continue
         }
@@ -1621,12 +1821,35 @@ priv fn Parser.initializer(mut p: Parser, at: Token, mut statements: Vec<Stateme
         p.newline()?
     }
     if grouped { let _ = token_expect(mut p, .Close, "expected ')' after initializer")? }
+    p.initializing = false
+    if p.receiver_slot is .Some(slot) {
+        if !args.is_empty() {
+            // Earlier statements can read initialized field handles, but
+            // cannot hand out the still-incomplete receiver.
+            for i in slot + 1..args[args.len() - 1] {
+                if p.program.nodes[i].expr is .Field(_, field) {
+                    for j in 0..args.len() {
+                        if p.program.classes[c].fields[j] == field {
+                            p.program.nodes[i].expr = p.program.nodes[args[j]].expr.clone()
+                            break
+                        }
+                    }
+                } else if (p.program.nodes[i].expr is .Read(s) && s == slot && !p.implicit_calls.contains(i)) ||
+                          p.program.nodes[i].expr is .SetField(_, _, _) {
+                    fail diagnostic(p.program.nodes[i].at, "finish initializing fields before using self")
+                }
+            }
+        }
+        p.program.nodes[slot].expr = .New(c, move args)
+        return p.node(at, .Read(slot))
+    }
     p.node(at, .New(c, move args))
 }
 
 priv fn Parser.accessor(mut p: Parser, c: u64, t: Token, writer: bool) fails { CompileError } {
     let name = p.source[t.start..t.end].clone()
     let .Some(field) = p.program.classes[c].by_name.lookup(name) else { fail diagnostic(t, "accessor needs initialized field '@$name'") }
+    if p.program.classes[c].record { name = ":$name" }
     let slot = p.object_param(t, c)
     let params: Vec<u64> = [slot]
     let body = if writer {
@@ -1658,12 +1881,71 @@ priv fn Parser.begin_class(mut p: Parser, at: Token, move name: str) -> u64 fail
     c
 }
 
+priv fn Parser.symbol(mut p: Parser) -> Token fails { CompileError } {
+    let colon = token_expect(mut p, .Colon, "expected symbol")?
+    let t = token_expect(mut p, .Name, "expected symbol name")?
+    if colon.end != t.start { fail diagnostic(t, "expected name immediately after ':'") }
+    t
+}
+
+// Only literal symbol reads can reach these private readers. Share a layout
+// by key set, without changing the evaluation order of a later literal.
+priv fn Parser.record_layout(mut p: Parser, keys: Map<str, Token>) -> u64 fails { CompileError } {
+    for c in 0..p.program.classes.len() {
+        if !p.program.classes[c].record || p.program.classes[c].fields.len() != keys.len() { continue }
+        let same = for name in keys.keys_view() {
+            if !p.program.classes[c].by_name.contains(name) { break false }
+        } else { true }
+        if same { return c }
+    }
+    let c = p.program.classes.len()
+    p.program.classes.push(Layout { name: "record#$c", record: true })
+    for t in keys.values_view() {
+        p.add_field(c, t)?
+        p.accessor(c, t, false)?
+    }
+    c
+}
+
+priv fn Parser.record(mut p: Parser, at: Token) -> u64 fails { CompileError } {
+    let keys = Map.new<str, Token>()
+    let args: Vec<u64> = []
+    while !token_take(mut p, .RightBrace) {
+        let t = if token_peek(p).kind == .Colon {
+            let key = p.symbol()?
+            let _ = token_expect(mut p, .Rocket, "expected '=>' after symbol")?
+            key
+        } else {
+            let key = token_expect(mut p, .Name, "expected symbol key in record")?
+            let colon = token_expect(mut p, .Colon, "expected ':' after record key")?
+            if key.end != colon.start { fail diagnostic(colon, "expected ':' immediately after record key") }
+            key
+        }
+        let name = p.source[t.start..t.end].clone()
+        if keys.contains(name) { fail diagnostic(t, "duplicate record key '$name'") }
+        keys.insert(name.clone(), t)
+        let value = p.operand(1)?
+        p.program.labels.insert(value, move name)
+        args.push(value)
+        while token_take(mut p, .Newline) {}
+        if token_take(mut p, .RightBrace) { break }
+        let _ = token_expect(mut p, .Comma, "expected comma or '}' in record")?
+        while token_take(mut p, .Newline) {}
+    }
+    let c = p.record_layout(keys)?
+    p.node(at, .New(c, move args))
+}
+
+priv fn new_field(p: Program, c: u64, i: u64, arg: u64) -> u64 {
+    if !p.classes[c].record { return p.classes[c].fields[i] }
+    let .Some(name) = p.labels.get_view(arg) else { assert false; return 0 }
+    let .Some(field) = p.classes[c].by_name.lookup(name) else { assert false; return 0 }
+    field
+}
+
 priv fn Parser.symbols(mut p: Parser, mut names: Vec<Token>) fails { CompileError } {
     loop {
-        let colon = token_expect(mut p, .Colon, "expected symbol")?
-        let t = token_expect(mut p, .Name, "expected symbol name")?
-        if colon.end != t.start { fail diagnostic(t, "expected name immediately after ':'") }
-        names.push(t)
+        names.push(p.symbol()?)
         if !token_take(mut p, .Comma) { break }
     }
 }

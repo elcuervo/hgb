@@ -14,7 +14,7 @@ priv fn isolated_pools(p: Program, types: Vec<Type>, values: Vec<bool>) -> Vec<b
             if object_class(types[field]) is .Some(target) && target != c { isolated[target] = false }
         }
     }
-    for ty in types { if ty is .Objects(c) { isolated[c] = false } }
+    for ty in types { if ty is .Objects(c) | Type.MaybeObjects(c) { isolated[c] = false } }
     move isolated
 }
 
@@ -32,12 +32,12 @@ priv fn ArenaLoop.read(mut s: ArenaLoop, types: Vec<Type>, slot: u64) {
 // the arguments of calls whose result is discarded or of a different type.
 priv fn ArenaLoop.expr(mut s: ArenaLoop, p: Program, types: Vec<Type>, id: u64) {
     match p.nodes[id].expr {
-        .Read(slot) | .Field(slot, _) => s.read(types, slot),
+        .Read(slot) | .Field(slot, _) | .Narrow(slot, _) => s.read(types, slot),
         .SetField(slot, _, value) => {
             s.read(types, slot)
             s.expr(p, types, value)
         },
-        .Template(_, slots) => { for slot in slots { s.read(types, slot) } },
+        .Template(_, args) => { for arg in args { s.expr(p, types, arg) } },
         .New(_, args) | .Call(_, args) | .Send(_, args) | .Builtin(_, args) => {
             if object_class(types[id]) is .Some(c) { s.candidates[c] = true }
             for arg in args { s.expr(p, types, arg) }
@@ -47,11 +47,16 @@ priv fn ArenaLoop.expr(mut s: ArenaLoop, p: Program, types: Vec<Type>, id: u64) 
             s.expr(p, types, yes)
             s.expr(p, types, no)
         },
+        .MapRange(first, last, _, _, value) => {
+            s.expr(p, types, first)
+            s.expr(p, types, last)
+            s.expr(p, types, value)
+        },
         .Binary(_, a, b) | .Logical(_, a, b) | .ArgInt(a, b) | .Index(a, b) | .Filled(a, b) | .Generate(a, _, b) => {
             s.expr(p, types, a)
             s.expr(p, types, b)
         },
-        .Arg(a) | .Length(a) | .IsNil(a) | .Dup(a) | .Not(a) => s.expr(p, types, a),
+        .Arg(a) | .Length(a) | .IsNil(a) | .IsA(a, _) | .Dup(a) | .Not(a) => s.expr(p, types, a),
         .Array(items) => { for item in items { s.expr(p, types, item) } },
         .Param | .Integer(_) | .Float(_) | .Boolean(_) | .Text(_) | .Nil | .Singleton(_) | .ArgCount | .ArrayConstant(_) => {},
     }
@@ -73,7 +78,7 @@ priv fn ArenaLoop.body(mut s: ArenaLoop, p: Program, types: Vec<Type>, stmts: Ve
                 if depth != 0 { s.read(types, slot) }
                 else if object_class(types[slot]).is_some() { s.fresh.push(slot) }
             },
-            .Evaluate(id) | .Print(.Some(id)) | .Debug(id) | .Putc(id) | .Raise(id) => s.expr(p, types, id),
+            .Evaluate(id) | .Print(.Some(id)) | .PrintRaw(id) | .Debug(id) | .Putc(id) | .Raise(id) => s.expr(p, types, id),
             .Push(slot, value) => {
                 s.read(types, slot)
                 s.expr(p, types, value)

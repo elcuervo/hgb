@@ -1,0 +1,47 @@
+namespace hgb
+
+priv fn taggable(ty: Type) -> bool { ty is .Text | .Int | .Array | Type.Poly }
+
+// Propagate demand backwards along value-flow edges, not ordinary type
+// requirements. Only a slot feeding an is_a? test can originate a union.
+// Once inferred, that representation also flows forward through aliases.
+priv fn join_poly(mut s: Inference, dest: u64, src: u64) -> bool {
+    let guarded = s.guards.contains(dest)
+    if guarded && s.guards.insert(src) { s.known += 1 }
+    let .Some(left) = s.types[dest] else { return false }
+    let .Some(right) = s.types[src] else { return false }
+    if left == right || !taggable(left) || !taggable(right) { return false }
+    if left == Type.Poly { return true }
+    if s.checking || (!guarded && right != Type.Poly) { return false }
+    s.types[dest] = .Some(Type.Poly)
+    s.known += 1
+    true
+}
+
+// Array payloads remain handles into the ordinary array pool. Strings are
+// owned by the tag; storing or projecting one must preserve the old value.
+priv const POLY_SUPPORT: str = """
+priv enum Tagged { Text(str), Integer(i64), Array(u64) }
+
+priv fn tagged_Text(v: Tagged) -> str {
+    match v { .Text(text) => text.clone(), _ => { assert false; "" } }
+}
+priv fn tagged_Integer(v: Tagged) -> i64 {
+    match v { .Integer(n) => n, _ => { assert false; 0 } }
+}
+priv fn tagged_Array(v: Tagged) -> u64 {
+    match v { .Array(id) => id, _ => { assert false; 0 } }
+}
+
+"""
+
+priv fn tag_name(ty: Type) -> str {
+    match ty { .Int => "Integer", .Array => "Array", .Text => "Text", _ => { assert false; "" } }
+}
+
+priv fn tagged(ty: Type, value: str, keep: bool) -> str {
+    let suffix = if keep && (ty is .Text | Type.Poly) { ".clone()" } else { "" }
+    if ty == Type.Poly { return "$value$suffix" }
+    let prefix = if ty == .Text && !keep { "move " } else { "" }
+    "Tagged.${tag_name(ty)}($prefix$value$suffix)"
+}

@@ -26,6 +26,13 @@ priv fn repeat_bytes(bytes: [u8], count: i64) -> std.bytes.Bytes {
     move data
 }
 
+priv fn repeat_text_value(s: str, count: i64) -> str {
+    assert count >= 0
+    if s.is_empty() { return "" }
+    assert count.to_u64() <= 9223372036854775807u64 / s.len()
+    std.text.repeat(s, count.to_u64())
+}
+
 priv fn text_repeat(mut buffers: Vec<Buffer>, s: str, count: i64, binary: bool) -> u64 {
     let id = buffers.len()
     buffers.push(Buffer { data: repeat_bytes(s, count), binary })
@@ -55,6 +62,19 @@ priv fn append_text(mut buffers: Vec<Buffer>, id: u64, s: str) -> u64 {
     buffers[id].binary = raw
     buffers[id].data.push_str(s)
     id
+}
+
+// Append one checked character without allocating a temporary Ruby string.
+@inline
+priv fn append_character(mut buffers: Vec<Buffer>, id: u64, s: str, i: i64) -> u64 {
+    let at = string_start(s, false, i)
+    assert at < s.len()
+    let b = s.byte(at)
+    if b < 128 {
+        buffers[id].data.push_byte(b)
+        return id
+    }
+    append_text(mut buffers, id, s[at..at + std.text.scalar_len(b)])
 }
 
 priv fn append_buffer(mut buffers: Vec<Buffer>, id: u64, src: u64) -> u64 {
@@ -203,6 +223,11 @@ priv fn buffer_slice(b: Buffer, start: i64, count: i64) -> str {
     buffer_text(b, at, end)
 }
 
+priv fn buffer_key(b: Buffer) -> str {
+    assert !b.binary || std.bytes.is_ascii(b.data)
+    buffer_text(b, 0, b.data.len())
+}
+
 priv fn text_strip(s: str) -> str {
     s.trim_bytes(|b| b == 0 || b == 32 || (b >= 9 && b <= 13))
 }
@@ -252,6 +277,81 @@ priv fn putc_bytes(bytes: [u8], binary: bool) needs { std.sys.Stdio } fails { st
 priv fn putc_text(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { putc_bytes(s, false)? }
 
 priv fn putc_buffer(b: Buffer) needs { std.sys.Stdio } fails { std.sys.IoError } { putc_bytes(b.data, b.binary)? }
+
+"""
+
+priv const SEARCH_SUPPORT: str = """
+// Ruby offsets and results count characters (bytes for ASCII-8BIT). A
+// missing start position is nil, even if the needle is empty.
+priv fn string_index(s: [u8], binary: bool, needle: [u8], other: bool, offset: i64) -> Option<i64> {
+    let _ = string_encoding(s, binary, needle, other)
+    let index = offset
+    if index < 0 { index += if binary { s.len().to_i64() } else { utf8_length(s) } }
+    if index < 0 || index > s.len().to_i64() { return .None }
+    let pos: u64 = 0
+    if binary { pos = index.to_u64() }
+    else {
+        for _ in 0i64..index {
+            if pos == s.len() { return .None }
+            pos += std.bytes.utf8_step(s, pos) ?? 1
+        }
+    }
+    while needle.len() <= s.len() - pos {
+        if std.bytes.starts_with(s[pos..s.len()], needle) { return .Some(index) }
+        if binary || s[pos] < 128 { pos += 1 }
+        else { pos += std.bytes.utf8_step(s, pos) ?? 1 }
+        index += 1
+    }
+    .None
+}
+
+"""
+
+priv const GSUB_SUPPORT: str = """
+// A String pattern is literal, but a String replacement still expands
+// Ruby's references to the match, its prefix and its suffix.
+priv fn text_gsub(s: str, pattern: str, replacement: str) -> str {
+    if !pattern.is_empty() && !replacement.contains("\\\\") { return s.replace(pattern, replacement) }
+    let out = ""
+    let pos: u64 = 0
+    loop {
+        let at = pos
+        if !pattern.is_empty() {
+            let .Ok(found) = try std.text.find_from(s, pattern, pos) else { break }
+            at = found
+        }
+        out.push(s[pos..at])
+        pos = at + pattern.len()
+        let start: u64 = 0
+        let i: u64 = 0
+        while i + 1 < replacement.len() {
+            if replacement.byte(i) != 92 { i += 1; continue }
+            out.push(replacement[start..i])
+            let reference = replacement.byte(i + 1)
+            if reference == 92 { out.push("\\\\") }
+            else if reference == '0' || reference == '&' { out.push(pattern) }
+            else if reference == 96 { out.push(s[0..at]) }
+            else if reference == 39 { out.push(s[pos..s.len()]) }
+            else if reference == 'k' && i + 2 < replacement.len() && replacement.byte(i + 2) == '<' { assert false }
+            else if reference != '+' && !(reference >= '1' && reference <= '9') {
+                i += 1
+                start = i - 1
+                continue
+            }
+            i += 2
+            start = i
+        }
+        out.push(replacement[start..replacement.len()])
+        if pattern.is_empty() {
+            if pos == s.len() { break }
+            let end = pos + std.text.scalar_len(s.byte(pos))
+            out.push(s[pos..end])
+            pos = end
+        }
+    }
+    out.push(s[pos..s.len()])
+    move out
+}
 
 """
 

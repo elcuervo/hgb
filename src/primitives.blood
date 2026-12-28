@@ -18,6 +18,10 @@ priv fn string_kind(ty: Type) -> str {
     if ty == .Buffer { "buffer" } else { "text" }
 }
 
+priv fn search_operand(types: Vec<Type>, id: u64) -> str {
+    if types[id] == .Buffer { "buffers[t$id].data, buffers[t$id].binary" } else { "t$id, false" }
+}
+
 priv fn repeat_string(types: Vec<Type>, id: u64, count: str, binary: bool) -> str {
     "${string_kind(types[id])}_repeat(mut buffers, t$id, $count, $binary)"
 }
@@ -29,6 +33,14 @@ priv fn primitive(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
         "mutable" | "b" => repeat_string(types, a, "1", name == "b"),
         "getbyte" => "${string_kind(types[a])}_getbyte(${string_ref(types, a)}, ${as_int(types, args[1])})",
         "setbyte" => "buffer_setbyte(mut buffers, t$a, ${as_int(types, args[1])}, ${as_int(types, args[2])})",
+        "include?" | "index" => {
+            let b = args[1]
+            if name == "include?" && types[a] == .Text && types[b] == .Text { return "t$a.contains(t$b)" }
+            let offset = if args.len() == 3 { as_int(types, args[2]) } else { "0" }
+            let suffix = if name == "include?" { ".is_some()" } else { "" }
+            "string_index(${search_operand(types, a)}, ${search_operand(types, b)}, $offset)$suffix"
+        },
+        "gsub" => "text_gsub(t$a, t${args[1]}, t${args[2]})",
         "start_with?" => {
             let b = args[1]
             "${string_kind(types[a])}_starts_${string_kind(types[b])}(${string_ref(types, a)}, ${string_ref(types, b)})"
@@ -49,8 +61,9 @@ priv fn primitive(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
             "float_power(${as_float(types, a)}, ${as_float(types, args[1])})"
         } else { "integer_power(${as_int(types, a)}, ${as_int(types, args[1])})" },
         "to_s" => if types[a] == .Maybe { "maybe_text(t$a)" } else { "std.text.show(t$a)" },
-        "key?" | "keys" => {
-            let prefix = if types[a] == .TextDict { "text_" } else { "" }
+        "key?" | "keys" | "delete" => {
+            let prefix = dict_prefix(types[a])
+            if name == "delete" { return "${prefix}dict_delete(mut collections, t$a, t${args[1]})" }
             if name == "keys" { "${prefix}dict_keys(mut collections, t$a)" }
             else { "${prefix}dict_has(collections, t$a, t${args[1]})" }
         },
@@ -119,7 +132,7 @@ priv fn putc_byte(value: i64) needs { std.sys.Stdio } fails { std.sys.IoError } 
 """
 
 priv fn output_statement(stmt: Statement) -> bool {
-    stmt is .Putc(_) | .Print(_) | .Debug(_) | .Raise(_)
+    stmt is .Putc(_) | .Print(_) | .PrintRaw(_) | .Debug(_) | .Raise(_)
 }
 
 priv fn has_builtin(p: Program, name: str) -> bool {

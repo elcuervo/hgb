@@ -14,7 +14,7 @@ priv enum Kind {
     Name, Constant, Number, Float, String, Words, True, False, Def, If, Else, End, Return, Puts,
     While, Until, Do, Unless, Then, Elsif, Raise, Pipe, Or, And, Break, Next, Range(bool), ArrayClass, Argv, Annotation, Arrow,
     Op(Operator), Assign, Update(Operator), Append, Scope, OrAssign, Instance, Predicate, Bang, Power, Semicolon,
-    Global, Rocket, Not, Numbered, Yield,
+    Global, Rocket, Not, Numbered, Yield, StringPart,
     Open, Close, LeftBracket, RightBracket, LeftBrace, RightBrace, Amp, Tilde, Colon, Dot, Comma, Newline, Eof,
 }
 
@@ -83,6 +83,9 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
     let line: u64 = 1
     let base: u64 = 0
     let annotation = false
+    // Inside #{...}, lex normal Ruby tokens. A brace in a hash or a block
+    // must pair with its own closing brace, not resume the outer string.
+    let interpolation: Vec<u64> = []
     while pos < source.len() {
         let c = source.byte(pos)
         let t = Token { kind: .Eof, start: pos, end: pos, line, column: pos - base + 1 }
@@ -135,8 +138,13 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
                 }
             }
             if !annotation && std.text.is_ascii_upper(c) && t.kind == .Name { t.kind = .Constant }
-        } else if c == '"' || c == '\'' {
-            while pos < source.len() && source.byte(pos) != c {
+        } else if c == '"' || c == '\'' || (c == '}' && !interpolation.is_empty() && interpolation[interpolation.len() - 1] == 0) {
+            let quote = if c == '}' { '"' } else { c }
+            if c == '}' { let _ = interpolation.try_pop(); t.kind = .StringPart }
+            else { t.kind = .String }
+            loop {
+                if pos == source.len() { fail diagnostic(t, "unterminated string") }
+                if source.byte(pos) == quote { pos += 1; break }
                 let b = source.byte(pos)
                 if b == '\n' { fail diagnostic(t, "unterminated string") }
                 if !runtime && b == '\\' {
@@ -146,15 +154,17 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
                     continue
                 }
                 if b == '\\' || b == 0 || b == '\r' { fail diagnostic(t, "unsupported string character or escape") }
-                if c == '"' && b == '#' && pos + 1 < source.len() {
+                if quote == '"' && b == '#' && pos + 1 < source.len() {
                     let next = source.byte(pos + 1)
-                    if next == '@' || next == '$' { fail diagnostic(t, "expected interpolation of a local variable") }
+                    if next == '@' || next == '$' { fail diagnostic(t, "expected braced interpolation") }
+                    if !runtime && next == '{' {
+                        interpolation.push(0)
+                        pos += 2
+                        break
+                    }
                 }
                 pos += 1
             }
-            if pos == source.len() { fail diagnostic(t, "unterminated string") }
-            pos += 1
-            t.kind = .String
         } else {
             let next: u8 = if pos < source.len() { source.byte(pos) } else { 0 }
             if !runtime && c == '$' && (std.text.is_ascii_alpha(next) || next == '_') {
@@ -163,14 +173,24 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
             } else if !runtime && c == '=' && next == '>' {
                 t.kind = .Rocket
                 pos += 1
-            } else if runtime && c == '%' && next == 'w' && pos + 1 < source.len() && source.byte(pos + 1) == '(' {
+            } else if c == '%' && next == 'w' && pos + 1 < source.len() &&
+                      ((runtime && source.byte(pos + 1) == '(') || (!runtime && (source.byte(pos + 1) is '(' | '[') &&
+                       (tokens.is_empty() || !(tokens[tokens.len() - 1].kind is .Name | .Constant | .Number | .Float |
+                           .Close | .RightBracket | .RightBrace | .Global | .Numbered)))) {
+                let open = source.byte(pos + 1)
+                let close = if open == '(' { ')' } else { ']' }
                 pos += 2
-                while pos < source.len() && source.byte(pos) != ')' {
-                    if source.byte(pos) is '\\' | '(' { fail diagnostic(t, "unsupported word list escape or nesting") }
+                let depth: u64 = 1
+                while depth > 0 {
+                    if pos == source.len() { fail diagnostic(t, "unterminated word list") }
+                    let b = source.byte(pos)
                     pos += 1
+                    if runtime && (b == '\\' || b == open) { fail diagnostic(t, "unsupported word list escape or nesting") }
+                    if b == '\\' && pos < source.len() && source.byte(pos) != '\n' { pos += 1 }
+                    else if b == open { depth += 1 }
+                    else if b == close { depth -= 1 }
+                    else if b == '\n' { line += 1; base = pos }
                 }
-                if pos == source.len() { fail diagnostic(t, "unterminated word list") }
-                pos += 1
                 t.kind = .Words
             } else if annotation && c == '-' && next == '>' {
                 t.kind = .Arrow
@@ -225,6 +245,11 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
                     _ => fail diagnostic(t, "unexpected character"),
                 }
             }
+        }
+        if !interpolation.is_empty() {
+            let depth = interpolation.len() - 1
+            if t.kind == .LeftBrace { interpolation[depth] += 1 }
+            if t.kind == .RightBrace { interpolation[depth] -= 1 }
         }
         t.end = pos
         tokens.push(t)

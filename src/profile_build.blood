@@ -25,7 +25,7 @@ priv fn profile_build(profile: str, path: str, rails: bool, output: str) -> u8 n
     let dir = std.r#test.TempDir.with_prefix("hgb-profile")?
     defer std.r#test.TempDir.close_quiet(move dir)
     std.sys.write_text(dir.join("package.blood")?, "Package { name: \"hgb\", entry: \"hgb.main\" }\n")?
-    for name in ["lexer", "parser", "infer", "fold", "runtime", "evaluate", "blocks", "features", "profile"] {
+    for name in ["lexer", "parser", "infer", "poly", "fold", "runtime", "evaluate", "blocks", "features", "profile"] {
         let file = "$name.blood"
         let source = std.sys.Fs.read(std.path.join(src, file))?
         std.sys.Fs.write(dir.join(file)?, source)?

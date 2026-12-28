@@ -68,7 +68,7 @@ test "unsupported input reports its source position" {
 }
 
 test "reject invalid literals and overflowing arithmetic" {
-    let cases = ["puts 'oops", "puts \"#{1}\"", "puts 010", "puts 1 +", "puts 9223372036854775808", "puts 9223372036854775807 + 1", "puts 5000000000 * 5000000000"]
+    let cases = ["puts 'oops", "puts \"#{1 + }\"", "puts 010", "puts 1 +", "puts 9223372036854775808", "puts 9223372036854775807 + 1", "puts 5000000000 * 5000000000"]
     for source in move cases { assert (try compile(move source)).is_err() }
 }
 

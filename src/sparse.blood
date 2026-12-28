@@ -45,15 +45,19 @@ priv fn array_filled(count: u64, value: Option<i64>) -> RArray {
     RArray { size: count }
 }
 
-priv fn array_range(first: i64, last: i64, exclusive: bool) -> RArray {
-    if last < first { return array_dense([]) }
+priv fn range_length(first: i64, last: i64, exclusive: bool) -> u64 {
+    if last < first { return 0 }
     // A range crossing zero can span more than i64.MAX, even before
     // counting the inclusive endpoint.
     let distance = if first < 0 && last >= 0 { first.unsigned_abs() + last.to_u64() }
         else { (last - first).to_u64() }
     let extra: u64 = if exclusive { 0 } else { 1 }
     assert distance <= ARRAY_MAX - extra
-    let count = distance + extra
+    distance + extra
+}
+
+priv fn array_range(first: i64, last: i64, exclusive: bool) -> RArray {
+    let count = range_length(first, last, exclusive)
     let data: Vec<i64> = Vec.with_capacity(count)
     for i in 0..count { data.push(first + i.to_i64()) }
     array_dense(move data)

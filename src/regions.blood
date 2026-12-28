@@ -38,6 +38,29 @@ priv fn local_arrays(p: Program, types: Vec<Type>, mut passes: Passes) -> Vec<bo
     move candidates
 }
 
+// String arrays can outlive a loop iteration only via a carried slot or
+// an object field: neither globals nor the other containers store them.
+// Rewind this pool before the next iteration, including after `next`, so
+// passing a fresh literal to a helper does not retain every prior literal.
+priv fn transient_strings(p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64) -> bool {
+    let fresh = false
+    let depth: u64 = 0
+    for i in at + 1..stmts.len() {
+        match stmts[i] {
+            .While(_, _) => depth += 1,
+            .EndLoop => { if depth == 0 { break }; depth -= 1 },
+            .Store(slot, _) => if types[slot] == .Strings { return false },
+            .Bind(id) => if types[id] == .Strings && p.nodes[id].expr is .Array(_) { fresh = true },
+            _ => {},
+        }
+    }
+    if !fresh { return false }
+    for layout in p.classes {
+        for field in layout.fields { if types[field] == .Strings { return false } }
+    }
+    true
+}
+
 // Compound arithmetic requires an existing integer and cannot grow a
 // non-aliased array. A plain assignment anywhere invalidates this proof:
 // it could create a hole or write nil even in a branch we haven't visited.

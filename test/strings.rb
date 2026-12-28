@@ -48,6 +48,49 @@ Dir.mktmpdir('hgb-strings') do |dir|
     puts text_copy
     puts LABEL[0] == 'x'
     puts LABEL[-2] == ':'
+    out = +""
+    letters = ["a", "é🌲", ""]
+    out << LABEL[0] << LABEL[1] << LABEL[-1]
+    puts out
+    puts letters[-2].length
+    puts letters[2].length
+    cache = {"first" => 42, "second" => "value", "third" => 3}
+    alias_cache = cache
+    count = 0
+    3.times do
+      key = +"first"
+      val = cache.delete(key)
+      count += val
+      cache[key] = val
+    end
+    p count
+    alias_cache.keys.each { |name| puts name }
+    p cache.delete("second")
+    p alias_cache["first"]
+    p cache.delete("missing")
+    missing = +"absent"
+    dropped = cache.delete(missing)
+    cache[missing] = dropped
+    p cache.key?(missing)
+    p cache[missing].nil?
+    p cache["first"] == 42
+    p cache["first"] == "42"
+    p cache.length
+    key = +"qx"
+    cache[key] = 12
+    key.setbyte(1, 121)
+    p cache.key?(key)
+    p cache["qx"]
+    cache[key] = key.setbyte(1, 122)
+    p cache["qz"]
+    p cache["qy"]
+    work = {"x" => 1, "b" => 2, "c" => 3}
+    p work.delete("x")
+    p work.delete("x")
+    work.each { |k, n| puts k; p n }
+    words = {"x" => "old"}
+    p words.delete("x")
+    p words.delete("x")
     puts unpack(LABEL)
     puts unpack('a2b')
     puts step(9)
@@ -124,7 +167,7 @@ Dir.mktmpdir('hgb-strings') do |dir|
     raise "#{mode}: #{out}#{err}" if status.success? || !out.empty?
   end
 
-  ['puts $unknown', '$n = "text"', 'h = {1 => "x"}', 'h = {"x" => 1, "y" => "a"}',
+  ['puts $unknown', '$n = "text"', 'h = {1 => "x"}', 'h = {"x" => 1, "y" => true}',
    'puts "x"[true]', 'puts "x"[2, false]', 'a = ["x"]; a[0] = 7'].each do |bad|
     File.write(file, bad)
     out, status = Open3.capture2e(hgb, '--check', file)

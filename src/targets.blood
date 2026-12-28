@@ -34,9 +34,10 @@ priv fn target_value(ty: Type, at: Token, wasm: bool) -> TargetValue fails { Com
 // The import-free service backend has no mutable pools or numeric runtime.
 priv fn check_service_features(p: Program, types: Vec<Type>) fails { CompileError } {
     for id in 0..types.len() {
-        if types[id] is .Float | .Buffer | .Pair | .Dict | .TextDict | .InputFile | .OutputFile |
-            .Strings | .Objects(_) | .MaybeObject(_) | .MaybeArray ||
-            p.nodes[id].expr is .Builtin(_, _) | .ArrayConstant(_) {
+        if types[id] is .Float | .Buffer | .Pair | .Dict | .TextDict | .MixedDict | .Entry | .InputFile | .OutputFile |
+            Type.MaybeObjects(_) |
+            .Strings | Type.Buffers | .Objects(_) | .MaybeObject(_) | .MaybeArray ||
+            p.nodes[id].expr is .Builtin(_, _) | .ArrayConstant(_) | .IsA(_, _) {
             fail diagnostic(p.nodes[id].at, "library targets require scalar Integer or bool operations")
         }
         if p.nodes[id].expr is .Length(arg) && types[arg] == .Text {

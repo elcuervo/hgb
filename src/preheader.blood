@@ -18,6 +18,79 @@ priv fn scan_operand(p: Program, types: Vec<Type>, changed: Vec<u64>, id: u64) -
     }
 }
 
+@derive(Copy)
+priv struct RepeatedScan { counter: u64, bound: u64, end: u64 }
+
+// A scan whose only outward effects are fully overwritten scalar results
+// is idempotent. At entry, forbid reads of every loop-carried value. Only
+// an unconditional assignment using independent inputs can lift that ban.
+// The counter itself must advance exactly once and be otherwise unobserved.
+priv fn repeated_scan(p: Program, types: Vec<Type>, locals: Vec<bool>, stmts: Vec<Statement>, at: u64) -> Option<RepeatedScan> {
+    let .While(test_id, false) = stmts[at] else { return .None }
+    let .Binary(.Lt, lhs, bound) = p.nodes[test_id].expr else { return .None }
+    let .Read(counter) = p.nodes[lhs].expr else { return .None }
+    if types[counter] != .Int || types[bound] != .Int { return .None }
+    let blocked: Vec<u64> = []
+    let depth: u64 = 0
+    let end = at + 1
+    let advanced = false
+    let scratch = false
+    while end < stmts.len() {
+        match stmts[end] {
+            .While(_, _) | .If(_, _) => depth += 1,
+            .EndLoop | .EndIf => {
+                if depth == 0 { break }
+                depth -= 1
+            },
+            .Bind(_) | .Else => {},
+            .Store(slot, _) => {
+                if slot == counter {
+                    if advanced || depth != 0 || !increments(p, stmts[end], counter) { return .None }
+                    advanced = true
+                }
+                if !blocked.contains(slot) { blocked.push(slot) }
+            },
+            .Write(slot, _, _, _) => {
+                // Locality alone is insufficient: scratch allocated outside
+                // the loop would still be observable on the next iteration.
+                if !locals[slot] || !(p.nodes[slot].expr is .Filled(_, _)) { return .None }
+                scratch = true
+            },
+            _ => return .None,
+        }
+        end += 1
+    }
+    if !advanced || !scratch || !scan_operand(p, types, blocked, bound) { return .None }
+    let fresh: Vec<u64> = []
+    for pos in (at + 1)..end {
+        match stmts[pos] {
+            .Bind(id) => {
+                if p.nodes[id].expr is .Filled(n, value) {
+                    if !locals[id] || !scan_operand(p, types, blocked, n) || !scan_operand(p, types, blocked, value) { return .None }
+                    fresh.push(id)
+                } else if !(types[id] is .Int | .Maybe | .Float) || !scan_operand(p, types, blocked, id) { return .None }
+                blocked.retain(|slot| slot != id)
+            },
+            .While(id, _) | .If(id, _) => {
+                if !scan_operand(p, types, blocked, id) { return .None }
+                depth += 1
+            },
+            .EndLoop | .EndIf => depth -= 1,
+            .Store(slot, rhs) => {
+                if slot == counter { continue }
+                if !(types[slot] is .Int | .Float | .Maybe) || !scan_operand(p, types, blocked, rhs) { return .None }
+                if depth == 0 { blocked.retain(|item| item != slot) }
+                else if blocked.contains(slot) { return .None }
+            },
+            .Write(slot, index, _, rhs) => {
+                if !fresh.contains(slot) || !scan_operand(p, types, blocked, index) || !scan_operand(p, types, blocked, rhs) { return .None }
+            },
+            _ => {},
+        }
+    }
+    .Some(RepeatedScan { counter, bound, end })
+}
+
 priv fn invariant_scan(p: Program, types: Vec<Type>, locals: Vec<bool>, stmts: Vec<Statement>, at: u64) -> Option<Preheader> {
     let .While(condition, false) = stmts[at] else { return .None }
     let .Binary(_, a, b) = p.nodes[condition].expr else { return .None }

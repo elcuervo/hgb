@@ -53,9 +53,6 @@ priv fn dead_floats(p: Program, types: Vec<Type>, mut passes: Passes) -> Vec<boo
     let u = FloatUses { dead: Vec.filled(types.len(), false), owner: Vec.filled(types.len(), .None) }
     u.scan(p, types, p.main)
     for f in p.functions { u.scan(p, types, f.statements) }
-    for node in p.nodes {
-        if node.expr is .Template(_, slots) { for slot in slots { u.dead[slot] = false } }
-    }
     loop {
         let changed = false
         for id in 0..types.len() {

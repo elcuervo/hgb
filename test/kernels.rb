@@ -37,6 +37,52 @@ Dir.mktmpdir('hgb-kernels') do |dir|
     p assigned
     puts sum(-1, 0)
     puts sum(4, 3)
+    def repeated(rounds, n)
+      r = 1
+      result = 7
+      while r < rounds
+        r += 1
+        result = 0
+        scratch = Array.new(n, 3)
+        i = 0
+        while i < n
+          if scratch[i] == 3
+            scratch[i] = i
+            result += scratch[i]
+          end
+          i += 1
+        end
+      end
+      p r
+      result
+    end
+    p repeated(0, -1)
+    p repeated(5, 4)
+    # A loop-carried accumulator and mutable external storage both veto reuse.
+    r = 0
+    total = 3
+    while r < 6
+      temp = Array.new(1, 1)
+      temp[0] = total
+      total += temp[0]
+      r += 1
+    end
+    p total
+    a = Array.new(1, 5)
+    i = 0
+    while i < 5
+      a[0] += 1
+      i += 1
+    end
+    p a[0]
+    i = 0
+    while i < 3
+      tmp = Array.new(1, 0)
+      tmp[0] = i
+      total = tmp[0] + 7
+      i += 1
+    end
+    p total
     def tick(a)
       a[0] += 1
       a[0] + 1

@@ -1,15 +1,17 @@
 namespace hgb
 
 priv const COLLECTION_SUPPORT: str = """
-// Map preserves insertion order on replacement. No removal, so its dense
-// keys and values can be indexed directly without snapshotting each loop.
+// Replacement preserves insertion order; deletion uses shift_remove, not
+// swap removal. Dense key/value indexing requires stable iteration slots.
 priv struct Dict {
     entries: Map<str, i64> = Map.new()
     iterators: u64 = 0
 }
 
 priv struct Collections {
+    mixed: Vec<Map<str, HashEntry>> = []
     strings: Vec<Vec<str>> = []
+    buffers: Vec<Vec<u64>> = []
     dicts: Vec<Dict> = []
     text_dicts: Vec<Map<str, str>> = []
 }
@@ -34,6 +36,21 @@ priv fn strings_at(items: Vec<str>, i: i64) -> str {
 
 @inline
 priv fn strings_read(c: Collections, id: u64, i: i64) -> str { strings_at(c.strings[id], i) }
+
+// Dense mutable-string arrays store only handles. Do not copy the bytes
+// when a method returns a buffer, a block yields it or an index aliases it.
+@inline
+priv fn buffers_read(items: Vec<u64>, i: i64) -> u64 {
+    assert i >= -items.len().to_i64() && i < items.len().to_i64()
+    items[array_index(items.len(), i)]
+}
+
+@inline
+priv fn buffers_write(mut items: Vec<u64>, i: i64, value: u64) {
+    assert i >= -items.len().to_i64() && i <= items.len().to_i64()
+    let at = array_index(items.len(), i)
+    if at == items.len() { items.push(value) } else { items[at] = value }
+}
 
 @inline
 priv fn strings_write(mut items: Vec<str>, i: i64, move value: str) {
@@ -102,6 +119,59 @@ priv fn dict_write(mut c: Collections, id: u64, key: str, value: i64) {
     if c.dicts[id].entries.modify(key, |mut old| { old = value }) { return }
     assert c.dicts[id].iterators == 0
     c.dicts[id].entries.insert(key.clone(), value)
+}
+
+priv fn dict_delete(mut c: Collections, id: u64, key: str) -> Option<i64> {
+    assert c.dicts[id].iterators == 0
+    c.dicts[id].entries.shift_remove(key)
+}
+
+priv fn text_dict_delete(mut c: Collections, id: u64, key: str) -> HashEntry {
+    let .Some(text) = c.text_dicts[id].shift_remove(key) else { return .Nil }
+    .Text(move text)
+}
+
+@derive(Eq)
+priv enum HashEntry { Number(i64), Text(str), Nil }
+
+@inline
+priv fn entry_number(entry: HashEntry) -> i64 {
+    let .Number(n) = entry else { assert false; return 0 }
+    n
+}
+
+priv fn entry_optional(value: Option<i64>) -> HashEntry {
+    if value is .Some(n) { .Number(n) } else { .Nil }
+}
+
+priv fn mixed_dict_new(mut c: Collections) -> u64 {
+    let id = c.mixed.len()
+    c.mixed.push(Map.new())
+    id
+}
+
+priv fn mixed_dict_keys(mut c: Collections, id: u64) -> u64 {
+    let keys = c.mixed[id].keys()
+    strings_new(mut c, move keys)
+}
+
+@inline
+priv fn mixed_dict_has(c: Collections, id: u64, key: str) -> bool { c.mixed[id].contains(key) }
+
+@inline
+priv fn mixed_dict_delete(mut c: Collections, id: u64, key: str) -> HashEntry {
+    c.mixed[id].shift_remove(key) ?? .Nil
+}
+
+// A delete followed by reinsertion is an ordered touch. If already last,
+// neither the entry nor the key needs to move. A miss inserts a nil value.
+@inline
+priv fn mixed_touch(mut map: Map<str, HashEntry>, key: str) -> HashEntry {
+    let n = map.len()
+    if n > 0 && map.keys_view()[n - 1] == key { return map.values_view()[n - 1].clone() }
+    let result = map.shift_remove(key) ?? HashEntry.Nil
+    map.insert(key.clone(), result.clone())
+    move result
 }
 
 priv fn dict_keys(mut c: Collections, id: u64) -> u64 {

@@ -26,6 +26,7 @@ priv fn file_puts(fd: std.os.Fd, s: str) needs { std.sys.Fs } fails { std.sys.Io
 """
 
 priv fn needs_inspect_text(p: Program, types: Vec<Type>) -> bool {
+    if types.contains(.Entry) { return true }
     if !types.contains(.Text) { return false }
     for stmt in p.main { if stmt is .Debug(id) && types[id] == .Text { return true } }
     for f in p.functions {
