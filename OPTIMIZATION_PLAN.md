@@ -1,0 +1,103 @@
+# hgb optimization plan
+
+**First change:** infer capacity for a fresh integer array populated by a counted loop. Then specialize in-bounds updates. Keep the general emitter as a fallback; no new Ruby semantics are implied by an optimized build. See [PLAN.md](PLAN.md) for the separate Rails verification and boot roadmap.
+
+## Baseline and scope
+
+hgb `2d26e747bf`, Blood 0.0.25, [Spinel 2026.12.22.1](https://github.com/matz/spinel/releases/tag/2026.12.22.1) (`955e161b4b`, Apple Clang 21), CRuby 4.0.10 as output oracle, Apple M5 Pro, arm64 macOS. Default compiler settings. These are selected integer kernels, not a Ruby compatibility score, Rails throughput or a comparison of interpreter speeds.
+
+Median milliseconds; lower is better. Native: Hyperfine 2, fresh process, three warmups and 15 measured runs, no shell, output discarded. WASI: Node 24.22.3, module compiled once, five warmups and 15 measured runs, alternating order, new WASI context and instance each time, stdout to `/dev/null`. The WASI numbers exclude Node startup and module compilation. Compare **within** a target, not across the two timing methods. Every timed binary first exited successfully and matched CRuby stdout byte for byte.
+
+| Workload | hgb native | Spinel native | hgb WASI | Spinel WASI |
+|---|---:|---:|---:|---:|
+| hgb `loop`, 4M dependent updates | 13.326 | 12.614 | 14.948 | overflow |
+| hgb `arrays`, 500k items × 6 passes | 4.065 | 3.617 | 4.422 | overflow |
+| hgb `puts`, 50k identical integers | 1.069 | 3.268 | 0.130 | 3.642 |
+| Spinel `bm_nested_loop` | 1.116 | 1.196 | 0.063 | 0.430 |
+| Spinel `bm_tak` | 9.381 | 10.220 | 13.105 | 19.142 |
+| Spinel `bm_tarai` | 7.583 | 8.103 | 8.775 | 13.787 |
+| CRuby `app_fib`, result printed | 11.632 | 9.243 | 9.789 | 13.655 |
+| RubyBench `send_rubyfunc_inline`, extracted | 3.298 | 3.697 | 3.997 | overflow |
+| RubyBench `loops-times`, adapted | 9.438 | 18.026 | 17.528 | 28.561 |
+
+A second native measurement alternated launch order across 21 pairs after four warmups, using Ruby `system` and a monotonic clock. It retained the large output and indexed-loop wins (2.07× and 1.78× respectively), and the array and Fibonacci losses. The dependent loop changed leader, and the dispatch and nested-loop leads shrank to ~2%. Treat those three as inconclusive. Constant-trip loops may be simplified by the backend. Repeated `puts` exercises formatting and buffering, not terminal throughput.
+
+The nine uncompressed WASI modules were 15,742–23,412 bytes for hgb and 710,539–947,526 bytes for Spinel. The latter supports a broader runtime; do not extrapolate this size difference to arbitrary applications. Spinel's `wasm32-wasi` uses 32-bit integers here: the recurrence raised on multiplication; the array and dispatch reductions raised on addition. No overflow run was timed. hgb kept checked signed 64-bit integers, not Ruby bignums.
+
+## Passes, in order
+
+### 1. Capacity inference and versioned array facts
+
+A disposable experiment on `bench/arrays.rb` changed only the emitted Blood. Each variant matched the three CRuby output lines on native and WASI. These are **not implemented compiler passes**. The control was timed again in the same series.
+
+| Cumulative variant | Native median (ms) | Peak RSS (MiB) |
+|---|---:|---:|
+| Existing emitter | 4.194 | 8.75 |
+| Reserve 500,000 before the first push | 3.755 | 5.55 |
+| Direct indexed store and forward stored value to sum | 3.425 | 5.56 |
+| Also cache length outside inner loop | 3.387 | 5.55 |
+| Spinel, original Ruby | 3.667 | 6.97 |
+
+- [ ] In `src/compiler.blood`, recognize `a = []; i = 0; while i < N; a << expr; i += 1; end` structurally. Require a stable nonnegative bound, one unconditional append per iteration, no escape or effectful calls, and checked count-to-byte arithmetic. Start with small literal bounds under a memory cap. Emit `reserve(N)` on the new vector, not `Array.new(N, value)`. Do not evaluate the bound early or twice. Never recognize a benchmark by name or literal value.
+- [ ] Track array **identity**, a length version and a content version rather than invalidating everything after each store. Assignment aliases the identity; append or an unresolved call kills both facts. Proven in-bounds element stores kill content facts but preserve length. A read may reuse the stored value only for the same identity and index with no intervening observable effect. Keep checked Blood indexing; first eliminate Ruby negative-index conversion and append dispatch, not the final memory safety check.
+- [ ] Compare generated binaries with optimizations on/off and CRuby on 0, 1, 31, 32, 33 and 500,000 elements. Include aliases passed twice, a callee that pushes, negative indices, a write at length, repeated writes and mutations inside the index or value expression. For sparse reads/writes, overflow and unsupported Ruby behavior compare **trap class and prior output** with unoptimized hgb, not CRuby's `nil` semantics.
+- [ ] Ship gate: median RSS below 6 MiB on this fixture and machine, ≥10% native speedup on two sizes, no output differences on either target and no >5% stable regression on `times` or small arrays. Test each subpass separately. Length hoisting alone is a low priority given the small measured delta.
+
+### 2. Make fast paths explainable and independently checkable
+
+- [ ] Add an opt-in optimization report to `--inspect` in `src/inspect.blood`. For each candidate record the source span, alias identities, induction interval, side-effect assumptions, chosen rewrite or rejection reason. Bind facts to the typed program, not just source text. Recheck them locally before emitting a fast path; unknown means use the existing lowering.
+- [ ] Extend `src/model.blood` with two independent transition functions: ordinary dense-array execution and the candidate pass. Use Blood `verify` to enumerate short traces with two aliases, lengths 0–3 and indices around both ends. Compare results, mutations, output order and traps. Deliberately remove one invalidation and require a witness. Turn minimal witnesses into CRuby or hgb regression cases as appropriate. A finite model catches mistakes; it does not prove the rewrite for all inputs.
+- [ ] Add pass-level bisection using stable decision IDs so a failing `--diff` can isolate the first unsafe rewrite. Preserve source and inputs in the reproducer, never silently run a Ruby fallback in production.
+
+### 3. Specialize arithmetic by proven range, not method name
+
+- [ ] Propagate integer intervals and signs through `src/infer.blood` into code generation, with widening at loop back-edges. For `%` with proven positive divisor and nonnegative dividend, try unsigned remainder; otherwise retain floor remainder, including zero and `INT64_MIN % -1` handling. Keep intermediate multiplication checked even if the final remainder fits.
+- [ ] Study the native Fibonacci loss using emitted IR and call counts. Compare checked recursive lowering with a worker specialized to a proven argument range. Only split out a worker when it reduces checks or spills; do not replace recursion with memoization, precompute a constant benchmark answer, or change stack/error behavior. Include Tak and Tarai as negative controls.
+- [ ] Gate on checked outputs for negative operands, both integer limits, zero divisors and dynamic seeds. Measure native and WASI independently. Keep i64 on WASI unless **all intermediates** fit a narrower type; benchmark overflow cases are mandatory negative tests.
+
+### 4. Compile whole Ruby regions instead of crossing a bridge per scalar
+
+- [ ] Use typed call-graph summaries to find pure regions between I/O or Active Record calls. Compare scalar versus batched Rails service entry points at 1, 8, 64 and 1,024 rows. A prior 200k-call Ledger pricing probe was slower through the native bridge (12.48 vs 11.52 ms); measure conversion costs, database-backed request latency and native time separately.
+- [ ] For the experimental Blood interpreter, count back-edges and observe argument types **offline**. Feed a profile into the next AOT build, not into a runtime code generator. Enter compiled regions only after checking receiver identity, method version and shape. If a guard fails, stay in the interpreter before any effects. Never replay a write, callback or external call. Validate method redefinition and alias changes with differential traces.
+- [ ] Prioritize `Integer#times`, `elsif`, explicit returns, numeric separators and harness load-time branches. Lower a `times` block only when capture, control flow and receiver semantics are supported. Replace the adapted RubyBench `loops-times` with the original body and require its own result assertion. Track original-file coverage separately from kernel speed.
+
+### 5. Make small deployment targets a supported interface
+
+- [ ] Expose the existing emit-to-Blood route as explicit WASI and library targets. Reject unsupported host dependencies before linking. Define a typed export manifest with argument widths, trap protocol and required imports; generate C and JavaScript bindings from that single manifest.
+- [ ] Keep separate baselines for cold compilation, host startup, fresh instantiation and repeated calls to one instance. Test no-import modules, i64 BigInt arguments and results, signed boundaries, a deliberate trap, reset after failure and large stdout. Report artifact bytes before and after optional stripping.
+- [ ] Feasibility check already run: remove the generated CLI `main` from `bench/loop.rb`'s Blood output, retain `rb_advance` unchanged and add `@export("advance") pub fn advance(n: i64) -> i64 { rb_advance(n) }` with a matching FFI grant. A C caller linked to a 118,333-byte dylib and Node loaded a 2,561-byte import-free `wasm32-unknown-unknown` module. Both returned `111912599` for 4,000,000; the C caller also checked `blood_last_trap_code()`. This used a manual wrapper, not an hgb CLI flag.
+
+## Reproducing the comparison
+
+Use [CRuby `benchmark/`](https://github.com/ruby/ruby/tree/9a767755cb013123d0b52d530299a767bc17e5a4/benchmark), [RubyBench](https://github.com/ruby/ruby-bench/tree/ad736c2140ac3baa10b7fab4ed18f760f27a47d9/benchmarks) and [Spinel's benchmark directory](https://github.com/matz/spinel/tree/955e161b4b/benchmark). Keep the exact same input for both compilers.
+
+- Run `./hgb run FILE --diff` on untouched CRuby `app_fib.rb` and `app_tak.rb`. They normally print nothing. For timing `app_fib.rb`, change only the last call to `puts fib(34)` so the result is observable. The three Spinel workloads in the table are unmodified. Spinel also ran `bm_ackermann`, `bm_fib`, `bm_inline`, `bm_loops_times` and `bm_sieve` against CRuby; hgb rejected those five. CRuby `app_factorial`, `app_tarai`, `loop_whileloop2`, `so_ackermann`, `so_nested_loop` and `so_sieve` also failed hgb's frontend.
+- The complete RubyBench loader uses top-level conditional loading that `hgb run --check` rejects at `lib/harness/loader.rb:10` for `fib`, `send_rubyfunc_inline`, `loops-times`, `nbody` and `optcarrot`. CRuby ran the first four with `HARNESS=once`. The dispatch kernel keeps lines 6–20 of `send_rubyfunc_inline.rb`, followed by `puts send_rubyfunc_inline_driver(10000000)`. For `loops-times`, use locals `u = 5`, `r = 7`, `a = Array.new(10000, 0)`, replace both `4000.times` loops with `while` loops from 0 to 3999, preserve the two additions and print `a[r]`. Expected outputs: `200000040000000` and `8007`. These are **not** passes of the RubyBench harness.
+- Use `nix develop`, the release Spinel compiler and its WASI runtime (`make wasm-rt` with WASI SDK 35). For Blood set `BLOOD_CC` and `BLOOD_WASM_LD` to unwrapped Clang and wasm-ld 21.1.8 with wasm32 support. From the hgb root, for each trusted input:
+
+```sh
+set -eu
+file=bench/puts.rb
+out=$(mktemp -d)
+ruby --disable-gems "$file" > "$out/ref"
+./hgb "$file" -o "$out/hgb"
+spinel "$file" -o "$out/spinel"
+for exe in hgb spinel; do
+  "$out/$exe" > "$out/$exe.out"
+  cmp "$out/ref" "$out/$exe.out"
+done
+hyperfine -N --warmup 3 --runs 15 "$out/hgb" "$out/spinel"
+./hgb "$file" > "$out/main.blood"
+printf 'Package { name: "program", entry: "program.main" }\n' > "$out/package.blood"
+(cd "$out" && blood build program.main --target wasm32-wasip1 -o hgb.wasm)
+spinel --target=wasm32-wasi "$file" -o "$out/spinel.wasm"
+for exe in hgb spinel; do
+  node -e 'const {WASI}=require("node:wasi"), w=new WASI({version:"preview1",args:["app"]});
+    const mod=new WebAssembly.Module(require("node:fs").readFileSync(process.argv[1]));
+    process.exitCode=w.start(new WebAssembly.Instance(mod,w.getImportObject()))' \
+    "$out/$exe.wasm" > "$out/$exe.wasi"
+  cmp "$out/ref" "$out/$exe.wasi"
+done
+```
+
+For WASI timing keep `mod` outside the timer, create `w` inside it, use a pre-opened `/dev/null` descriptor for `stdout` and check each exit code. Do not compare timings for a failed module. Run `examples/fib.rb` and `examples/typed.rb` as additional hgb WASI checks for multiple lines, booleans, strings and aliased arrays.
