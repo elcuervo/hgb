@@ -231,7 +231,7 @@ priv fn emit_local_split(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, 
         e.line("let v$id = split_parts($source, $delim)")
         return
     }
-    let text = if p.nodes[args[0]].expr is .Builtin("strip", inner) && types[inner[0]] == .Text {
+    let text = if p.nodes[args[0]].expr is .Builtin("strip", inner) && inner.len() == 1 && types[inner[0]] == .Text {
         let source = e.borrow_text(p, types, inner[0], true)
         "stripped($source)"
     } else { e.borrow_text(p, types, args[0], true) }
@@ -300,7 +300,11 @@ priv fn Emitter.narrow(mut e: Emitter, id: u64, slot: u64, source: Type, ty: Typ
 priv fn Emitter.hash_key(mut e: Emitter, p: Program, types: Vec<Type>, key: u64) {
     if types[key] == .Text {
         if p.nodes[key].expr is .Read(slot) { e.line("let t$key: view str = v$slot") }
-        else { e.expr(p, types, key) }
+        else if p.nodes[key].expr is .Index(array, index) && types[array] == .Strings && p.nodes[array].expr is .Read(src) {
+            let items = if e.locals[src] { "v$src" } else { "collections.strings[v$src]" }
+            e.expr(p, types, index)
+            e.line("let t$key: view str = string_item($items, ${as_int(types, index)})")
+        } else { e.expr(p, types, key) }
         return
     }
     if p.nodes[key].expr is .Read(slot) && e.keys[slot] {
@@ -313,6 +317,21 @@ priv fn Emitter.hash_key(mut e: Emitter, p: Program, types: Vec<Type>, key: u64)
     e.line("buffer_key(buffers[t$key])")
     e.depth -= 1
     e.line("}")
+}
+
+priv fn emit_guarded_count(mut e: Emitter, p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64, binding: Option<u64>) -> bool {
+    let .Some(add) = guarded_count(p, types, stmts, at, binding) else { return false }
+    let enabled = e.passes.opts.forward
+    let apply = choose_pass(mut e.passes, p, add.cond, "forward", enabled, true)
+    if e.passes.opts.explain { e.passes.report.push("guarded integer hash update; stable key and effect-free operands\n") }
+    if !apply { return false }
+    let key = binding ?? add.key
+    e.hash_key(p, types, key)
+    e.expr(p, types, add.delta)
+    e.expr(p, types, add.initial)
+    e.line("dict_add(mut collections.dicts[v${add.dict}], t$key, t${add.delta}, .Some(t${add.initial}))")
+    invalidate(mut e.passes)
+    true
 }
 
 priv fn emit_slice_operands(mut e: Emitter, p: Program, types: Vec<Type>, args: Vec<u64>) -> str {
@@ -429,7 +448,8 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
         .Builtin("hash", args) => {
             let text = types[id] == .TextDict
             let prefix = dict_prefix(types[id])
-            e.line("let t$id = ${prefix}dict_new(mut collections)")
+            if text { e.line("let t$id = text_dict_new(mut collections, ${args.len() / 2})") }
+            else { e.line("let t$id = ${prefix}dict_new(mut collections)") }
             let i: u64 = 0
             while i < args.len() {
                 let key = args[i]
@@ -439,7 +459,7 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
                 if types[id] == .MixedDict {
                     e.line("collections.mixed[t$id].insert(move t$key, ${entry_value(types[value], value)})")
                 } else if text { e.line("text_dict_write(mut collections, t$id, move t$key, move t$value)") }
-                else { e.line("dict_write(mut collections, t$id, t$key, ${as_int(types, value)})") }
+                else { e.line("collections.dicts[t$id].entries.insert(move t$key, ${as_int(types, value)})") }
                 i += 2
             }
         },
@@ -1208,6 +1228,36 @@ priv fn Emitter.cycle_sum_loop(mut e: Emitter, p: Program, types: Vec<Type>, id:
     invalidate(mut e.passes)
 }
 
+// Each prefix is an arithmetic progression across trips, even with mixed
+// signs. Execute the first and last bodies in order to check both extremes.
+// Bias signed values into 0..u64.MAX so checked translations can cross zero
+// even when the distance itself would overflow a signed integer.
+priv fn Emitter.stable_steps(mut e: Emitter, p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64, series: Progression, bound: u64) {
+    let i = "v${series.counter}"
+    let total = "v${series.total}"
+    e.expr(p, types, bound)
+    e.line("while $i < t$bound {")
+    e.depth += 1
+    e.line("let before = ($total ^ std.i64.MIN).to_u64()")
+    for pos in at + 1..series.end - 1 {
+        let .Store(_, value) = stmts[pos] else { continue }
+        e.expr(p, types, value)
+        e.line("$total = t$value")
+    }
+    e.line("$i += 1")
+    e.line("if $i < t$bound {")
+    e.line("    let last = t$bound - 1")
+    e.line("    let skip = (last ^ std.i64.MIN).to_u64() - ($i ^ std.i64.MIN).to_u64()")
+    e.line("    let after = ($total ^ std.i64.MIN).to_u64()")
+    e.line("    let next = if after >= before { after + (after - before) * skip }")
+    e.line("               else { after - (before - after) * skip }")
+    e.line("    $total = next.to_i64() ^ std.i64.MIN")
+    e.line("    $i = last")
+    e.line("}")
+    e.depth -= 1
+    e.line("}")
+}
+
 priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: Vec<Statement>) {
     let chains: Map<u64, Chain> = Map.new()
     if e.objects && e.wide.slots.is_empty() {
@@ -1274,6 +1324,13 @@ priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                         e.line("let v$id = std.sys.Fs.open(t$path, .Truncate)?")
                         e.line("defer std.sys.close_quiet(move v$id)")
                     }
+                    continue
+                }
+                if types[id] == .Text && e.wide.slots.is_empty() && !e.passes.facts[id].assigned &&
+                        e.passes.opts.forward && e.passes.count < e.passes.opts.limit &&
+                        p.nodes[id].expr is .Index(array, _) && types[array] == .Strings && p.nodes[array].expr is .Read(_) &&
+                        emit_guarded_count(mut e, p, types, stmts, at + 1, .Some(id)) {
+                    skip = at + 6
                     continue
                 }
                 if !e.keys.is_empty() && e.keys[id] && p.nodes[id].expr is .Builtin("mutable", args) {
@@ -1380,6 +1437,10 @@ priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                 rebind(mut e.passes, slot, types[slot])
             },
             .If(condition, inverted) => {
+                if e.collections && e.wide.slots.is_empty() && emit_guarded_count(mut e, p, types, stmts, at, .None) {
+                    skip = at + 5
+                    continue
+                }
                 e.expr(p, types, condition)
                 invalidate(mut e.passes)
                 let neg = if inverted { "!" } else { "" }
@@ -1484,20 +1545,28 @@ priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                         continue
                     }
                 }
-                if progression(p, types, e.passes.facts, stmts, at) is .Some(series) && !wide_slot(e.wide, series.total) && !wide_slot(e.wide, series.counter) {
+                if progression(p, types, e.passes.facts, stmts, at) is .Some(series) &&
+                        !wide_slot(e.wide, series.total) && !wide_slot(e.wide, series.counter) &&
+                        (e.wide.slots.is_empty() || series.steps is .Monotone(_, _)) {
                     let enabled = e.passes.opts.reduction
                     let apply = choose_pass(mut e.passes, p, condition, "reduction", enabled, true)
-                    if e.passes.opts.explain { e.passes.report.push("monotone steps, checked delta for at most ${series.bound} iterations\n") }
-                    if apply {
-                        let i = series.counter
-                        let end = series.bound
-                        e.line("if v$i < $end {")
-                        e.line("    v${series.total} += ($end - v$i) * (${series.delta})")
-                        e.line("    v$i = $end")
-                        e.line("}")
-                        skip = series.end + 1
-                        continue
+                    match series.steps {
+                        .Monotone(end, delta) => {
+                            if e.passes.opts.explain { e.passes.report.push("monotone steps, checked delta for at most $end iterations\n") }
+                            if apply {
+                                let i = series.counter
+                                e.line("if v$i < $end {")
+                                e.line("    v${series.total} += ($end - v$i) * ($delta)")
+                                e.line("    v$i = $end")
+                                e.line("}")
+                            }
+                        },
+                        .Stable(bound) => {
+                            if e.passes.opts.explain { e.passes.report.push("stable steps, checked first and last prefixes\n") }
+                            if apply { e.stable_steps(p, types, stmts, at, series, bound) }
+                        },
                     }
+                    if apply { skip = series.end + 1; continue }
                 }
                 if e.arrays && e.wide.slots.is_empty() && reduction(p, types, stmts, at) is .Some(r) {
                     let enabled = e.passes.opts.reduction
@@ -1595,6 +1664,26 @@ priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                 e.push_item(types, types[array], "v$array", value)
             },
             .Write(array, index, op, value) => {
+                if (types[array] == .Dict || (types[array] == .Array && !e.fixed[array])) && e.wide.slots.is_empty() &&
+                        count_add(p, types, array, index, op, value) is .Some(add) {
+                    let enabled = e.passes.opts.forward
+                    let apply = choose_pass(mut e.passes, p, value, "forward", enabled, true)
+                    if e.passes.opts.explain { e.passes.report.push("indexed integer addition; no intervening effects\n") }
+                    if apply {
+                        if types[array] == .Dict {
+                            e.hash_key(p, types, index)
+                            e.expr(p, types, add.delta)
+                            e.line("dict_add(mut collections.dicts[v$array], t$index, t${add.delta}, .None)")
+                        } else {
+                            e.expr(p, types, index)
+                            e.expr(p, types, add.delta)
+                            e.line("let stored$value = array_add(mut ${e.array(array)}, ${as_int(types, index)}, t${add.delta})")
+                            let access = array_access(e.passes, p, array, index)
+                            record_write(mut e.passes, access, value)
+                        }
+                        continue
+                    }
+                }
                 if dict_type(types[array]) {
                     // Evaluate the key first but snapshot its bytes only at
                     // the store: the RHS may mutate it through an alias.
@@ -1972,6 +2061,13 @@ priv fn generate(p: Program, types: Vec<Type>, opts: PassOptions) -> Emitter {
         e.out.push(BUFFER_SUPPORT)
         if has_builtin(p, "index") || (e.buffers && has_builtin(p, "include?")) { e.out.push(SEARCH_SUPPORT) }
         if has_builtin(p, "gsub") { e.out.push(GSUB_SUPPORT) }
+        for node in p.nodes {
+            if node.expr is .Builtin(name, args) && (name is "strip" | "lstrip" | "rstrip") &&
+                (args.len() > 1 || types[args[0]] == .Buffer) {
+                e.out.push(SELECTOR_SUPPORT)
+                break
+            }
+        }
     }
     if needs_inspect_text(p, types) { e.out.push(INSPECT_TEXT_SUPPORT) }
     if e.arrays && (e.buffers || types.contains(.Text)) && has_builtin(p, "bytes") { e.out.push(BYTES_SUPPORT) }
@@ -1988,6 +2084,7 @@ priv fn generate(p: Program, types: Vec<Type>, opts: PassOptions) -> Emitter {
     if has_builtin(p, "power") { e.out.push(INT_POWER_SUPPORT) }
     if !p.classes.is_empty() { e.pool_types(p, types) }
     if e.arrays || e.floats || e.references || types.contains(.Strings) || types.contains(Type.Buffers) { e.out.push(ARRAY_SUPPORT) }
+    if e.arrays { e.out.push(ARRAY_COUNT_SUPPORT) }
     if types.contains(.Rows) { e.out.push(ROW_SUPPORT) }
     if has_builtin(p, "inspect") && e.arrays { e.out.push(ARRAY_INSPECT_SUPPORT) }
     if e.floats { e.out.push(FLOAT_ARRAY_SUPPORT) }

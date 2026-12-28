@@ -14,6 +14,42 @@ priv fn entry_value(ty: Type, id: u64) -> str {
 
 priv fn dict_type(ty: Type) -> bool { ty is .Dict | .TextDict | .MixedDict }
 
+// A key taken from a string array can be borrowed for the entire update
+// if the guard and its two arms are its only consumers.
+priv fn only_count_key(p: Program, slot: u64, guard: u64, hit: u64, read: u64, miss: u64) -> bool {
+    if !reads_slot(p, guard, slot) { return false }
+    for id in 0..p.nodes.len() {
+        if id == guard || id == hit || id == read || id == miss { continue }
+        if reads_slot(p, id, slot) || (p.nodes[id].expr is .Narrow(src, _) && src == slot) { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct GuardedCount { cond: u64, dict: u64, key: u64, delta: u64, initial: u64 }
+
+priv fn guarded_count(p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64, binding: Option<u64>) -> Option<GuardedCount> {
+    if at + 4 >= stmts.len() || !(stmts[at + 2] is .Else) || !(stmts[at + 4] is .EndIf) { return .None }
+    let .If(cond, inverted) = stmts[at] else { return .None }
+    let (base, key) = match p.nodes[cond].expr {
+        .Builtin("key?", args) => {
+            if types[args[0]] != .Dict { return .None }
+            (args[0], args[1])
+        },
+        .Index(a, b) => (a, b),
+        _ => return .None,
+    }
+    let .Read(dict) = p.nodes[base].expr else { return .None }
+    if types[dict] != .Dict { return .None }
+    let .Write(dst, hit, op, value) = stmts[at + (if inverted { 3 } else { 1 })] else { return .None }
+    let .Write(other, miss, .None, initial) = stmts[at + (if inverted { 1 } else { 3 })] else { return .None }
+    if dict != dst || dict != other || !same_subscript(p, key, hit) || !same_subscript(p, key, miss) ||
+            !count_operand(p, types, initial) { return .None }
+    let .Some(add) = count_add(p, types, dict, hit, op, value) else { return .None }
+    if binding is .Some(slot) && !only_count_key(p, slot, key, hit, add.read_key, miss) { return .None }
+    .Some(GuardedCount { cond, dict, key, delta: add.delta, initial })
+}
+
 priv fn key_bindings(p: Program, types: Vec<Type>, stmts: Vec<Statement>, mut slots: Vec<bool>, mut uses: Vec<bool>) {
     for stmt in stmts {
         match stmt {

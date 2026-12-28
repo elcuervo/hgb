@@ -94,6 +94,26 @@ Point `GEM_HOME` or `GEM_PATH` at installed gems. The native `bundler/setup` rea
 
 The Rails 8.1 fixture reaches I18n but **does not initialize Rails**. For a smaller working example, put `require "bundler/setup"`, `require "rails/version"` and `puts Rails.version` on separate lines in `version.rb` and run it with `--runtime blood` and `BUNDLE_GEMFILE` set to the app's absolute Gemfile path.
 
+### Try a Rack request without starting Rails
+
+Define `APP` in a Ruby entry file. Use `RUBYLIB` to load real middleware and pass `--get` after `--runtime blood`:
+
+```ruby
+class Endpoint
+  def call(env)
+    return [404, {}, []] if env["PATH_INFO"] != "/items"
+    [200, {"content-type" => "text/plain"}, ["filter: ", env["QUERY_STRING"]]]
+  end
+end
+APP = Endpoint.new
+```
+
+```sh
+./hgb run endpoint.rb --runtime blood --trace --get '/items?featured'
+```
+
+The interpreter calls `APP.call` once with a fresh request hash and writes the status, headers and joined body as JSON. No socket, server, Rack gem, authentication or database is provided. This is a GET probe, not the entire Rack protocol: localhost, raw path and query, string headers, and an array of text chunks. App `puts` output still goes to stdout; keep it separate from parsed responses. Unsupported response shapes fail rather than returning a successful empty response.
+
 ### Offline native regions
 
 ```sh
@@ -183,6 +203,18 @@ end
 ```
 
 Call `total(125, 3)` in the route or action. Rack integration requests on CRuby 4.0.10 returned `375`, `300` and a 404 for a missing route on both Sinatra 4.2.2 and Hanami 3.1.0, with and without the native function. Routing, parameter conversion and response handling stayed in Ruby. Blood-only interpretation stopped at `Rack.autoload` for Sinatra and `Zeitwerk`'s `real_mod_name.rb` for Hanami, before either could serve a request.
+
+## Check worker calls before boot
+
+```sh
+./hgb verify path/to/app --workers --json
+./hgb verify path/to/app --workers --worker-base MyApp::Worker \
+  --queues config/queues/redis --iteration-module Iterable
+```
+
+The CRuby/Prism frontend reads `app/**/*.rb` (or the supplied source directory); it does not load the application, evaluate the Gemfile, or enqueue jobs. Blood checks direct constant calls to `perform_later` and `perform_now` against `perform` on direct subclasses of `ActiveJob::Base`, `ApplicationJob` and any additional `--worker-base`. Errors include the call and definition locations. `--queues` checks literal `queue_as` names against the supplied Sidekiq YAML directory, including weighted entries. Do not use it for queues served by another registry. `--iteration-module` opts in to the fixed `build_enumerator(args..., cursor:)` / `each_iteration(item, args...)` contract for the named mixin.
+
+Exit 1 means a definite mismatch under those conventions; 2 means an unknown signature, dynamic arguments, unreadable configuration or no matching jobs. Exit 0 covers only the reported checks. `outside` counts constant calls outside selected job classes. The check assumes normal Active Job forwarding and lexical constant lookup; it cannot verify runtime overrides, dynamic dispatch, autoloading, job serialization or service availability.
 
 ## Verify a Rails lifecycle
 
@@ -300,7 +332,7 @@ The compiler model uses Blood's `verify` library to exhaustively compare parsing
 - Decimal signed 64-bit integers, `+`, `-`, `*`, `**` with nonnegative integer exponent, floor division `/`, `%`, `~`, `&`, `|`, `^`, parentheses, and integer comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`). Native executables use Blood big integers for supported growing loop recurrences and oversized powers and shifts of integer literals. This is not general overflow promotion. Integer literals, dynamic machine shifts, array elements, arguments and conversions to signed 64-bit integers remain checked. Wide left shifts and estimated power sizes are limited to 67,108,864 bits. Division by zero traps.
 - Integers and Floats support `integer?`, `zero?`, `positive?`, `negative?`, `abs`, `magnitude`, `to_int`, `floor`, `ceil` and `truncate`. Integer receivers allow a precision on the last three and also support `ord`, `pred`, `next`, `bit_length`, single-bit indexing, `allbits?`, `anybits?`, `nobits?`, `gcd`, `lcm`, `div`, `remainder` and `digits` with an optional radix. `div` rounds down; `remainder` takes the dividend's sign. `digits` requires a nonnegative machine integer and radix ≥ 2.
 - Integer arrays support `at`, `first`, `last`, `take`, `drop`, `reverse`, `compact`, `equal?` (identity), `index`, `include?`, `uniq`, `min`, `max`, `minmax`, `sort`, `sort!`, `rotate` and `rotate!`. `first` and `last` without a count return an element or `nil`; with a count they return an independent array. Comparing `nil` with another element traps. Sorting and extrema do not accept comparator blocks.
-- Immutable UTF-8 strings support `ord`, `chr`, `codepoints`, `chop`, `chomp` (including a text separator or literal `nil`), whitespace-only `lstrip` and `rstrip`, `reverse`, `end_with?`, `delete_prefix` and `delete_suffix`. `ord` traps on empty text. Double-quoted strings accept `\u{41 9879}` and other lists of Unicode scalar values. Both text and mutable buffers support `empty?` and `ascii_only?`.
+- Immutable UTF-8 strings support `ord`, `chr`, `codepoints`, `chop`, `chomp` (including a text separator or literal `nil`), `reverse`, `to_s`, `delete_prefix` and `delete_suffix`. `ord` traps on empty text. Double-quoted strings accept `\u{41 9879}` and other lists of Unicode scalar values. Both text and mutable buffers support `empty?`, `ascii_only?`, string arguments to `start_with?` / `end_with?` (including zero or multiple alternatives) and Ruby 4 character selectors for `strip`, `lstrip` and `rstrip`. For example, `s.strip("a-z", "^x")` trims lowercase ASCII except `x`.
 - Boolean literals `true` and `false`, nullable integers, `nil`, `.nil?` and chained local assignment. Conditions treat only `nil` and `false` as false. Nested `while` and `until` loops; initialize loop-carried locals before the loop. Locals and indexed elements support arithmetic and bitwise compound assignments.
 - Integer arrays with holes: `[]`, `[1, nil]`, `Array.new(count, value)`, `Array.new(count)`, `(first..last).to_a`, `(first...last).to_a`, `a[i]`, `a[i] = value`, `a << value`, `a.push(value)`, `.dup`, `.length`, `.size`, `.empty?`, `.shift`, `.pop`, `.reverse!` and equality. Negative indices count from the end. Missing reads and empty removals return `nil`; a distant write extends the array, leaving `nil` in the gap. Writing before the start or using a missing value in arithmetic traps. `--inspect` reports indexed reads as `Integer?`; an unguarded read cannot satisfy a declared `Integer` result.
 - Fixed-layout classes and positional `Struct.new(:x, :y)` with all arguments supplied. Define `initialize` with unconditional `@field = expression` assignments before methods that use those fields. Instance methods support `self`, implicit receivers, field updates, `attr_reader`, `attr_writer` and `attr_accessor` on initialized fields. An initializer can invoke instance methods after setting up the fields. Implicit calls prefer instance methods over top-level helpers. Call methods with parentheses when passing arguments. No inheritance, reopening or dynamically added fields. Use executable or WASI targets for classes, not scalar library exports.
@@ -333,7 +365,7 @@ On Apple Silicon with Xcode command line tools and Ruby, run `nix shell nixpkgs#
 
 ## RubySpec differential checks
 
-Run the fixed selection of 67 upstream files with CRuby 4, Prism and trusted checkouts of `ruby/spec` and `ruby/mspec`. No gems or Ruby runtime are linked into the generated programs.
+Run the fixed selection of 68 upstream files with CRuby 4, Prism and trusted checkouts of `ruby/spec` and `ruby/mspec`. No gems or Ruby runtime are linked into the generated programs.
 
 ```sh
 git clone https://github.com/ruby/spec build/ruby-spec

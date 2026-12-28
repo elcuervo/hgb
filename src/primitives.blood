@@ -45,10 +45,6 @@ priv fn primitive(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
             "string_index(${search_operand(types, a)}, ${search_operand(types, b)}, $offset)$suffix"
         },
         "gsub" => "text_gsub(t$a, t${args[1]}, t${args[2]})",
-        "start_with?" => {
-            let b = args[1]
-            "${string_kind(types[a])}_starts_${string_kind(types[b])}(${string_ref(types, a)}, ${string_ref(types, b)})"
-        },
         "bytesize" => if types[a] == .Buffer { "buffers[t$a].data.len().to_i64()" } else { "t$a.len().to_i64()" },
         "to_i" => match types[a] {
             .Float => "float_integer(t$a)", .Maybe => "(t$a ?? 0)", .Text => "argv_integer(t$a)", _ => "t$a",
@@ -65,7 +61,9 @@ priv fn primitive(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
         "power" => if types[a] == .Float || types[args[1]] == .Float {
             "float_power(${as_float(types, a)}, ${as_float(types, args[1])})"
         } else { "integer_power(${as_int(types, a)}, ${as_int(types, args[1])})" },
-        "to_s" => if types[a] == .Maybe { "maybe_text(t$a)" } else { "std.text.show(t$a)" },
+        "to_s" => match types[a] {
+            .Text => "move t$a", .Maybe => "maybe_text(t$a)", _ => "std.text.show(t$a)",
+        },
         "key?" | "keys" | "delete" => {
             let prefix = dict_prefix(types[a])
             if name == "delete" { return "${prefix}dict_delete(mut collections, t$a, t${args[1]})" }
@@ -77,7 +75,6 @@ priv fn primitive(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
         },
         "inspect" => if types[a] == .MaybeArray { "inspect_row(arrays, t$a)" } else { "inspect_array(arrays[t$a])" },
         "slice" => "${string_kind(types[a])}_slice(${string_ref(types, a)}, ${as_int(types, args[1])}, ${as_int(types, args[2])})",
-        "strip" => "text_strip(t$a)",
         "bytes" => "${string_kind(types[a])}_bytes(mut arrays, ${string_ref(types, a)})",
         "key_at" => "dict_key_at(collections, t$a, ${as_int(types, args[1])})",
         "value_at" => "dict_value_at(collections, t$a, ${as_int(types, args[1])})",

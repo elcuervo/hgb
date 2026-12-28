@@ -25,7 +25,7 @@ priv fn profile_build(profile: str, path: str, rails: bool, output: str) -> u8 n
     let dir = std.r#test.TempDir.with_prefix("hgb-profile")?
     defer std.r#test.TempDir.close_quiet(move dir)
     std.sys.write_text(dir.join("package.blood")?, "Package { name: \"hgb\", entry: \"hgb.main\" }\n")?
-    for name in ["lexer", "parser", "format", "infer", "round", "poly", "fold", "runtime", "evaluate", "blocks", "features", "profile"] {
+    for name in ["lexer", "parser", "format", "infer", "round", "poly", "fold", "runtime", "evaluate", "blocks", "features", "profile", "rack"] {
         let file = "$name.blood"
         let source = std.sys.Fs.read(std.path.join(src, file))?
         std.sys.Fs.write(dir.join(file)?, source)?
@@ -50,11 +50,14 @@ priv fn blood_runtime(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std
         }
         let trace = args.len() > 4 && args[4] == "--trace"
         let first: u64 = if trace { 5 } else { 4 }
+        if !rails && args.len() == first + 2 && args[first] == "--get" && args[first + 1].starts_with("/") {
+            return interpret_blood(std.path.resolve(args[1])?, false, trace, "", [], args[first + 1])?
+        }
         if args.len() == first || (args.len() == first + 2 && args[first] == "--profile-out" && !args[first + 1].is_empty()) {
             let record = if args.len() == first { "" } else { args[first + 1].clone() }
-            return interpret_blood(std.path.resolve(args[1])?, rails, trace, record, [])?
+            return interpret_blood(std.path.resolve(args[1])?, rails, trace, record, [], "")?
         }
     }
-    std.sys.Stdio.eprintln("usage: hgb ${args[0]} PATH --runtime blood [[--trace] [--profile-out FILE] | --profile-in FILE -o EXE]")
+    std.sys.Stdio.eprintln("usage: hgb ${args[0]} PATH --runtime blood [[--trace] [--profile-out FILE] | --profile-in FILE -o EXE]\n       hgb run ENTRY.rb --runtime blood [--trace] --get /path")
     2
 }

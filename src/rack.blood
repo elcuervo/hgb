@@ -1,0 +1,43 @@
+namespace hgb
+
+@derive(std.Json)
+priv struct RackResponse { status: i64, headers: Map<str, str> = Map.new(), body: str = "" }
+
+// No listener or Ruby host. Request data enters as values, never Ruby source.
+priv fn rack_get(mut vm: RubyVm, target: str, at: Token) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+    let scope = RubyScope {}
+    let split = std.text.find_from(target, "?", 0) catch { std.NotFound { .. } => target.len() }
+    let query = if split == target.len() { "" } else { target[split + 1..].clone() }
+    let env: Map<str, Value> = Map.new()
+    env.insert("s:REQUEST_METHOD", ruby_text(mut vm, "GET"))
+    env.insert("s:SCRIPT_NAME", ruby_text(mut vm, ""))
+    env.insert("s:PATH_INFO", ruby_text(mut vm, target[..split].clone()))
+    env.insert("s:QUERY_STRING", ruby_text(mut vm, move query))
+    env.insert("s:SERVER_NAME", ruby_text(mut vm, "localhost"))
+    env.insert("s:HTTP_HOST", ruby_text(mut vm, "localhost"))
+    env.insert("s:SERVER_PORT", ruby_text(mut vm, "80"))
+    env.insert("s:SERVER_PROTOCOL", ruby_text(mut vm, "HTTP/1.1"))
+    env.insert("s:rack.url_scheme", ruby_text(mut vm, "http"))
+    scope.locals.insert("env", ruby_hash(mut vm, move env, at)?)
+    let value = ruby_evaluate(mut vm, "APP.call(env)", mut scope, at.line)?
+    let .List(id) = value else { fail diagnostic(at, "APP.call must return [status, headers, body]") }
+    let tuple = vm.arrays[id]
+    if tuple.len() != 3 { fail diagnostic(at, "APP.call must return [status, headers, body]") }
+    let .Int(status) = tuple[0] else { fail diagnostic(at, "expected Integer response status") }
+    if status < 100 || status > 599 { fail diagnostic(at, "response status outside 100..599") }
+    let .Object(headers) = tuple[1] else { fail diagnostic(at, "expected Hash response headers") }
+    if !subclass_of(vm, vm.objects[headers].klass, "Hash") { fail diagnostic(at, "expected Hash response headers") }
+    let response = RackResponse { status }
+    let fields = vm.objects[headers].fields
+    for key in fields.keys() {
+        if !key.starts_with("s:") || key.len() == 2 { fail diagnostic(at, "expected nonempty String header name") }
+        let .Some(.Text(i)) = fields.lookup(key) else { fail diagnostic(at, "expected String header value") }
+        response.headers.insert(key[2..].clone(), vm.strings[i].clone())
+    }
+    let .List(body) = tuple[2] else { fail diagnostic(at, "expected Array response body") }
+    for part in vm.arrays[body] {
+        let .Text(i) = part else { fail diagnostic(at, "expected String body chunk") }
+        response.body.push(vm.strings[i])
+    }
+    std.sys.Stdio.write_out("${std.json.encode(response)}\n")?
+}

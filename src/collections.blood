@@ -8,6 +8,14 @@ priv struct Dict {
     iterators: u64 = 0
 }
 
+// Small parameter hashes need only one contiguous allocation. On growth
+// promote once, retaining the same pool handle and insertion order.
+priv struct TextPair { key: str, value: str }
+priv struct TextDict {
+    pairs: Vec<TextPair> = []
+    map: u64 = std.u64.MAX
+}
+
 priv enum Part { Text(str), Ref(u64) }
 
 priv fn part_object(part: Part) -> u64 {
@@ -26,7 +34,8 @@ priv struct Collections {
     strings: Vec<Vec<str>> = []
     buffers: Vec<Vec<u64>> = []
     dicts: Vec<Dict> = []
-    text_dicts: Vec<Map<str, str>> = []
+    text_dicts: Vec<TextDict> = []
+    text_maps: Vec<Map<str, str>> = []
 }
 
 @inline
@@ -149,19 +158,22 @@ priv fn dict_read(c: Collections, id: u64, key: str) -> Option<i64> { c.dicts[id
 @inline
 priv fn dict_write(mut c: Collections, id: u64, key: str, value: i64) {
     // Existing values can change during iteration, even via another handle.
-    if c.dicts[id].entries.modify(key, |mut old| { old = value }) { return }
-    assert c.dicts[id].iterators == 0
-    c.dicts[id].entries.insert(key.clone(), value)
+    let active = c.dicts[id].iterators
+    let _ = c.dicts[id].entries.update_or_insert_str(key, || { assert active == 0; value }, |mut old| { old = value })
+}
+
+@inline
+priv fn dict_add(mut d: Dict, key: str, delta: i64, initial: Option<i64>) {
+    let active = d.iterators
+    let _ = d.entries.update_or_insert_str(key, || {
+        assert active == 0
+        require_int(initial)
+    }, |mut old| { old += delta })
 }
 
 priv fn dict_delete(mut c: Collections, id: u64, key: str) -> Option<i64> {
     assert c.dicts[id].iterators == 0
     c.dicts[id].entries.shift_remove(key)
-}
-
-priv fn text_dict_delete(mut c: Collections, id: u64, key: str) -> HashEntry {
-    let .Some(text) = c.text_dicts[id].shift_remove(key) else { return .Nil }
-    .Text(move text)
 }
 
 @derive(Eq)
@@ -228,30 +240,83 @@ priv fn dict_value_at(c: Collections, id: u64, i: i64) -> i64 {
     c.dicts[id].entries.values_view()[i.to_u64()]
 }
 
-priv fn text_dict_new(mut c: Collections) -> u64 {
+priv fn text_dict_new(mut c: Collections, n: u64) -> u64 {
     let id = c.text_dicts.len()
-    c.text_dicts.push(Map.new())
+    if n > 4 {
+        let entries: Map<str, str> = Map.new()
+        entries.reserve(n)
+        c.text_dicts.push(TextDict { map: c.text_maps.len() })
+        c.text_maps.push(move entries)
+    } else { c.text_dicts.push(TextDict { pairs: Vec.with_capacity(n) }) }
     id
 }
 
 @inline
-priv fn text_dict_length(c: Collections, id: u64) -> i64 { c.text_dicts[id].len().to_i64() }
+priv fn pair_index(pairs: [TextPair], key: str) -> Option<u64> {
+    for i in 0..pairs.len() { if pairs[i].key == key { return .Some(i) } }
+    .None
+}
 
 @inline
-priv fn text_dict_has(c: Collections, id: u64, key: str) -> bool { c.text_dicts[id].contains(key) }
+priv fn text_dict_length(c: Collections, id: u64) -> i64 {
+    let map = c.text_dicts[id].map
+    if map == std.u64.MAX { c.text_dicts[id].pairs.len().to_i64() } else { c.text_maps[map].len().to_i64() }
+}
+
+@inline
+priv fn text_dict_has(c: Collections, id: u64, key: str) -> bool {
+    let map = c.text_dicts[id].map
+    if map == std.u64.MAX { pair_index(c.text_dicts[id].pairs, key).is_some() } else { c.text_maps[map].contains(key) }
+}
 
 @inline
 priv fn text_dict_read(c: Collections, id: u64, key: str) -> str {
-    c.text_dicts[id].get(key) catch { std.NotFound { .. } => { assert false; "" } }
+    let map = c.text_dicts[id].map
+    if map == std.u64.MAX {
+        let .Some(i) = pair_index(c.text_dicts[id].pairs, key) else { assert false; return "" }
+        return c.text_dicts[id].pairs[i].value.clone()
+    }
+    c.text_maps[map].get(key) catch { std.NotFound { .. } => { assert false; "" } }
 }
 
 @inline
 priv fn text_dict_write(mut c: Collections, id: u64, move key: str, move value: str) {
-    c.text_dicts[id].insert(move key, move value)
+    let map = c.text_dicts[id].map
+    if map != std.u64.MAX { c.text_maps[map].insert(move key, move value); return }
+    if pair_index(c.text_dicts[id].pairs, key) is .Some(i) {
+        c.text_dicts[id].pairs[i].value = move value
+        return
+    }
+    if c.text_dicts[id].pairs.len() < 4 {
+        c.text_dicts[id].pairs.push(TextPair { key: move key, value: move value })
+        return
+    }
+    let pairs = std.mem.take(mut c.text_dicts[id].pairs)
+    let entries: Map<str, str> = Map.new()
+    for pair in move pairs { entries.insert(move pair.key, move pair.value) }
+    entries.insert(move key, move value)
+    c.text_dicts[id].map = c.text_maps.len()
+    c.text_maps.push(move entries)
+}
+
+priv fn text_dict_delete(mut c: Collections, id: u64, key: str) -> HashEntry {
+    let map = c.text_dicts[id].map
+    if map == std.u64.MAX {
+        let .Some(i) = pair_index(c.text_dicts[id].pairs, key) else { return .Nil }
+        let .Ok(pair) = try c.text_dicts[id].pairs.remove(i) else { assert false; return .Nil }
+        return .Text(move pair.value)
+    }
+    let .Some(text) = c.text_maps[map].shift_remove(key) else { return .Nil }
+    .Text(move text)
 }
 
 priv fn text_dict_keys(mut c: Collections, id: u64) -> u64 {
-    let keys = c.text_dicts[id].keys()
+    let map = c.text_dicts[id].map
+    let keys: Vec<str> = if map == std.u64.MAX {
+        let result: Vec<str> = Vec.with_capacity(c.text_dicts[id].pairs.len())
+        for pair in c.text_dicts[id].pairs { result.push(pair.key.clone()) }
+        move result
+    } else { c.text_maps[map].keys() }
     strings_new(mut c, move keys)
 }
 

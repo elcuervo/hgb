@@ -146,6 +146,34 @@ priv fn ruby_text(mut vm: RubyVm, move s: str) -> Value {
     .Text(slot)
 }
 
+priv fn ruby_symbol(mut vm: RubyVm, move name: str) -> Value {
+    if vm.symbols.lookup(name) is .Some(index) { return .Symbol(index) }
+    let index = vm.strings.len()
+    vm.symbols.insert(name.clone(), index)
+    vm.strings.push(move name)
+    .Symbol(index)
+}
+
+priv fn hash_key(vm: RubyVm, value: Value, at: Token) -> str fails { CompileError } {
+    match value {
+        .Int(n) => "i:$n", .Text(i) => "s:${vm.strings[i]}", .Symbol(i) => "y:${vm.strings[i]}",
+        .Nil => "nil", .Bool(b) => "b:$b",
+        _ => fail diagnostic(at, "unsupported Hash key"),
+    }
+}
+
+priv fn ruby_hash(mut vm: RubyVm, move entries: Map<str, Value>, at: Token) -> Value fails { CompileError } {
+    let .Space(klass) = ruby_constant(vm, 0, "Hash", at)? else { fail diagnostic(at, "expected Hash") }
+    let index = vm.objects.len()
+    vm.objects.push(RubyObject { klass, fields: move entries })
+    .Object(index)
+}
+
+priv fn ruby_equal(vm: RubyVm, left: Value, right: Value) -> bool {
+    if left is .Text(a) && right is .Text(b) { return vm.strings[a] == vm.strings[b] }
+    left == right
+}
+
 priv fn ruby_array(mut vm: RubyVm, move elements: Vec<Value>) -> Value {
     let slot = vm.arrays.len()
     vm.arrays.push(move elements)
@@ -338,6 +366,16 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
             }
             return receiver
         }
+        if owner == "ENV" && name == "fetch" && (args.len() == 1 || args.len() == 2) {
+            let .Text(index) = args[0] else { fail diagnostic(at, "expected String environment key") }
+            if feature_env(vm.features, vm.strings[index]) is .Some(value) { return ruby_text(mut vm, move value) }
+            if args.len() == 2 { return args[1] }
+            fail diagnostic(at, "environment key not found: ${vm.strings[index]}")
+        }
+        if owner == "File" && name == "exist?" && args.len() == 1 {
+            let path = ruby_path_arg(vm, args[0], at)?
+            return .Bool(!path.is_empty() && std.sys.Fs.exists(std.path.join(vm.features.cwd, path))?)
+        }
         if owner == "File" && name == "expand_path" && (args.len() == 1 || args.len() == 2) {
             let path = ruby_path_arg(vm, args[0], at)?
             let dir = if args.len() == 2 { std.path.join(vm.features.cwd, ruby_path_arg(vm, args[1], at)?) } else { vm.features.cwd.clone() }
@@ -368,11 +406,8 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
         if vm.undefined.contains("$klass#$name") { fail diagnostic(at, "undefined method '$name'") }
         if subclass_of(vm, klass, "Hash") {
             if name == "size" && args.is_empty() { return .Int(vm.objects[id].fields.len().to_i64()) }
-            if (name == "[]" || name == "key?") && args.len() == 1 || (name == "[]=" || name == "fetch") && args.len() == 2 {
-                let key = match args[0] {
-                    .Int(n) => "i:$n", .Text(i) => "s:${vm.strings[i]}", .Nil => "nil", .Bool(b) => "b:$b",
-                    _ => fail diagnostic(at, "unsupported Hash key"),
-                }
+            if (name == "[]" || name == "key?" || name == "fetch") && args.len() == 1 || (name == "[]=" || name == "fetch") && args.len() == 2 {
+                let key = hash_key(vm, args[0], at)?
                 if name == "[]=" {
                     if vm.objects[id].frozen { fail diagnostic(at, "cannot modify frozen Hash") }
                     vm.objects[id].fields.insert(move key, args[1])
@@ -380,7 +415,10 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
                 }
                 if name == "key?" { return .Bool(vm.objects[id].fields.contains(key)) }
                 if vm.objects[id].fields.lookup(key) is .Some(value) { return value }
-                if name == "fetch" { return args[1] }
+                if name == "fetch" {
+                    if args.len() == 1 { fail diagnostic(at, "key not found in Hash") }
+                    return args[1]
+                }
                 return .Nil
             }
         }
@@ -409,8 +447,22 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
     if receiver is .List(i) {
         if name == "freeze" && args.is_empty() { vm.frozen_arrays.insert(i, true); return receiver }
         if name == "frozen?" && args.is_empty() { return .Bool(vm.frozen_arrays.contains(i)) }
-        if name == "include?" && args.len() == 1 && args[0] is .Symbol(_) {
-            return .Bool(vm.arrays[i].contains(args[0]))
+        if name == "empty?" && args.is_empty() { return .Bool(vm.arrays[i].is_empty()) }
+        if (name == "length" || name == "size") && args.is_empty() { return .Int(vm.arrays[i].len().to_i64()) }
+        if (name == "[]" || name == "at") && args.len() == 1 && args[0] is .Int(n) {
+            let length = vm.arrays[i].len().to_i64()
+            let index = if n < 0 { n + length } else { n }
+            if index < 0 || index >= length { return .Nil }
+            return vm.arrays[i][index.to_u64()]
+        }
+        if name == "include?" && args.len() == 1 {
+            for item in vm.arrays[i] {
+                if !(item is .Nil | .Bool(_) | .Int(_) | .Symbol(_) | .Text(_)) {
+                    fail diagnostic(at, "unsupported Array#include? element comparison")
+                }
+                if ruby_equal(vm, item, args[0]) { return .Bool(true) }
+            }
+            return .Bool(false)
         }
         if name == "to_set" && args.is_empty() {
             let set = RubySet {}

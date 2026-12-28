@@ -302,34 +302,21 @@ priv fn text_chomp(s: str, separator: str) -> str {
     s[0..end].clone()
 }
 
-priv fn text_strip(s: str) -> str { stripped(s).clone() }
-
-@inline
-priv fn text_starts_text(s: str, prefix: str) -> bool { s.starts_with(prefix) }
-
-@inline
-priv fn buffer_starts_text(b: Buffer, prefix: str) -> bool {
-    let _ = string_encoding(b.data, b.binary, prefix, false)
-    std.bytes.starts_with(b.data, prefix)
-}
-
-priv fn string_starts_buffer(bytes: [u8], binary: bool, prefix: Buffer) -> bool {
-    let _ = string_encoding(bytes, binary, prefix.data, prefix.binary)
-    if !std.bytes.starts_with(bytes, prefix.data) { return false }
-    // A byte-mutated prefix may end partway through a UTF-8 scalar.
-    let end = prefix.data.len()
-    if binary || end == bytes.len() || (bytes[end] & 192) != 128 { return true }
-    let i = end
-    while i > 0 && end - i < 3 {
+priv fn string_edge(bytes: [u8], binary: bool, part: [u8], other: bool, prefix: bool) -> bool {
+    let _ = string_encoding(bytes, binary, part, other)
+    if prefix {
+        if !std.bytes.starts_with(bytes, part) { return false }
+    } else if !std.bytes.ends_with(bytes, part) { return false }
+    // A byte-mutated argument may split a UTF-8 scalar at either edge.
+    let edge = if prefix { part.len() } else { bytes.len() - part.len() }
+    if binary || edge == bytes.len() || (bytes[edge] & 192) != 128 { return true }
+    let i = edge
+    while i > 0 && edge - i < 3 {
         i -= 1
-        if (bytes[i] & 192) != 128 { return (std.bytes.utf8_step(bytes, i) ?? 1) <= end - i }
+        if (bytes[i] & 192) != 128 { return (std.bytes.utf8_step(bytes, i) ?? 1) <= edge - i }
     }
     true
 }
-
-priv fn text_starts_buffer(s: str, prefix: Buffer) -> bool { string_starts_buffer(s, false, prefix) }
-
-priv fn buffer_starts_buffer(b: Buffer, prefix: Buffer) -> bool { string_starts_buffer(b.data, b.binary, prefix) }
 
 priv fn puts_bytes(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if bytes.len() > 0 { std.sys.Stdio.write_out(bytes)? }
@@ -351,6 +338,106 @@ priv fn putc_text(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { pu
 priv fn putc_buffer(b: Buffer) needs { std.sys.Stdio } fails { std.sys.IoError } { putc_bytes(b.data, b.binary)? }
 
 """
+
+priv const SELECTOR_SUPPORT: str = """
+// As in Ruby's transliteration sets, intersect the low 256 codepoints
+// directly. Keep larger ranges compact, even for a whole Unicode plane.
+priv struct SelectorRange { lo: u64, hi: u64, group: u64 }
+priv struct Selectors {
+    bits: [u64; 4] = [std.u64.MAX; 4]
+    ranges: Vec<SelectorRange> = []
+    positives: u64 = 0
+    first_negative: bool = false
+    supplied: bool = false
+}
+
+priv fn selector_char(bytes: [u8], binary: bool, mut pos: u64) -> u64 {
+    if binary || bytes[pos] < 128 {
+        pos += 1
+        return bytes[pos - 1].to_u64()
+    }
+    let scalar = std.bytes.decode_utf8_at(bytes, pos) catch { std.Malformed { .. } => { assert false; return 0 } }
+    pos += scalar.len
+    scalar.c.to_u64()
+}
+
+priv fn Selectors.add(mut set: Selectors, s: [u8], binary: bool, pat: [u8], other: bool) {
+    let _ = string_encoding(s, binary, pat, other)
+    let negative = pat.len() > 1 && pat[0] == 94
+    if !set.supplied { set.first_negative = negative }
+    set.supplied = true
+    if !negative { set.positives += 1 }
+    let group = if negative { 0u64 } else { set.positives }
+    let bits: [u64; 4] = [0; 4]
+    let pos = if negative { 1u64 } else { 0u64 }
+    while pos < pat.len() {
+        if pat[pos] == 92 && pos + 1 < pat.len() { pos += 1 }
+        let lo = selector_char(pat, other, mut pos)
+        let hi = lo
+        if pos + 1 < pat.len() && pat[pos] == 45 {
+            pos += 1
+            hi = selector_char(pat, other, mut pos)
+            assert lo <= hi
+        }
+        if lo < 256 {
+            for c in lo..std.num.min(256u64, hi + 1) { bits[c >> 6] |= 1u64 << (c & 63) }
+        }
+        if hi >= 256 { set.ranges.push(SelectorRange { lo, hi, group }) }
+    }
+    for i in 0..4 { set.bits[i] &= if negative { bits[i] ^ std.u64.MAX } else { bits[i] } }
+}
+
+priv fn Selectors.contains(set: Selectors, c: u64) -> bool {
+    if !set.supplied { return c < 128 && strip_byte(c.to_u8()) }
+    if c < 256 { return (set.bits[c >> 6] & (1u64 << (c & 63))) != 0 }
+    // Ruby seeds the high-codepoint inclusion table from the first set.
+    if set.first_negative && set.positives != 0 { return false }
+    let matched: u64 = 0
+    for r in set.ranges {
+        if c >= r.lo && c <= r.hi {
+            if r.group == 0 { return false }
+            if r.group == matched + 1 { matched += 1 }
+        }
+    }
+    matched == set.positives
+}
+
+priv fn selected_bounds(s: [u8], binary: bool, set: Selectors, left: bool, right: bool) -> (u64, u64) {
+    let start: u64 = 0
+    let end = s.len()
+    while left && start < end {
+        let next = start
+        if !set.contains(selector_char(s, binary, mut next)) { break }
+        start = next
+    }
+    while right && start < end {
+        let last = end - 1
+        if !binary { while last > start && (s[last] & 192) == 128 { last -= 1 } }
+        let pos = last
+        if !set.contains(selector_char(s, binary, mut pos)) { break }
+        end = last
+    }
+    (start, end)
+}
+
+priv fn selected_text(move s: str, set: Selectors, left: bool, right: bool) -> str {
+    let (start, end) = selected_bounds(s, false, set, left, right)
+    if start == 0 && end == s.len() { move s } else { s[start..end].clone() }
+}
+
+priv fn selected_buffer(mut buffers: Vec<Buffer>, id: u64, set: Selectors, left: bool, right: bool) -> u64 {
+    let binary = buffers[id].binary
+    if right && !binary { assert std.bytes.is_valid_utf8(buffers[id].data) }
+    let (start, end) = selected_bounds(buffers[id].data, binary, set, left, right)
+    let data = std.bytes.Bytes.with_capacity(end - start)
+    data.push_bytes(buffers[id].data.view_of()[start..end])
+    let result = buffers.len()
+    buffers.push(Buffer { data: move data, binary })
+    result
+}
+
+"""
+
 
 priv const SEARCH_SUPPORT: str = """
 // Ruby offsets and results count characters (bytes for ASCII-8BIT). A

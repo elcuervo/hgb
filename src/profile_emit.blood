@@ -177,6 +177,6 @@ priv fn profile_emit(data: RubyProfile) -> str needs { std.sys.Stdio } {
     code.push("let args = std.os.args()\nif args.len() > 1 || (args.len() == 1 && args[0] != \"--trace\") { std.sys.Stdio.eprintln(\"usage: PROGRAM [--trace]\"); return 2 }\n")
     code.push("let targets: Vec<NativeTarget> = []\n")
     code.push(targets)
-    code.push("interpret_blood(${profile_quote(data.entry)}, ${data.rails}, args.len() == 1, \"\", move targets)?\n}\n")
+    code.push("interpret_blood(${profile_quote(data.entry)}, ${data.rails}, args.len() == 1, \"\", move targets, \"\")?\n}\n")
     move code
 }

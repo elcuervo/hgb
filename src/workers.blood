@@ -1,0 +1,103 @@
+namespace hgb
+
+@derive(std.Json)
+priv struct JobSignature {
+    name: str, at: str, known: bool
+    iteration: bool, each_at: str, each_count: u64
+    queue: str, queue_at: str, dynamic: bool
+    min: u64, max: u64, rest: bool
+    accepts: Vec<str>, required: Vec<str>, extra: bool, forbid: bool
+}
+
+@derive(std.Json)
+priv struct JobCall { names: Vec<str>, at: str, count: u64, keys: Vec<str>, dynamic: bool }
+
+@derive(std.Json)
+priv struct JobInput {
+    files: u64, jobs: Vec<JobSignature>, calls: Vec<JobCall>, issues: Vec<str>
+    registry: bool, queues: Vec<str>
+}
+
+@derive(std.Json)
+priv struct JobReport {
+    files: u64, jobs: u64, calls: u64, checked: u64 = 0, outside: u64 = 0, queues: u64 = 0
+    errors: Vec<str> = [], issues: Vec<str>
+}
+
+// Ruby packs trailing keywords into one positional Hash only if the
+// method has no keyword parameters. An explicit **nil forbids packing.
+priv fn check_payload(mut report: JobReport, job: JobSignature, call: JobCall) {
+    let method = if job.iteration { "build_enumerator" } else { "perform" }
+    let site = "${call.at}: ${job.name}#$method (${job.at})"
+    if call.dynamic || !job.known {
+        report.issues.push("$site: dynamic arguments or signature")
+        return
+    }
+    report.checked += 1
+    let count = call.count
+    if job.accepts.is_empty() && !job.extra && !job.forbid {
+        if !call.keys.is_empty() { count += 1 }
+    } else {
+        for key in job.required {
+            if !call.keys.contains(key) { report.errors.push("$site: missing keyword: $key") }
+        }
+        if !job.extra {
+            for key in call.keys {
+                if !job.accepts.contains(key) { report.errors.push("$site: unknown keyword: $key") }
+            }
+        }
+    }
+    if count < job.min || (!job.rest && count > job.max) {
+        let expected = if job.rest { "${job.min}+" } else if job.min == job.max { "${job.min}" } else { "${job.min}..${job.max}" }
+        report.errors.push("$site: received $count positional arguments, expected $expected")
+    }
+}
+
+priv fn verify_workers(text: str, json: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.json.decode<JobInput>(text) catch {
+        std.json.Bad { at, expected, .. } => {
+            std.sys.Stdio.eprintln("hgb verify: invalid worker data at byte $at; expected $expected")
+            return 2
+        },
+    }
+    let report = JobReport { files: input.files, jobs: input.jobs.len(), calls: input.calls.len(), issues: move input.issues }
+    let signatures: Map<str, u64> = Map.new()
+    for i in 0..input.jobs.len() {
+        let job = input.jobs[i]
+        if signatures.contains(job.name) {
+            signatures.insert(job.name.clone(), input.jobs.len())
+            report.issues.push("${job.at}: multiple declarations of ${job.name}")
+        } else { signatures.insert(job.name.clone(), i) }
+        if job.iteration {
+            if !job.known { report.issues.push("${job.at}: ${job.name}: expected fixed build_enumerator(..., cursor:) and each_iteration(item, ...) signatures") }
+            else if job.each_count != job.min + 1 {
+                report.errors.push("${job.each_at}: ${job.name}#each_iteration: expected item plus ${job.min} arguments from build_enumerator (${job.at})")
+            }
+        } else if !job.known { report.issues.push("${job.at}: ${job.name}: no unique direct perform signature") }
+        if !input.registry { continue }
+        if job.dynamic { report.issues.push("${job.queue_at}: ${job.name}: dynamic queue_as") }
+        else if !job.queue.is_empty() {
+            report.queues += 1
+            if !input.queues.contains(job.queue) {
+                report.errors.push("${job.queue_at}: ${job.name}: queue '${job.queue}' is not in the supplied registry")
+            }
+        }
+    }
+    for call in input.calls {
+        let matched = for name in call.names {
+            if signatures.lookup(name) is .Some(index) {
+                if index < input.jobs.len() { check_payload(mut report, input.jobs[index], call) }
+                break true
+            }
+        } else { false }
+        if !matched { report.outside += 1 }
+    }
+    if report.jobs == 0 { report.issues.push("no matching Active Job subclasses; specify --worker-base NAME for a custom base") }
+    if json { std.sys.Stdio.write_out("${std.json.encode(report)}\n")? }
+    else {
+        std.sys.Stdio.write_out("${report.files} Ruby files, ${report.jobs} direct job declarations, ${report.queues} queues checked; ${report.checked}/${report.calls} static calls checked (${report.outside} outside selected bases).\n")?
+        for error in report.errors { std.sys.Stdio.write_out("ERROR $error\n")? }
+        for issue in report.issues { std.sys.Stdio.write_out("UNKNOWN $issue\n")? }
+    }
+    if !report.errors.is_empty() { 1 } else if !report.issues.is_empty() { 2 } else { 0 }
+}

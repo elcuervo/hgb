@@ -50,7 +50,7 @@ priv fn split_line(p: Program, heads: Vec<bool>, stmts: Vec<Statement>, at: u64,
     if !heads[id] { return false }
     let .Builtin("split", args) = p.nodes[id].expr else { return false }
     let base = args[0]
-    if p.nodes[base].expr is .Builtin("strip", inner) { base = inner[0] }
+    if p.nodes[base].expr is .Builtin("strip", inner) && inner.len() == 1 { base = inner[0] }
     if !reads_slot(p, base, line) { return false }
     for i in 0..p.nodes.len() { if i != base && reads_slot(p, i, line) { return false } }
     true

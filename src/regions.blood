@@ -76,6 +76,53 @@ priv fn fixed_prefixes(p: Program, types: Vec<Type>, locals: Vec<bool>) -> Vec<b
     move fixed
 }
 
+// Only repeatable subscripts and effect-free integer operands can be
+// collapsed. A call on the RHS could change the container through an alias.
+priv fn same_subscript(p: Program, key: u64, other: u64) -> bool {
+    match p.nodes[key].expr {
+        .Read(slot) => reads_slot(p, other, slot),
+        .Text(text) => p.nodes[other].expr is .Text(s) && text == s,
+        .Integer(n) => p.nodes[other].expr is .Integer(i) && n == i,
+        _ => false,
+    }
+}
+
+priv fn count_operand(p: Program, types: Vec<Type>, id: u64) -> bool {
+    types[id] == .Int && p.nodes[id].expr is .Integer(_) | .Read(_)
+}
+
+@derive(Copy)
+priv struct CountAdd { delta: u64, read_key: u64 }
+
+priv fn count_add(p: Program, types: Vec<Type>, slot: u64, key: u64, op: Option<Operator>, value: u64) -> Option<CountAdd> {
+    if op is .Some(.Plus) && count_operand(p, types, value) {
+        return .Some(CountAdd { delta: value, read_key: key })
+    }
+    if op.is_some() { return .None }
+    let .Binary(.Plus, old, delta) = p.nodes[value].expr else { return .None }
+    let .Index(base, index) = p.nodes[old].expr else { return .None }
+    if !reads_slot(p, base, slot) || !same_subscript(p, key, index) || !count_operand(p, types, delta) { return .None }
+    .Some(CountAdd { delta, read_key: index })
+}
+
+priv const ARRAY_COUNT_SUPPORT: str = """
+// Updating an existing integer never extends the array. Take one direct
+// reference in the dense prefix; negative indices and holes keep Ruby rules.
+@inline(always)
+priv fn array_add(mut a: RArray, i: i64, delta: i64) -> Option<i64> {
+    let pos = i.to_u64()
+    if pos < a.data.len() {
+        let next = a.data[pos] + delta
+        a.data[pos] = next
+        return .Some(next)
+    }
+    let next = require_int(array_read_slow(a, i)) + delta
+    array_write_slow(mut a, i, .Some(next))
+    .Some(next)
+}
+
+"""
+
 @derive(Copy)
 priv struct Drain { source: u64, dest: u64, reverse: bool }
 
@@ -210,7 +257,25 @@ priv fn constant_step(p: Program, id: u64) -> Option<i64> {
 }
 
 @derive(Copy)
-priv struct Progression { counter: u64, bound: i64, total: u64, delta: i64, end: u64 }
+priv enum Steps { Monotone(i64, i64), Stable(u64) }
+
+@derive(Copy)
+priv struct Progression { counter: u64, total: u64, steps: Steps, end: u64 }
+
+// The body writes only the two scalar locals. Accept a reader only when
+// its resolved implementation is a field load on a stable receiver.
+priv fn stable_step(p: Program, types: Vec<Type>, id: u64, counter: u64, total: u64) -> bool {
+    match p.nodes[id].expr {
+        .Integer(_) | .Field(_, _) => true,
+        .Read(slot) => slot != counter && slot != total,
+        .Send(_, args) => {
+            let .Object(c) = types[args[0]] else { return false }
+            let .Read(slot) = p.nodes[args[0]].expr else { return false }
+            chain_field(p, id, slot, c).is_some()
+        },
+        _ => false,
+    }
+}
 
 // For a nonnegative induction variable and same-sign steps, every partial
 // sum lies between the starting and final values. A single checked add
@@ -220,27 +285,32 @@ priv fn progression(p: Program, types: Vec<Type>, facts: Vec<SlotFact>, stmts: V
     let .While(cond, false) = stmts[at] else { return .None }
     let .Binary(.Lt, lhs, rhs) = p.nodes[cond].expr else { return .None }
     let .Read(counter) = p.nodes[lhs].expr else { return .None }
-    let .Integer(bound) = p.nodes[rhs].expr else { return .None }
-    if bound <= 0 || facts[counter].sign == .Unknown { return .None }
-    let delta: i64 = 0
+    if types[counter] != .Int || types[rhs] != .Int { return .None }
+    let delta: Option<i64> = .Some(0)
     let total = counter
     for pos in at + 1..stmts.len() {
         if increments(p, stmts[pos], counter) {
             if total == counter || pos + 1 >= stmts.len() || !(stmts[pos + 1] is .EndLoop) { return .None }
-            if (try delta.checked_mul(bound)) is .Err(_) { return .None }
-            return .Some(Progression { counter, bound, total, delta, end: pos + 1 })
+            if !stable_step(p, types, rhs, counter, total) { return .None }
+            let steps = if delta is .Some(d) && p.nodes[rhs].expr is .Integer(bound) &&
+                    bound > 0 && facts[counter].sign != .Unknown && (try d.checked_mul(bound)) is .Ok(_) {
+                Steps.Monotone(bound, d)
+            } else { Steps.Stable(rhs) }
+            return .Some(Progression { counter, total, steps, end: pos + 1 })
         }
         if stmts[pos] is .Evaluate(id) && constant_step(p, id).is_some() { continue }
         let .Store(slot, expr) = stmts[pos] else { return .None }
         if slot == counter || types[slot] != .Int || (total != counter && total != slot) { return .None }
         let .Binary(.Plus, prev, term) = p.nodes[expr].expr else { return .None }
-        let .Read(src) = p.nodes[prev].expr else { return .None }
-        if src != slot || types[term] != .Int { return .None }
-        let .Some(n) = constant_step(p, term) else { return .None }
-        if (n < 0 && delta > 0) || (n > 0 && delta < 0) { return .None }
-        let .Ok(sum) = try delta.checked_add(n) else { return .None }
+        if !reads_slot(p, prev, slot) || types[term] != .Int { return .None }
         total = slot
-        delta = sum
+        if constant_step(p, term) is .Some(n) {
+            if delta is .Some(d) && !((n < 0 && d > 0) || (n > 0 && d < 0)) && (try d.checked_add(n)) is .Ok(sum) {
+                delta = .Some(sum)
+                continue
+            }
+        } else if !stable_step(p, types, term, counter, total) { return .None }
+        delta = .None
     }
     .None
 }

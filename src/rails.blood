@@ -57,6 +57,7 @@ priv fn rails_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process
         std.sys.Stdio.write_out(extracted.stdout)?
         return 0
     }
+    if args.contains("--workers") { return verify_workers(extracted.stdout, json)? }
     let input = std.json.decode<RailsInput>(extracted.stdout) catch {
         std.json.Bad { at, expected, .. } => {
             std.sys.Stdio.eprintln("hgb verify: invalid lifecycle data at byte $at; expected $expected")

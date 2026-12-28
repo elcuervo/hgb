@@ -127,6 +127,8 @@
             blood check src/ viewer/
             blood lint src/ viewer/
             ruby --disable-gems ${./test/rails.rb} hgb ${./rails}/replay.rb
+            ruby --disable-gems ${./test/workers.rb} hgb
+            ruby --disable-gems ${./test/rack.rb} hgb
             ruby --disable-gems ${./test/project.rb} hgb
             ruby --disable-gems ${./test/syntax.rb} hgb
             ruby --disable-gems ${./test/integers.rb} hgb
@@ -137,6 +139,7 @@
             ruby --disable-gems ${./test/dense.rb} hgb
             ruby --disable-gems ${./test/output.rb} hgb
             ruby --disable-gems ${./test/text_fast.rb} hgb
+            ruby --disable-gems ${./test/text_selectors.rb} hgb
             ruby --disable-gems ${./test/iteration.rb} hgb
             ruby --disable-gems ${./test/numeric.rb} hgb
             ruby --disable-gems ${./test/buffers.rb} hgb
@@ -152,6 +155,8 @@
             ruby --disable-gems ${./test/files.rb} hgb
             ruby --disable-gems ${./test/kernels.rb} hgb
             ruby --disable-gems ${./test/geometry.rb} hgb
+            ruby --disable-gems ${./test/field_steps.rb} hgb
+            ruby --disable-gems ${./test/hash_counts.rb} hgb
             ruby --disable-gems ${./test/csv.rb} hgb
             ruby --disable-gems ${./test/records.rb} hgb
             ruby --disable-gems ${./test/poly.rb} hgb

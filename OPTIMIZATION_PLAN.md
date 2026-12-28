@@ -2,7 +2,130 @@
 
 See [README.md](README.md) for commands and [PLAN.md](PLAN.md) for the separate Rails verification and boot roadmap. General lowering remains the fallback. Arbitrary-precision arithmetic is selective; inheritance and unrestricted block control flow remain outside the AOT subset.
 
-## RubySpec and native performance after `55789560b3`
+## RubySpec and native performance after `fbed6b2123`
+
+### Native Ruby coverage
+
+Both builds ran the [same adapter and pinned upstream suites](README.md#rubyspec-differential-checks) under CRuby 4.0.10. Each row counts whole examples. The new selection adds `String#start_with?`; the adapter can now express both prefix and suffix predicate assertions. On the 67-file cohort that moved six previously unsupported examples into compiler rejections at the checkpoint. No example was dropped.
+
+| Selection | Compiler | Native match | Compiler rejection | Adapter unsupported | Failed probe |
+|---|---|---:|---:|---:|---:|
+| 40 files, 261 examples | `fbed6b2123` | 104 | 58 | 99 | 0 |
+| 40 files, 261 examples | Current | 104 | 58 | 99 | 0 |
+| 67 files, 618 examples | `fbed6b2123` | 182 | 186 | 250 | 0 |
+| 67 files, 618 examples | Current | 202 | 166 | 250 | 0 |
+| 68 files, 631 examples | `fbed6b2123` | 182 | 196 | 253 | 0 |
+| 68 files, 631 examples | Current | 206 | 172 | 253 | 0 |
+
+Retained all 182 matches. The 24 additional matches cover Ruby 4 selectors for `strip`, `lstrip` and `rstrip` (15), `end_with?` (5) and `start_with?` (4). The 206 matching examples exercise 503 expectations. Of 253 unsupported examples, 71 require context hooks and 182 require other fixtures, matchers or bodies. Destructive string operations, encoding conversion and heterogeneous arrays still account for compiler rejections.
+
+### Native changes
+
+- Reduce repeated additions of stable integer fields with checked arithmetic. Preserve zero iterations, nil reads and intermediate overflow rather than inferring safety from the final sum.
+- Reuse string keys and combine lookup and update for eligible frequency counts. Keep small parameter hashes compact. Same-index integer array updates retain checked arithmetic and the ordinary path for missing or sparse elements.
+- These measurements include the working tree’s separate carried-array and wide-integer changes. They do not isolate the speedup attributable to an individual optimization.
+
+### Paired measurements
+
+All 75 unmodified programs from [Spinel 2026.12.22.1](https://github.com/matz/spinel/tree/955e161b4b8b7ddd0b366c81505caae6a6588631/benchmark) passed the CRuby 4.0.10 comparison: 74 byte-exact, plus the validated variable timing stream from `bm_sort_by`. Both compilers passed the preflight before timing. Apple M5 Pro, Blood 0.0.25, Apple clang 21, Hyperfine 2.0.0, no shell, three warmups and 15 measured runs per executable. Process startup included, compilation excluded. Speedup = Spinel median / hgb median. Counts use raw samples, not rounded table entries.
+
+| Paired set | hgb wins | Geometric mean | Median speedup | Sum of hgb medians (ms) | Sum of Spinel medians (ms) |
+|---|---:|---:|---:|---:|---:|
+| All programs | 49/75 | 1.91× | 1.12× | 899.796 | 2431.102 |
+| Earlier 68 programs | 45/68 | 1.92× | 1.11× | 612.120 | 1995.219 |
+| Seven added at `61afac242a` | 4/7 | 1.84× | 1.24× | 287.676 | 435.883 |
+| Both medians above 5 ms | 29/30 | 1.73× | 1.60× | 808.086 | 1746.547 |
+| Without `range_each` and `histogram` | 47/73 | 1.71× | 1.11× | 896.808 | 2081.763 |
+
+At the 1.05× threshold, 41 favored hgb, 23 favored Spinel, and 11 were close. This is a magnitude threshold, not a statistical test. Short runs are sensitive to startup costs. The checkpoint measurements below were taken separately, not as a controlled A/B comparison.
+
+| Input | hgb (ms) | Spinel (ms) | Speedup |
+|---|---:|---:|---:|
+| `bm_ackermann` | 29.121 | 29.672 | 1.02× |
+| `bm_ao_render` | 33.449 | 41.479 | 1.24× |
+| `bm_attr_accessor` | 1.117 | 23.786 | 21.30× |
+| `bm_bigint_fib` | 1.507 | 1.286 | 0.85× |
+| `bm_binary_trees` | 2.008 | 2.512 | 1.25× |
+| `bm_csv_build` | 63.006 | 140.372 | 2.23× |
+| `bm_csv_process` | 36.510 | 89.978 | 2.46× |
+| `bm_fannkuch` | 1.797 | 1.396 | 0.78× |
+| `bm_fasta` | 1.779 | 1.488 | 0.84× |
+| `bm_fib` | 1.326 | 13.354 | 10.07× |
+| `bm_gcbench` | 28.792 | 129.889 | 4.51× |
+| `bm_getivar` | 1.566 | 1.214 | 0.78× |
+| `bm_getivar_module` | 1.461 | 1.199 | 0.82× |
+| `bm_handle_read_loop` | 22.683 | 91.057 | 4.01× |
+| `bm_handle_readonly_param` | 14.038 | 27.566 | 1.96× |
+| `bm_hash_delete` | 17.056 | 363.130 | 21.29× |
+| `bm_histogram` | 1.895 | 131.639 | 69.48× |
+| `bm_huffman` | 4.548 | 4.401 | 0.97× |
+| `bm_inline` | 1.402 | 26.944 | 19.21× |
+| `bm_io_wordcount` | 9.008 | 17.372 | 1.93× |
+| `bm_jekyll_lite` | 1.487 | 1.339 | 0.90× |
+| `bm_json_lib_parse` | 15.514 | 18.241 | 1.18× |
+| `bm_json_parse` | 10.179 | 20.197 | 1.98× |
+| `bm_keyword_args` | 1.618 | 1.421 | 0.88× |
+| `bm_life` | 4.614 | 12.346 | 2.68× |
+| `bm_linked_list` | 3.092 | 16.638 | 5.38× |
+| `bm_loops_times` | 6.564 | 19.560 | 2.98× |
+| `bm_mandel_term` | 2.411 | 1.725 | 0.72× |
+| `bm_matmul` | 3.157 | 3.399 | 1.08× |
+| `bm_micro_lisp` | 1.611 | 1.287 | 0.80× |
+| `bm_nbody` | 1.686 | 1.316 | 0.78× |
+| `bm_nested_loop` | 3.272 | 1.096 | 0.33× |
+| `bm_nil_recv_loop` | 1.081 | 30.340 | 28.07× |
+| `bm_nqueens` | 1.927 | 4.879 | 2.53× |
+| `bm_object_new` | 2.155 | 1.592 | 0.74× |
+| `bm_object_new_init` | 2.146 | 1.614 | 0.75× |
+| `bm_object_new_no_escape` | 1.847 | 1.530 | 0.83× |
+| `bm_partial_sums` | 2.852 | 9.915 | 3.48× |
+| `bm_pidigits` | 1.738 | 1.336 | 0.77× |
+| `bm_point_in_polygon` | 11.369 | 24.999 | 2.20× |
+| `bm_poly_cells` | 1.611 | 1.335 | 0.83× |
+| `bm_range_each` | 1.093 | 217.700 | 199.17× |
+| `bm_rbs_items` | 2.989 | 6.318 | 2.11× |
+| `bm_rbs_items_control` | 1.488 | 2.532 | 1.70× |
+| `bm_rbtree` | 8.135 | 12.515 | 1.54× |
+| `bm_reader_index` | 58.214 | 96.619 | 1.66× |
+| `bm_ruby_xor` | 19.254 | 37.433 | 1.94× |
+| `bm_send_bmethod` | 1.580 | 1.211 | 0.77× |
+| `bm_send_cfunc_block` | 1.164 | 30.188 | 25.94× |
+| `bm_send_rubyfunc_block` | 30.906 | 31.195 | 1.01× |
+| `bm_setivar` | 5.598 | 5.670 | 1.01× |
+| `bm_setivar_object` | 5.548 | 5.637 | 1.02× |
+| `bm_setivar_young` | 5.642 | 5.667 | 1.00× |
+| `bm_sieve` | 1.561 | 8.568 | 5.49× |
+| `bm_sinatra_mini` | 1.693 | 1.279 | 0.76× |
+| `bm_so_lists` | 3.057 | 11.515 | 3.77× |
+| `bm_so_mandelbrot` | 13.513 | 13.963 | 1.03× |
+| `bm_sort_by` | 2.882 | 2.813 | 0.98× |
+| `bm_spectral_norm` | 1.891 | 1.516 | 0.80× |
+| `bm_splay` | 6.511 | 7.224 | 1.11× |
+| `bm_stark_field` | 45.184 | 44.381 | 0.98× |
+| `bm_str_concat` | 1.739 | 1.509 | 0.87× |
+| `bm_str_readonly_param` | 1.701 | 1.902 | 1.12× |
+| `bm_structaref` | 1.627 | 2.208 | 1.36× |
+| `bm_structaset` | 5.438 | 5.702 | 1.05× |
+| `bm_sudoku` | 2.787 | 2.290 | 0.82× |
+| `bm_tak` | 9.198 | 10.072 | 1.09× |
+| `bm_tarai` | 7.682 | 8.045 | 1.05× |
+| `bm_template` | 16.050 | 48.845 | 3.04× |
+| `bm_template_render` | 72.044 | 142.084 | 1.97× |
+| `bm_threaded_render` | 192.578 | 241.333 | 1.25× |
+| `bm_throw` | 1.316 | 1.234 | 0.94× |
+| `bm_tree_walker` | 2.671 | 87.939 | 32.93× |
+| `bm_tree_walker_frames` | 9.300 | 16.651 | 1.79× |
+| `bm_wordfreq` | 1.761 | 1.510 | 0.86× |
+
+### What remains
+
+**49 wins, 26 losses.** The goal of winning every program is not met. Relative to the separately measured checkpoint, no losses became wins; `jekyll_lite` and `sort_by` went from wins to losses. The geometric mean declined from 1.96× to 1.91× and the median from 1.18× to 1.12×. Both medians were below 5 ms on 25 losses and below 2 ms on 18. The largest absolute deficits were `nested_loop` (3.272 vs 1.096 ms); `stark_field` (45.184 vs 44.381 ms); `mandel_term` (2.411 vs 1.725 ms).
+
+The `nested_loop` samples drifted during measurement: hgb took 4.951 ms on the first measured launch and 2.951 ms on the last. The table retains every sample; it is not evidence of a stable 3× difference. `wordfreq` (1.761 vs 1.510 ms), `huffman` (4.548 vs 4.401 ms) and `sinatra_mini` (1.693 vs 1.279 ms) remained slower than Spinel despite the changes to counting and small hashes.
+
+For `puts 42`, three warmups and 31 measured launches per executable gave hgb/Spinel medians of 1.349/1.143 ms with hgb first and 1.108/1.078 ms with Spinel first. Startup is included in every result; this control is not a correction factor.
+
+## Historical RubySpec and native performance at `fbed6b2123`
 
 ### Native Ruby coverage
 
@@ -11,9 +134,9 @@ See [README.md](README.md) for commands and [PLAN.md](PLAN.md) for the separate 
 | Selection | Compiler | Native match | Compiler rejection | Adapter unsupported | Failed probe |
 |---|---|---:|---:|---:|---:|
 | Original 40 files, 261 examples | `55789560b3` | 101 | 61 | 99 | 0 |
-| Original 40 files, 261 examples | Current | 104 | 58 | 99 | 0 |
+| Original 40 files, 261 examples | `fbed6b2123` | 104 | 58 | 99 | 0 |
 | Expanded 67 files, 618 examples | `55789560b3` | 105 | 257 | 256 | 0 |
-| Expanded 67 files, 618 examples | Current | 182 | 180 | 256 | 0 |
+| Expanded 67 files, 618 examples | `fbed6b2123` | 182 | 180 | 256 | 0 |
 
 All 105 previous matches were retained. The 77 new matches include 42 String, 23 Array and 12 Integer examples. The 182 matches exercise 438 upstream expectations. On the original files the new matches cover `compact` returning a copy, `reverse!` returning the receiver and a braced Unicode escape in `bytesize`. The historical adapter below could not express 21 more of those 261 examples. With the expanded selection, 71 examples require arbitrary context hooks and 185 require other unsupported matchers, fixtures or bodies. Rejections include encoding conversion, destructive string operations, mixed arrays and external fixture classes.
 

@@ -830,7 +830,7 @@ priv fn Parser.receiver(mut p: Parser) -> u64 fails { CompileError } {
                 if (name == "byteslice" && (args.len() < 2 || args.len() > 3)) || (name == "sum" && args.len() > 2) {
                     lhs = p.node(at, .Send(move name, move args))
                 } else { lhs = p.node(at, .Builtin(move name, move args)) }
-            } else if (name is "bytes" | "strip" | "shift" | "pop" | "reverse!" | "empty?" | "inspect") &&
+            } else if (name is "bytes" | "shift" | "pop" | "reverse!" | "empty?" | "inspect") &&
                       (token_peek(p).kind != .Open || p.tokens[p.pos + 1].kind == .Close) {
                 p.empty_parens()?
                 lhs = p.node(at, .Builtin(move name, [lhs]))
@@ -841,7 +841,7 @@ priv fn Parser.receiver(mut p: Parser) -> u64 fails { CompileError } {
                 let key = p.expression(1)?
                 let _ = token_expect(mut p, .Close, "expected ')' after delete key")?
                 lhs = p.node(at, .Builtin("delete", [lhs, key]))
-            } else if (name is "getbyte" | "setbyte" | "start_with?" | "split" | "key?" | "has_key?") ||
+            } else if (name is "getbyte" | "setbyte" | "split" | "key?" | "has_key?") ||
                       ((name is "include?" | "index" | "gsub") && token_peek(p).kind == .Open) {
                 if name == "has_key?" { name = "key?" }
                 let _ = token_expect(mut p, .Open, "expected '('")?

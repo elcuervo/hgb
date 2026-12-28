@@ -201,6 +201,10 @@ end
 options = {}
 parser = OptionParser.new do |p|
   p.banner = 'usage: hgb verify PATH [--terminal Model.field=label | --forbid Model.field=label] [OPTIONS] [--json]'
+  p.on('--workers', 'Check direct Active Job calls without booting the application') { options[:workers] = true }
+  p.on('--worker-base NAME', 'Additional Active Job superclass (repeatable)') { |s| (options[:worker_bases] ||= []) << s }
+  p.on('--iteration-module NAME', 'JobIteration mixin with fixed positional arguments') { |s| options[:iteration_module] = s }
+  p.on('--queues DIR', 'Require literal queue_as names in a Sidekiq YAML directory') { |dir| options[:queues] = dir }
   %i[terminal forbid].each do |kind|
     p.on("--#{kind} RULE") do |rule|
       subject, target = rule.split('=', 2)
@@ -228,8 +232,16 @@ parser = OptionParser.new do |p|
 end
 begin
   parser.parse!
-  raise OptionParser::InvalidArgument unless ARGV.one? && (options.empty? || options[:subject])
-  puts JSON.generate(Hgb::Extractor.new(ARGV.first, options).run)
+  worker_options = %i[workers worker_bases queues iteration_module]
+  raise OptionParser::InvalidArgument unless ARGV.one?
+  if options[:workers]
+    raise OptionParser::InvalidArgument unless (options.keys - worker_options).empty?
+    require_relative 'workers'
+    puts JSON.generate(Hgb::Workers.new(ARGV.first, options).run)
+  else
+    raise OptionParser::InvalidArgument unless (options.keys & worker_options).empty? && (options.empty? || options[:subject])
+    puts JSON.generate(Hgb::Extractor.new(ARGV.first, options).run)
+  end
 rescue OptionParser::ParseError => e
   warn e.message, parser
   exit 2

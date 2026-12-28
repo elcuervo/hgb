@@ -88,11 +88,13 @@ priv fn Features.bundle(mut f: Features, at: Token) needs { std.sys.Env, std.sys
     let specs = false
     let found = false
     let start = f.paths.len()
+    let number: u64 = 0
     for line in std.text.lines_views(text) {
+        number += 1
         if line.is_empty() { continue }
         if !line.starts_with(" ") {
             if line == "PATH" || line == "GIT" || line == "PLUGIN SOURCE" {
-                fail diagnostic(at, "unsupported lockfile source $line in $lock")
+                fail diagnostic(at, "$lock:$number: unsupported lockfile source $line; Blood loads installed GEM releases only (no Bundler or native extensions)")
             }
             gem = line == "GEM"
             specs = false
@@ -178,7 +180,7 @@ priv fn blood_runtime_requested(args: Vec<str>) -> bool {
 }
 
 // Recording and running a specialized executable have no Process capability.
-priv fn interpret_blood(path: str, rails: bool, trace: bool, record: str, move targets: Vec<NativeTarget>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+priv fn interpret_blood(path: str, rails: bool, trace: bool, record: str, move targets: Vec<NativeTarget>, request: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
     let cwd = if rails { path.clone() } else { std.path.resolve(".")? }
     let entry = if rails { std.path.join(path, "config/environment.rb") } else { path.clone() }
     let vm = RubyVm { features: Features { cwd: move cwd, trace }, targets: move targets }
@@ -194,6 +196,7 @@ priv fn interpret_blood(path: str, rails: bool, trace: bool, record: str, move t
     try {
         ruby_install_core(mut vm, at)?
         let _ = ruby_load_file(mut vm, std.path.resolve(entry)?, at)?
+        if !request.is_empty() { rack_get(mut vm, request, at)? }
         if rails {
             let scope = RubyScope {}
             let result = ruby_evaluate(mut vm, "Rails.application.initialized?", mut scope, 1)?

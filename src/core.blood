@@ -1,5 +1,35 @@
 namespace hgb
 
+// Only the comparisons short-circuit: argument expressions have already run.
+priv fn edge_match(types: Vec<Type>, args: Vec<u64>, prefix: bool) -> str {
+    if args.len() == 1 { return "false" }
+    let a = args[0]
+    let result = ""
+    for i in 1..args.len() {
+        let b = args[i]
+        if i > 1 { result.push(" || ") }
+        if types[a] == .Text && types[b] == .Text {
+            result.push("t$a.${if prefix { "starts_with" } else { "ends_with" }}(t$b)")
+        } else {
+            result.push("string_edge(${search_operand(types, a)}, ${search_operand(types, b)}, $prefix)")
+        }
+    }
+    move result
+}
+
+priv fn strip_expression(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
+    let a = args[0]
+    let sides = "${name != "rstrip"}, ${name != "lstrip"}"
+    if args.len() == 1 && types[a] == .Text { return "trimmed(t$a, $sides).to_owned()" }
+    let result = "{ let selectors = Selectors {}; "
+    for i in 1..args.len() {
+        result.push("selectors.add(${search_operand(types, a)}, ${search_operand(types, args[i])}); ")
+    }
+    if types[a] == .Text { result.push("selected_text(move t$a, selectors, $sides) }") }
+    else { result.push("selected_buffer(mut buffers, t$a, selectors, $sides) }") }
+    move result
+}
+
 // All receivers and arguments have already been evaluated left to right.
 priv fn core_expression(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
     let a = args[0]
@@ -42,9 +72,9 @@ priv fn core_expression(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
         "codepoints" => "text_codepoints(t$a)",
         "chop" => "text_chop(t$a, false)",
         "chomp" => if args.len() == 1 { "text_chop(t$a, true)" } else if types[args[1]] == .Text { "text_chomp(t$a, $y)" } else { "move t$a" },
-        "lstrip" | "rstrip" => "trimmed(t$a, ${name == "lstrip"}, ${name == "rstrip"}).clone()",
+        "strip" | "lstrip" | "rstrip" => strip_expression(types, name, args),
         "ascii_only?" => if types[a] == .Buffer { "std.bytes.is_ascii(buffers[t$a].data)" } else { "std.bytes.is_ascii(t$a)" },
-        "end_with?" => "t$a.ends_with($y)",
+        "start_with?" | "end_with?" => edge_match(types, args, name == "start_with?"),
         "delete_prefix" => "if t$a.starts_with($y) { t$a[$y.len()..t$a.len()].clone() } else { move t$a }",
         "delete_suffix" => "if t$a.ends_with($y) { t$a[0..t$a.len() - $y.len()].clone() } else { move t$a }",
         _ => { assert false; "" },

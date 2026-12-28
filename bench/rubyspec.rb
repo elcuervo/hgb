@@ -14,7 +14,7 @@ class RubySpecExamples
     numeric: %w[negative positive],
     array: %w[at compact drop empty first include index last max min minmax reverse rotate sort take uniq],
     string: %w[ascii_only bytesize chomp chop chr codepoints delete_prefix delete_suffix empty end_with
-               include length lstrip ord reverse rstrip size strip],
+               include length lstrip ord reverse rstrip size start_with strip],
     nil: %w[nil to_f to_i to_s]
   }.flat_map { |group, names| names.map { |name| "core/#{group}/#{name}_spec.rb" } }.freeze
 
@@ -114,7 +114,8 @@ class RubySpecExamples
       when :==, :eql?
         return unless args.one?
         "p (#{receiver})\np (#{args.first.slice})"
-      when :is_a?, :instance_of?, :equal?, :zero?, :empty?, :nil?, :even?, :odd?, :positive?, :negative?, :integer?, :ascii_only?
+      when :is_a?, :instance_of?, :equal?, :zero?, :empty?, :nil?, :even?, :odd?, :positive?, :negative?, :integer?,
+           :ascii_only?, :start_with?, :end_with?
         "p (#{receiver}).#{stmt.name}(#{args.map(&:slice).join(', ')})"
       else
         return
