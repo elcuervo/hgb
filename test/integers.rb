@@ -77,6 +77,24 @@ Dir.mktmpdir('hgb-integers') do |dir|
     raise "expected trap at #{a} / #{b}: #{out}#{err}" if status.success? || !out.empty?
   end
 
+  File.write(source, <<~'RUBY')
+    def floors(n)
+      p n / 4
+      p n / 1, n / 2, n / 8, n / 4_611_686_018_427_387_904
+      p n / -2, n / 3
+      p n / 2.0
+    end
+    floors(-9_223_372_036_854_775_808)
+    floors(-9_223_372_036_854_775_807)
+    floors(-1)
+    floors(9)
+    floors(Integer(ARGV[0] || 0))
+  RUBY
+  %w[none all].each do |passes|
+    output, status = Open3.capture2e(hgb, '--diff', source, '--passes', passes, '--', '-7')
+    raise "#{passes}: #{output}" unless status.success?
+  end
+
   {
     'puts 5 / (2 - 2)' => 'division by zero',
     "puts #{min} / -1" => 'integer overflow',

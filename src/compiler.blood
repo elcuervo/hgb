@@ -82,6 +82,8 @@ priv struct Emitter {
     references: bool = false
     collections: bool = false
     arena: Arena = Arena {}
+    array_effects: Vec<Option<ArrayEffect>> = []
+    refills: Vec<bool> = []
     wide: Wide = Wide {}
     values: Vec<bool> = []
     unused_text: Vec<bool> = []
@@ -99,6 +101,12 @@ priv struct Emitter {
 
 priv fn Emitter.array(e: Emitter, slot: u64) -> str {
     if e.locals[slot] { "v$slot" } else { "arrays[v$slot]" }
+}
+
+priv fn Emitter.float_pool(mut e: Emitter, p: Program, types: Vec<Type>, array: u64) -> str {
+    if p.nodes[array].expr is .Read(slot) && e.locals[slot] { return "v$slot" }
+    e.expr(p, types, array)
+    "floats[t$array]"
 }
 
 priv fn Emitter.storage(e: Emitter, ty: Type) -> str {
@@ -565,8 +573,14 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
                 let result = core_expression(types, name, args)
                 if core_result(name, types[args[0]], args.len()) == .Array {
                     e.line("let data$id = $result")
-                    e.line("let t$id = arrays.len()")
-                    e.line("arrays.push(move data$id)")
+                    if name is "rotate!" | "sort!" {
+                        invalidate(mut e.passes)
+                        e.line("let t$id = t${args[0]}")
+                        e.line("arrays[t$id] = move data$id")
+                    } else {
+                        e.line("let t$id = arrays.len()")
+                        e.line("arrays.push(move data$id)")
+                    }
                 } else { e.line("let t$id = $result") }
                 return
             }
@@ -590,7 +604,7 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
                 e.line("if !(t$a >= std.i64.MIN.to_f64() && t$a < -std.i64.MIN.to_f64()) { output.flush()? }")
             }
             e.line("let t$id = ${primitive(types, name, args)}")
-            if name == "chr" {
+            if name == "print_chr" && types[args[0]] != .Text {
                 if e.output.guarded { e.line("if t$id < 0 || t$id > 255 { output.flush()? }") }
                 e.line("assert t$id >= 0 && t$id <= 255")
             }
@@ -602,6 +616,12 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
         },
         .Singleton(_) => e.line("let t$id: u64 = 0"),
         .Logical(and_op, lhs, rhs) => {
+            if e.floats && !e.output.guarded && e.wide.slots.is_empty() &&
+                    float_window(mut e.passes, p, types, id, and_op) is .Some(tests) {
+                let pool = e.float_pool(p, types, tests[0].array)
+                emit_float_window(mut e, id, and_op, pool, tests)
+                return
+            }
             e.expr(p, types, lhs)
             let invert = if and_op { "" } else { "!" }
             e.line("let t$id: ${e.storage(types[id])} = if $invert${truth(types, lhs)} {")
@@ -811,6 +831,11 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
                 return
             }
             e.expr(p, types, a)
+            if op == .Div && types[a] == .Int && types[b] == .Int &&
+                    floor_shift(mut e.passes, p, id, b) is .Some(shift) {
+                e.line("let t$id = t$a >> $shift")
+                return
+            }
             e.expr(p, types, b)
             if types[a] == .Entry || types[b] == .Entry {
                 let eq = op is .Eq | .Ne
@@ -991,10 +1016,7 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
                 return
             }
             if types[array] == .Floats {
-                let pool = if p.nodes[array].expr is .Read(slot) && e.locals[slot] { "v$slot" } else {
-                    e.expr(p, types, array)
-                    "floats[t$array]"
-                }
+                let pool = e.float_pool(p, types, array)
                 e.expr(p, types, index)
                 e.line("let t$id = $pool[array_index($pool.len(), ${as_int(types, index)})]")
                 return
@@ -1154,6 +1176,38 @@ priv fn Emitter.loop_test(mut e: Emitter, p: Program, types: Vec<Type>, conditio
     e.line("if $stop${truth(types, condition)} { break }")
 }
 
+// Run the first cycle in order, so even a short final cycle sees exactly
+// the same indices and traps. Only skip complete monotone cycles when a
+// checked translation fits. A failed proof leaves the original loop intact.
+priv fn Emitter.cycle_sum_loop(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, s: CycleSum) {
+    let i = "v${s.counter}"
+    let stop = "t${s.bound}"
+    let sum = "v${s.total}"
+    e.expr(p, types, s.bound)
+    e.line("let start$id = $sum")
+    e.line("let left$id: i64 = ${s.period}")
+    e.line("let positive$id = true")
+    e.line("while $i < $stop {")
+    e.depth += 1
+    e.expr(p, types, s.term)
+    e.line("let item$id = ${as_int(types, s.term)}")
+    e.line("$sum += item$id")
+    e.line("$i += 1")
+    e.line("positive$id = positive$id && item$id >= 0")
+    e.line("if positive$id && left$id > 0 {")
+    e.line("    left$id -= 1")
+    e.line("    if left$id == 0 && (try $stop.checked_sub($i)) is .Ok(rest$id) &&")
+    e.line("        (try $sum.checked_sub(start$id)) is .Ok(delta$id) &&")
+    e.line("        (try delta$id.checked_mul(rest$id / ${s.period})) is .Ok(skip$id) {")
+    e.line("        $sum += skip$id")
+    e.line("        $i = $stop - rest$id % ${s.period}")
+    e.line("    }")
+    e.line("}")
+    e.depth -= 1
+    e.line("}")
+    invalidate(mut e.passes)
+}
+
 priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: Vec<Statement>) {
     let chains: Map<u64, Chain> = Map.new()
     if e.objects && e.wide.slots.is_empty() {
@@ -1284,6 +1338,31 @@ priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
             },
             .Store(slot, value) => {
                 if !e.dead.is_empty() && e.dead[slot] { continue }
+                if types[slot] == .Array && refill_array(mut e, p, types, slot, value) {
+                    // Finish the RHS before discarding the old contents, including
+                    // shift offset, sparse tail and holes. Keep dense capacity.
+                    let dst = "arrays[v$slot]"
+                    if p.nodes[value].expr is .Filled(count, fill) { e.fill_args(p, types, count, fill) }
+                    else if p.nodes[value].expr is .Array(items) { e.operands(p, types, items) }
+                    e.line("$dst.spill.clear()")
+                    if p.nodes[value].expr is .Filled(count, fill) {
+                        e.line("$dst.size = count$count.to_u64()")
+                        e.line("let fill$fill: Option<i64> = ${optional(types, fill)}")
+                        e.line("if fill$fill is .Some(n) {")
+                        e.line("    if $dst.data.len() == count$count.to_u64() { $dst.data.items.fill(n) }")
+                        e.line("    else { $dst.data = Vec.filled(count$count.to_u64(), n) }")
+                        e.line("} else { $dst.data.clear() }")
+                    } else if p.nodes[value].expr is .Array(items) {
+                        e.line("$dst.data.clear()")
+                        e.line("$dst.size = ${items.len()}")
+                        for item in items {
+                            let val = if p.nodes[item].expr is .Integer(n) { ".Some($n)" } else { optional(types, item) }
+                            e.line("$dst.append_dense($val)")
+                        }
+                    }
+                    invalidate(mut e.passes)
+                    continue
+                }
                 // Text copies have value semantics. Evaluate the entire RHS
                 // before extending this local, including any read of itself.
                 if types[slot] == .Text && p.nodes[value].expr is .Binary(.Plus, old, tail) && reads_slot(p, old, slot) {
@@ -1395,6 +1474,16 @@ priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                         continue
                     }
                 }
+                if e.wide.slots.is_empty() && cycle_sum(p, types, stmts, at) is .Some(cycle) {
+                    let enabled = e.passes.opts.reduction
+                    let apply = choose_pass(mut e.passes, p, condition, "reduction", enabled, true)
+                    if e.passes.opts.explain { e.passes.report.push("checked nonnegative cycle sum, period ${cycle.period}\n") }
+                    if apply {
+                        e.cycle_sum_loop(p, types, condition, cycle)
+                        skip = at + 4
+                        continue
+                    }
+                }
                 if progression(p, types, e.passes.facts, stmts, at) is .Some(series) && !wide_slot(e.wide, series.total) && !wide_slot(e.wide, series.counter) {
                     let enabled = e.passes.opts.reduction
                     let apply = choose_pass(mut e.passes, p, condition, "reduction", enabled, true)
@@ -1452,9 +1541,12 @@ priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                     }
                 }
                 if e.objects { arena_mark(mut e, condition) }
+                let rewind = e.arrays && rewind_arrays(mut e, p, types, stmts, at, condition)
+                if rewind { e.line("let arrays$condition = arrays.len()") }
                 let reclaim = e.collections && transient_strings(p, types, stmts, at)
                 if reclaim { e.line("let strings$condition = collections.strings.len()") }
                 e.loop_test(p, types, condition, until, reclaim)
+                if rewind { e.line("arrays.truncate(arrays$condition)") }
                 if e.objects { arena_reset(mut e, condition) }
                 loop_guard(mut e.passes, p, condition, until)
                 if folding.is_none() && e.arrays && e.wide.slots.is_empty() &&
@@ -1858,8 +1950,21 @@ priv fn generate(p: Program, types: Vec<Type>, opts: PassOptions) -> Emitter {
     if types.contains(.Pair) { e.line("@derive(Copy)\npriv struct NumericPair { first: Option<i64>, second: f64 }") }
     if has_builtin(p, "gcd") || has_builtin(p, "lcm") { e.out.push(MULTIPLE_SUPPORT) }
     if has_builtin(p, "reverse") && types.contains(.Text) { e.out.push(REVERSE_TEXT_SUPPORT) }
-    if e.arrays && (has_builtin(p, "first") || has_builtin(p, "last") || has_builtin(p, "take") || has_builtin(p, "drop") ||
-            has_builtin(p, "compact") || has_builtin(p, "reverse") || has_builtin(p, "digits")) { e.out.push(ARRAY_COPY_SUPPORT) }
+    for node in p.nodes {
+        if node.expr is .Builtin(name, args) && args.len() == 2 && (name is "floor" | "ceil" | "truncate") {
+            e.out.push(PRECISION_SUPPORT)
+            break
+        }
+    }
+    if e.arrays {
+        for node in p.nodes {
+            if node.expr is .Builtin(name, _) && (name is "first" | "last" | "take" | "drop" | "compact" | "reverse" |
+                    "digits" | "min" | "max" | "minmax" | "rotate" | "rotate!" | "uniq" | "sort" | "sort!" | "codepoints" | "index" | "include?") {
+                e.out.push(ARRAY_COPY_SUPPORT)
+                break
+            }
+        }
+    }
     if has_builtin(p, "Integer") { e.out.push(STRICT_INT_SUPPORT) }
     if has_builtin(p, "byteslice") || has_builtin(p, "sum") { e.out.push(CHECKSUM_SUPPORT) }
     if has_builtin(p, "JSON.size") { e.out.push(JSON_SUPPORT) }
@@ -2005,7 +2110,12 @@ priv fn Emitter.wide_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64)
                     return true
                 }
             } else if !e.wide.values[a] && !(name == "power" && e.wide.values[id]) { return false }
-            else if name is "to_i" | "ceil" | "floor" | "truncate" { e.expr(p, types, a); e.line("let t$id = t$a") }
+            else if (name is "ceil" | "floor" | "truncate") && args.len() == 2 {
+                let input = e.wide_operand(p, types, a)
+                e.expr(p, types, args[1])
+                e.line("let t$id = wide_precision($input, ${as_int(types, args[1])}, ${name == "floor"}, ${name == "ceil"})")
+            }
+            else if name is "to_i" | "to_int" | "ord" | "ceil" | "floor" | "truncate" { e.expr(p, types, a); e.line("let t$id = t$a") }
             else {
                 let input = e.wide_operand(p, types, a)
                 match name {
@@ -2018,7 +2128,8 @@ priv fn Emitter.wide_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64)
                     },
                     "succ" | "next" => e.line("let t$id = $input.add(std.bigint.BigInt.one())"),
                     "pred" => e.line("let t$id = $input.sub(std.bigint.BigInt.one())"),
-                    "abs" => e.line("let t$id = $input.abs()"),
+                    "abs" | "magnitude" => e.line("let t$id = $input.abs()"),
+                    "integer?" => { e.line("let t$id = true"); return true },
                     "bit_length" => {
                         e.line("let t$id = if $input.is_neg() { $input.add(std.bigint.BigInt.one()).bit_len().to_i64() } else { $input.bit_len().to_i64() }")
                         return true

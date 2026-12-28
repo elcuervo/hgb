@@ -35,6 +35,10 @@ priv fn primitive(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
         "setbyte" => "buffer_setbyte(mut buffers, t$a, ${as_int(types, args[1])}, ${as_int(types, args[2])})",
         "include?" | "index" => {
             let b = args[1]
+            if types[a] == .Array {
+                let suffix = if name == "include?" { ".is_some()" } else { "" }
+                return "integer_index(arrays[t$a], ${optional(types, b)})$suffix"
+            }
             if name == "include?" && types[a] == .Text && types[b] == .Text { return "t$a.contains(t$b)" }
             let offset = if args.len() == 3 { as_int(types, args[2]) } else { "0" }
             let suffix = if name == "include?" { ".is_some()" } else { "" }
@@ -53,7 +57,8 @@ priv fn primitive(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
         "even?" => "(${as_int(types, a)} & 1) == 0",
         "odd?" => "(${as_int(types, a)} & 1) != 0",
         "succ" => "${as_int(types, a)} + 1",
-        "chr" | "decimal" => as_int(types, a),
+        "print_chr" => if types[a] == .Text { "text_slice(t$a, 0, 1)" } else { as_int(types, a) },
+        "decimal" => as_int(types, a),
         "Math.sqrt" => "float_sqrt(${as_float(types, a)})",
         "Math.sin" => "float_sin(${as_float(types, a)})",
         "Math.cos" => "float_cos(${as_float(types, a)})",

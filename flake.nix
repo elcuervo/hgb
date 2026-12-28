@@ -130,6 +130,7 @@
             ruby --disable-gems ${./test/project.rb} hgb
             ruby --disable-gems ${./test/syntax.rb} hgb
             ruby --disable-gems ${./test/integers.rb} hgb
+            ruby --disable-gems ${./test/float_reads.rb} hgb
             ruby --disable-gems ${./test/core.rb} hgb
             ruby --disable-gems ${./test/unroll.rb} hgb
             ruby --disable-gems ${./test/scans.rb} hgb
@@ -143,6 +144,7 @@
             ruby --disable-gems ${./test/collections.rb} hgb
             ruby --disable-gems ${./test/graphs.rb} hgb
             ruby --disable-gems ${./test/arena.rb} hgb
+            ruby --disable-gems ${./test/array_pool.rb} hgb
             ruby --disable-gems ${./test/wide.rb} hgb
             ruby --disable-gems ${./test/lists.rb} hgb
             ruby --disable-gems ${./test/blocks.rb} hgb

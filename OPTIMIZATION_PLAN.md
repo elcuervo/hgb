@@ -2,14 +2,137 @@
 
 See [README.md](README.md) for commands and [PLAN.md](PLAN.md) for the separate Rails verification and boot roadmap. General lowering remains the fallback. Arbitrary-precision arithmetic is selective; inheritance and unrestricted block control flow remain outside the AOT subset.
 
-## RubySpec and native performance after `61afac242a`
+## RubySpec and native performance after `55789560b3`
+
+### Native Ruby coverage
+
+[Run the comparison](README.md#rubyspec-differential-checks) with CRuby 4.0.10. Both compilers used the same pinned RubySpec and MSpec checkouts and **identical translated probes**, including the new identity and class predicates and MSpec's shared method selector. Counts are complete upstream examples in the selection, not files, assertions or all of RubySpec.
+
+| Selection | Compiler | Native match | Compiler rejection | Adapter unsupported | Failed probe |
+|---|---|---:|---:|---:|---:|
+| Original 40 files, 261 examples | `55789560b3` | 101 | 61 | 99 | 0 |
+| Original 40 files, 261 examples | Current | 104 | 58 | 99 | 0 |
+| Expanded 67 files, 618 examples | `55789560b3` | 105 | 257 | 256 | 0 |
+| Expanded 67 files, 618 examples | Current | 182 | 180 | 256 | 0 |
+
+All 105 previous matches were retained. The 77 new matches include 42 String, 23 Array and 12 Integer examples. The 182 matches exercise 438 upstream expectations. On the original files the new matches cover `compact` returning a copy, `reverse!` returning the receiver and a braced Unicode escape in `bytesize`. The historical adapter below could not express 21 more of those 261 examples. With the expanded selection, 71 examples require arbitrary context hooks and 185 require other unsupported matchers, fixtures or bodies. Rejections include encoding conversion, destructive string operations, mixed arrays and external fixture classes.
+
+### Optimizations
+
+- `bounds`: compare a complete window of Float elements directly only when the source, index and comparison operands are stable and the entire window is in bounds. Negative or partial windows keep individual checks and short circuiting.
+- `remainder`: use signed arithmetic right shift for floor division by a positive literal power of two. Negative odd dividends still round down.
+- `reduction`: measure one cycle of masked or modulo indexing in order. Skip whole cycles only for unchanged inputs and nonnegative terms, with checked arithmetic. Handle the tail normally.
+- `local` and `arena`: refill private integer arrays after evaluating the right-hand side, and recycle temporary pool entries only when no live alias can survive the back edge. Escaping handles, indirect writes and uncertain control flow retain ordinary storage.
+- Keep `--release --opt 3 --lto full`. Size optimization reduced text size on four small launch probes but did not consistently reduce wall time.
+
+### Paired measurements
+
+All 75 unmodified programs from [Spinel 2026.12.22.1](https://github.com/matz/spinel/tree/955e161b4b8b7ddd0b366c81505caae6a6588631/benchmark) passed the CRuby 4.0.10 comparison: 74 byte-exact, plus the validated variable timing stream from `bm_sort_by`. Both compilers passed the preflight before timing. Apple M5 Pro, Blood 0.0.25, Apple clang 21, Hyperfine 2.0.0, no shell, three warmups and 15 measured runs per executable. Process startup included, compilation excluded. Speedup = Spinel median / hgb median. Counts use raw samples, not rounded table entries.
+
+| Paired set | hgb wins | Geometric mean | Median speedup | Sum of hgb medians (ms) | Sum of Spinel medians (ms) |
+|---|---:|---:|---:|---:|---:|
+| All programs | 51/75 | 1.96× | 1.18× | 948.577 | 2628.727 |
+| Earlier 68 programs | 46/68 | 1.98× | 1.14× | 645.499 | 2187.986 |
+| Seven added at `61afac242a` | 5/7 | 1.81× | 1.25× | 303.078 | 440.741 |
+| Both medians above 5 ms | 29/30 | 1.72× | 1.60× | 859.198 | 1928.938 |
+| Without `range_each` and `histogram` | 49/73 | 1.75× | 1.10× | 945.586 | 2270.840 |
+
+At the 1.05× threshold, 44 favored hgb, 23 favored Spinel, and 8 were close. This is a magnitude threshold, not a statistical test. Short runs are sensitive to startup costs. All 2,250 measured processes exited successfully.
+
+| Input | hgb (ms) | Spinel (ms) | Speedup |
+|---|---:|---:|---:|
+| `bm_ackermann` | 33.419 | 33.607 | 1.01× |
+| `bm_ao_render` | 37.895 | 47.371 | 1.25× |
+| `bm_attr_accessor` | 1.211 | 28.214 | 23.29× |
+| `bm_bigint_fib` | 1.631 | 1.335 | 0.82× |
+| `bm_binary_trees` | 1.580 | 2.837 | 1.80× |
+| `bm_csv_build` | 70.750 | 155.208 | 2.19× |
+| `bm_csv_process` | 50.386 | 102.252 | 2.03× |
+| `bm_fannkuch` | 1.681 | 1.411 | 0.84× |
+| `bm_fasta` | 1.635 | 1.579 | 0.97× |
+| `bm_fib` | 1.206 | 15.724 | 13.04× |
+| `bm_gcbench` | 32.836 | 147.305 | 4.49× |
+| `bm_getivar` | 1.540 | 1.210 | 0.79× |
+| `bm_getivar_module` | 1.723 | 1.213 | 0.70× |
+| `bm_handle_read_loop` | 22.789 | 122.737 | 5.39× |
+| `bm_handle_readonly_param` | 17.232 | 33.712 | 1.96× |
+| `bm_hash_delete` | 19.765 | 458.363 | 23.19× |
+| `bm_histogram` | 1.908 | 140.700 | 73.74× |
+| `bm_huffman` | 4.857 | 4.463 | 0.92× |
+| `bm_inline` | 1.340 | 26.770 | 19.97× |
+| `bm_io_wordcount` | 9.685 | 17.222 | 1.78× |
+| `bm_jekyll_lite` | 1.270 | 1.372 | 1.08× |
+| `bm_json_lib_parse` | 15.538 | 18.321 | 1.18× |
+| `bm_json_parse` | 10.030 | 20.075 | 2.00× |
+| `bm_keyword_args` | 1.877 | 1.451 | 0.77× |
+| `bm_life` | 4.544 | 12.264 | 2.70× |
+| `bm_linked_list` | 3.058 | 16.423 | 5.37× |
+| `bm_loops_times` | 6.384 | 17.944 | 2.81× |
+| `bm_mandel_term` | 2.316 | 1.658 | 0.72× |
+| `bm_matmul` | 3.177 | 3.406 | 1.07× |
+| `bm_micro_lisp` | 1.498 | 1.317 | 0.88× |
+| `bm_nbody` | 1.494 | 1.399 | 0.94× |
+| `bm_nested_loop` | 1.673 | 1.295 | 0.77× |
+| `bm_nil_recv_loop` | 1.040 | 30.404 | 29.23× |
+| `bm_nqueens` | 2.104 | 4.855 | 2.31× |
+| `bm_object_new` | 1.888 | 1.566 | 0.83× |
+| `bm_object_new_init` | 2.285 | 1.751 | 0.77× |
+| `bm_object_new_no_escape` | 1.899 | 1.553 | 0.82× |
+| `bm_partial_sums` | 2.840 | 9.863 | 3.47× |
+| `bm_pidigits` | 1.789 | 1.381 | 0.77× |
+| `bm_point_in_polygon` | 11.319 | 24.807 | 2.19× |
+| `bm_poly_cells` | 1.344 | 1.248 | 0.93× |
+| `bm_range_each` | 1.082 | 217.186 | 200.66× |
+| `bm_rbs_items` | 2.986 | 6.370 | 2.13× |
+| `bm_rbs_items_control` | 1.619 | 2.498 | 1.54× |
+| `bm_rbtree` | 8.023 | 12.447 | 1.55× |
+| `bm_reader_index` | 58.282 | 96.145 | 1.65× |
+| `bm_ruby_xor` | 18.790 | 37.173 | 1.98× |
+| `bm_send_bmethod` | 1.600 | 1.223 | 0.76× |
+| `bm_send_cfunc_block` | 1.050 | 30.008 | 28.59× |
+| `bm_send_rubyfunc_block` | 30.920 | 31.021 | 1.00× |
+| `bm_setivar` | 5.483 | 5.634 | 1.03× |
+| `bm_setivar_object` | 5.919 | 6.333 | 1.07× |
+| `bm_setivar_young` | 5.595 | 5.668 | 1.01× |
+| `bm_sieve` | 1.498 | 8.514 | 5.68× |
+| `bm_sinatra_mini` | 1.712 | 1.326 | 0.77× |
+| `bm_so_lists` | 3.159 | 11.439 | 3.62× |
+| `bm_so_mandelbrot` | 13.353 | 13.876 | 1.04× |
+| `bm_sort_by` | 2.652 | 2.706 | 1.02× |
+| `bm_spectral_norm` | 1.848 | 1.580 | 0.85× |
+| `bm_splay` | 6.492 | 7.161 | 1.10× |
+| `bm_stark_field` | 71.731 | 44.395 | 0.62× |
+| `bm_str_concat` | 1.571 | 1.305 | 0.83× |
+| `bm_str_readonly_param` | 1.646 | 2.433 | 1.48× |
+| `bm_structaref` | 1.670 | 2.192 | 1.31× |
+| `bm_structaset` | 5.561 | 5.702 | 1.03× |
+| `bm_sudoku` | 2.944 | 2.299 | 0.78× |
+| `bm_tak` | 9.587 | 10.119 | 1.06× |
+| `bm_tarai` | 7.608 | 8.254 | 1.08× |
+| `bm_template` | 15.495 | 47.780 | 3.08× |
+| `bm_template_render` | 71.365 | 140.726 | 1.97× |
+| `bm_threaded_render` | 177.734 | 240.941 | 1.36× |
+| `bm_throw` | 1.633 | 1.279 | 0.78× |
+| `bm_tree_walker` | 2.338 | 87.371 | 37.38× |
+| `bm_tree_walker_frames` | 9.232 | 16.641 | 1.80× |
+| `bm_wordfreq` | 1.963 | 1.400 | 0.71× |
+
+### What remains
+
+The goal of winning every program is **not met**. Compared with `55789560b3`, six losses became wins and five wins became losses. The geometric mean stayed at 1.96× to two decimal places and the median rose from 1.16× to 1.18×. The two runs were separate, not a controlled before/after experiment. In particular, `ackermann` and `send_rubyfunc_block` won by less than 1% in this run.
+
+`point_in_polygon` now takes 11.319 ms against 24.807 ms, and `rbs_items_control` takes 1.619 ms against 2.498 ms. The only loss with both medians above 5 ms was `stark_field` (71.731 vs 44.395 ms). Remaining short losses include `mandel_term`, `sudoku`, `wordfreq` and `spectral_norm`. Both medians were under 5 ms on 23 of 24 losses and under 2 ms on 19.
+
+A separate `puts 42` control, with three warmups and 31 launches per executable, measured hgb/Spinel medians of 1.275/1.076 ms with hgb first and 1.008/1.102 ms with Spinel first. Launch order changed the winner on this control. Startup was not subtracted and does not by itself explain all losses.
+
+## Historical RubySpec and native performance at `55789560b3`
 
 [Reproduction commands](README.md#rubyspec-differential-checks). The same 261 upstream examples ran on CRuby 4.0.10 with [ruby/spec at `1e9bdcb94f`](https://github.com/ruby/spec/tree/1e9bdcb94f8442c00d78c21b4670866d118962e8) and [MSpec at `521207f313`](https://github.com/ruby/mspec/tree/521207f313abfaffd56dca274475c56012f90221). Compared identical translated inputs with the checkpoint binary and the new compiler. These are **example-level differential results on 40 files**, not a pass rate for the full Ruby specification or a native run of MSpec.
 
 | Compiler | Native match | Compiler rejection | Adapter unsupported | Failed probe |
 |---|---:|---:|---:|---:|
 | `61afac242a` | 14 | 115 | 120 | 12 |
-| Current | 101 | 40 | 120 | 0 |
+| `55789560b3` | 101 | 40 | 120 | 0 |
 
 Retained all 14 original matches. Another 75 examples now compile and match, and 12 large-power parity and successor examples no longer overflow. The 101 matches cover 259 MSpec expectations: 54 Integer examples, 6 Numeric, 29 Array, 7 String and 5 NilClass. Of the untranslatable examples, 22 require context hooks and 98 require other matchers, fixtures or unsupported body shapes. The 40 rejected probes include encoding operations, non-UTF-8 literals, `gcdlcm`, `divmod`, rationals and reflection.
 

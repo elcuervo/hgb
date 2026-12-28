@@ -1,6 +1,45 @@
 namespace hgb
 
 @derive(Copy)
+priv struct CycleSum { counter: u64, bound: u64, total: u64, term: u64, period: i64 }
+
+// A masked or modulo subscript repeats after a fixed number of increments.
+// Only immutable reads are allowed in the loop, including the actual body of
+// a getter. No alias can mutate the source between two visits to a residue.
+priv fn cycle_sum(p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64) -> Option<CycleSum> {
+    if at + 3 >= stmts.len() || !(stmts[at + 3] is .EndLoop) { return .None }
+    let .While(cond, false) = stmts[at] else { return .None }
+    let .Binary(.Lt, lhs, bound) = p.nodes[cond].expr else { return .None }
+    let .Read(counter) = p.nodes[lhs].expr else { return .None }
+    let .Store(total, update) = stmts[at + 1] else { return .None }
+    if total == counter || types[counter] != .Int || types[total] != .Int || types[bound] != .Int { return .None }
+    if !(p.nodes[bound].expr is .Integer(_) || (p.nodes[bound].expr is .Read(slot) && slot != counter && slot != total)) { return .None }
+    if !increments(p, stmts[at + 2], counter) { return .None }
+    let .Binary(.Plus, old, term) = p.nodes[update].expr else { return .None }
+    if !reads_slot(p, old, total) { return .None }
+    let element = term
+    if p.nodes[term].expr is .Length(value) {
+        element = value
+        if p.nodes[value].expr is .Send(name, args) {
+            if args.len() != 1 { return .None }
+            let .Some(c) = object_class(types[args[0]]) else { return .None }
+            let .Some(f) = p.classes[c].methods.lookup(name) else { return .None }
+            let fun = p.functions[f]
+            let .Field(slot, _) = p.nodes[fun.body].expr else { return .None }
+            if !fun.statements.is_empty() || slot != fun.params[0] { return .None }
+            element = args[0]
+        }
+    } else if !(types[term] is .Int | .Maybe) { return .None }
+    let .Index(array, sub) = p.nodes[element].expr else { return .None }
+    if !(p.nodes[array].expr is .Read(_)) || !(types[array] is .Array | .Objects(_) | .Strings | .Rows) { return .None }
+    let .Binary(op, index, divisor) = p.nodes[sub].expr else { return .None }
+    let .Integer(n) = p.nodes[divisor].expr else { return .None }
+    if !reads_slot(p, index, counter) || n <= 0 || n == std.i64.MAX { return .None }
+    if op != .Mod && !(op == .BitAnd && (n & (n + 1)) == 0) { return .None }
+    .Some(CycleSum { counter, bound, total, term, period: if op == .Mod { n } else { n + 1 } })
+}
+
+@derive(Copy)
 priv struct ScanFold { id: u64, counter: u64, bound: u64, total: u64, inner_end: u64, end: u64 }
 
 @derive(Copy)

@@ -150,6 +150,40 @@ Use a single top-level class or module with only signed, multiline `def self.nam
 
 For a pure scalar native service, `HgbNative::Batch.total([[125, 3, false], [150, 2, true]])` calls the compiled method over rows and returns `[375, 0]`. This is opt-in; the scalar method remains available. `RAILS_ENV=test ./ledger-host runner "$PWD/bench/rails_batch.rb"` compares Ruby, scalar native and batch calls, including conversion and SQLite request timings.
 
+## Sinatra and Hanami
+
+Run the web framework on Ruby. `hgb run` does not host a Rack app or link dynamic gems, and `hgb rails` requires a Rails project. For a native service in a Sinatra route or Hanami action, compile a **top-level** function, not the Rails class above:
+
+```ruby
+# pricing.rb
+#: (Integer, Integer) -> Integer
+def total(price, quantity)
+  price * quantity
+end
+```
+
+```sh
+./hgb pricing.rb --target cdylib -o pricing.dylib
+```
+
+Load the library once during app boot (on Linux, use `.so`). This example uses the `fiddle` gem and assumes inputs already fit signed 64-bit integers:
+
+```ruby
+require 'fiddle'
+library = Fiddle.dlopen(File.expand_path('pricing.dylib', __dir__))
+i64 = Fiddle::TYPE_INT64_T
+price = Fiddle::Function.new(library['hgb_total'], [i64, i64], i64, need_gvl: true)
+trap_code = Fiddle::Function.new(library['blood_last_trap_code'], [], Fiddle::TYPE_INT32_T, need_gvl: true)
+Object.define_method(:total) do |amount, quantity|
+  result = price.call(amount, quantity)
+  status = trap_code.call
+  raise RangeError, "Blood trap #{status}" unless status.zero?
+  result
+end
+```
+
+Call `total(125, 3)` in the route or action. Rack integration requests on CRuby 4.0.10 returned `375`, `300` and a 404 for a missing route on both Sinatra 4.2.2 and Hanami 3.1.0, with and without the native function. Routing, parameter conversion and response handling stayed in Ruby. Blood-only interpretation stopped at `Rack.autoload` for Sinatra and `Zeitwerk`'s `real_mod_name.rb` for Hanami, before either could serve a request.
+
 ## Verify a Rails lifecycle
 
 `hgb verify` reads a Rails root, a model directory, or one Ruby file with Prism. It does not boot Rails, run the target code or connect to a database. Unlike AOT compilation, this path requires CRuby with Prism (provided by Nix). Use a rule on the command line to leave an existing project untouched:
@@ -236,6 +270,23 @@ nix run . -- --inspect examples/fib.rb
 
 The native viewer (Apple Silicon macOS) opens on **Graph**. Click a Ruby expression line or a connected node to follow its operands, inferred types and folded values. Follow a read to its binding or a call to its method result. **Back** retraces your selections. Try the Math sample to see how parentheses change the graph.
 
+For example, save this as `flow.rb` and compare `./hgb --inspect flow.rb --optimizations` with `nix run .#viewer -- flow.rb`:
+
+```ruby
+def price(n)
+  if n > 2
+    n * (6 + 1)
+  else
+    n + 1
+  end
+end
+
+items = [3, 4]
+puts price(items[0])
+```
+
+Select line 10 to see the call. Its argument `#18` reads `items[0]` through the binding `#15`. The inferred `Integer?` allows a missing entry, so the generated `rb_price` checks the argument before comparing it. Follow the call to result `#12`, then the multiplication `#8` to see `#7` fold from `6 + 1` to `7`. **Graph** shows static dependencies, not the executed branch. The native program prints `21`.
+
 Press **5** for the **Model lab**. Change any number or operator and step through both reductions. One uses Ruby precedence; the other forces the left pair to fold first. This experiment uses the compiler on the displayed expressions, independently of the open file.
 
 Keys **1–6** select `--stage tokens`, `tree`, `types`, `blood`, `model` or `graph`. `--png` renders the selected view offscreen into an existing directory. The terminal command works without a display. Both inspect source without running it. A failed stage leaves earlier stages visible.
@@ -247,8 +298,9 @@ The compiler model uses Blood's `verify` library to exhaustively compare parsing
 - `puts` with zero or one argument, multi-argument `p`, `putc` and single-value `print` (including `print integer.chr`). Parallel assignment supports matching lists of locals and expressions. Endless methods, ternaries and early returns in loops are supported; iterator blocks cannot return from their enclosing method.
 - Binary64 arithmetic, mixed numeric comparisons, floating-point powers, `to_i`, `to_f`, `Math::PI`, `Math.sqrt`, `Math.sin` and `Math.cos`. Dense `Array[Float]` supports indexing, updates, generation and appending. Missing reads and writes leaving holes trap instead of representing `nil`. A two-element `[Integer, Float]` result can be printed, not used as a general heterogeneous array.
 - Decimal signed 64-bit integers, `+`, `-`, `*`, `**` with nonnegative integer exponent, floor division `/`, `%`, `~`, `&`, `|`, `^`, parentheses, and integer comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`). Native executables use Blood big integers for supported growing loop recurrences and oversized powers and shifts of integer literals. This is not general overflow promotion. Integer literals, dynamic machine shifts, array elements, arguments and conversions to signed 64-bit integers remain checked. Wide left shifts and estimated power sizes are limited to 67,108,864 bits. Division by zero traps.
-- Integers and Floats support `zero?`, `positive?`, `negative?`, `abs`, `floor`, `ceil` and `truncate` without arguments. Integers also support `pred`, `next`, `bit_length`, single-bit indexing, `allbits?`, `anybits?`, `nobits?`, `gcd`, `lcm`, `div`, `remainder` and `digits` with an optional radix. `div` rounds down; `remainder` takes the dividend's sign. `digits` requires a nonnegative machine integer and radix ≥ 2.
-- Integer arrays support `at`, `first`, `last`, `take`, `drop`, `reverse` and `compact`. `first` and `last` without a count return an element or `nil`; with a count they return an independent array. Immutable UTF-8 strings support `reverse`, `end_with?`, `delete_prefix` and `delete_suffix`. Both text and mutable buffers support `empty?` and `ascii_only?`.
+- Integers and Floats support `integer?`, `zero?`, `positive?`, `negative?`, `abs`, `magnitude`, `to_int`, `floor`, `ceil` and `truncate`. Integer receivers allow a precision on the last three and also support `ord`, `pred`, `next`, `bit_length`, single-bit indexing, `allbits?`, `anybits?`, `nobits?`, `gcd`, `lcm`, `div`, `remainder` and `digits` with an optional radix. `div` rounds down; `remainder` takes the dividend's sign. `digits` requires a nonnegative machine integer and radix ≥ 2.
+- Integer arrays support `at`, `first`, `last`, `take`, `drop`, `reverse`, `compact`, `equal?` (identity), `index`, `include?`, `uniq`, `min`, `max`, `minmax`, `sort`, `sort!`, `rotate` and `rotate!`. `first` and `last` without a count return an element or `nil`; with a count they return an independent array. Comparing `nil` with another element traps. Sorting and extrema do not accept comparator blocks.
+- Immutable UTF-8 strings support `ord`, `chr`, `codepoints`, `chop`, `chomp` (including a text separator or literal `nil`), whitespace-only `lstrip` and `rstrip`, `reverse`, `end_with?`, `delete_prefix` and `delete_suffix`. `ord` traps on empty text. Double-quoted strings accept `\u{41 9879}` and other lists of Unicode scalar values. Both text and mutable buffers support `empty?` and `ascii_only?`.
 - Boolean literals `true` and `false`, nullable integers, `nil`, `.nil?` and chained local assignment. Conditions treat only `nil` and `false` as false. Nested `while` and `until` loops; initialize loop-carried locals before the loop. Locals and indexed elements support arithmetic and bitwise compound assignments.
 - Integer arrays with holes: `[]`, `[1, nil]`, `Array.new(count, value)`, `Array.new(count)`, `(first..last).to_a`, `(first...last).to_a`, `a[i]`, `a[i] = value`, `a << value`, `a.push(value)`, `.dup`, `.length`, `.size`, `.empty?`, `.shift`, `.pop`, `.reverse!` and equality. Negative indices count from the end. Missing reads and empty removals return `nil`; a distant write extends the array, leaving `nil` in the gap. Writing before the start or using a missing value in arithmetic traps. `--inspect` reports indexed reads as `Integer?`; an unguarded read cannot satisfy a declared `Integer` result.
 - Fixed-layout classes and positional `Struct.new(:x, :y)` with all arguments supplied. Define `initialize` with unconditional `@field = expression` assignments before methods that use those fields. Instance methods support `self`, implicit receivers, field updates, `attr_reader`, `attr_writer` and `attr_accessor` on initialized fields. An initializer can invoke instance methods after setting up the fields. Implicit calls prefer instance methods over top-level helpers. Call methods with parentheses when passing arguments. No inheritance, reopening or dynamically added fields. Use executable or WASI targets for classes, not scalar library exports.
@@ -281,7 +333,7 @@ On Apple Silicon with Xcode command line tools and Ruby, run `nix shell nixpkgs#
 
 ## RubySpec differential checks
 
-Run the fixed selection of 40 upstream files with CRuby 4, Prism and trusted checkouts of `ruby/spec` and `ruby/mspec`. No gems or Ruby runtime are linked into the generated programs.
+Run the fixed selection of 67 upstream files with CRuby 4, Prism and trusted checkouts of `ruby/spec` and `ruby/mspec`. No gems or Ruby runtime are linked into the generated programs.
 
 ```sh
 git clone https://github.com/ruby/spec build/ruby-spec

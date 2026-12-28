@@ -225,7 +225,7 @@ priv fn infer_wide(p: Program, types: Vec<Type>) -> Wide {
             },
             .Builtin(name, args) => {
                 if name is "to_s" | "to_f" | "to_i" | "even?" | "odd?" | "succ" | "next" | "pred" | "bit_length" |
-                        "zero?" | "positive?" | "negative?" | "abs" | "ceil" | "floor" | "truncate" ||
+                        "zero?" | "positive?" | "negative?" | "abs" | "ceil" | "floor" | "truncate" | "ord" | "integer?" | "to_int" | "magnitude" ||
                         (name == "power" && (types[args[1]] is .Int | .Maybe)) { accepts[args[0]] = true }
                 if (name is "gcd" | "lcm" | "allbits?" | "anybits?" | "nobits?" | "div" | "remainder") &&
                         args.len() == 2 && types[args[0]] == .Int && types[args[1]] != .Float {
@@ -249,7 +249,8 @@ priv fn infer_wide(p: Program, types: Vec<Type>) -> Wide {
                     if name is "gcd" | "lcm" | "div" | "remainder" {
                         args.len() == 2 && types[args[0]] == .Int && (w.values[args[0]] || w.values[args[1]])
                     } else {
-                        (name is "to_i" | "succ" | "next" | "pred" | "abs" | "ceil" | "floor" | "truncate" | "power") && (w.values[args[0]] || wide_literal(p, id))
+                        (name is "to_i" | "to_int" | "ord" | "succ" | "next" | "pred" | "abs" | "magnitude" | "ceil" | "floor" | "truncate" | "power") &&
+                            (w.values[args[0]] || wide_literal(p, id))
                     }
                 },
                 .Call(f, _) => w.values[p.functions[f].body],
@@ -314,6 +315,20 @@ priv fn wide_power(x: std.bigint.BigInt, n: i64) -> std.bigint.BigInt {
     let bits = x.bit_len()
     assert bits <= 1 || n.to_u64() <= WIDE_BITS / bits
     x.pow(n.to_u32())
+}
+
+priv fn wide_precision(n: std.bigint.BigInt, digits: i64, down: bool, up: bool) -> std.bigint.BigInt {
+    assert digits >= -2147483648 && digits <= 2147483647
+    if digits >= 0 || n.is_zero() { return n.clone() }
+    if digits.unsigned_abs() >= n.bit_len() && !(down && n.is_neg()) && !(up && !n.is_neg()) {
+        return std.bigint.BigInt.zero()
+    }
+    let unit = wide_power(std.bigint.BigInt.from_i64(10), -digits)
+    let r = n.rem(unit) catch { std.DivByZero { .. } => { assert false; return std.bigint.BigInt.zero() } }
+    let base = n.sub(r)
+    if down && r.is_neg() { return base.sub(unit) }
+    if up && !r.is_neg() && !r.is_zero() { return base.add(unit) }
+    move base
 }
 
 priv fn wide_shift(x: std.bigint.BigInt, n: i64, left: bool) -> std.bigint.BigInt {

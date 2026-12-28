@@ -31,6 +31,27 @@ Dir.mktmpdir('hgb-scans') do |dir|
       p r
       p acc
     end
+    def periodic(list, i, stop, acc)
+      while i < stop
+        acc += list[i % 3]
+        i += 1
+      end
+      p acc, i
+    end
+    periodic([3, 1, 5], -7, 27, -61)
+    periodic([3, 1, 5], 0, 2, 4)
+    periodic([3, -1, 5], 0, 53, 1)
+    periodic([], 2, 2, 42)
+    periodic([2, 1], 0, 2, 15)
+    periodic([4000000000000000000, 0, 0], 0, 12, -9000000000000000000)
+    tables = [Table.new([1], 1), Table.new([2, 3], 2)]
+    k = 0
+    count = 0
+    while k < 21
+      count += tables[k & 1].items.size
+      k += 1
+    end
+    p count, k
     data = [-4, 7, -6, 1]
     t = Table.new(data, 2)
     sum(t, 2, -4, 3, 12)
@@ -80,6 +101,14 @@ Dir.mktmpdir('hgb-scans') do |dir|
       end
     end
     c = Changing.new(data)
+    changing = [c]
+    k = 0
+    count = 0
+    while k < 7
+      count += changing[k % 1].items.length
+      k += 1
+    end
+    p count, data[0]
     r = 0
     n = 0
     while r < 3

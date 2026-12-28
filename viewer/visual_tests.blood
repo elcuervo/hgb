@@ -1,5 +1,17 @@
 namespace viewer
 
+test "graph distinguishes block parameters, receivers and slice lengths" {
+    let s = initial("flow.rb", "a = Array.new(4) { |i| i + 1 }\nputs 'abc'[0, 2].length")
+    assert s.snapshot.error.is_empty()
+    let nodes = s.snapshot.nodes
+    let array = nodes[s.graph.home]
+    assert array.label == "Array.new block" && input_role(array, 2) == "block result"
+    let length = nodes[nodes.len() - 1]
+    assert input_role(length, 0) == "receiver"
+    let slice = nodes[length.inputs[0]]
+    assert input_role(slice, 1) == "index" && input_role(slice, 2) == "length"
+}
+
 test "graph follows branch operands and recursive calls without expanding forever" {
     let s = initial("", "")
     let w = ui.Scene.open<Msg>(512, 1120.0, 740.0)

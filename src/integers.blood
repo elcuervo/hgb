@@ -15,6 +15,17 @@ priv fn binary(op: Operator, a: str, b: str) -> str {
     "$a $symbol $b"
 }
 
+// Arithmetic right shift rounds toward -infinity, including negative odd
+// dividends. A positive power of two cannot cause either division trap.
+priv fn floor_shift(mut passes: Passes, p: Program, id: u64, rhs: u64) -> Option<u64> {
+    let .Integer(n) = p.nodes[rhs].expr else { return .None }
+    if n <= 0 || n.to_u64().popcount() != 1 { return .None }
+    let enabled = passes.opts.remainder
+    let apply = choose_pass(mut passes, p, id, "remainder", enabled, true)
+    if passes.opts.explain { passes.report.push("floor division by positive power of two $n\n") }
+    if apply { .Some(n.to_u64().trailing_zeros()) } else { .None }
+}
+
 // Ruby reverses the direction for negative counts. Check the signed result
 // before shifting: the backend's bit shifts alone do not detect overflow.
 priv const SHIFT_SUPPORT: str = """

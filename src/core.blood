@@ -10,9 +10,13 @@ priv fn core_expression(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
         "zero?" => if real { "t$a == 0.0" } else { "$x == 0" },
         "positive?" => if real { "t$a > 0.0" } else { "$x > 0" },
         "negative?" => if real { "t$a < 0.0" } else { "$x < 0" },
-        "abs" => if real { "t$a.abs()" } else { "if $x < 0 { 0i64 - $x } else { $x }" },
-        "floor" | "ceil" => if real { "float_integer(t$a.$name())" } else { x.clone() },
-        "truncate" => if real { "float_integer(t$a)" } else { x.clone() },
+        "integer?" => "${!real}",
+        "abs" | "magnitude" => if real { "t$a.abs()" } else { "if $x < 0 { 0i64 - $x } else { $x }" },
+        "floor" | "ceil" | "truncate" | "to_int" => {
+            if args.len() == 2 { return "integer_precision($x, $y, ${name == "floor"}, ${name == "ceil"})" }
+            if !real { return x.clone() }
+            if name is "floor" | "ceil" { "float_integer(t$a.$name())" } else { "float_integer(t$a)" }
+        },
         "pred" => "$x - 1", "next" => "$x + 1",
         "bit_length" => "64i64 - (if $x < 0 { -1i64 ^ $x } else { $x }).to_u64().leading_zeros().to_i64()",
         "allbits?" => "($x & $y) == $y", "anybits?" => "($x & $y) != 0", "nobits?" => "($x & $y) == 0",
@@ -27,6 +31,18 @@ priv fn core_expression(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
         },
         "reverse" => if types[a] == .Text { "reverse_text(t$a)" } else { "reversed_array(arrays[t$a])" },
         "compact" => "compacted_array(arrays[t$a])",
+        "equal?" => "t$a == $y",
+        "rotate" | "rotate!" => "rotated_array(arrays[t$a], ${if args.len() == 1 { "1" } else { y.clone() }})",
+        "min" | "max" => "array_extreme(arrays[t$a], ${name == "max"})",
+        "minmax" => "array_extremes(arrays[t$a])",
+        "sort" | "sort!" => "sorted_array(arrays[t$a])",
+        "uniq" => "unique_array(arrays[t$a])",
+        "ord" => if types[a] == .Text { "text_ord(t$a)" } else { x.clone() },
+        "chr" => "text_slice(t$a, 0, 1)",
+        "codepoints" => "text_codepoints(t$a)",
+        "chop" => "text_chop(t$a, false)",
+        "chomp" => if args.len() == 1 { "text_chop(t$a, true)" } else if types[args[1]] == .Text { "text_chomp(t$a, $y)" } else { "move t$a" },
+        "lstrip" | "rstrip" => "trimmed(t$a, ${name == "lstrip"}, ${name == "rstrip"}).clone()",
         "ascii_only?" => if types[a] == .Buffer { "std.bytes.is_ascii(buffers[t$a].data)" } else { "std.bytes.is_ascii(t$a)" },
         "end_with?" => "t$a.ends_with($y)",
         "delete_prefix" => "if t$a.starts_with($y) { t$a[$y.len()..t$a.len()].clone() } else { move t$a }",
@@ -34,6 +50,23 @@ priv fn core_expression(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
         _ => { assert false; "" },
     }
 }
+
+priv const PRECISION_SUPPORT: str = """
+priv fn integer_precision(n: i64, digits: i64, down: bool, up: bool) -> i64 {
+    assert digits >= -2147483648 && digits <= 2147483647
+    if digits >= 0 || n == 0 { return n }
+    if digits <= -19 {
+        assert !(down && n < 0) && !(up && n > 0)
+        return 0
+    }
+    let unit: i64 = 1
+    for _ in digits..0i64 { unit *= 10 }
+    let rem = n % unit
+    let base = n - rem
+    if down && rem < 0 { base - unit } else if up && rem > 0 { base + unit } else { base }
+}
+
+"""
 
 priv const MULTIPLE_SUPPORT: str = """
 priv fn integer_multiple(x: i64, y: i64, multiple: bool) -> i64 {
@@ -67,6 +100,110 @@ priv fn reverse_text(s: str) -> str {
 """
 
 priv const ARRAY_COPY_SUPPORT: str = """
+priv fn text_codepoints(s: str) -> RArray {
+    let data: Vec<i64> = []
+    let pos: u64 = 0
+    while pos < s.len() {
+        data.push(std.text.scalar_at(s, pos).to_i64())
+        pos += std.text.scalar_len(s.byte(pos))
+    }
+    array_dense(move data)
+}
+
+priv fn rotated_array(src: RArray, count: i64) -> RArray {
+    if src.size == 0 { return RArray { size: 0 } }
+    let offset = count.rem_floor(src.size.to_i64()).to_u64()
+    if offset == 0 { return src.clone() }
+    let result = RArray { size: src.size }
+    let dense = src.dense_len()
+    // Keep the dense suffix contiguous. The prefix can land past a gap.
+    if offset < dense {
+        for i in offset..dense { result.append_dense(array_at(src, i)) }
+    }
+    for i in 0..std.num.min(offset, dense) {
+        result.store(src.size - offset + i, array_at(src, i))
+    }
+    for i in 0..src.tail_len() {
+        let pos = src.tail_index(i)
+        let dst = if pos < offset { src.size - offset + pos } else { pos - offset }
+        result.store(dst, .Some(src.tail_value(i)))
+    }
+    move result
+}
+
+priv fn integer_index(src: RArray, value: Option<i64>) -> Option<i64> {
+    for i in 0..src.dense_len() {
+        if array_at(src, i) == value { return .Some(i.to_i64()) }
+    }
+    if value.is_none() {
+        let i = src.dense_len()
+        while i < src.size && array_at(src, i).is_some() { i += 1 }
+        if i < src.size { return .Some(i.to_i64()) }
+        return .None
+    }
+    let first = src.size
+    for i in 0..src.tail_len() {
+        if src.tail_value(i) == (value ?? 0) { first = std.num.min(first, src.tail_index(i)) }
+    }
+    if first == src.size { .None } else { .Some(first.to_i64()) }
+}
+
+priv fn unique_array(src: RArray) -> RArray {
+    let seen: Set<i64> = Set.new()
+    let result = RArray { size: 0 }
+    let nil_at = integer_index(src, .None)
+    for i in 0..src.dense_len() {
+        if array_at(src, i) is .Some(n) {
+            if seen.insert(n) { result.push(.Some(n)) }
+        } else if nil_at == .Some(i.to_i64()) { result.push(.None) }
+    }
+    let positions: Vec<u64> = []
+    if nil_at is .Some(i) && i.to_u64() >= src.dense_len() { positions.push(i.to_u64()) }
+    for i in 0..src.tail_len() { positions.push(src.tail_index(i)) }
+    positions.sort_by(|a, b| std.Ord.cmp(a, b))
+    for pos in positions {
+        if array_at(src, pos) is .Some(n) {
+            if seen.insert(n) { result.push(.Some(n)) }
+        } else { result.push(.None) }
+    }
+    move result
+}
+
+// A singleton nil is valid. Comparing nil with any other element traps.
+priv fn array_extreme(src: RArray, largest: bool) -> Option<i64> {
+    if src.size < 2 { return array_read(src, 0) }
+    let best = require_int(array_at(src, 0))
+    for pos in 1..src.size {
+        let n = require_int(array_at(src, pos))
+        if (n > best) == largest { best = n }
+    }
+    .Some(best)
+}
+
+priv fn array_extremes(src: RArray) -> RArray {
+    if src.size < 2 {
+        let item = array_read(src, 0)
+        return array_literal([item, item])
+    }
+    let low = require_int(array_at(src, 0))
+    let high = low
+    for i in 1..src.size {
+        let item = require_int(array_at(src, i))
+        low = std.num.min(low, item)
+        high = std.num.max(high, item)
+    }
+    array_dense([low, high])
+}
+
+priv fn sorted_array(src: RArray) -> RArray {
+    if src.size < 2 { return src.clone() }
+    assert src.dense_len() + src.tail_len() == src.size
+    let data: Vec<i64> = Vec.with_capacity(src.size)
+    for i in 0..src.size { data.push(require_int(array_at(src, i))) }
+    data.sort_by(|a, b| std.Ord.cmp(a, b))
+    array_dense(move data)
+}
+
 priv fn integer_digits(n: i64, radix: i64) -> RArray {
     assert n >= 0 && radix >= 2
     let current = n

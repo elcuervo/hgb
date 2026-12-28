@@ -49,7 +49,7 @@ priv fn check_threads(p: Program, types: Vec<Type>) fails { CompileError } {
             },
             .Binary(.Left, slot, _) | .SetField(slot, _, _) => check_write(p, types, shared, slot)?,
             .Builtin(name, args) => {
-                if name is "setbyte" | "delete" | "shift" | "pop" | "push" | "reverse!" { check_write(p, types, shared, args[0])? }
+                if name is "setbyte" | "delete" | "shift" | "pop" | "push" | "reverse!" | "rotate!" | "sort!" { check_write(p, types, shared, args[0])? }
                 if (name is "global_set" | "stderr_puts") || name.starts_with("file_") {
                     fail diagnostic(node.at, "Thread.new cannot share globals or files")
                 }

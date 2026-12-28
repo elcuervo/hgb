@@ -190,18 +190,21 @@ priv fn core_method(name: str) -> bool {
     name is "zero?" | "positive?" | "negative?" | "abs" | "floor" | "ceil" | "truncate" |
         "pred" | "next" | "bit_length" | "gcd" | "lcm" | "div" | "remainder" | "digits" |
         "allbits?" | "anybits?" | "nobits?" | "at" | "first" | "last" | "take" | "drop" |
-        "compact" | "reverse" | "delete_prefix" | "delete_suffix" | "end_with?" | "ascii_only?"
+        "compact" | "reverse" | "delete_prefix" | "delete_suffix" | "end_with?" | "ascii_only?" |
+        "min" | "max" | "minmax" | "uniq" | "sort" | "sort!" | "rotate" | "rotate!" | "equal?" |
+        "chr" | "ord" | "codepoints" | "chop" | "chomp" | "lstrip" | "rstrip" | "integer?" | "to_int" | "magnitude"
 }
 
 priv fn core_result(name: str, ty: Type, count: u64) -> Type {
     match name {
         "zero?" | "positive?" | "negative?" | "allbits?" | "anybits?" | "nobits?" | "end_with?" | "ascii_only?" => .Bool,
-        "at" => .Maybe,
+        "integer?" | "equal?" => .Bool,
+        "at" | "min" | "max" => .Maybe,
         "first" | "last" => if count == 1 { .Maybe } else { .Array },
-        "digits" | "take" | "drop" | "compact" => .Array,
-        "delete_prefix" | "delete_suffix" => .Text,
+        "digits" | "take" | "drop" | "compact" | "minmax" | "uniq" | "sort" | "sort!" | "rotate" | "rotate!" | "codepoints" => .Array,
+        "delete_prefix" | "delete_suffix" | "chr" | "chop" | "chomp" | "lstrip" | "rstrip" => .Text,
         "reverse" => ty,
-        "abs" => if ty == .Float { .Float } else { .Int },
+        "abs" | "magnitude" => if ty == .Float { .Float } else { .Int },
         _ => .Int,
     }
 }
@@ -209,27 +212,39 @@ priv fn core_result(name: str, ty: Type, count: u64) -> Type {
 priv fn Inference.core(mut s: Inference, p: Program, id: u64, name: str, args: Vec<u64>) fails { CompileError } {
     let at = p.nodes[id].at
     let a = args[0]
-    let optional = name is "first" | "last" | "digits"
+    let optional = name is "first" | "last" | "digits" | "rotate" | "rotate!" | "ceil" | "floor" | "truncate" | "chomp"
     let binary = name is "gcd" | "lcm" | "div" | "remainder" | "allbits?" | "anybits?" | "nobits?" |
-        "at" | "take" | "drop" | "delete_prefix" | "delete_suffix" | "end_with?"
+        "at" | "take" | "drop" | "delete_prefix" | "delete_suffix" | "end_with?" | "equal?"
     if args.len() > 2 || (!optional && binary != (args.len() == 2)) || (args.len() == 2 && p.labels.contains(args[1])) {
         fail diagnostic(at, "wrong arguments for '$name'")
     }
     match name {
-        "zero?" | "positive?" | "negative?" | "abs" | "ceil" | "floor" | "truncate" => s.numeric(a, at)?,
+        "zero?" | "positive?" | "negative?" | "abs" | "magnitude" | "to_int" => s.numeric(a, at)?,
+        "integer?" => if s.types[a] != .Some(.Float) { s.exact(a, .Int, at)? },
+        "ceil" | "floor" | "truncate" => {
+            if args.len() == 1 { s.numeric(a, at)? } else { s.integer(a, at)? }
+        },
+        "ord" => if s.types[a] != .Some(.Text) { s.integer(a, at)? },
+        "chr" | "codepoints" | "chop" | "lstrip" | "rstrip" => s.exact(a, .Text, at)?,
+        "chomp" => {
+            s.exact(a, .Text, at)?
+            if args.len() == 2 && !(p.nodes[args[1]].expr is .Nil) { s.exact(args[1], .Text, at)? }
+        },
+        "equal?" => { s.exact(a, .Array, at)?; s.exact(args[1], .Array, at)? },
         "delete_prefix" | "delete_suffix" | "end_with?" => {
             s.exact(a, .Text, at)?
             s.exact(args[1], .Text, at)?
         },
         "ascii_only?" => s.string(a, at)?,
-        "at" | "first" | "last" | "take" | "drop" | "compact" => s.exact(a, .Array, at)?,
+        "at" | "first" | "last" | "take" | "drop" | "compact" | "min" | "max" | "minmax" |
+        "rotate" | "rotate!" | "sort" | "sort!" | "uniq" => s.exact(a, .Array, at)?,
         "reverse" => {
             s.hint(a, .Array)
             if s.checking && !(s.types[a] is .Some(.Text) | .Some(.Array)) { fail diagnostic(at, "expected String or integer Array") }
         },
         _ => s.integer(a, at)?,
     }
-    if args.len() == 2 && !(name is "delete_prefix" | "delete_suffix" | "end_with?") {
+    if args.len() == 2 && !(name is "delete_prefix" | "delete_suffix" | "end_with?" | "equal?" | "chomp") {
         if name == "div" { s.numeric(args[1], at)? }
         else { s.integer(args[1], at)? }
     }
@@ -366,7 +381,11 @@ priv fn Inference.builtin(mut s: Inference, p: Program, id: u64, name: str, args
             return
         },
         "to_f" | "Math.sqrt" | "Math.sin" | "Math.cos" => s.numeric(a, at)?,
-        "to_s" | "even?" | "odd?" | "succ" | "chr" | "decimal" => s.integer(a, at)?,
+        "print_chr" => {
+            if s.types[a] == .Some(.Text) { s.produce(id, .Text, at)?; return }
+            s.integer(a, at)?
+        },
+        "to_s" | "even?" | "odd?" | "succ" | "decimal" => s.integer(a, at)?,
         "constant" => { s.assign(id, a, at)?; return },
         "split" => {
             s.require(a, .Text, at)?
@@ -448,9 +467,14 @@ priv fn Inference.builtin(mut s: Inference, p: Program, id: u64, name: str, args
             return
         },
         "start_with?" | "include?" | "index" => {
-            s.string(a, at)?
-            s.string(args[1], p.nodes[args[1]].at)?
-            if args.len() == 3 { s.integer(args[2], p.nodes[args[2]].at)? }
+            if name != "start_with?" && s.types[a] == .Some(.Array) {
+                if args.len() != 2 { fail diagnostic(at, "expected one argument to Array#$name") }
+                s.integer(args[1], at)?
+            } else {
+                s.string(a, at)?
+                s.string(args[1], p.nodes[args[1]].at)?
+                if args.len() == 3 { s.integer(args[2], p.nodes[args[2]].at)? }
+            }
         },
         "gsub" => {
             for arg in args { s.require(arg, .Text, p.nodes[arg].at)? }
@@ -516,6 +540,7 @@ priv fn expression_type(p: Program, types: Vec<Type>, id: u64) -> Type {
         .Builtin(name, args) => {
             if !args.is_empty() && object_class(types[args[0]]) is .Some(c) && p.classes[c].methods.lookup(name) is .Some(f) { return types[p.functions[f].body] }
             if name == "push" { return types[args[0]] }
+            if name == "print_chr" && types[args[0]] == .Text { return .Text }
             if name == "round" { return round_type(p, args) }
             if core_method(name) { return core_result(name, types[args[0]], args.len()) }
             builtin_type(name)

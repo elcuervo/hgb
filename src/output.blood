@@ -16,7 +16,7 @@ priv fn output_operand(mut leaves: Set<u64>, p: Program, types: Vec<Type>, id: u
         .Binary(_, a, b) => output_operand(mut leaves, p, types, a, leaf) && output_operand(mut leaves, p, types, b, leaf),
         .Branch(c, a, b) => output_operand(mut leaves, p, types, c, leaf) &&
             output_operand(mut leaves, p, types, a, leaf) && output_operand(mut leaves, p, types, b, leaf),
-        .Builtin("chr", args) | .Builtin("to_f", args) | .Builtin("to_i", args) => output_operand(mut leaves, p, types, args[0], leaf),
+        .Builtin("print_chr", args) | .Builtin("to_f", args) | .Builtin("to_i", args) => output_operand(mut leaves, p, types, args[0], leaf),
         .Call(f, args) => {
             if leaf { return false }
             for arg in args { if !output_operand(mut leaves, p, types, arg, false) { return false } }

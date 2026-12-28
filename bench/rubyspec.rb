@@ -9,10 +9,12 @@ require 'tmpdir'
 
 class RubySpecExamples
   DEFAULT = {
-    integer: %w[allbits anybits bit_length ceildiv digits div divmod even gcd gcdlcm lcm next nobits odd pred remainder succ zero],
+    integer: %w[abs allbits anybits bit_length ceil ceildiv digits div divmod even floor gcd gcdlcm integer lcm
+                magnitude next nobits odd ord pred remainder size succ to_int truncate zero],
     numeric: %w[negative positive],
-    array: %w[at compact drop empty first last reverse take],
-    string: %w[bytesize delete_prefix delete_suffix empty include length reverse size],
+    array: %w[at compact drop empty first include index last max min minmax reverse rotate sort take uniq],
+    string: %w[ascii_only bytesize chomp chop chr codepoints delete_prefix delete_suffix empty end_with
+               include length lstrip ord reverse rstrip size strip],
     nil: %w[nil to_f to_i to_s]
   }.flat_map { |group, names| names.map { |name| "core/#{group}/#{name}_spec.rb" } }.freeze
 
@@ -28,6 +30,7 @@ class RubySpecExamples
     ENV['MSPEC_RUNNER'] = '1'
     require 'mspec'
     require 'mspec/utils/script'
+    @shared_helper = method(:it_behaves_like).source_location.first
     %i[before expectation passed exception].each { |event| MSpec.register(event, self) }
     MSpec.register_files(files.map { |file| File.realpath(file, @root) })
     MSpec.process
@@ -53,7 +56,10 @@ class RubySpecExamples
     path, line = block.source_location
     @current[:location] = "#{path.delete_prefix("#{@root}/")}:#{line}"
     @current[:status] = 'unsupported'
-    if %i[all each].any? { |scope| !state.context.pre(scope).empty? || !state.context.post(scope).empty? }
+    # Only MSpec's own it_behaves_like fixture is reproducible here.
+    # Refuse arbitrary setup or teardown, including inherited hooks.
+    hooks = %i[all each].flat_map { |scope| state.context.pre(scope) + state.context.post(scope) }
+    if hooks.any? { |hook| hook.source_location.first != @shared_helper }
       @current[:reason] = 'context hooks'
       return
     end
@@ -63,7 +69,8 @@ class RubySpecExamples
       @current[:reason] = 'indirect or ambiguous example'
       return
     end
-    source = translate(body.first.body, @current[:expectations])
+    fixture = block.binding.receiver.instance_variable_get(:@method) unless hooks.empty?
+    source = translate(body.first.body, @current[:expectations], fixture)
     if source
       @current[:source] = source
     else
@@ -90,7 +97,7 @@ class RubySpecExamples
   # MSpec has already checked the matcher. Expose the value under test
   # (or the predicate result) to --diff, preserving receiver evaluation,
   # assignments and ordering. Never count a partial example as a match.
-  def translate(statements, expectations)
+  def translate(statements, expectations, fixture)
     count = 0
     lines = statements.map do |stmt|
       if stmt.is_a?(Prism::LocalVariableWriteNode)
@@ -107,7 +114,7 @@ class RubySpecExamples
       when :==, :eql?
         return unless args.one?
         "p (#{receiver})\np (#{args.first.slice})"
-      when :is_a?, :zero?, :empty?, :nil?, :even?, :odd?, :positive?, :negative?, :integer?
+      when :is_a?, :instance_of?, :equal?, :zero?, :empty?, :nil?, :even?, :odd?, :positive?, :negative?, :integer?, :ascii_only?
         "p (#{receiver}).#{stmt.name}(#{args.map(&:slice).join(', ')})"
       else
         return
@@ -116,16 +123,30 @@ class RubySpecExamples
     return unless count.positive? && count == expectations
     return if lines.any? { |line| line.match?(/\b(?:mock\w*|should\w*|it_behaves_like)\b/) }
 
-    expand_helpers(lines.join("\n"))
+    expand_helpers(lines.join("\n"), fixture)
   end
 
   # Supply the same integer fixtures as mspec/helpers/numeric. Keep the
   # arithmetic and every call under test in Ruby source, not in the driver.
-  def expand_helpers(source)
+  def expand_helpers(source, fixture)
     pending = [Prism.parse(source).value]
     edits = []
     until pending.empty?
       node = pending.pop
+      if node.is_a?(Prism::CallNode) && node.name == :send && !node.block && fixture.is_a?(Symbol)
+        selector, *rest = node.arguments&.arguments
+        if selector.is_a?(Prism::InstanceVariableReadNode) && selector.name == :@method
+          if node.receiver && rest.empty? && fixture.to_s.match?(/\A[a-z_]\w*[!?]?\z/)
+            edits << [node.message_loc.start_offset...node.location.end_offset, fixture.to_s]
+            pending << node.receiver
+            next
+          elsif !node.receiver && fixture == :Integer && rest.one? && rest.first.is_a?(Prism::IntegerNode)
+            # Integer(literal) supplies the receiver, not the method under test.
+            edits << [node.location, "(#{rest.first.slice})"]
+            next
+          end
+        end
+      end
       if node.is_a?(Prism::CallNode) && !node.receiver && !node.block
         args = node.arguments&.arguments || []
         if %i[fixnum_max fixnum_min].include?(node.name) && args.empty?
@@ -139,8 +160,9 @@ class RubySpecExamples
       end
       pending.concat(node.compact_child_nodes)
     end
-    edits.sort_by { |loc, _| -loc.start_offset }.each do |loc, value|
-      source.bytesplice(loc.start_offset, loc.length, value)
+    edits.map! { |loc, value| [loc.is_a?(Range) ? loc : loc.start_offset...loc.end_offset, value] }
+    edits.sort_by { |range, _| -range.begin }.each do |range, value|
+      source.bytesplice(range, value)
     end
     source
   end

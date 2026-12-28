@@ -203,6 +203,22 @@ priv fn string_piece(source: str, begin: u64, end: u64, single: bool, at: Token)
                 i += 1
             }
             out.push_byte((byte & 255).to_u8())
+        } else if escaped == 'u' && i < text.len() && text.byte(i) == '{' {
+            i += 1
+            loop {
+                while i < text.len() && word_space(text.byte(i)) { i += 1 }
+                if i == text.len() { fail diagnostic(at, "unterminated Unicode escape") }
+                if text.byte(i) == '}' { i += 1; break }
+                let first = i
+                let cp: u32 = 0
+                while i < text.len() && hex_digit(text.byte(i)) < 16 {
+                    if i - first == 6 { fail diagnostic(at, "Unicode escape too long") }
+                    cp = cp * 16 + hex_digit(text.byte(i))
+                    i += 1
+                }
+                if first == i || cp > 1114111 || (cp >= 55296 && cp <= 57343) { fail diagnostic(at, "invalid Unicode escape") }
+                out.push_str(std.text.from_scalar(cp))
+            }
         } else if escaped == 'x' || escaped == 'u' {
             let width: u64 = if escaped == 'x' { 2 } else { 4 }
             let start = i
@@ -521,6 +537,14 @@ priv fn Parser.primary(mut p: Parser) -> u64 fails { CompileError } {
     }
     if token_take(mut p, .True) || token_take(mut p, .False) { return p.node(t, .Boolean(t.kind == .True)) }
     if token_take(mut p, .String) { return p.string(t)? }
+    if token_take(mut p, .Predicate) {
+        let ch = token_peek(p)
+        if ch.start != t.end || ch.end != ch.start + 1 || !(ch.kind is .Name | .Constant | .Number) {
+            fail diagnostic(t, "expected a single character after '?'")
+        }
+        p.pos += 1
+        return p.node(t, .Text(p.source[ch.start..ch.end].clone()))
+    }
     if token_take(mut p, .Words) { return p.words(t)? }
     if token_take(mut p, .Argv) {
         p.program.argv = true
@@ -781,7 +805,7 @@ priv fn Parser.receiver(mut p: Parser) -> u64 fails { CompileError } {
             p.method_suffix(method, mut name)
             if token_peek(p).kind is .Assign | .Update(_) {
                 lhs = p.send(method, lhs, move name, false)?
-            } else if name == "is_a?" {
+            } else if name is "is_a?" | "instance_of?" {
                 lhs = p.type_test(at, lhs)?
             } else if name == "nil?" {
                 p.empty_parens()?
@@ -1422,13 +1446,13 @@ priv fn Parser.output(mut p: Parser, mut stmts: Vec<Statement>) fails { CompileE
     let value = p.expression(1)?
     if command == "print" {
         // Keep chr's range check separate from putc's low-byte semantics.
-        if !(p.program.nodes[value].expr is .Send("chr", _)) {
+        if !(p.program.nodes[value].expr is .Builtin("chr", _)) {
             p.action(mut stmts, .PrintRaw(value))?
             return
         }
-        let .Send(method, args) = std.mem.replace(mut p.program.nodes[value].expr, .Nil) else { assert false; return }
+        let .Builtin(_, args) = std.mem.replace(mut p.program.nodes[value].expr, .Nil) else { assert false; return }
         if args.len() != 1 { fail diagnostic(t, "expected print value.chr") }
-        p.program.nodes[value].expr = .Builtin(move method, move args)
+        p.program.nodes[value].expr = .Builtin("print_chr", move args)
     }
     p.action(mut stmts, .Putc(value))?
 }
@@ -1558,7 +1582,7 @@ priv fn Parser.arm_effect(p: Parser, nodes: u64, stmts: Vec<Statement>, begin: u
     }
     for i in nodes..p.program.nodes.len() {
         if p.program.nodes[i].expr is .Call(_, _) | .Send(_, _) | .SetField(_, _, _) | .Builtin("setbyte", _) |
-            .Builtin("stderr_puts", _) |
+            .Builtin("stderr_puts", _) | .Builtin("rotate!", _) | .Builtin("sort!", _) |
             .Builtin("push", _) | .Builtin("shift", _) | .Builtin("pop", _) | .Builtin("reverse!", _) | .Builtin("delete", _) | .Builtin("global_set", _) | .Binary(.Left, _, _) {
             return true
         }
