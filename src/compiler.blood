@@ -1916,12 +1916,28 @@ priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                     }
                 }
                 if e.objects { arena_mark(mut e, condition) }
-                let rewind = e.arrays && rewind_arrays(mut e, p, types, stmts, at, condition)
-                if rewind { e.line("let arrays$condition = arrays.len()") }
+                let rewind = if e.arrays { rewind_arrays(mut e, p, types, stmts, at, condition) } else { Rewind {} }
+                if rewind.active {
+                    for slot in rewind.carried {
+                        e.line("let carry${condition}_${slot} = arrays.len()")
+                        e.line("arrays.push(RArray { size: 0 })")
+                    }
+                    e.line("let arrays$condition = arrays.len()")
+                }
                 let reclaim = e.collections && transient_strings(p, types, stmts, at)
                 if reclaim { e.line("let strings$condition = collections.strings.len()") }
                 e.loop_test(p, types, condition, until, reclaim)
-                if rewind { e.line("arrays.truncate(arrays$condition)") }
+                if rewind.active {
+                    for slot in rewind.carried {
+                        e.line("if v$slot >= arrays$condition {")
+                        e.depth += 1
+                        e.line("arrays[carry${condition}_${slot}] = std.mem.replace(mut arrays[v$slot], RArray { size: 0 })")
+                        e.line("v$slot = carry${condition}_${slot}")
+                        e.depth -= 1
+                        e.line("}")
+                    }
+                    e.line("arrays.truncate(arrays$condition)")
+                }
                 if e.objects { arena_reset(mut e, condition) }
                 loop_guard(mut e.passes, p, condition, until)
                 if folding.is_none() && e.arrays && e.wide.slots.is_empty() &&

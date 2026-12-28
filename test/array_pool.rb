@@ -151,4 +151,96 @@ Dir.mktmpdir('hgb-array-pool') do |dir|
     end
     p sink.row
   RUBY
+
+  compare.call('carried', <<~'RUBY')
+    def mk(x)
+      [x, x + 1]
+    end
+
+    def run(a)
+      i = 0
+      while i < 3
+        a = [a[-1] + 1, i]
+        i += 1
+      end
+      a
+    end
+
+    a = mk(0)
+    i = 0
+    while i < 5
+      p a
+      a = mk(i)
+      i += 1
+    end
+    p a
+
+    a = [10]
+    i = 0
+    while i < 5
+      a = mk(i) if i % 2 == 0
+      p a
+      i += 1
+    end
+    p a
+
+    a = [1]
+    b = [2]
+    i = 0
+    while i < 4
+      c = a[-1] + b[-1]
+      a = [c, i]
+      b = mk(c)
+      i += 1
+    end
+    p a, b
+
+    a = [9]
+    i = 0
+    while i < 10
+      a = mk(i)
+      i += 1
+      next if i == 2
+      break if i == 5
+      p a
+    end
+    p a
+
+    a = [1]
+    b = a
+    i = 0
+    while i < 3
+      a = mk(i)
+      b[0] += 1
+      i += 1
+    end
+    p a, b
+
+    p run([5])
+
+    a = [1]
+    b = [2]
+    i = 0
+    while i < 3
+      a = mk(i)
+      j = 0
+      while j < 3
+        b = [a[0] + j]
+        j += 1
+      end
+      p a, b
+      i += 1
+    end
+    p a, b
+
+    a = [1, nil]
+    i = 0
+    while i < 5
+      a[-1] = i
+      a[10] = i + 20 if i == 2
+      a = [a[-1], a[0]]
+      i += 1
+    end
+    p a
+  RUBY
 end

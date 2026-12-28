@@ -59,6 +59,64 @@ Dir.mktmpdir('hgb-wide') do |dir|
     puts value * items[0]
     puts value == items[2]
     puts items[value % 2]
+
+    len = 2
+    while len <= 100
+      len <<= 1
+    end
+    puts len
+
+    len = 2
+    while len <= 100
+      len *= 3
+    end
+    puts len
+
+    len = 2
+    len = -5
+    i = 0
+    while len <= 10
+      len <<= 1
+      i += 1
+      break if i > 5
+    end
+    puts len
+
+    len = 2
+    n = 10
+    i = 0
+    while len <= n
+      len <<= 1
+      n += 1 if i == 2
+      i += 1
+    end
+    p len
+
+    len = 2
+    i = 0
+    while len <= 100
+      len <<= 1 if i > 0
+      i += 1
+      break if i > 5
+    end
+    puts len
+
+    len = 2
+    n = 4611686018427387904
+    i = 0
+    while len <= n
+      len <<= 1
+      i += 1
+      break if i > 65
+    end
+    puts len
+
+    len = 1
+    arr = [0, 0]
+    while len <= arr.length
+      len <<= 2
+    end
+    puts len
   RUBY
 
   output, status = Open3.capture2e(hgb, source, '-o', exe)

@@ -50,6 +50,82 @@ priv fn carried(p: Program, flow: Vec<Carry>, id: u64) -> Carry {
     }
 }
 
+// A loop condition can bound a growing shift/multiply slot closely enough
+// that every checked i64 update still fits. Array lengths are capped at
+// ARRAY_MAX by the runtime.
+priv const ARRAY_LIMIT: i64 = 1152921504606846975
+
+priv fn growth_factor(p: Program, root: u64, id: u64) -> Option<i64> {
+    match p.nodes[id].expr {
+        .Binary(.Left, a, b) => {
+            let .Read(slot) = p.nodes[a].expr else { return .None }
+            if slot != root { return .None }
+            let .Integer(c) = p.nodes[b].expr else { return .None }
+            if c <= 0 || c > 30 { return .None }
+            .Some(1i64 << c)
+        },
+        .Binary(.Star, a, b) => {
+            let .Read(slot) = p.nodes[a].expr else { return .None }
+            let .Integer(c) = p.nodes[b].expr else { return .None }
+            if slot != root || c <= 1 { return .None }
+            .Some(c)
+        },
+        _ => .None,
+    }
+}
+
+priv fn bounded_growth(p: Program, types: Vec<Type>, stmts: Vec<Statement>, start: u64, end: u64, root: u64) -> bool {
+    let .While(cond, until) = stmts[start] else { return false }
+    if until { return false }
+    let .Binary(op, lhs, rhs) = p.nodes[cond].expr else { return false }
+    if !(op is .Lt | .Le) { return false }
+    let .Read(slot) = p.nodes[lhs].expr else { return false }
+    if slot != root { return false }
+    let .Integer(initial) = p.nodes[root].expr else { return false }
+    if initial < 0 { return false }
+    let bound: i64 = match p.nodes[rhs].expr {
+        .Integer(k) => if k >= 0 { k } else { return false },
+        .Length(array) => if types[array] == .Array { ARRAY_LIMIT } else { return false },
+        .Read(bound_slot) => {
+            for stmt in stmts {
+                if stmt is .Store(s, _) && s == bound_slot { return false }
+            }
+            match p.nodes[bound_slot].expr {
+                .Length(array) => if types[array] == .Array { ARRAY_LIMIT } else { return false },
+                .Integer(k) => if k >= 0 { k } else { return false },
+                _ => return false,
+            }
+        },
+        _ => return false,
+    }
+    let max_input = if op == .Le { bound } else { if bound <= 0 { return false }; bound - 1 }
+    let total_stores: u64 = 0
+    for stmt in stmts {
+        if stmt is .Store(target, _) && target == root { total_stores += 1 }
+    }
+    let depth: u64 = 0
+    let updates: u64 = 0
+    let value: u64 = 0
+    for at in start + 1..end {
+        match stmts[at] {
+            .While(_, _) | .If(_, _) => depth += 1,
+            .EndLoop | .EndIf => depth -= 1,
+            .Store(target, rhs_id) => {
+                if target == root {
+                    if depth != 0 { return false }
+                    updates += 1
+                    value = rhs_id
+                }
+            },
+            _ => {},
+        }
+    }
+    if updates != 1 || total_stores != 1 { return false }
+    let .Some(factor) = growth_factor(p, root, value) else { return false }
+    let .Ok(_) = try max_input.checked_mul(factor) else { return false }
+    true
+}
+
 // Only slots defined before the loop can carry values across its back edge.
 // Replay assignments in order (ordinary stores kill the previous value) and
 // merge the back edge until no more incoming dependencies can be discovered.
@@ -99,8 +175,10 @@ priv fn growth_slots(p: Program, types: Vec<Type>, stmts: Vec<Statement>, mut sl
                     }
                 }
                 if flow[root] == .Growing {
-                    if slots.is_empty() { slots = Vec.filled(types.len(), false) }
-                    slots[root] = true
+                    if !bounded_growth(p, types, stmts, start, end, root) {
+                        if slots.is_empty() { slots = Vec.filled(types.len(), false) }
+                        slots[root] = true
+                    }
                     break
                 }
                 let changed = false
