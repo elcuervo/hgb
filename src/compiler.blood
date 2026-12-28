@@ -54,6 +54,14 @@ priv fn array_write(mut a: Vec<i64>, i: i64, value: i64) {
     if index == a.len() { a.push(value) } else { a[index] = value }
 }
 
+priv fn puts_repeated(count: u64, line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let batch = std.num.min(count, 8192 / line.len())
+    let chunk = std.text.repeat(line, batch)
+    for _ in 0..count / batch { std.sys.Stdio.write_out(chunk)? }
+    let tail = count % batch
+    if tail > 0 { std.sys.Stdio.write_out(chunk[0..tail * line.len()])? }
+}
+
 priv fn puts_array(values: Vec<i64>) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let out = std.bytes.Bytes.new()
     for item in values {
@@ -100,6 +108,14 @@ priv fn Emitter.list(mut e: Emitter, p: Program, ids: Vec<u64>) {
         if p.nodes[id].expr is .Integer(n) { e.out.push("$n") }
         else { e.out.push("t$id") }
     }
+}
+
+// An immediately consumed Array.new has no observable identity. Even when
+// only its length is needed, evaluate both arguments once, in Ruby order.
+priv fn Emitter.fill_args(mut e: Emitter, p: Program, types: Vec<Type>, count: u64, fill: u64) {
+    e.expr(p, types, count)
+    e.expr(p, types, fill)
+    e.line("assert t$count >= 0")
 }
 
 // Evaluate operands left to right into temporaries *before* borrowing the
@@ -151,18 +167,28 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
             e.out.push("])\n")
         },
         .Filled(count, fill) => {
-            e.expr(p, types, count)
-            e.expr(p, types, fill)
-            e.line("assert t$count >= 0")
+            e.fill_args(p, types, count, fill)
             e.line("let t$id = arrays.len()")
             e.line("arrays.push(Vec.filled(t$count.to_u64(), t$fill))")
         },
         .Index(array, index) => {
+            if p.nodes[array].expr is .Filled(count, fill) {
+                e.fill_args(p, types, count, fill)
+                e.expr(p, types, index)
+                e.line("assert t$index >= -t$count && t$index < t$count")
+                e.line("let t$id = t$fill")
+                return
+            }
             e.expr(p, types, array)
             e.expr(p, types, index)
             e.line("let t$id = arrays[t$array][array_index(arrays[t$array].len(), t$index)]")
         },
         .Length(array) => {
+            if p.nodes[array].expr is .Filled(count, fill) {
+                e.fill_args(p, types, count, fill)
+                e.line("let t$id = t$count")
+                return
+            }
             e.expr(p, types, array)
             e.line("let t$id = arrays[t$array].len().to_i64()")
         },
@@ -205,6 +231,10 @@ priv fn Emitter.expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
 priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: Vec<Statement>) {
     for stmt in stmts {
         match stmt {
+            .Evaluate(id) => {
+                e.expr(p, types, id)
+                e.line("let _ = t$id")
+            },
             .Bind(id) => {
                 e.expr(p, types, id)
                 e.line("let v$id = t$id")
@@ -239,6 +269,11 @@ priv fn Emitter.statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
             },
             .Print(.None) => e.line("std.sys.Stdio.write_out(\"\\n\")?"),
             .Print(.Some(id)) => {
+                if p.nodes[id].expr is .Filled(count, fill) {
+                    e.fill_args(p, types, count, fill)
+                    e.line("if t$count > 0 { puts_repeated(t$count.to_u64(), \"\x24t$fill\\n\")? }")
+                    continue
+                }
                 e.expr(p, types, id)
                 if types[id] == .Array {
                     e.line("puts_array(arrays[t$id])?")

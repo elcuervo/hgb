@@ -11,10 +11,10 @@ priv enum Operator { Plus, Minus, Star, Mod, Lt, Le, Gt, Ge, Eq, Ne }
 
 @derive(Copy, Eq, Show)
 priv enum Kind {
-    Name, Constant, Number, String, True, False, Def, If, Else, End, Return, Puts,
+    Name, Constant, Number, String, Words, True, False, Def, If, Else, End, Return, Puts,
     While, Until, Do, ArrayClass, Argv, Annotation, Arrow,
-    Op(Operator), Assign, Update(Operator), Append,
-    Open, Close, LeftBracket, RightBracket, Dot, Comma, Newline, Eof,
+    Op(Operator), Assign, Update(Operator), Append, Scope, OrAssign, Instance, Predicate, Bang, Power, Semicolon,
+    Open, Close, LeftBracket, RightBracket, LeftBrace, RightBrace, Amp, Colon, Dot, Comma, Newline, Eof,
 }
 
 @derive(Copy)
@@ -39,6 +39,11 @@ priv fn keyword(word: str) -> Kind {
 }
 
 priv fn lex(source: str) -> Vec<Token> fails { CompileError } {
+    lex_tokens(source, false)?
+}
+
+// The AOT parser must still reject runtime-only syntax during lexing.
+priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileError } {
     let tokens: Vec<Token> = []
     let pos: u64 = 0
     let line: u64 = 1
@@ -86,9 +91,27 @@ priv fn lex(source: str) -> Vec<Token> fails { CompileError } {
             t.kind = .String
         } else {
             let next: u8 = if pos < source.len() { source.byte(pos) } else { 0 }
-            if annotation && c == '-' && next == '>' {
+            if runtime && c == '%' && next == 'w' && pos + 1 < source.len() && source.byte(pos + 1) == '(' {
+                pos += 2
+                while pos < source.len() && source.byte(pos) != ')' {
+                    if source.byte(pos) is '\\' | '(' { fail diagnostic(t, "unsupported word list escape or nesting") }
+                    pos += 1
+                }
+                if pos == source.len() { fail diagnostic(t, "unterminated word list") }
+                pos += 1
+                t.kind = .Words
+            } else if annotation && c == '-' && next == '>' {
                 t.kind = .Arrow
                 pos += 1
+            } else if runtime && c == '*' && next == '*' {
+                t.kind = .Power
+                pos += 1
+            } else if runtime && c == ':' && next == ':' {
+                t.kind = .Scope
+                pos += 1
+            } else if runtime && c == '|' && next == '|' && pos + 1 < source.len() && source.byte(pos + 1) == '=' {
+                t.kind = .OrAssign
+                pos += 2
             } else if c == '<' && next == '<' {
                 t.kind = .Append
                 pos += 1
@@ -100,10 +123,15 @@ priv fn lex(source: str) -> Vec<Token> fails { CompileError } {
                 }
                 pos += 1
             } else {
+                if !runtime && (c is '{' | '}' | '&' | ':' | '@' | '?' | '!' | ';') { fail diagnostic(t, "unexpected character") }
+                if runtime && c == '/' { fail diagnostic(t, "unsupported regexp literal or division") }
                 t.kind = match c {
                     '+' => .Op(.Plus), '-' => .Op(.Minus), '*' => .Op(.Star), '%' => .Op(.Mod),
                     '(' => .Open, ')' => .Close, ',' => .Comma, '.' => .Dot,
                     '[' => .LeftBracket, ']' => .RightBracket,
+                    '{' => .LeftBrace, '}' => .RightBrace, '&' => .Amp, ':' => .Colon,
+                    '@' => .Instance, '?' => .Predicate, '!' => .Bang,
+                    ';' => .Semicolon,
                     '<' => .Op(.Lt), '>' => .Op(.Gt), '=' => .Assign,
                     _ => fail diagnostic(t, "unexpected character"),
                 }

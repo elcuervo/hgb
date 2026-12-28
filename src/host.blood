@@ -60,7 +60,7 @@ priv fn HostTool.run(tool: HostTool, mode: str, arg: str) -> std.sys.Output need
 }
 
 priv fn host_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    let usage = "usage: hgb rails ROOT [--runtime cruby|jruby] [--native FILE] [-o HOST | -- RAILS_COMMAND ...]"
+    let usage = "usage: hgb rails ROOT [--runtime cruby|jruby] [--native FILE] [-o HOST | -- RAILS_COMMAND ...]\n       hgb rails ROOT --runtime blood [--trace]"
     if args.len() < 2 || args[1] == "--help" {
         std.sys.Stdio.eprintln(usage)
         return if args.len() < 2 { 2 } else { 0 }

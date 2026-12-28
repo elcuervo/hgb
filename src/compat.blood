@@ -41,6 +41,8 @@ priv fn compare_files(exe: str, script: str, label: str, args: Vec<str>, first: 
     let ruby = std.sys.command("ruby")
     std.sys.arg(mut ruby, "--disable-gems")
     std.sys.arg(mut ruby, "--enable-frozen-string-literal")
+    // Blood arguments are UTF-8 even in a build sandbox with LC_ALL=C.
+    std.sys.arg(mut ruby, "-EUTF-8")
     std.sys.arg(mut ruby, script)
     let native = std.sys.command(exe)
     for i in first..args.len() {

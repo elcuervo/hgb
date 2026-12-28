@@ -45,9 +45,22 @@ Run `./hgb run main.rb -- inbox` to print `idb-cache-key-account-42-inbox`. `rub
 
 ## Boot a Rails application
 
-`hgb rails` builds a hybrid executable. Rails, Bundler, autoloading, gems and Active Record run on the selected VM. Blood can AOT-compile one typed service. Without `--native`, all application methods run on the VM.
+The default CRuby and optional JRuby backends build hybrid executables. Rails, Bundler, autoloading, gems and Active Record run on the selected VM. Blood can AOT-compile one typed service. Without `--native`, all application methods run on the VM.
 
-### Without CRuby
+### Blood only (experimental, incomplete boot)
+
+```sh
+GEM_HOME=/absolute/path/to/gems ./hgb rails path/to/app --runtime blood --trace
+./hgb run path/to/entry.rb --runtime blood
+```
+
+This mode **interprets** a subset of Ruby in the Blood executable. It uses no Ruby, Prism, JVM or subprocess, and does not build a server or AOT-compile the app. It executes trusted source, starting at `config/environment.rb` for `rails`, and checks `Rails.application.initialized?` if the entry returns. `--trace` reports files and native libraries to stderr. Unsupported execution stops with a diagnostic and call stack; there is no VM fallback.
+
+Point `GEM_HOME` or `GEM_PATH` at installed gems. The native `bundler/setup` reads installed `GEM` releases from `Gemfile.lock` and their RubyGems require paths. It does not run the Gemfile, install dependencies, handle git/path sources or load native extensions. `RUBYLIB` adds explicit source directories. `pathname`, `securerandom` and `thread` expose limited Blood implementations; the evaluator is single-threaded.
+
+The Rails 8.1 fixture reaches I18n but **does not initialize Rails**. For a smaller working example, put `require "bundler/setup"`, `require "rails/version"` and `puts Rails.version` on separate lines in `version.rb` and run it with `--runtime blood` and `BUNDLE_GEMFILE` set to the app's absolute Gemfile path.
+
+### JRuby (without CRuby)
 
 Use `--runtime jruby` with a JRuby 10.1 distribution, JDK 21, `blood` and a C compiler. Set `JAVA_HOME` and put `jruby` on `PATH` or set `HGB_JRUBY` to its executable. Use a trusted JRuby-compatible bundle: for SQLite on Rails 8.1 the integration test uses `activerecord-jdbcsqlite3-adapter` 81.0.pre1, not the CRuby `sqlite3` extension.
 
@@ -162,7 +175,7 @@ blood build hgb.main -o hgb
 ./hgb --diff examples/typed.rb
 ```
 
-With no file, `--diff` requires the folding model below to prove its invariant, then batches all 628 expressions into one Ruby array and compares its printed values in model order. With a file, it compiles a snapshot to a temporary executable and runs that executable and the same source under `ruby --disable-gems --enable-frozen-string-literal`. Both must exit successfully with byte-identical stdout and stderr. The first difference reports the stream, line and byte. Each run has a ten-second limit; output is captured in memory. **Only compare trusted programs**: both versions execute on your machine.
+With no file, `--diff` requires the folding model below to prove its invariant, then batches all 628 expressions into one Ruby array and compares its printed values in model order. With a file, it compiles a snapshot to a temporary executable and runs that executable and the same source under `ruby --disable-gems --enable-frozen-string-literal -EUTF-8`. Both must exit successfully with byte-identical stdout and stderr. The first difference reports the stream, line and byte. Each run has a ten-second limit; output is captured in memory. **Only compare trusted programs**: both versions execute on your machine.
 
 This follows [Spinel's CRuby comparison policy](https://github.com/matz/spinel/blob/master/CONTRIBUTING.md). The development shell and flake check use CRuby 4.0. Outside that shell, put CRuby on `PATH` for `--diff`. Neither normal compilation nor the native executable requires Ruby. Differential checks cover the tested programs, not every Ruby program or every runtime error.
 
@@ -191,14 +204,14 @@ The compiler model uses Blood's `verify` library to exhaustively compare parsing
 - Dense integer arrays: `[]`, `[1, 2]`, `Array.new(count, value)`, `a[i]`, `a[i] = value`, `a << value`, `a.push(value)`, `.length` and `.size`. Negative indices count from the end. Assigning at the length appends. Out-of-range reads and sparse writes trap rather than producing `nil`.
 - Single- and double-quoted UTF-8 strings without escapes. Double quotes support `#{local}` interpolation for integer, boolean and string locals.
 - Read-only `ARGV.length`, `ARGV.size` and `ARGV[i]` (strings). Negative indices count from the end; missing arguments trap instead of yielding `nil`.
-- Top-level `def` with parenthesized parameters and calls. Define methods before calling them. Self-recursion is supported.
-- Methods can assign locals before their result expression. Results can use `if`/`else`/`end` with a boolean condition, an implicit return, explicit `return`, or a `return value if condition` guard.
+- Top-level `def` with parenthesized parameters and calls. Calls may span lines and stand alone for their side effects. Define methods before calling them. Self-recursion is supported.
+- Methods can assign locals before their result expression. Results can use `if` or `unless` with a boolean condition and an `else` branch, an implicit return, explicit `return`, or a `return value if condition` guard.
 
 Each parameter and result has one concrete type: integer, boolean, string or integer array. Array assignments and method calls share the same mutable array. Arrays live until program exit; allocating fresh arrays repeatedly in a loop retains them. There is no dynamic dispatch, arbitrary-precision arithmetic or garbage collection.
 
 ## Loop, array and output benchmarks
 
-`bench/puts.rb` prints 50,000 integers. Array `puts` formats integers directly into a reusable byte buffer, flushing at 8 KiB and at the end of the array. Compare output with `hgb --diff bench/puts.rb` before timing with stdout redirected away from the terminal.
+`bench/puts.rb` prints 50,000 integers. For `puts Array.new(count, value)`, hgb formats one line and repeats it in batches of at most 8 KiB, without allocating the array. Immediate `.length`, `.size` and indexed reads of a filled array also avoid the allocation. Arrays stored in variables or passed to methods retain normal aliasing. Compare output with `hgb --diff bench/puts.rb` before timing with stdout redirected away from the terminal.
 
 `bench/loop.rb` runs four million dependent integer updates. `bench/arrays.rb` grows a 500,000-element array and updates and sums it six times. Compile each file once, then time the executables separately from compilation. For example, with Spinel, Ruby and Hyperfine on `PATH`:
 
@@ -215,7 +228,7 @@ done
 
 ## Develop
 
-The Nix flake pins Blood 0.0.20, its standard library and the matching package sources for Apple Silicon macOS and x86-64 or arm64 Linux. Run `nix develop` from the repository root. It populates the ignored `pkg/` directory for `workspace.blood`; no global install or separate package fetch is needed. The compiler uses `verify`; only the viewer depends on `ui` and `ui.app`.
+The Nix flake pins Blood 0.0.25, its standard library and the matching package sources for Apple Silicon macOS and x86-64 or arm64 Linux. Run `nix develop` from the repository root. It populates the ignored `pkg/` directory for `workspace.blood`; no global install or separate package fetch is needed. The compiler uses `verify`; only the viewer depends on `ui` and `ui.app`.
 
 ```sh
 nix develop
@@ -227,4 +240,4 @@ blood build hgb.main -o hgb
 ./fib
 ```
 
-`nix build` packages the compiler with its Blood toolchain. `nix flake check` runs the Blood tests and checks native output. See the [Blood skill](https://github.com/anomalyco/blood/blob/v0.0.20/skills/blood/SKILL.md) or `blood guide` for language help.
+`nix build` packages the compiler with its Blood toolchain. `nix flake check` runs the Blood tests and checks native output. See the [Blood skill](https://github.com/anomalyco/blood/blob/v0.0.25/skills/blood/SKILL.md) or `blood guide` for language help.

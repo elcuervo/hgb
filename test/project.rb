@@ -87,8 +87,8 @@ Dir.mktmpdir('hgb-project') do |dir|
   exe = File.join(dir, 'native')
   project(entry, '-o', exe)
   File.rename(helper, "#{helper}.saved")
-  output, status = Open3.capture2({ 'PATH' => '' }, exe, 'hello', '--flag')
-  raise output unless status.success? && output == "2\n€hello1 $raw true\n€--flag2 $raw true\n--flag\n\#{literal}\n"
+  output, status = Open3.capture2({ 'PATH' => '' }, exe, 'hello', '--flag', binmode: true)
+  raise output unless status.success? && output == "2\n€hello1 $raw true\n€--flag2 $raw true\n--flag\n\#{literal}\n".b
   raise unless project(dir, '--check', exit_code: 1).include?('main.rb:1:')
   File.write(helper, <<~'RUBY')
     module Label

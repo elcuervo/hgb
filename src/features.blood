@@ -1,0 +1,217 @@
+namespace hgb
+
+priv struct MissingFeature { line: u64, column: u64, message: str }
+
+// Require keys are canonical filenames, including while the file is loading.
+priv struct Features {
+    cwd: str
+    paths: Vec<str> = []
+    loaded: Map<str, bool> = Map.new()
+    environment: Map<str, str> = Map.new()
+    trace: bool = false
+}
+
+priv fn feature_env(f: Features, name: str) -> Option<str> needs { std.sys.Env } {
+    if f.environment.lookup(name) is .Some(value) { return .Some(move value) }
+    std.sys.Env.var(name)
+}
+
+priv fn parent_dir(file: str) -> str {
+    std.path.parent(file) catch { std.NotFound { .. } => "." }
+}
+
+priv fn feature_source(path: str, at: Token) -> str needs { std.sys.Fs } fails { CompileError, std.sys.IoError } {
+    std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail diagnostic(at, "not UTF-8: $path"),
+        _ => ?,
+    }
+}
+
+priv fn Features.add_path(mut f: Features, dir: str) {
+    let path = std.path.normalize(std.path.join(f.cwd, dir))
+    if !f.paths.contains(path) { f.paths.push(move path) }
+}
+
+priv fn gem_component(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !std.text.is_ascii_alnum(c) && !(c is '_' | '-' | '.') { return false }
+    }
+    true
+}
+
+// RubyGems writes a stub header with NUL-separated require paths. Reading
+// that header avoids evaluating gemspec code or guessing lib/<gem-name>.
+priv fn Features.activate(mut f: Features, root: str, release: str, at: Token) -> bool needs { std.sys.Fs } fails { CompileError, std.sys.IoError } {
+    let base = std.path.join(root, "gems/$release")
+    if !std.sys.Fs.exists(base)? { return false }
+    let spec = std.path.join(root, "specifications/$release.gemspec")
+    if std.sys.Fs.exists(spec)? {
+        let text = feature_source(spec, at)?
+        for line in std.text.lines_views(text) {
+            if line.starts_with("# stub: ") {
+                let fields = std.text.split_whitespace(line)
+                if fields.len() != 6 { fail diagnostic(at, "unsupported gem stub in $spec") }
+                for dir in std.text.split(fields[5], "\0") {
+                    if std.path.is_abs(dir) || dir.contains("..") { fail diagnostic(at, "invalid gem path in $spec") }
+                    let path = std.path.join(base, dir)
+                    if std.sys.Fs.exists(path)? { f.add_path(path) }
+                }
+                return true
+            }
+            if !line.starts_with("#") { break }
+        }
+    }
+    let path = std.path.join(base, "lib")
+    if std.sys.Fs.exists(path)? { f.add_path(path) }
+    true
+}
+
+// A locked, already installed bundle needs no dependency solver. Only the
+// GEM/specs records supply roots; nested dependency constraints never do.
+priv fn Features.bundle(mut f: Features, at: Token) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CompileError, std.sys.IoError } {
+    let gemfile = std.path.join(f.cwd, feature_env(f, "BUNDLE_GEMFILE") ?? "Gemfile")
+    let lock = "$gemfile.lock"
+    if !std.sys.Fs.exists(gemfile)? || !std.sys.Fs.exists(lock)? {
+        fail diagnostic(at, "bundler/setup needs an installed bundle and $lock")
+    }
+    let roots: Vec<str> = []
+    if feature_env(f, "GEM_HOME") is .Some(home) { roots.push(move home) }
+    if feature_env(f, "GEM_PATH") is .Some(path) {
+        for dir in std.text.split(path, ":") {
+            if !dir.is_empty() && !roots.contains(dir) { roots.push(dir.clone()) }
+        }
+    }
+    let text = feature_source(lock, at)?
+    let gem = false
+    let specs = false
+    let found = false
+    let start = f.paths.len()
+    for line in std.text.lines_views(text) {
+        if line.is_empty() { continue }
+        if !line.starts_with(" ") {
+            if line == "PATH" || line == "GIT" || line == "PLUGIN SOURCE" {
+                fail diagnostic(at, "unsupported lockfile source $line in $lock")
+            }
+            gem = line == "GEM"
+            specs = false
+        } else if gem && line == "  specs:" { specs = true }
+        else if specs && line.starts_with("    ") && !line.starts_with("     ") {
+            let parts = std.text.split_whitespace(line)
+            if parts.len() != 2 || !gem_component(parts[0]) || !parts[1].starts_with("(") || !parts[1].ends_with(")") {
+                fail diagnostic(at, "invalid locked gem in $lock: $line")
+            }
+            let version = parts[1][1..parts[1].len() - 1]
+            if !gem_component(version) { fail diagnostic(at, "invalid locked version in $lock: $line") }
+            found = true
+            let release = "${parts[0]}-$version"
+            for root in roots {
+                if f.activate(root, release, at)? { break }
+            }
+        }
+    }
+    if !found || f.paths.len() == start {
+        fail diagnostic(at, "no locked gem paths: set GEM_HOME or GEM_PATH for $lock")
+    }
+    if f.trace { std.sys.Stdio.eprintln("bundle $lock: ${f.paths.len() - start} installed library paths") }
+}
+
+priv fn Features.resolve(f: Features, name: str, from: str, relative: bool, at: Token) -> str needs { std.sys.Fs } fails { CompileError, MissingFeature, std.sys.IoError } {
+    if name.is_empty() { fail diagnostic(at, "empty feature name") }
+    if name.ends_with(".so") || name.ends_with(".bundle") || name.ends_with(".jar") {
+        fail diagnostic(at, "unsupported native extension: $name")
+    }
+    let file = if name.ends_with(".rb") { name.clone() } else { "$name.rb" }
+    if relative || std.path.is_abs(name) || name.starts_with("./") || name.starts_with("../") {
+        let dir = if relative { parent_dir(from) } else { f.cwd.clone() }
+        let path = std.path.join(dir, file)
+        if std.sys.Fs.exists(path)? { return std.path.resolve(path)? }
+    } else {
+        for dir in f.paths {
+            let path = std.path.join(dir, file)
+            if std.sys.Fs.exists(path)? { return std.path.resolve(path)? }
+        }
+    }
+    fail MissingFeature { line: at.line, column: at.column, message: "cannot load feature '$name' (${f.paths.len()} library paths)" }
+}
+
+priv fn ruby_require(mut vm: RubyVm, name: str, relative: bool, at: Token) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+    if !relative && (name == "bundler/setup" || name == "pathname" || name == "securerandom" || name == "thread") {
+        if vm.features.loaded.contains(name) { return .Bool(false) }
+        if name == "bundler/setup" { vm.features.bundle(at)? }
+        else if name == "pathname" { ruby_namespace_for(mut vm, "Pathname", true, at)? }
+        else if name == "securerandom" { ruby_namespace_for(mut vm, "SecureRandom", false, at)? }
+        else {
+            ruby_namespace_for(mut vm, "Thread", true, at)?
+            ruby_namespace_for(mut vm, "Mutex", true, at)?
+        }
+        vm.features.loaded.insert(name.clone(), true)
+        if vm.features.trace { std.sys.Stdio.eprintln("builtin $name") }
+        return .Bool(true)
+    }
+    let path = vm.features.resolve(name, vm.files[vm.file].path, relative, at)?
+    ruby_load_file(mut vm, move path, at)?
+}
+
+priv fn ruby_load_file(mut vm: RubyVm, move path: str, at: Token) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+    if vm.features.loaded.contains(path) { return .Bool(false) }
+    let source = feature_source(path, at)?
+    if vm.features.trace { std.sys.Stdio.eprintln("load $path") }
+    vm.features.loaded.insert(path.clone(), true)
+    let lines = std.text.lines(source)
+    let file = vm.files.len()
+    let end = lines.len()
+    vm.files.push(RubyFile { path: move path, lines: move lines })
+    let scope = RubyScope {}
+    let _ = ruby_execute(mut vm, file, 0, end, mut scope)?
+    .Bool(true)
+}
+
+priv fn blood_runtime_requested(args: Vec<str>) -> bool {
+    if args.len() < 4 { return false }
+    for i in 2..args.len() {
+        if args[i] == "--" { break }
+        if args[i] == "--runtime" && i + 1 < args.len() && args[i + 1] == "blood" { return true }
+    }
+    false
+}
+
+// No Process capability: this path cannot delegate evaluation to a host VM.
+priv fn blood_runtime(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+    let rails = args[0] == "rails"
+    if args.len() < 4 || args[2] != "--runtime" || args[3] != "blood" || args.len() > 5 || (args.len() == 5 && args[4] != "--trace") {
+        std.sys.Stdio.eprintln("usage: hgb ${args[0]} PATH --runtime blood [--trace]")
+        return 2
+    }
+    let path = std.path.resolve(args[1])?
+    let cwd = if rails { path.clone() } else { std.path.resolve(".")? }
+    let entry = if rails { std.path.join(path, "config/environment.rb") } else { path.clone() }
+    let vm = RubyVm { features: Features { cwd: move cwd, trace: args.len() == 5 } }
+    if std.sys.Env.var("RUBYLIB") is .Some(paths) {
+        for dir in std.text.split(paths, ":") { if !dir.is_empty() { vm.features.add_path(dir) } }
+    }
+    let at = Token { kind: .Eof, start: 0, end: 0, line: 1, column: 1 }
+    try {
+        ruby_install_core(mut vm, at)?
+        let _ = ruby_load_file(mut vm, std.path.resolve(entry)?, at)?
+        if rails {
+            let scope = RubyScope {}
+            let result = ruby_evaluate(mut vm, "Rails.application.initialized?", mut scope, 1)?
+            if !(result is .Bool(true)) { fail diagnostic(at, "Rails application did not initialize") }
+            std.sys.Stdio.write_out("Rails application initialized (Blood)\n")?
+        }
+    } catch {
+        CompileError { line, column, message } | MissingFeature { line, column, message } => {
+            let file = if vm.files.is_empty() { entry.clone() } else { vm.files[vm.file].path.clone() }
+            std.sys.Stdio.eprintln("$file:$line:$column: $message")
+            for i in 0..vm.stack.len() {
+                let frame = vm.stack[vm.stack.len() - 1 - i]
+                std.sys.Stdio.eprintln("  from ${vm.files[frame.file].path}:${frame.line}")
+            }
+            return 1
+        },
+        _ => ?,
+    }
+    0
+}

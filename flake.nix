@@ -10,15 +10,15 @@
       releases = {
         aarch64-darwin = {
           host = "macos-arm64";
-          hash = "sha256-N9yIOi13pTMVJjMdo6/BDteW66rnOcXWduBWFPPNTZI=";
+          hash = "sha256-1IDxPIBaEagpKX/V3MnLDO9x+8u6yuh3Jd0+2qvb5WY=";
         };
         aarch64-linux = {
           host = "linux-arm64";
-          hash = "sha256-CnQ6dSvJV3u4jztKc8oVkCX1OX2JN1TIaK2uwXmbKAw=";
+          hash = "sha256-aKDdCfQ4buijnEEghX4BX8lK+hgwypg0G7eg+ylLIkk=";
         };
         x86_64-linux = {
           host = "linux-x86_64";
-          hash = "sha256-hMVuuvkEPev7NG7LHhRjv+WPla1TOITysmuJDX19kcc=";
+          hash = "sha256-DF6Qh37aKhdFANvgLzezWwxedxp+YJGbPrQstRf9foQ=";
         };
       };
       forEachSystem = nixpkgs.lib.genAttrs (builtins.attrNames releases);
@@ -31,19 +31,16 @@
             owner = "anomalyco";
             repo = "blood";
             tag = "v${version}";
-            hash = "sha256-RkPexNHGgn8bID0+2mP7otw2nbxBY3uH7w0r8uy3XQQ=";
+            hash = "sha256-2u4qny62ikTgKrgdQzO0ZXVj7nXwHL4GJCtEB6c1bFE=";
           };
           # Blood's workspace reader needs regular files, not symlinks into the store.
           sdk = pkgs.runCommand "blood-packages-${version}" { } ''
             mkdir -p $out
-            cp -R ${sources}/pkg/{abi,verify,ui} $out/
+            cp -R ${sources}/pkg/{abi,color,gpu,motion,verify,ui} $out/
             # ui.app's own tests provide WindowHost and are only valid when
             # ui.app itself is the workspace root. Import its library batch.
             chmod u+w $out/ui/app
             rm $out/ui/app/*_tests.blood
-            substituteInPlace $out/ui/app/package.blood \
-              --replace-fail ', exclude: ["pkg/ui/app/*_tests.blood"]' "" \
-              --replace-fail 'Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui/app/*_tests.blood"] }' ""
             echo "$out" > $out/.hgb-sdk
           '';
           project = lib.fileset.toSource {
@@ -128,6 +125,7 @@
             blood lint src/ viewer/
             ruby --disable-gems ${./test/rails.rb} hgb ${./rails}/replay.rb
             ruby --disable-gems ${./test/project.rb} hgb
+            bash ${./test/blood_boot.sh} "$(type -P hgb)"
             hgb ${./examples/hello.rb} -o hello
             ./hello > actual
             printf 'Hello from hgb!\n42\n' | diff -u - actual
@@ -139,6 +137,21 @@
             hgb --diff ${./bench/puts.rb}
 
             cat > loops.rb <<'RUBY'
+            def record(values, n)
+              values << n
+              unless n == 0
+                2
+              else
+                0
+              end
+            end
+            seen = []
+            record(seen,
+                   9)
+            puts Array.new(record(seen, 1), record(seen, 0)).size
+            puts Array.new(record(seen, 0), record(seen, 3))
+            puts Array.new(record(seen, 4), record(seen, 5))[record(seen, 0)]
+            puts seen
             a = Array.new(3, 1)
             b = a
             i = 0
@@ -159,6 +172,12 @@
             puts []
             puts [-9223372036854775808, 0, 9223372036854775807]
             puts Array.new(4096, 0)
+            puts Array.new(0, 7)
+            puts Array.new(4097, 8)
+            puts Array.new(2, -9223372036854775808)
+            puts Array.new(3, 12)[-3]
+            puts Array.new(3, 12)[2]
+            puts Array.new(0, 12).length
             puts true
             puts false
             RUBY

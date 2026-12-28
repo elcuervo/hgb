@@ -1,0 +1,434 @@
+namespace hgb
+
+// Heap indices, not borrowed views: nested require and method calls can grow
+// the pools while their callers hold references to earlier Ruby objects.
+@derive(Copy, Eq)
+priv enum Value { Nil, Bool(bool), Int(i64), Text(u64), Path(u64), Version(u64), List(u64), Set(u64), Symbol(u64), Space(u64), Object(u64), Keyword(u64), Missing(u64) }
+priv struct RubySet { entries: Map<str, bool> = Map.new(), frozen: bool = false }
+priv struct Keyword { name: str, value: Value }
+priv struct NamedParam { name: str, default_expr: str }
+priv struct RubyFile { path: str, lines: Vec<str> }
+priv struct RubySpace { name: str, is_class: bool, outer: u64, base: u64 = 0, extensions: Vec<u64> = [], includes: Vec<u64> = [] }
+priv struct RubyObject { klass: u64, fields: Map<str, Value> = Map.new(), frozen: bool = false, locked: bool = false }
+priv struct RubyScope {
+    owner: u64 = 0
+    receiver: Value = .Space(0)
+    locals: Map<str, Value> = Map.new()
+    private_methods: bool = false
+    singleton: bool = false
+    returned: bool = false
+    method: Option<u64> = .None
+    arguments: Vec<Value> = []
+}
+@derive(Copy)
+priv struct RubyFrame { file: u64, line: u64 }
+priv struct RubyMethod {
+    owner: u64
+    name: str
+    file: u64
+    start: u64
+    end: u64
+    params: Vec<str>
+    optional: u64
+    default_expr: str
+    named: Vec<NamedParam>
+    rest: str
+    block: str
+    hidden: bool
+    reader: bool = false
+}
+priv struct RubyVm {
+    features: Features
+    files: Vec<RubyFile> = []
+    file: u64 = 0
+    line: u64 = 1
+    stack: Vec<RubyFrame> = []
+    spaces: Vec<RubySpace> = []
+    constants: Map<str, Value> = Map.new()
+    private_constants: Map<str, bool> = Map.new()
+    errors: Vec<MissingFeature> = []
+    methods: Map<str, u64> = Map.new()
+    undefined: Map<str, bool> = Map.new()
+    bodies: Vec<RubyMethod> = []
+    objects: Vec<RubyObject> = []
+    strings: Vec<str> = []
+    symbols: Map<str, u64> = Map.new()
+    frozen_arrays: Map<u64, bool> = Map.new()
+    arrays: Vec<Vec<Value>> = []
+    sets: Vec<RubySet> = []
+    keywords: Vec<Keyword> = []
+    main_thread: Option<u64> = .None
+}
+
+priv fn secure_random(mut vm: RubyVm, name: str, args: Vec<Value>, at: Token) -> Value needs { std.sys.Random } fails { CompileError } {
+    try {
+        if (name == "uuid" || name == "uuid_v4") && args.is_empty() {
+            return ruby_text(mut vm, std.Uuid.v4()?.text())
+        }
+        if (name != "hex" && name != "base64" && name != "urlsafe_base64") || args.len() > 1 {
+            fail diagnostic(at, "unsupported SecureRandom.$name call")
+        }
+        let n: i64 = 16
+        if !args.is_empty() && args[0] != .Nil {
+            let .Int(size) = args[0] else { fail diagnostic(at, "expected Integer byte count") }
+            n = size
+        }
+        if n < 0 || n > 1048576 { fail diagnostic(at, "random byte count outside 0..1048576") }
+        let bytes = std.sys.Random.bytes(n.to_u64())?
+        let text = if name == "hex" { std.enc.hex_str(bytes) }
+            else if name == "base64" { std.enc.base64_str(bytes, .Standard) }
+            else { std.enc.base64_str(bytes, .UrlNoPad) }
+        ruby_text(mut vm, move text)
+    } catch {
+        std.os.Errno { .. } => fail diagnostic(at, "operating system entropy unavailable"),
+        _ => ?,
+    }
+}
+
+priv fn ruby_install_core(mut vm: RubyVm, at: Token) fails { CompileError } {
+    vm.spaces.push(RubySpace { name: "", is_class: false, outer: 0 })
+    ruby_namespace_for(mut vm, "Object", true, at)?
+    ruby_namespace_for(mut vm, "Hash", true, at)?
+    ruby_namespace_for(mut vm, "Exception", true, at)?
+    ruby_namespace_for(mut vm, "StandardError", true, at)?
+    vm.spaces[vm.spaces.len() - 1].base = vm.spaces.len() - 2
+    for name in ["NoMethodError", "ArgumentError", "RuntimeError"] {
+        ruby_namespace_for(mut vm, name, true, at)?
+        let .Space(standard) = ruby_constant(vm, 0, "StandardError", at)? else { fail diagnostic(at, "expected StandardError") }
+        vm.spaces[vm.spaces.len() - 1].base = standard
+    }
+    let engine = ruby_text(mut vm, "hgb")
+    vm.constants.insert("RUBY_ENGINE", engine)
+    ruby_namespace_for(mut vm, "ENV", false, at)?
+    ruby_namespace_for(mut vm, "File", true, at)?
+    ruby_namespace_for(mut vm, "Gem", false, at)?
+    ruby_namespace_for(mut vm, "Gem::Version", true, at)?
+}
+
+priv fn ruby_namespace_for(mut vm: RubyVm, name: str, is_class: bool, at: Token) fails { CompileError } {
+    if vm.constants.lookup(name) is .Some(existing) {
+        if existing is .Space(i) && vm.spaces[i].is_class == is_class { return }
+        fail diagnostic(at, "incompatible reopening of $name")
+    }
+    let outer: u64 = 0
+    if (try std.text.rsplit_once(name, "::")) is .Ok(pair) {
+        let .Some(.Space(parent)) = vm.constants.lookup(pair.before) else { fail diagnostic(at, "unknown enclosing module") }
+        outer = parent
+    }
+    vm.constants.insert(name.clone(), .Space(vm.spaces.len()))
+    vm.spaces.push(RubySpace { name: name.clone(), is_class, outer })
+}
+
+priv fn ruby_qualified(vm: RubyVm, owner: u64, name: str) -> str {
+    if owner == 0 { name.clone() } else { "${vm.spaces[owner].name}::$name" }
+}
+
+priv fn ruby_constant(vm: RubyVm, owner: u64, name: str, at: Token) -> Value fails { CompileError } {
+    let scope = owner
+    loop {
+        let key = ruby_qualified(vm, scope, name)
+        if vm.constants.lookup(key) is .Some(value) {
+            if name.contains("::") && vm.private_constants.contains(key) { fail diagnostic(at, "private constant $name") }
+            return value
+        }
+        if scope == 0 { fail diagnostic(at, "uninitialized constant $name") }
+        scope = vm.spaces[scope].outer
+    }
+}
+
+priv fn ruby_text(mut vm: RubyVm, move s: str) -> Value {
+    let slot = vm.strings.len()
+    vm.strings.push(move s)
+    .Text(slot)
+}
+
+priv fn ruby_array(mut vm: RubyVm, move elements: Vec<Value>) -> Value {
+    let slot = vm.arrays.len()
+    vm.arrays.push(move elements)
+    .List(slot)
+}
+
+priv fn ruby_string_of(vm: RubyVm, value: Value, at: Token) -> str fails { CompileError } {
+    match value {
+        .Int(n) => "$n", .Bool(b) => "$b", .Nil => "",
+        .Missing(i) => vm.errors[i].message.clone(),
+        .Space(i) => vm.spaces[i].name.clone(),
+        .Text(i) | .Path(i) | .Version(i) | .Symbol(i) => vm.strings[i].clone(),
+        _ => fail diagnostic(at, "unsupported conversion to String"),
+    }
+}
+
+priv fn ruby_path_arg(vm: RubyVm, value: Value, at: Token) -> str fails { CompileError } {
+    if value is .Text(i) { return vm.strings[i].clone() }
+    if value is .Path(j) { return vm.strings[j].clone() }
+    fail diagnostic(at, "expected a path string")
+}
+
+priv fn RubyVm.path(mut vm: RubyVm, move path: str) -> Value {
+    let i = vm.strings.len()
+    vm.strings.push(move path)
+    .Path(i)
+}
+
+priv fn RubyVm.invoke(mut vm: RubyVm, method: u64, receiver: Value, args: Vec<Value>, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+    if vm.bodies[method].reader {
+        let .Object(id) = receiver else { fail diagnostic(at, "expected instance for attribute") }
+        if !args.is_empty() { fail diagnostic(at, "attribute reader takes no arguments") }
+        return vm.objects[id].fields.lookup(vm.bodies[method].name) ?? .Nil
+    }
+    let scope = RubyScope { owner: vm.bodies[method].owner, receiver, method: .Some(method), arguments: args.clone() }
+    let positional = args.len()
+    while positional > 0 && args[positional - 1] is .Keyword(_) { positional -= 1 }
+    for j in 0..positional { if args[j] is .Keyword(_) { fail diagnostic(at, "positional argument after keyword") } }
+    let count = vm.bodies[method].params.len()
+    let optional = vm.bodies[method].optional
+    let missing = positional + 1 == count && optional < count
+    if !missing && (positional < count || (positional > count && vm.bodies[method].rest.is_empty())) {
+        fail diagnostic(at, "wrong number of arguments")
+    }
+    if !vm.bodies[method].rest.is_empty() {
+        let tail: Vec<Value> = []
+        if positional > count { for i in count..positional { tail.push(args[i]) } }
+        let rest = ruby_array(mut vm, move tail)
+        scope.locals.insert(vm.bodies[method].rest.clone(), rest)
+    }
+    if !vm.bodies[method].block.is_empty() { scope.locals.insert(vm.bodies[method].block.clone(), .Nil) }
+    for i in 0..count {
+        let value = if missing && i == optional {
+            let expr = vm.bodies[method].default_expr.clone()
+            ruby_evaluate(mut vm, move expr, mut scope, at.line)?
+        }
+            else if missing && i > optional { args[i - 1] } else { args[i] }
+        scope.locals.insert(vm.bodies[method].params[i].clone(), value)
+    }
+    let consumed: u64 = 0
+    for i in 0..vm.bodies[method].named.len() {
+        let key = vm.bodies[method].named[i].name.clone()
+        let supplied: Option<Value> = .None
+        for j in positional..args.len() {
+            if args[j] is .Keyword(index) && vm.keywords[index].name == key {
+                supplied = .Some(vm.keywords[index].value)
+                consumed += 1
+            }
+        }
+        if supplied is .Some(value) { scope.locals.insert(move key, value) }
+        else {
+            let expr = vm.bodies[method].named[i].default_expr.clone()
+            if expr.is_empty() { fail diagnostic(at, "missing keyword: $key") }
+            let value = ruby_evaluate(mut vm, move expr, mut scope, at.line)?
+            scope.locals.insert(move key, value)
+        }
+    }
+    if consumed != args.len() - positional { fail diagnostic(at, "unknown keyword argument") }
+    let file = vm.bodies[method].file
+    let start = vm.bodies[method].start
+    let end = vm.bodies[method].end
+    ruby_execute(mut vm, file, start, end, mut scope)?
+}
+
+priv fn ruby_lookup(vm: RubyVm, owner: u64, separator: str, name: str) -> Option<u64> {
+    let klass = owner
+    loop {
+        if vm.undefined.contains("$klass$separator$name") { return .None }
+        if vm.methods.lookup("$klass$separator$name") is .Some(id) { return .Some(id) }
+        if separator == "." {
+            let modules = vm.spaces[klass].extensions.len()
+            for i in 0..modules {
+                let mixin = vm.spaces[klass].extensions[modules - 1 - i]
+                if vm.methods.lookup("$mixin#$name") is .Some(id) { return .Some(id) }
+            }
+        }
+        if separator == "#" {
+            let modules = vm.spaces[klass].includes.len()
+            for i in 0..modules {
+                let mixin = vm.spaces[klass].includes[modules - 1 - i]
+                if vm.methods.lookup("$mixin#$name") is .Some(id) { return .Some(id) }
+            }
+        }
+        if klass == 0 || vm.spaces[klass].base == 0 { return .None }
+        klass = vm.spaces[klass].base
+    }
+}
+
+priv fn subclass_of(vm: RubyVm, id: u64, name: str) -> bool {
+    let current = id
+    while current != 0 {
+        if vm.spaces[current].name == name { return true }
+        current = vm.spaces[current].base
+    }
+    false
+}
+
+priv fn ruby_super(mut vm: RubyVm, scope: RubyScope, args: Vec<Value>, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+    let .Some(method) = scope.method else { fail diagnostic(at, "super outside method") }
+    let base = vm.spaces[scope.owner].base
+    let .Some(parent) = ruby_lookup(vm, base, "#", vm.bodies[method].name) else {
+        if subclass_of(vm, base, "Exception") && vm.bodies[method].name == "initialize" && args.len() == 1 && scope.receiver is .Object(obj) {
+            vm.objects[obj].fields.insert("exception:message", args[0])
+            return scope.receiver
+        }
+        fail diagnostic(at, "no superclass method ${vm.bodies[method].name}")
+    }
+    vm.invoke(parent, scope.receiver, args, at)?
+}
+
+priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+    if name == "inspect" && args.is_empty() {
+        if receiver is .Symbol(i) { return ruby_text(mut vm, ":${vm.strings[i]}") }
+        if receiver is .Text(i) {
+            let escaped = vm.strings[i].replace("\\", "\\\\").replace("\"", "\\\"")
+            return ruby_text(mut vm, "\"$escaped\"")
+        }
+    }
+    if receiver is .Int(n) && args.is_empty() {
+        if name == "size" { return .Int(8) }
+        if name == "negative?" { return .Bool(n < 0) }
+        if name == "positive?" { return .Bool(n > 0) }
+        if name == "zero?" { return .Bool(n == 0) }
+    }
+    if (name == "kind_of?" || name == "is_a?") && args.len() == 1 {
+        let .Space(target) = args[0] else { fail diagnostic(at, "expected class") }
+        if receiver is .Object(index) {
+            let owner = vm.objects[index].klass
+            while owner != 0 {
+                if owner == target { return .Bool(true) }
+                owner = vm.spaces[owner].base
+            }
+        }
+        if vm.spaces[target].name == "Hash" { return .Bool(false) }
+        fail diagnostic(at, "unsupported kind_of? operand")
+    }
+    if receiver is .Space(id) {
+        if ruby_lookup(vm, id, ".", name) is .Some(method) { return vm.invoke(method, receiver, args, at)? }
+        let owner = vm.spaces[id].name.clone()
+        if owner == "SecureRandom" { return secure_random(mut vm, name, args, at)? }
+        if owner == "Thread" {
+            if !args.is_empty() || (name != "current" && name != "main") {
+                fail diagnostic(at, "unsupported Thread.$name: single-threaded runtime")
+            }
+            if vm.main_thread is .Some(index) { return .Object(index) }
+            let index = vm.objects.len()
+            vm.main_thread = .Some(index)
+            vm.objects.push(RubyObject { klass: id })
+            return .Object(index)
+        }
+        if (name == "extend" || name == "include") && args.len() == 1 {
+            let .Space(mixin) = args[0] else { fail diagnostic(at, "expected a module") }
+            if vm.spaces[mixin].is_class { fail diagnostic(at, "cannot extend a class") }
+            if name == "extend" { vm.spaces[id].extensions.push(mixin) }
+            else { vm.spaces[id].includes.push(mixin) }
+            let callback = if name == "extend" { "extended" } else { "included" }
+            if ruby_lookup(vm, mixin, ".", callback) is .Some(hook) {
+                let _ = vm.invoke(hook, .Space(mixin), [receiver], at)?
+            }
+            return receiver
+        }
+        if owner == "File" && name == "expand_path" && (args.len() == 1 || args.len() == 2) {
+            let path = ruby_path_arg(vm, args[0], at)?
+            let dir = if args.len() == 2 { std.path.join(vm.features.cwd, ruby_path_arg(vm, args[1], at)?) } else { vm.features.cwd.clone() }
+            return ruby_text(mut vm, std.path.normalize(std.path.join(dir, path)))
+        }
+        if name == "new" && vm.spaces[id].is_class {
+            if owner == "Pathname" || owner == "Gem::Version" {
+                if args.len() != 1 { fail diagnostic(at, "expected one string argument") }
+                let .Text(index) = args[0] else { fail diagnostic(at, "expected String") }
+                if owner == "Pathname" { return .Path(index) }
+                return .Version(index)
+            }
+            if owner == "File" { fail diagnostic(at, "File.new is not supported") }
+            let obj: Value = .Object(vm.objects.len())
+            vm.objects.push(RubyObject { klass: id })
+            if ruby_lookup(vm, id, "#", "initialize") is .Some(init) { let _ = vm.invoke(init, obj, args, at)? }
+            else if subclass_of(vm, id, "Exception") && args.len() == 1 {
+                vm.objects[vm.objects.len() - 1].fields.insert("exception:message", args[0])
+            } else if !args.is_empty() { fail diagnostic(at, "wrong number of arguments to new") }
+            return obj
+        }
+        if name == "name" && args.is_empty() { return ruby_text(mut vm, move owner) }
+        fail diagnostic(at, "undefined method $owner.$name")
+    }
+    if receiver is .Object(id) {
+        let klass = vm.objects[id].klass
+        if ruby_lookup(vm, klass, "#", name) is .Some(method) { return vm.invoke(method, receiver, args, at)? }
+        if vm.undefined.contains("$klass#$name") { fail diagnostic(at, "undefined method '$name'") }
+        if subclass_of(vm, klass, "Hash") {
+            if name == "size" && args.is_empty() { return .Int(vm.objects[id].fields.len().to_i64()) }
+            if (name == "[]" || name == "key?") && args.len() == 1 || (name == "[]=" || name == "fetch") && args.len() == 2 {
+                let key = match args[0] {
+                    .Int(n) => "i:$n", .Text(i) => "s:${vm.strings[i]}", .Nil => "nil", .Bool(b) => "b:$b",
+                    _ => fail diagnostic(at, "unsupported Hash key"),
+                }
+                if name == "[]=" {
+                    if vm.objects[id].frozen { fail diagnostic(at, "cannot modify frozen Hash") }
+                    vm.objects[id].fields.insert(move key, args[1])
+                    return args[1]
+                }
+                if name == "key?" { return .Bool(vm.objects[id].fields.contains(key)) }
+                if vm.objects[id].fields.lookup(key) is .Some(value) { return value }
+                if name == "fetch" { return args[1] }
+                return .Nil
+            }
+        }
+        if name == "message" && args.is_empty() && vm.objects[id].fields.lookup("exception:message") is .Some(msg) { return msg }
+        if name == "class" && args.is_empty() { return .Space(klass) }
+        if name == "freeze" && args.is_empty() { vm.objects[id].frozen = true; return receiver }
+        if name == "frozen?" && args.is_empty() { return .Bool(vm.objects[id].frozen) }
+        if vm.main_thread == .Some(id) && name == "alive?" && args.is_empty() { return .Bool(true) }
+        fail diagnostic(at, "undefined method ${vm.spaces[klass].name}#$name")
+    }
+    if name == "to_s" && args.is_empty() { return ruby_text(mut vm, ruby_string_of(vm, receiver, at)?) }
+    if receiver is .Path(i) {
+        let path = vm.strings[i].clone()
+        if name == "join" {
+            for arg in args { path = std.path.join(path, ruby_path_arg(vm, arg, at)?) }
+            return vm.path(std.path.normalize(path))
+        }
+        if args.is_empty() {
+            if name == "dirname" { return vm.path(parent_dir(path)) }
+            if name == "expand_path" { return vm.path(std.path.normalize(std.path.join(vm.features.cwd, path))) }
+            if name == "absolute?" { return .Bool(std.path.is_abs(path)) }
+            if name == "exist?" { return .Bool(std.sys.Fs.exists(std.path.join(vm.features.cwd, path))?) }
+            if name == "to_path" { return .Text(i) }
+        }
+    }
+    if receiver is .List(i) {
+        if name == "freeze" && args.is_empty() { vm.frozen_arrays.insert(i, true); return receiver }
+        if name == "frozen?" && args.is_empty() { return .Bool(vm.frozen_arrays.contains(i)) }
+        if name == "include?" && args.len() == 1 && args[0] is .Symbol(_) {
+            return .Bool(vm.arrays[i].contains(args[0]))
+        }
+        if name == "to_set" && args.is_empty() {
+            let set = RubySet {}
+            for value in vm.arrays[i] {
+                let .Text(index) = value else { fail diagnostic(at, "expected string set") }
+                set.entries.insert(vm.strings[index].clone(), true)
+            }
+            let index = vm.sets.len()
+            vm.sets.push(move set)
+            return .Set(index)
+        }
+        if name == "compact" && args.is_empty() {
+            let result: Vec<Value> = []
+            for value in vm.arrays[i] { if value != .Nil { result.push(value) } }
+            return ruby_array(mut vm, move result)
+        }
+        if name == "join" && args.len() <= 1 {
+            let sep = if args.is_empty() { "" } else { ruby_path_arg(vm, args[0], at)? }
+            let result = ""
+            for j in 0..vm.arrays[i].len() {
+                if j > 0 { result.push(sep) }
+                result.push(ruby_string_of(vm, vm.arrays[i][j], at)?)
+            }
+            return ruby_text(mut vm, move result)
+        }
+    }
+    if receiver is .Set(i) {
+        if name == "freeze" && args.is_empty() { vm.sets[i].frozen = true; return receiver }
+        if name == "frozen?" && args.is_empty() { return .Bool(vm.sets[i].frozen) }
+        if name == "size" && args.is_empty() { return .Int(vm.sets[i].entries.len().to_i64()) }
+        if name == "include?" && args.len() == 1 && args[0] is .Text(index) {
+            return .Bool(vm.sets[i].entries.contains(vm.strings[index]))
+        }
+    }
+    fail diagnostic(at, "unsupported method '$name'")
+}

@@ -71,6 +71,7 @@ priv fn statement_listing(stmts: Vec<Statement>, mut out: str) {
         match stmt {
             .Bind(id) => out.push("Bind  #$id"),
             .Store(slot, value) => out.push("Set  #$slot = #$value"),
+            .Evaluate(id) => out.push("Evaluate  #$id"),
             .Print(.None) => out.push("Puts"),
             .Print(.Some(value)) => out.push("Puts  #$value"),
             .While(c, until) => {

@@ -43,7 +43,7 @@ priv fn Inference.statements(mut s: Inference, program: Program, stmts: Vec<Stat
                 s.require(index, .Int, program.nodes[index].at)?
                 s.require(value, .Int, program.nodes[value].at)?
             },
-            .Bind(_) | .Print(_) | .EndLoop => {},
+            .Bind(_) | .Print(_) | .Evaluate(_) | .EndLoop => {},
         }
     }
 }

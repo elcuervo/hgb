@@ -92,6 +92,14 @@ Exit 3 indicates a stale write, 0 means no stale writes observed; other errors a
 - [x] Boot `rails/all` without CRuby using `--runtime jruby`. The Blood parser reads typed singleton methods directly; JRuby hosts the framework and JNI invokes statically linked Blood exports. Reproduce with `jruby test/rails_boot.rb ./hgb` (JRuby 10.1.3.1, JDK 21, Rails 8.1.4.1, JDBC SQLite adapter 81.0.pre1). This removes CRuby, not the need for a dynamic VM.
 - [ ] Expand native service coverage to multiple classes, strings, and checked errors. Compare the same request before and after each opt-in. Run a pinned upstream app with its real Ruby, bundle and disposable services; keep untested app stacks distinct from generated Rails fixtures.
 
+## Rails boot with Blood only
+
+- [x] Run the real `config/environment.rb` and its nested requires without Prism, a Ruby executable, `libruby`, JRuby or the JVM. Resolve installed lockfile entries and RubyGems stub require paths. Trace native libraries separately from executed Ruby files.
+- [x] Exercise unmodified Rails, Active Record and Active Support version methods, `Concurrent::Map` and `Concurrent::Hash` reads/writes, Active Support reserved names and `Hash#deep_merge?`, and `I18n::InvalidLocale` construction. The versioned integration check expects Rails 8.1.4.1. Run `bash test/blood_boot.sh ./hgb "$PWD/build/ledger" "$PWD/build/replay-gems"`; omit the last two arguments for the isolated checks.
+- [ ] Continue from `PATH='' GEM_HOME="$PWD/build/replay-gems" ./hgb rails build/ledger --runtime blood --trace`. The app enters `active_support/i18n` via the inflector. I18n 1.15.2 defines its interpolation patterns in `lib/i18n/interpolate/ruby.rb`. Support regexp literals, `Regexp.union`, capture groups and block-backed hash defaults; check escaping and missing keys against I18n's actual interpolation methods.
+- [ ] Implement deferred constant loading, general blocks/yield, dynamic method definition and the framework's initializer ordering. Do not skip unsupported requires, replace framework code with fixture-specific answers or report initialization on successful file loading alone.
+- [ ] Acceptance: run the generated `rails/all` environment to `Rails.application.initialized?`, serve the existing controller and compare its persisted SQLite response to the hybrid fixture. Require an empty executable search path and no linked Ruby or JVM, and report any extension that still needs a native implementation.
+
 ## Resume here
 
 For the runtime, grow the set of **executed** Rails entrypoints. Start with another helper per app, collect the first unsupported operation at its original source line, implement it in Blood and add a CRuby comparison before expanding again. Keep compile failures separate from behavioral differences, and include empty, Unicode and boundary inputs. No fallback to executing application methods in Ruby during native runs.
