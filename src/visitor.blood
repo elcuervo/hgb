@@ -20,16 +20,15 @@ priv fn program_types(p: Program) -> Vec<Type> fails { CompileError } {
             .Call(f, args) => {
                 if p.functions[f].params.len() != args.len() { fail diagnostic(at, "wrong number of method arguments") }
             },
-            .Send(name, args) => {
+            .Send(name, args) | .Builtin(name, args) => {
+                if p.nodes[id].expr is .Builtin(_, _) {
+                    if name is "hash" | "slice" | "to_i" | "to_s" | "push" { continue }
+                    if !core_method(name) { fail diagnostic(at, "unsupported operation '$name' on tagged values") }
+                }
                 let valid = for c in p.classes {
                     if c.methods.lookup(name) is .Some(f) && p.functions[f].params.len() == args.len() { break true }
                 } else { false }
                 if !valid { fail diagnostic(at, "no matching method '$name' for tagged receiver") }
-            },
-            .Builtin(name, _) => {
-                if !(name is "hash" | "slice" | "to_i" | "to_s" | "push") {
-                    fail diagnostic(at, "unsupported operation '$name' on tagged values")
-                }
             },
             .Param | .Nil | .Integer(_) | .Text(_) | .Boolean(_) | .Read(_) | .Binary(_, _, _) |
             .New(_, _) | .Field(_, _) | .SetField(_, _, _) | .Logical(_, _, _) | .Not(_) | .IsNil(_) |
@@ -149,22 +148,6 @@ priv fn Visitor.expr(mut s: Visitor, p: Program, id: u64) {
                 }
             }
         },
-        .Send(name, args) => {
-            s.args(p, args)
-            let receiver = args[0]
-            let writer = name.ends_with("=")
-            let result = if writer { "let _ = " } else { binding.clone() }
-            s.line("${result}match t$receiver {")
-            for c in 0..p.classes.len() {
-                let .Some(f) = p.classes[c].methods.lookup(name) else { continue }
-                if p.functions[f].params.len() != args.len() { continue }
-                if p.functions[f].statements.is_empty() && p.nodes[p.functions[f].body].expr is .Field(_, field) {
-                    s.line(".Object($c, pos) => h.fields[pos + ${s.offsets[field]}],")
-                } else { s.line(".Object($c, _) => ${s.call(f, args)},") }
-            }
-            s.line("_ => { assert false; Cell.Nil },\n}")
-            if writer { s.line("${binding}t${args[1]}") }
-        },
         .Call(f, args) => {
             s.args(p, args)
             let call = s.call(f, args)
@@ -232,9 +215,24 @@ priv fn Visitor.expr(mut s: Visitor, p: Program, id: u64) {
                 i += 2
             }
         },
-        .Builtin(name, args) => {
+        .Send(name, args) | .Builtin(name, args) => {
             s.args(p, args)
             let a = args[0]
+            if p.nodes[id].expr is .Send(_, _) || core_method(name) {
+                let writer = name.ends_with("=")
+                let result = if writer { "let _ = " } else { binding.clone() }
+                s.line("${result}match t$a {")
+                for c in 0..p.classes.len() {
+                    let .Some(f) = p.classes[c].methods.lookup(name) else { continue }
+                    if p.functions[f].params.len() != args.len() { continue }
+                    if p.functions[f].statements.is_empty() && p.nodes[p.functions[f].body].expr is .Field(_, field) {
+                        s.line(".Object($c, pos) => h.fields[pos + ${s.offsets[field]}],")
+                    } else { s.line(".Object($c, _) => ${s.call(f, args)},") }
+                }
+                s.line("_ => { assert false; Cell.Nil },\n}")
+                if writer { s.line("${binding}t${args[1]}") }
+                return
+            }
             match name {
                 "push" => s.line("${binding}push_item(mut h, t$a, t${args[1]})"),
                 "slice" => {

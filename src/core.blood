@@ -1,0 +1,125 @@
+namespace hgb
+
+// All receivers and arguments have already been evaluated left to right.
+priv fn core_expression(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
+    let a = args[0]
+    let x = as_int(types, a)
+    let y = if args.len() == 2 { as_int(types, args[1]) } else { "" }
+    let real = types[a] == .Float
+    match name {
+        "zero?" => if real { "t$a == 0.0" } else { "$x == 0" },
+        "positive?" => if real { "t$a > 0.0" } else { "$x > 0" },
+        "negative?" => if real { "t$a < 0.0" } else { "$x < 0" },
+        "abs" => if real { "t$a.abs()" } else { "if $x < 0 { 0i64 - $x } else { $x }" },
+        "floor" | "ceil" => if real { "float_integer(t$a.$name())" } else { x.clone() },
+        "truncate" => if real { "float_integer(t$a)" } else { x.clone() },
+        "pred" => "$x - 1", "next" => "$x + 1",
+        "bit_length" => "64i64 - (if $x < 0 { -1i64 ^ $x } else { $x }).to_u64().leading_zeros().to_i64()",
+        "allbits?" => "($x & $y) == $y", "anybits?" => "($x & $y) != 0", "nobits?" => "($x & $y) == 0",
+        "div" => if types[args[1]] == .Float { "float_integer(($x.to_f64() / $y).floor())" } else { "$x.div_floor($y)" },
+        "remainder" => "if $y == -1 { 0i64 } else { $x % $y }",
+        "gcd" | "lcm" => "integer_multiple($x, $y, ${name == "lcm"})",
+        "digits" => "integer_digits($x, ${if args.len() == 1 { "10" } else { y.clone() }})",
+        "at" => "array_read(arrays[t$a], $y)",
+        "first" | "last" | "take" | "drop" => {
+            if args.len() == 1 { return "array_read(arrays[t$a], ${if name == "last" { -1i64 } else { 0i64 }})" }
+            "array_part(arrays[t$a], $y, ${name == "last"}, ${name == "drop"})"
+        },
+        "reverse" => if types[a] == .Text { "reverse_text(t$a)" } else { "reversed_array(arrays[t$a])" },
+        "compact" => "compacted_array(arrays[t$a])",
+        "ascii_only?" => if types[a] == .Buffer { "std.bytes.is_ascii(buffers[t$a].data)" } else { "std.bytes.is_ascii(t$a)" },
+        "end_with?" => "t$a.ends_with($y)",
+        "delete_prefix" => "if t$a.starts_with($y) { t$a[$y.len()..t$a.len()].clone() } else { move t$a }",
+        "delete_suffix" => "if t$a.ends_with($y) { t$a[0..t$a.len() - $y.len()].clone() } else { move t$a }",
+        _ => { assert false; "" },
+    }
+}
+
+priv const MULTIPLE_SUPPORT: str = """
+priv fn integer_multiple(x: i64, y: i64, multiple: bool) -> i64 {
+    let a = x.unsigned_abs()
+    let b = y.unsigned_abs()
+    while b != 0 {
+        let r = a % b
+        a = b
+        b = r
+    }
+    if multiple && a != 0 { a = (x.unsigned_abs() / a) * y.unsigned_abs() }
+    assert a <= std.i64.MAX.to_u64()
+    a.to_i64()
+}
+
+"""
+
+priv const REVERSE_TEXT_SUPPORT: str = """
+priv fn reverse_text(s: str) -> str {
+    let out = ""
+    let end = s.len()
+    while end != 0 {
+        let start = end - 1
+        while (s.byte(start) & 192) == 128 { start -= 1 }
+        out.push(s[start..end])
+        end = start
+    }
+    move out
+}
+
+"""
+
+priv const ARRAY_COPY_SUPPORT: str = """
+priv fn integer_digits(n: i64, radix: i64) -> RArray {
+    assert n >= 0 && radix >= 2
+    let current = n
+    let data: Vec<i64> = []
+    loop {
+        data.push(current % radix)
+        current /= radix
+        if current == 0 { break }
+    }
+    array_dense(move data)
+}
+
+// Copy the occupied portion, not the logical length. Preserve the order
+// of sparse writes by their logical index even after shift or reverse!.
+priv fn array_part(src: RArray, count: i64, last: bool, drop: bool) -> RArray {
+    assert count >= 0
+    let n = std.num.min(src.len(), count.to_u64())
+    let first = if drop { n } else if last { src.len() - n } else { 0u64 }
+    let size = if drop { src.len() - n } else { n }
+    let end = first + size
+    let result = RArray { size }
+    let stop = std.num.min(end, src.dense_len())
+    if stop > first {
+        result.data = Vec.with_capacity(stop - first)
+        for pos in first..stop { result.append_dense(array_at(src, pos)) }
+    }
+    if end > src.dense_len() {
+        for i in 0..src.tail_len() {
+            let pos = src.tail_index(i)
+            if pos >= first && pos < end { result.store(pos - first, .Some(src.tail_value(i))) }
+        }
+    }
+    move result
+}
+
+priv fn reversed_array(src: RArray) -> RArray {
+    let result = src.clone()
+    array_reverse(mut result)
+    move result
+}
+
+priv fn compacted_array(src: RArray) -> RArray {
+    let data: Vec<i64> = []
+    for pos in 0..src.dense_len() {
+        if array_at(src, pos) is .Some(n) { data.push(n) }
+    }
+    if src.tail_len() > 0 {
+        let positions: Vec<u64> = []
+        for i in 0..src.tail_len() { positions.push(src.tail_index(i)) }
+        positions.sort_by(|a, b| std.Ord.cmp(a, b))
+        for pos in positions { data.push(require_int(array_at(src, pos))) }
+    }
+    array_dense(move data)
+}
+
+"""

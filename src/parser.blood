@@ -774,7 +774,7 @@ priv fn Parser.receiver(mut p: Parser) -> u64 fails { CompileError } {
             let _ = token_expect(mut p, .RightBracket, "expected ']'")?
         } else {
             let method = p.tokens[p.pos + 1]
-            if method.kind != .Name { fail diagnostic(method, "expected method after '.'") }
+            if !(method.kind is .Name | .Next) { fail diagnostic(method, "expected method after '.'") }
             let name = p.source[method.start..method.end].clone()
             if name is "times" | "each" | "each_with_index" { break }
             p.pos += 2
@@ -2076,7 +2076,7 @@ priv fn Parser.send(mut p: Parser, at: Token, receiver: u64, move name: str, par
         name.push("=")
         args.push(p.node(at, .Binary(op, old, delta)))
     }
-    if name == "round" && !p.implicit_calls.contains(receiver) {
+    if (name == "round" || core_method(name)) && !p.implicit_calls.contains(receiver) {
         return p.node(at, .Builtin(move name, move args))
     }
     if name == "push" && args.len() == 2 && !p.program.labels.contains(args[1]) && !p.implicit_calls.contains(receiver) {

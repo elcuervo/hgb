@@ -130,6 +130,12 @@
             ruby --disable-gems ${./test/project.rb} hgb
             ruby --disable-gems ${./test/syntax.rb} hgb
             ruby --disable-gems ${./test/integers.rb} hgb
+            ruby --disable-gems ${./test/core.rb} hgb
+            ruby --disable-gems ${./test/unroll.rb} hgb
+            ruby --disable-gems ${./test/scans.rb} hgb
+            ruby --disable-gems ${./test/dense.rb} hgb
+            ruby --disable-gems ${./test/output.rb} hgb
+            ruby --disable-gems ${./test/text_fast.rb} hgb
             ruby --disable-gems ${./test/iteration.rb} hgb
             ruby --disable-gems ${./test/numeric.rb} hgb
             ruby --disable-gems ${./test/buffers.rb} hgb

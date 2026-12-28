@@ -169,6 +169,12 @@ priv fn reduction(p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64) 
 priv fn literal_result(p: Program, id: u64, f: u64, args: Vec<u64>) -> Option<i64> {
     match p.nodes[id].expr {
         .Integer(n) => .Some(n),
+        // A parameterless yield lowers to let(nil, body). Do not skip an
+        // effectful initializer even when its binding is never read.
+        .Builtin("let", values) => {
+            if !(p.nodes[values[0]].expr is .Nil | .Integer(_)) { return .None }
+            literal_result(p, values[1], f, args)
+        },
         .Read(slot) => {
             for i in 0..args.len() {
                 if p.functions[f].params[i] != slot { continue }

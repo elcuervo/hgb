@@ -1,0 +1,75 @@
+namespace hgb
+
+// A text parameter cannot change through an alias. Memoize its scalar count
+// on demand, never scanning an unused string on entry or at a zero-trip loop.
+priv fn text_sizes(p: Program, types: Vec<Type>, mut passes: Passes) -> Set<u64> {
+    let measured: Set<u64> = Set.new()
+    for node in p.nodes {
+        if node.expr is .Length(array) && types[array] == .Text && p.nodes[array].expr is .Read(slot) {
+            measured.insert(slot)
+        }
+    }
+    let cached: Set<u64> = Set.new()
+    let enabled = passes.opts.local
+    for f in p.functions {
+        for id in f.params {
+            if !measured.contains(id) || passes.facts[id].assigned { continue }
+            if choose_pass(mut passes, p, id, "local", enabled, true) { cached.insert(id) }
+            if passes.opts.explain { passes.report.push("lazy character count of immutable text parameter\n") }
+        }
+    }
+    move cached
+}
+
+// Local arrays have no aliases or rebindings. For a space split whose only
+// subscripts are zero, retain just the first field and the exact word count.
+priv fn word_heads(p: Program, locals: Vec<bool>) -> Vec<bool> {
+    let heads = Vec.filled(locals.len(), false)
+    for id in 0..locals.len() {
+        if locals[id] && p.nodes[id].expr is .Builtin("split", args) && p.nodes[args[1]].expr is .Text(" ") {
+            heads[id] = true
+        }
+    }
+    for node in p.nodes {
+        if node.expr is .Index(base, index) && p.nodes[base].expr is .Read(slot) && !(p.nodes[index].expr is .Integer(0)) {
+            heads[slot] = false
+        }
+    }
+    for stmt in p.main { if stmt is .Write(slot, _, _, _) { heads[slot] = false } }
+    for f in p.functions {
+        for stmt in f.statements { if stmt is .Write(slot, _, _, _) { heads[slot] = false } }
+    }
+    move heads
+}
+
+// A file cursor can lend its snapshot only to an immediately consuming
+// split. Other line uses, including reassignment, keep the owned string.
+priv fn split_line(p: Program, heads: Vec<bool>, stmts: Vec<Statement>, at: u64, line: u64) -> bool {
+    if at + 1 >= stmts.len() { return false }
+    let .Bind(id) = stmts[at + 1] else { return false }
+    if !heads[id] { return false }
+    let .Builtin("split", args) = p.nodes[id].expr else { return false }
+    let base = args[0]
+    if p.nodes[base].expr is .Builtin("strip", inner) { base = inner[0] }
+    if !reads_slot(p, base, line) { return false }
+    for i in 0..p.nodes.len() { if i != base && reads_slot(p, i, line) { return false } }
+    true
+}
+
+@derive(Copy)
+priv struct AppendLoop { counter: u64, limit: u64, buffer: u64, rhs: u64 }
+
+// A checked unit increment to an invariant exclusive bound cannot overflow.
+// No user code or mutable source can observe the intermediate buffer lengths.
+priv fn append_loop(p: Program, types: Vec<Type>, wide: Wide, stmts: Vec<Statement>, at: u64, cond: u64) -> Option<AppendLoop> {
+    if at + 3 >= stmts.len() || !(stmts[at + 3] is .EndLoop) { return .None }
+    let .Binary(.Lt, lhs, limit) = p.nodes[cond].expr else { return .None }
+    let .Read(counter) = p.nodes[lhs].expr else { return .None }
+    if types[counter] != .Int || types[limit] != .Int || wide_slot(wide, counter) || wide_value(wide, limit) { return .None }
+    if !(p.nodes[limit].expr is .Integer(_) | .Read(_)) || !increments(p, stmts[at + 2], counter) { return .None }
+    let .Evaluate(id) = stmts[at + 1] else { return .None }
+    let .Binary(.Left, dst, rhs) = p.nodes[id].expr else { return .None }
+    let .Read(buffer) = p.nodes[dst].expr else { return .None }
+    if types[buffer] != .Buffer || types[rhs] != .Text || !(p.nodes[rhs].expr is .Read(_) | .Text(_)) { return .None }
+    .Some(AppendLoop { counter, limit, buffer, rhs })
+}

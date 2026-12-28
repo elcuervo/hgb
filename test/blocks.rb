@@ -69,6 +69,14 @@ Dir.mktmpdir('hgb-blocks') do |dir|
     end
 
     puts bounce(7) + bounce(-3)
+    i = 0
+    total = 4
+    while i < 100
+      total += bounce(3)
+      total += bounce(-2)
+      i += 1
+    end
+    p total, i
     puts twice(log, 12)
     puts pass(log, 20) { _1 + 10 }
     puts invoke { |missing| missing.nil? }

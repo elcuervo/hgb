@@ -1,5 +1,48 @@
 namespace hgb
 
+// All integer arrays in a closed program start in the plain representation
+// if every element is an integer. Reject every store and unknown builtin:
+// aliases through calls, fields and returns then need no tracking at all.
+priv fn arrays_read_only(stmts: Vec<Statement>) -> bool {
+    for stmt in stmts {
+        match stmt {
+            .Write(_, _, _, _) | .Push(_, _) => return false,
+            .Bind(_) | .Store(_, _) | .Print(_) | .PrintRaw(_) | .Putc(_) | .Debug(_) | .Exit(_) |
+            .Evaluate(_) | .While(_, _) | .EndLoop | .Next | .Break | .If(_, _) | .Else | .EndIf | .Raise(_) => {},
+        }
+    }
+    true
+}
+
+priv fn plain_arrays(p: Program, types: Vec<Type>) -> bool {
+    if p.threaded || !arrays_read_only(p.main) { return false }
+    for f in p.functions { if !arrays_read_only(f.statements) { return false } }
+    for node in p.nodes {
+        match node.expr {
+            .Array(items) => for item in items { if !(types[item] is .Int | .Float) { return false } },
+            .Filled(_, value) | .Generate(_, _, value) | .MapRange(_, _, _, _, value) => {
+                if !(types[value] is .Int | .Float) { return false }
+            },
+            .Builtin(name, _) => if !(name is "bytes" | "range" | "range_exclusive" | "sum" | "count" | "empty?" | "to_i") { return false },
+            .Binary(op, _, _) => if op == .Left { return false },
+            .Param | .Integer(_) | .Float(_) | .Boolean(_) | .Text(_) | .Read(_) | .Call(_, _) | .Branch(_, _, _) |
+            .Template(_, _) | .Arg(_) | .ArgInt(_, _) | .ArgCount | .ArrayConstant(_) | .Index(_, _) | .Length(_) |
+            .Nil | .IsNil(_) | .Dup(_) | .IsA(_, _) | .Narrow(_, _) | .Logical(_, _, _) | .Not(_) | .Singleton(_) |
+            .New(_, _) | .Send(_, _) | .Field(_, _) | .SetField(_, _, _) => {},
+        }
+    }
+    true
+}
+
+priv fn array_reader(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) -> str {
+    if e.plain.is_none() { e.plain = .Some(plain_arrays(p, types)) }
+    if e.plain != .Some(true) { return "array_read" }
+    let enabled = e.passes.opts.bounds
+    let apply = choose_pass(mut e.passes, p, id, "bounds", enabled, true)
+    if e.passes.opts.explain { e.passes.report.push("read-only integer arrays; retain negative and nil bounds checks\n") }
+    if apply { "array_read_plain" } else { "array_read" }
+}
+
 priv const NIL_SUPPORT: str = """
 @inline
 priv fn require_int(value: Option<i64>) -> i64 {
@@ -58,12 +101,20 @@ priv const ARRAY_SUPPORT: str = """
 // CRuby limits the size of a 64-bit VALUE array to LONG_MAX / sizeof(VALUE).
 priv const ARRAY_MAX: u64 = 1152921504606846975
 
-// data[head..] is a contiguous prefix; holes is empty until the first nil.
-// Beyond it only non-nil entries need storage. Their keys are logical indices
-// plus origin (mod 2^64), so shifting never needs to rekey the sparse tail.
+// Keep an unshifted, all-integer prefix directly in the pool. The rest of
+// size is implicitly nil (Array.new(n)). On the first shift, interior nil
+// or sparse store, move the prefix into a single out-of-line record. A
+// handle never changes, and data.len() alone guards ordinary reads/writes.
 priv struct RArray {
     size: u64
     data: Vec<i64> = []
+    spill: Vec<ArraySpill> = []
+}
+
+// data[head..] is contiguous. Beyond it, only non-nil entries need storage.
+// Keys include origin (mod 2^64) so shifting never rekeys the sparse tail.
+priv struct ArraySpill {
+    data: Vec<i64>
     holes: Vec<bool> = []
     head: u64 = 0
     tail: Map<u64, i64> = Map.new()
@@ -101,35 +152,74 @@ priv fn array_range(first: i64, last: i64, exclusive: bool) -> RArray {
 @inline
 priv fn RArray.len(a: RArray) -> u64 { a.size }
 
-@inline
-priv fn RArray.dense_len(a: RArray) -> u64 { a.data.len() - a.head }
-
-priv fn RArray.reserve(mut a: RArray, count: u64) { a.data.reserve(count) }
-
-@inline
-priv fn array_at(a: RArray, index: u64) -> Option<i64> {
-    if index >= a.dense_len() { return a.tail.lookup(a.origin.wrapping_add(index)) }
-    let pos = a.head + index
-    if !a.holes.is_empty() && a.holes[pos] { return .None }
-    .Some(a.data[pos])
+priv fn RArray.promote(mut a: RArray) {
+    if a.spill.is_empty() {
+        a.spill = [ArraySpill { data: std.mem.replace(mut a.data, []) }]
+    }
 }
 
-@inline
+priv fn ArraySpill.dense_len(s: ArraySpill) -> u64 { s.data.len() - s.head }
+
+priv fn RArray.dense_len(a: RArray) -> u64 {
+    if a.spill.is_empty() { a.data.len() } else { a.spill[0].dense_len() }
+}
+
+priv fn RArray.tail_len(a: RArray) -> u64 {
+    if a.spill.is_empty() { 0 } else { a.spill[0].tail.len() }
+}
+
+priv fn RArray.tail_index(a: RArray, i: u64) -> u64 {
+    let s = a.spill[0]
+    s.tail.keys_view()[i].wrapping_sub(s.origin)
+}
+
+priv fn RArray.tail_value(a: RArray, i: u64) -> i64 { a.spill[0].tail.values_view()[i] }
+
+priv fn RArray.reserve(mut a: RArray, count: u64) {
+    if a.spill.is_empty() { a.data.reserve(count) }
+    else { a.spill[0].data.reserve(count) }
+}
+
+// For iteration, the caller already knows index < size.
+@inline(always)
+priv fn array_at(a: RArray, index: u64) -> Option<i64> {
+    if index < a.data.len() { return .Some(a.data[index]) }
+    array_spill_at(a, index)
+}
+
+@inline(never)
+priv fn array_spill_at(a: RArray, index: u64) -> Option<i64> {
+    if a.spill.is_empty() { return .None }
+    let s = a.spill[0]
+    let pos = s.head + index
+    if pos >= s.data.len() { return s.tail.lookup(s.origin.wrapping_add(index)) }
+    if !s.holes.is_empty() && s.holes[pos] { return .None }
+    .Some(s.data[pos])
+}
+
+// Interpret a negative index relative to size. Underflow wraps to a
+// value above ARRAY_MAX and fails the same check as a positive overrun.
+@inline(always)
+priv fn array_read_plain(a: RArray, i: i64) -> Option<i64> {
+    let index = i.to_u64().wrapping_add(if i < 0 { a.size } else { 0 })
+    if index < a.data.len() { return .Some(a.data[index]) }
+    .None
+}
+
+@inline(always)
 priv fn array_read(a: RArray, i: i64) -> Option<i64> {
-    // A nonnegative i64 plus the head (bounded by ARRAY_MAX) fits u64.
-    if i >= 0 {
-        let pos = a.head.wrapping_add(i.to_u64())
-        if pos < a.data.len() && a.holes.is_empty() { return .Some(a.data[pos]) }
-    }
+    let index = i.to_u64()
+    if index < a.data.len() { return .Some(a.data[index]) }
     array_read_slow(a, i)
 }
 
+@cold
 priv fn array_read_slow(a: RArray, i: i64) -> Option<i64> {
     if i < -a.size.to_i64() || i >= a.size.to_i64() { return .None }
     array_at(a, array_index(a.size, i))
 }
 
-priv fn RArray.compact(mut a: RArray) {
+priv fn ArraySpill.compact(mut a: ArraySpill) {
     a.data.drop_front(a.head)
     a.holes.drop_front(a.head)
     a.head = 0
@@ -137,6 +227,12 @@ priv fn RArray.compact(mut a: RArray) {
 
 @inline
 priv fn RArray.append_dense(mut a: RArray, value: Option<i64>) {
+    if a.spill.is_empty() && value is .Some(n) { a.data.push(n); return }
+    a.promote()
+    a.spill[0].append_dense(value)
+}
+
+priv fn ArraySpill.append_dense(mut a: ArraySpill, value: Option<i64>) {
     // Charge each moved item to a previous shift. A pure drain never copies.
     if a.head > 0 && a.head >= a.dense_len() { a.compact() }
     a.data.push(value ?? 0)
@@ -151,21 +247,27 @@ priv fn RArray.append_dense(mut a: RArray, value: Option<i64>) {
 @inline
 priv fn RArray.push(mut a: RArray, value: Option<i64>) {
     assert a.size < ARRAY_MAX
-    if a.size == a.dense_len() { a.append_dense(value) }
-    else if value is .Some(n) { a.tail.insert(a.origin.wrapping_add(a.size), n) }
+    if a.size == a.data.len() { a.append_dense(value) }
+    else { a.store(a.size, value) }
     a.size += 1
 }
 
 @inline
 priv fn array_shift(mut a: RArray) -> Option<i64> {
     if a.size == 0 { return .None }
-    let value = if a.head < a.data.len() {
-        let pos = a.head
-        a.head += 1
-        if !a.holes.is_empty() && a.holes[pos] { .None } else { .Some(a.data[pos]) }
-    } else { a.tail.remove(a.origin) }
-    a.origin = a.origin.wrapping_add(1)
     a.size -= 1
+    if a.data.is_empty() && a.spill.is_empty() { return .None }
+    a.promote()
+    a.spill[0].shift()
+}
+
+priv fn ArraySpill.shift(mut s: ArraySpill) -> Option<i64> {
+    let value = if s.head < s.data.len() {
+        let pos = s.head
+        s.head += 1
+        if !s.holes.is_empty() && s.holes[pos] { .None } else { .Some(s.data[pos]) }
+    } else { s.tail.remove(s.origin) }
+    s.origin = s.origin.wrapping_add(1)
     value
 }
 
@@ -173,18 +275,27 @@ priv fn array_shift(mut a: RArray) -> Option<i64> {
 priv fn array_pop(mut a: RArray) -> Option<i64> {
     if a.size == 0 { return .None }
     a.size -= 1
-    if a.size >= a.dense_len() { return a.tail.remove(a.origin.wrapping_add(a.size)) }
-    let value = a.data.try_pop()
-    if !a.holes.is_empty() && a.holes.try_pop() == .Some(true) { return .None }
+    if a.size < a.data.len() { return a.data.try_pop() }
+    if a.spill.is_empty() { return .None }
+    a.spill[0].pop(a.size)
+}
+
+priv fn ArraySpill.pop(mut s: ArraySpill, index: u64) -> Option<i64> {
+    if index >= s.dense_len() { return s.tail.remove(s.origin.wrapping_add(index)) }
+    let value = s.data.try_pop()
+    if !s.holes.is_empty() && s.holes.try_pop() == .Some(true) { return .None }
     value
 }
 
 priv fn array_reverse(mut a: RArray) {
     if a.size < 2 { return }
+    if a.size == a.data.len() { a.data.reverse(); return }
+    if a.spill.is_empty() && a.data.is_empty() { return }
+    a.promote()
     if a.size == a.dense_len() {
-        if a.head > 0 { a.compact() }
-        a.data.reverse()
-        a.holes.reverse()
+        if a.spill[0].head > 0 { a.spill[0].compact() }
+        a.spill[0].data.reverse()
+        a.spill[0].holes.reverse()
         return
     }
     // A dense prefix may become a distant suffix. Do not visit the gaps.
@@ -193,11 +304,10 @@ priv fn array_reverse(mut a: RArray) {
     for i in 0..a.dense_len() {
         if array_at(a, i) is .Some(n) { reversed.insert(last - i, n) }
     }
-    for i in 0..a.tail.len() {
-        let index = a.tail.keys_view()[i].wrapping_sub(a.origin)
-        reversed.insert(last - index, a.tail.values_view()[i])
+    for i in 0..a.tail_len() {
+        reversed.insert(last - a.tail_index(i), a.tail_value(i))
     }
-    a = RArray { size: a.size, tail: move reversed }
+    a.spill[0] = ArraySpill { data: [], tail: move reversed }
 }
 
 // Exchange storage, never handles: existing aliases must see the emptied
@@ -226,18 +336,16 @@ priv fn array_equal_sparse(a: RArray, b: RArray) -> bool {
         if value != array_at(b, i) { return false }
         if i >= b.dense_len() && value.is_some() { covered += 1 }
     }
-    if covered + a.tail.len() != b.tail.len() { return false }
-    for i in 0..a.tail.len() {
-        let index = a.tail.keys_view()[i].wrapping_sub(a.origin)
-        if array_at(b, index) != .Some(a.tail.values_view()[i]) { return false }
+    if covered + a.tail_len() != b.tail_len() { return false }
+    for i in 0..a.tail_len() {
+        if array_at(b, a.tail_index(i)) != .Some(a.tail_value(i)) { return false }
     }
     true
 }
 
 priv fn array_equal(a: RArray, b: RArray) -> bool {
     if a.size != b.size { return false }
-    if a.head == 0 && b.head == 0 && a.size == a.data.len() && b.size == b.data.len()
-        && a.holes.is_empty() && b.holes.is_empty() { return a.data == b.data }
+    if a.spill.is_empty() && b.spill.is_empty() { return a.data == b.data }
     if a.dense_len() < b.dense_len() { return array_equal_sparse(b, a) }
     array_equal_sparse(a, b)
 }
@@ -248,9 +356,18 @@ priv fn array_literal(items: Vec<Option<i64>>) -> RArray {
     move a
 }
 
-@inline
-priv fn array_set(mut a: RArray, index: u64, value: Option<i64>) {
-    assert index < a.size
+priv fn RArray.store(mut a: RArray, index: u64, value: Option<i64>) {
+    if a.spill.is_empty() {
+        if value is .Some(n) {
+            if index < a.data.len() { a.data[index] = n; return }
+            if index == a.data.len() { a.data.push(n); return }
+        } else if index >= a.data.len() { return }
+        a.promote()
+    }
+    a.spill[0].store(index, value)
+}
+
+priv fn ArraySpill.store(mut a: ArraySpill, index: u64, value: Option<i64>) {
     if index < a.dense_len() {
         let pos = a.head + index
         if value is .Some(n) { a.data[pos] = n }
@@ -258,7 +375,7 @@ priv fn array_set(mut a: RArray, index: u64, value: Option<i64>) {
         if !a.holes.is_empty() { a.holes[pos] = value.is_none() }
     } else if index == a.dense_len() {
         // Sequential initialization of Array.new(n) builds a dense prefix.
-        let _ = a.tail.remove(a.origin.wrapping_add(index))
+        if !a.tail.is_empty() { let _ = a.tail.remove(a.origin.wrapping_add(index)) }
         a.append_dense(value)
     } else if value is .Some(n) {
         a.tail.insert(a.origin.wrapping_add(index), n)
@@ -267,25 +384,27 @@ priv fn array_set(mut a: RArray, index: u64, value: Option<i64>) {
     }
 }
 
-@inline
+@inline(always)
+priv fn array_set(mut a: RArray, index: u64, value: Option<i64>) {
+    assert index < a.size
+    if index < a.data.len() && value is .Some(n) { a.data[index] = n; return }
+    a.store(index, value)
+}
+
+@inline(always)
 priv fn array_write(mut a: RArray, i: i64, value: Option<i64>) {
-    if i >= 0 && i.to_u64() < a.dense_len() && a.holes.is_empty() && value is .Some(n) {
-        a.data[a.head + i.to_u64()] = n
-        return
-    }
+    let index = i.to_u64()
+    if index < a.data.len() && value is .Some(n) { a.data[index] = n; return }
     array_write_slow(mut a, i, value)
 }
 
+@cold
 priv fn array_write_slow(mut a: RArray, i: i64, value: Option<i64>) {
     assert i >= -a.size.to_i64()
     let index = array_index(a.size, i)
-    if index < a.size { array_set(mut a, index, value) }
-    else if index == a.size { a.push(value) }
-    else {
-        assert index < ARRAY_MAX
-        if value is .Some(n) { a.tail.insert(a.origin.wrapping_add(index), n) }
-        a.size = index + 1
-    }
+    assert index < ARRAY_MAX
+    a.store(index, value)
+    if index >= a.size { a.size = index + 1 }
 }
 
 priv fn puts_repeated(count: u64, line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {

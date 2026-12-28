@@ -67,7 +67,9 @@ priv fn primitive(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
             if name == "keys" { "${prefix}dict_keys(mut collections, t$a)" }
             else { "${prefix}dict_has(collections, t$a, t${args[1]})" }
         },
-        "empty?" => "arrays[t$a].len() == 0",
+        "empty?" => match types[a] {
+            .Text => "t$a.is_empty()", .Buffer => "buffers[t$a].data.len() == 0", _ => "arrays[t$a].len() == 0",
+        },
         "inspect" => if types[a] == .MaybeArray { "inspect_row(arrays, t$a)" } else { "inspect_array(arrays[t$a])" },
         "slice" => "${string_kind(types[a])}_slice(${string_ref(types, a)}, ${as_int(types, args[1])}, ${as_int(types, args[2])})",
         "strip" => "text_strip(t$a)",

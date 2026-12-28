@@ -2,7 +2,132 @@
 
 See [README.md](README.md) for commands and [PLAN.md](PLAN.md) for the separate Rails verification and boot roadmap. General lowering remains the fallback. Arbitrary-precision arithmetic is selective; inheritance and unrestricted block control flow remain outside the AOT subset.
 
-## Native compatibility after `d8791f4903`
+## RubySpec and native performance after `61afac242a`
+
+[Reproduction commands](README.md#rubyspec-differential-checks). The same 261 upstream examples ran on CRuby 4.0.10 with [ruby/spec at `1e9bdcb94f`](https://github.com/ruby/spec/tree/1e9bdcb94f8442c00d78c21b4670866d118962e8) and [MSpec at `521207f313`](https://github.com/ruby/mspec/tree/521207f313abfaffd56dca274475c56012f90221). Compared identical translated inputs with the checkpoint binary and the new compiler. These are **example-level differential results on 40 files**, not a pass rate for the full Ruby specification or a native run of MSpec.
+
+| Compiler | Native match | Compiler rejection | Adapter unsupported | Failed probe |
+|---|---:|---:|---:|---:|
+| `61afac242a` | 14 | 115 | 120 | 12 |
+| Current | 101 | 40 | 120 | 0 |
+
+Retained all 14 original matches. Another 75 examples now compile and match, and 12 large-power parity and successor examples no longer overflow. The 101 matches cover 259 MSpec expectations: 54 Integer examples, 6 Numeric, 29 Array, 7 String and 5 NilClass. Of the untranslatable examples, 22 require context hooks and 98 require other matchers, fixtures or unsupported body shapes. The 40 rejected probes include encoding operations, non-UTF-8 literals, `gcdlcm`, `divmod`, rationals and reflection.
+
+### Native changes
+
+- Build native executables with Blood `--release --opt 3 --lto full`. This changes build cost, not the timed portion of the comparison. It doesn't enable approximate floating-point operations.
+- Keep dense integer data in the array handle's record. Promote on shifts, holes or distant writes without invalidating aliases. Read-only arrays can skip spill handling only when the entire program proves it unnecessary.
+- Fold repeated read-only scans only when the checked prefix extrema show the translated sums fit. Keep the original loop on a failed proof. Expand small nonescaping integer constants in `sum` and `count` in evaluation order. Constant-step loops can include a pure parameterless yield.
+- Avoid building a second big integer to compare against a machine integer. For pure expressions ending in a machine index, try checked arithmetic first and retry at full width on overflow, so a large intermediate can still cancel.
+- Cache immutable text lengths on first use, avoid allocating unused fields in line splits and combine invariant buffer appends. Batch scalar byte output up to 4 KiB outside terminals, flushing before possible traps and other I/O.
+
+### Paired measurements
+
+All 75 unmodified programs from [Spinel 2026.12.22.1](https://github.com/matz/spinel/tree/955e161b4b8b7ddd0b366c81505caae6a6588631/benchmark) passed the CRuby 4.0.10 comparison: 74 byte-exact, plus the validated variable timing stream from `bm_sort_by`. Both compilers passed the preflight before timing. Apple M5 Pro, Blood 0.0.25, Apple clang 21, Hyperfine 2.0.0, no shell, three warmups and 15 measured runs per executable. Process startup included, compilation excluded. Speedup = Spinel median / hgb median. Counts use raw samples, not rounded table entries.
+
+| Paired set | hgb wins | Geometric mean | Median speedup | Sum of hgb medians (ms) | Sum of Spinel medians (ms) |
+|---|---:|---:|---:|---:|---:|
+| All programs | 50/75 | 1.96× | 1.16× | 1016.867 | 2676.523 |
+| Earlier 68 programs | 45/68 | 1.97× | 1.14× | 655.918 | 2135.814 |
+| Seven added at `61afac242a` | 5/7 | 1.86× | 1.18× | 360.949 | 540.708 |
+| Both medians above 5 ms | 27/31 | 1.68× | 1.52× | 930.662 | 1964.434 |
+| Without `range_each` and `histogram` | 48/73 | 1.76× | 1.12× | 1013.497 | 2307.204 |
+
+At the 1.05× threshold, 43 favored hgb, 21 favored Spinel, and 11 were close. This is a magnitude threshold, not a statistical test. Short runs are sensitive to startup costs. The checkpoint measurements below were taken separately, not as a controlled A/B comparison.
+
+| Input | hgb (ms) | Spinel (ms) | Speedup |
+|---|---:|---:|---:|
+| `bm_ackermann` | 30.821 | 30.781 | 1.00× |
+| `bm_ao_render` | 35.951 | 42.396 | 1.18× |
+| `bm_attr_accessor` | 1.162 | 24.717 | 21.27× |
+| `bm_bigint_fib` | 1.550 | 1.306 | 0.84× |
+| `bm_binary_trees` | 1.996 | 2.646 | 1.33× |
+| `bm_csv_build` | 65.447 | 145.855 | 2.23× |
+| `bm_csv_process` | 48.385 | 102.087 | 2.11× |
+| `bm_fannkuch` | 1.270 | 1.424 | 1.12× |
+| `bm_fasta` | 1.763 | 2.155 | 1.22× |
+| `bm_fib` | 1.261 | 14.214 | 11.27× |
+| `bm_gcbench` | 31.438 | 143.834 | 4.58× |
+| `bm_getivar` | 1.532 | 1.306 | 0.85× |
+| `bm_getivar_module` | 1.560 | 1.208 | 0.77× |
+| `bm_handle_read_loop` | 15.857 | 93.172 | 5.88× |
+| `bm_handle_readonly_param` | 17.093 | 30.307 | 1.77× |
+| `bm_hash_delete` | 17.171 | 410.426 | 23.90× |
+| `bm_histogram` | 2.236 | 144.049 | 64.41× |
+| `bm_huffman` | 4.869 | 4.544 | 0.93× |
+| `bm_inline` | 1.461 | 28.034 | 19.19× |
+| `bm_io_wordcount` | 10.042 | 17.789 | 1.77× |
+| `bm_jekyll_lite` | 1.742 | 1.407 | 0.81× |
+| `bm_json_lib_parse` | 16.043 | 18.601 | 1.16× |
+| `bm_json_parse` | 11.138 | 21.717 | 1.95× |
+| `bm_keyword_args` | 1.656 | 1.480 | 0.89× |
+| `bm_life` | 4.722 | 13.361 | 2.83× |
+| `bm_linked_list` | 3.248 | 18.738 | 5.77× |
+| `bm_loops_times` | 6.886 | 20.690 | 3.00× |
+| `bm_mandel_term` | 2.117 | 1.688 | 0.80× |
+| `bm_matmul` | 2.999 | 3.588 | 1.20× |
+| `bm_micro_lisp` | 1.266 | 1.348 | 1.07× |
+| `bm_nbody` | 1.639 | 1.572 | 0.96× |
+| `bm_nested_loop` | 1.537 | 1.317 | 0.86× |
+| `bm_nil_recv_loop` | 1.082 | 31.631 | 29.24× |
+| `bm_nqueens` | 2.021 | 5.138 | 2.54× |
+| `bm_object_new` | 1.995 | 1.637 | 0.82× |
+| `bm_object_new_init` | 1.768 | 1.653 | 0.94× |
+| `bm_object_new_no_escape` | 1.617 | 1.520 | 0.94× |
+| `bm_partial_sums` | 2.992 | 9.977 | 3.33× |
+| `bm_pidigits` | 1.635 | 1.359 | 0.83× |
+| `bm_point_in_polygon` | 30.130 | 27.611 | 0.92× |
+| `bm_poly_cells` | 1.206 | 1.223 | 1.01× |
+| `bm_range_each` | 1.134 | 225.270 | 198.67× |
+| `bm_rbs_items` | 2.824 | 6.477 | 2.29× |
+| `bm_rbs_items_control` | 2.840 | 2.688 | 0.95× |
+| `bm_rbtree` | 8.266 | 12.531 | 1.52× |
+| `bm_reader_index` | 61.856 | 107.266 | 1.73× |
+| `bm_ruby_xor` | 19.862 | 39.787 | 2.00× |
+| `bm_send_bmethod` | 1.428 | 1.177 | 0.82× |
+| `bm_send_cfunc_block` | 1.063 | 32.009 | 30.11× |
+| `bm_send_rubyfunc_block` | 32.936 | 31.671 | 0.96× |
+| `bm_setivar` | 5.563 | 5.693 | 1.02× |
+| `bm_setivar_object` | 5.514 | 5.690 | 1.03× |
+| `bm_setivar_young` | 5.685 | 5.913 | 1.04× |
+| `bm_sieve` | 1.468 | 8.677 | 5.91× |
+| `bm_sinatra_mini` | 1.612 | 1.287 | 0.80× |
+| `bm_so_lists` | 6.378 | 11.977 | 1.88× |
+| `bm_so_mandelbrot` | 13.835 | 14.630 | 1.06× |
+| `bm_sort_by` | 3.100 | 3.048 | 0.98× |
+| `bm_spectral_norm` | 1.790 | 1.533 | 0.86× |
+| `bm_splay` | 6.711 | 7.338 | 1.09× |
+| `bm_stark_field` | 73.188 | 46.519 | 0.64× |
+| `bm_str_concat` | 1.154 | 1.202 | 1.04× |
+| `bm_str_readonly_param` | 1.218 | 2.085 | 1.71× |
+| `bm_structaref` | 1.533 | 2.274 | 1.48× |
+| `bm_structaset` | 5.669 | 5.699 | 1.01× |
+| `bm_sudoku` | 2.924 | 2.459 | 0.84× |
+| `bm_tak` | 9.365 | 10.375 | 1.11× |
+| `bm_tarai` | 7.896 | 8.270 | 1.05× |
+| `bm_template` | 16.040 | 48.488 | 3.02× |
+| `bm_template_render` | 70.642 | 144.778 | 2.05× |
+| `bm_threaded_render` | 235.551 | 335.297 | 1.42× |
+| `bm_throw` | 1.620 | 1.445 | 0.89× |
+| `bm_tree_walker` | 2.589 | 94.852 | 36.64× |
+| `bm_tree_walker_frames` | 9.304 | 17.248 | 1.85× |
+| `bm_wordfreq` | 2.005 | 1.368 | 0.68× |
+
+### Remaining gaps
+
+The geometric mean increased from 1.85× to 1.96×, but the median ratio fell from 1.27× to 1.16× and the win count fell from 55 to 50. Eleven previous losses became wins, including `reader_index`, `life`, `io_wordcount` and `so_mandelbrot`; 16 previous wins became losses. This falls short of beating Spinel on every input.
+
+- Both medians were under 5 ms for 21 of the 25 losses; 15 were under 2 ms. As a startup control, native `puts 42` took 1.270 vs 1.196 ms (hgb first) and 1.551 vs 1.504 ms (Spinel first), three warmups and 31 runs per executable. Startup is part of the reported measurements. Do not subtract this control or treat it as an explanation of every loss.
+- For the four longer losses, the largest absolute gap was `stark_field` (26.669 ms). Measure temporary integer-array ownership, backing storage reuse and checked indexing independently. `point_in_polygon` lost 2.519 ms; profile bounds checks and repeated field loads without changing floating-point order. The gaps on `send_rubyfunc_block` and `ackermann` were below 5%.
+
+Reproduce with `bench/spinel.rb` on the pinned release, including its multithreaded runtime and JSON object. Use fresh output directories; the original I/O program requires an unused `/tmp/spinel_io_wf.txt`.
+
+```bash
+ruby --disable-gems bench/spinel.rb ./hgb "$sp" build/coverage --coverage &&
+  ruby --disable-gems bench/spinel.rb ./hgb "$sp" build/timed $(ruby --disable-gems -rjson -e 'puts JSON.parse(File.read("build/coverage/summary.json")).fetch("results").map { |r| r.fetch("name") }')
+```
+
+## Historical native compatibility at `61afac242a`
 
 All 75 unmodified [Spinel 2026.12.22.1 programs](https://github.com/matz/spinel/tree/955e161b4b/benchmark) compiled to native Blood executables and matched CRuby 4.0.10 stdout with successful exits. **74/75 matched both streams byte for byte** (98.7%). The 75th, `bm_sort_by`, prints elapsed time to stderr, which differs even between CRuby runs. All 68 previous matches were retained. This is 100% of this corpus under the timing-aware comparison, **not** 100% Ruby support, proof of equivalence or a Rails boot in Blood alone.
 

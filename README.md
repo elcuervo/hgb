@@ -246,7 +246,9 @@ The compiler model uses Blood's `verify` library to exhaustively compare parsing
 
 - `puts` with zero or one argument, multi-argument `p`, `putc` and single-value `print` (including `print integer.chr`). Parallel assignment supports matching lists of locals and expressions. Endless methods, ternaries and early returns in loops are supported; iterator blocks cannot return from their enclosing method.
 - Binary64 arithmetic, mixed numeric comparisons, floating-point powers, `to_i`, `to_f`, `Math::PI`, `Math.sqrt`, `Math.sin` and `Math.cos`. Dense `Array[Float]` supports indexing, updates, generation and appending. Missing reads and writes leaving holes trap instead of representing `nil`. A two-element `[Integer, Float]` result can be printed, not used as a general heterogeneous array.
-- Decimal signed 64-bit integers, `+`, `-`, `*`, `**` with nonnegative integer exponent, floor division `/`, `%`, `~`, `&`, `|`, `^`, parentheses, and integer comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`). The executable compiler selects Blood arbitrary-precision integers for supported growing loop recurrences such as Fibonacci. This is not general overflow promotion: literals, fixed-width arithmetic and conversions back to signed 64-bit integers are checked. Division by zero traps.
+- Decimal signed 64-bit integers, `+`, `-`, `*`, `**` with nonnegative integer exponent, floor division `/`, `%`, `~`, `&`, `|`, `^`, parentheses, and integer comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`). Native executables use Blood big integers for supported growing loop recurrences and oversized powers and shifts of integer literals. This is not general overflow promotion. Integer literals, dynamic machine shifts, array elements, arguments and conversions to signed 64-bit integers remain checked. Wide left shifts and estimated power sizes are limited to 67,108,864 bits. Division by zero traps.
+- Integers and Floats support `zero?`, `positive?`, `negative?`, `abs`, `floor`, `ceil` and `truncate` without arguments. Integers also support `pred`, `next`, `bit_length`, single-bit indexing, `allbits?`, `anybits?`, `nobits?`, `gcd`, `lcm`, `div`, `remainder` and `digits` with an optional radix. `div` rounds down; `remainder` takes the dividend's sign. `digits` requires a nonnegative machine integer and radix ≥ 2.
+- Integer arrays support `at`, `first`, `last`, `take`, `drop`, `reverse` and `compact`. `first` and `last` without a count return an element or `nil`; with a count they return an independent array. Immutable UTF-8 strings support `reverse`, `end_with?`, `delete_prefix` and `delete_suffix`. Both text and mutable buffers support `empty?` and `ascii_only?`.
 - Boolean literals `true` and `false`, nullable integers, `nil`, `.nil?` and chained local assignment. Conditions treat only `nil` and `false` as false. Nested `while` and `until` loops; initialize loop-carried locals before the loop. Locals and indexed elements support arithmetic and bitwise compound assignments.
 - Integer arrays with holes: `[]`, `[1, nil]`, `Array.new(count, value)`, `Array.new(count)`, `(first..last).to_a`, `(first...last).to_a`, `a[i]`, `a[i] = value`, `a << value`, `a.push(value)`, `.dup`, `.length`, `.size`, `.empty?`, `.shift`, `.pop`, `.reverse!` and equality. Negative indices count from the end. Missing reads and empty removals return `nil`; a distant write extends the array, leaving `nil` in the gap. Writing before the start or using a missing value in arithmetic traps. `--inspect` reports indexed reads as `Integer?`; an unguarded read cannot satisfy a declared `Integer` result.
 - Fixed-layout classes and positional `Struct.new(:x, :y)` with all arguments supplied. Define `initialize` with unconditional `@field = expression` assignments before methods that use those fields. Instance methods support `self`, implicit receivers, field updates, `attr_reader`, `attr_writer` and `attr_accessor` on initialized fields. An initializer can invoke instance methods after setting up the fields. Implicit calls prefer instance methods over top-level helpers. Call methods with parentheses when passing arguments. No inheritance, reopening or dynamically added fields. Use executable or WASI targets for classes, not scalar library exports.
@@ -276,6 +278,20 @@ Outside the tagged visitor path, each parameter, field and result has one inferr
 ## Bloodshot short
 
 On Apple Silicon with Xcode command line tools and Ruby, run `nix shell nixpkgs#ffmpeg-headless -c bash video/render.sh`. It uses the pinned Bloodshot 0.1.1 Metal renderer to create `build/film/hgb.mp4`, `poster.png` and the editable `hgb.json`. Edit `video/hgb.rb` to change the cut.
+
+## RubySpec differential checks
+
+Run the fixed selection of 40 upstream files with CRuby 4, Prism and trusted checkouts of `ruby/spec` and `ruby/mspec`. No gems or Ruby runtime are linked into the generated programs.
+
+```sh
+git clone https://github.com/ruby/spec build/ruby-spec
+git -C build/ruby-spec checkout 1e9bdcb94f8442c00d78c21b4670866d118962e8
+git clone https://github.com/ruby/mspec build/mspec
+git -C build/mspec checkout 521207f313abfaffd56dca274475c56012f90221
+ruby --disable-gems -I build/mspec/lib bench/rubyspec.rb ./hgb build/ruby-spec build/rubyspec.json
+```
+
+Use a new report path. To select other files, append paths relative to `build/ruby-spec`. MSpec runs the original examples on CRuby. The adapter translates whole, unambiguous examples with supported assertions into probes, substitutes MSpec integer fixtures, and compares native output against CRuby with `--diff`. This tests the values under assertion, not a native implementation of MSpec. The report separates matches, unsupported examples (including hooks and complex matchers), compiler rejections and failures. Failed probes or zero matches fail the command. See [measured coverage](OPTIMIZATION_PLAN.md) for the denominator and limitations.
 
 ## Loop, array and output benchmarks
 

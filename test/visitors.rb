@@ -63,10 +63,11 @@ Dir.mktmpdir('hgb-visitors') do |dir|
     class Word
       attr_accessor :s
       def initialize(s); @s = s; end
+      def first; @s; end
     end
     def element(item)
       if item.is_a?(Word)
-        return item.s
+        return item.first
       end
       fallback(item)
     end

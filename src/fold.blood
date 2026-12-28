@@ -24,9 +24,11 @@ priv fn fold_from(mut program: Program, start: u64) fails { CompileError } {
                     if (op == .Left) == (rhs < 0) {
                         lhs >> std.num.min(bits, 63).to_i64()
                     } else if lhs == 0 { 0 } else {
-                        if bits >= 64 { fail std.Overflow {} }
+                        // Preserve overflowing literal shifts for the wide
+                        // integer pass. Variable shifts remain checked i64.
+                        if bits >= 64 { continue }
                         let shift = bits.to_i64()
-                        if lhs < (std.i64.MIN >> shift) || lhs > (std.i64.MAX >> shift) { fail std.Overflow {} }
+                        if lhs < (std.i64.MIN >> shift) || lhs > (std.i64.MAX >> shift) { continue }
                         lhs << shift
                     }
                 },

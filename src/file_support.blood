@@ -8,19 +8,22 @@ priv struct LineInput {
     pos: u64 = 0
 }
 
-priv fn next_line(mut input: LineInput) -> str {
-    let start = input.pos
-    while input.pos < input.text.len() {
-        let c = input.text.byte(input.pos)
-        input.pos += 1
-        if c == 10 { break }
-    }
-    input.text[start..input.pos].clone()
+priv fn next_line(s: str, mut pos: u64) -> view str from { s } {
+    let start = pos
+    let end = std.bytes.find_byte(s, start, s.len(), 10)
+    pos = if end == s.len() { end } else { end + 1 }
+    s[start..pos]
 }
 
 priv fn file_puts(fd: std.os.Fd, s: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !s.is_empty() { std.sys.Fs.write_all(fd, s)? }
-    if s.is_empty() || s.byte(s.len() - 1) != 10 { std.sys.Fs.write_all(fd, "\\n")? }
+    // Short lines, including the separator, fit inline. Write immediately
+    // so another handle opened before close observes the new bytes.
+    if s.ends_with("\\n") { std.sys.Fs.write_all(fd, s)? }
+    else if s.len() < 23 { std.sys.Fs.write_all(fd, std.text.concat(s, "\\n"))? }
+    else {
+        std.sys.Fs.write_all(fd, s)?
+        std.sys.Fs.write_all(fd, "\\n")?
+    }
 }
 
 """

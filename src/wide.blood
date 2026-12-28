@@ -151,13 +151,55 @@ priv fn declared_result(p: Program, body: u64) -> bool {
     false
 }
 
+// Folding consumes every representable literal shift. For powers, bound
+// the check by the machine word size even for enormous exponents.
+priv fn wide_literal(p: Program, id: u64) -> bool {
+    match p.nodes[id].expr {
+        .Binary(.Left, a, b) | .Binary(.Right, a, b) => p.nodes[a].expr is .Integer(_) && p.nodes[b].expr is .Integer(_),
+        .Builtin("power", args) => {
+            let .Integer(base) = p.nodes[args[0]].expr else { return false }
+            let .Integer(n) = p.nodes[args[1]].expr else { return false }
+            if n <= 1 || base.unsigned_abs() <= 1 { return false }
+            if n >= 64 { return true }
+            let product = base
+            for _ in 1i64..n {
+                let .Ok(value) = try product.checked_mul(base) else { return true }
+                product = value
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+// When a wide expression must end in an i64 (e.g. a subscript), first
+// try checked machine arithmetic. Only pure reads can be retried; a large
+// intermediate may cancel, so fall back to the original expression.
+priv fn narrow_term(p: Program, types: Vec<Type>, w: Wide, id: u64) -> Option<str> {
+    if types[id] != .Int { return .None }
+    match p.nodes[id].expr {
+        .Read(slot) => if w.slots[slot] { .Some("v$slot.to_i64_checked()?") } else { .Some("v$slot") },
+        .Integer(n) => .Some("(${n}i64)"),
+        .Binary(op, a, b) => {
+            let method = match op { .Plus => "checked_add", .Minus => "checked_sub", .Star => "checked_mul", _ => return .None }
+            let .Some(x) = narrow_term(p, types, w, a) else { return .None }
+            let .Some(y) = narrow_term(p, types, w, b) else { return .None }
+            .Some("$x.$method($y)?")
+        },
+        _ => .None,
+    }
+}
+
 priv fn infer_wide(p: Program, types: Vec<Type>) -> Wide {
     let w = Wide {}
     growth_slots(p, types, p.main, mut w.slots)
     for f in p.functions {
         if !declared_result(p, f.body) { growth_slots(p, types, f.statements, mut w.slots) }
     }
-    if w.slots.is_empty() { return w }
+    if w.slots.is_empty() {
+        if !(for id in 0..types.len() { if wide_literal(p, id) { break true } } else { false }) { return w }
+        w.slots = Vec.filled(types.len(), false)
+    }
     w.values = Vec.filled(types.len(), false)
     let accepts = Vec.filled(types.len(), false)
     let stores: Vec<Statement> = []
@@ -182,11 +224,17 @@ priv fn infer_wide(p: Program, types: Vec<Type>) -> Wide {
                 if types[id] == .Int { accepts[a] = true; accepts[b] = true }
             },
             .Builtin(name, args) => {
-                if name is "to_s" | "to_f" | "to_i" | "even?" | "odd?" | "succ" ||
+                if name is "to_s" | "to_f" | "to_i" | "even?" | "odd?" | "succ" | "next" | "pred" | "bit_length" |
+                        "zero?" | "positive?" | "negative?" | "abs" | "ceil" | "floor" | "truncate" ||
                         (name == "power" && (types[args[1]] is .Int | .Maybe)) { accepts[args[0]] = true }
+                if (name is "gcd" | "lcm" | "allbits?" | "anybits?" | "nobits?" | "div" | "remainder") &&
+                        args.len() == 2 && types[args[0]] == .Int && types[args[1]] != .Float {
+                    accepts[args[0]] = true
+                    accepts[args[1]] = true
+                }
             },
             .Template(_, args) => { for arg in args { accepts[arg] = true } },
-            .IsNil(id) | .Not(id) => accepts[id] = true,
+            .IsNil(id) | .Not(id) | .IsA(id, _) | .Index(id, _) => accepts[id] = true,
             _ => {},
         }
     }
@@ -196,8 +244,14 @@ priv fn infer_wide(p: Program, types: Vec<Type>) -> Wide {
             if !accepts[id] || types[id] != .Int || w.values[id] { continue }
             let wide = match p.nodes[id].expr {
                 .Read(slot) => w.slots[slot],
-                .Binary(_, a, b) | .Branch(_, a, b) => w.values[a] || w.values[b],
-                .Builtin(name, args) => (name is "to_i" | "succ" | "power") && w.values[args[0]],
+                .Binary(_, a, b) | .Branch(_, a, b) => w.values[a] || w.values[b] || wide_literal(p, id),
+                .Builtin(name, args) => {
+                    if name is "gcd" | "lcm" | "div" | "remainder" {
+                        args.len() == 2 && types[args[0]] == .Int && (w.values[args[0]] || w.values[args[1]])
+                    } else {
+                        (name is "to_i" | "succ" | "next" | "pred" | "abs" | "ceil" | "floor" | "truncate" | "power") && (w.values[args[0]] || wide_literal(p, id))
+                    }
+                },
                 .Call(f, _) => w.values[p.functions[f].body],
                 _ => false,
             }
@@ -219,6 +273,27 @@ priv fn wide_checked(x: std.bigint.BigInt) -> i64 {
     x.to_i64_checked() catch { std.Overflow { .. } => { assert false; 0 } }
 }
 
+// Compare the common machine-sized case without constructing a second
+// BigInt. A conversion overflow decides the ordering by sign alone.
+@inline
+priv fn wide_compare(x: std.bigint.BigInt, y: i64) -> i64 {
+    let n = x.to_i64_checked() catch { std.Overflow { .. } => { return if x.is_neg() { -1 } else { 1 } } }
+    if n < y { -1 } else if n == y { 0 } else { 1 }
+}
+
+priv fn wide_multiple(x: std.bigint.BigInt, y: std.bigint.BigInt, multiple: bool) -> std.bigint.BigInt {
+    let a = x.abs()
+    let b = y.abs()
+    while !b.is_zero() {
+        let r = a.rem(b) catch { std.DivByZero { .. } => { assert false; return std.bigint.BigInt.zero() } }
+        a = move b
+        b = move r
+    }
+    if !multiple || a.is_zero() { return move a }
+    let quotient = x.div(a) catch { std.DivByZero { .. } => { assert false; return std.bigint.BigInt.zero() } }
+    quotient.mul(y).abs()
+}
+
 // Blood truncates toward zero; Ruby rounds down and gives the remainder
 // the divisor's sign. Correct both from the same division, including -1.
 priv fn wide_div(a: std.bigint.BigInt, b: std.bigint.BigInt, modulo: bool) -> std.bigint.BigInt {
@@ -230,8 +305,21 @@ priv fn wide_div(a: std.bigint.BigInt, b: std.bigint.BigInt, modulo: bool) -> st
     if modulo { r } else { q }
 }
 
+// Do not turn one oversized literal into an unbounded allocation. Cap
+// shift counts and the estimated result of a power at 8 MiB of bits.
+priv const WIDE_BITS: u64 = 67108864
+
+priv fn wide_power(x: std.bigint.BigInt, n: i64) -> std.bigint.BigInt {
+    assert n >= 0 && n <= 4294967295
+    let bits = x.bit_len()
+    assert bits <= 1 || n.to_u64() <= WIDE_BITS / bits
+    x.pow(n.to_u32())
+}
+
 priv fn wide_shift(x: std.bigint.BigInt, n: i64, left: bool) -> std.bigint.BigInt {
-    if left == (n < 0) { x.shr(n.unsigned_abs()) } else { x.shl(n.unsigned_abs()) }
+    if left == (n < 0) { return x.shr(n.unsigned_abs()) }
+    assert n.unsigned_abs() <= WIDE_BITS
+    x.shl(n.unsigned_abs())
 }
 
 """

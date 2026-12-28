@@ -1,0 +1,60 @@
+namespace hgb
+
+// A constant names a mutable array. The first node for a pool index is its
+// literal declaration; each read gets a fresh node. Require every read to
+// be a direct, nonescaping receiver, even inside unrelated methods. Binding
+// an alias or writing through the constant disqualifies the entire index.
+priv fn immutable_items(p: Program, index: u64) -> bool {
+    let receiver = Vec.filled(p.nodes.len(), false)
+    for node in p.nodes {
+        match node.expr {
+            .Builtin(name, args) => {
+                if (name is "sum" | "count") && args.len() == 3 { receiver[args[0]] = true }
+            },
+            .Index(array, _) | .Length(array) => receiver[array] = true,
+            _ => {},
+        }
+    }
+    let declared = false
+    for id in 0..p.nodes.len() {
+        if p.nodes[id].expr is .ArrayConstant(slot) && slot == index {
+            if declared && !receiver[id] { return false }
+            declared = true
+        }
+    }
+    true
+}
+
+priv fn accumulate_block(types: Vec<Type>, id: u64, name: str, body: u64) -> str {
+    if name == "count" { "if ${truth(types, body)} { t$id += 1 }" }
+    else { "t$id += ${as_int(types, body)}" }
+}
+
+priv fn unroll_block(mut passes: Passes, p: Program, id: u64, index: u64) -> bool {
+    let enabled = passes.opts.reduction
+    if !enabled && !passes.opts.explain { return false }
+    if p.array_constants[index].len() > 8 || !immutable_items(p, index) { return false }
+    let apply = choose_pass(mut passes, p, id, "reduction", enabled, true)
+    if passes.opts.explain { passes.report.push("fixed iteration over nonescaping integer constant\n") }
+    apply
+}
+
+// Repeat the entire checked accumulation in source order, never just the
+// final arithmetic: the body may have observable effects or trap.
+priv fn emit_steps(mut e: Emitter, id: u64, param: u64, items: Vec<i64>, step: str) {
+    let indent = std.text.repeat("    ", e.depth)
+    e.out.push("${indent}let t$id: i64 = 0\n")
+    // Bound code growth for large bodies and deeply nested reductions.
+    if step.len() * items.len() <= 8192 {
+        for item in items {
+            e.out.push("$indent{\n$indent    let v$param: Option<i64> = .Some($item)\n")
+            e.out.push(step)
+            e.out.push("$indent}\n")
+        }
+    } else {
+        e.out.push("${indent}let items$id: [i64; ${items.len()}] = ${std.json.encode(items)}\n")
+        e.out.push("${indent}for item$id in items$id {\n$indent    let v$param: Option<i64> = .Some(item$id)\n")
+        e.out.push(step)
+        e.out.push("$indent}\n")
+    }
+}

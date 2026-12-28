@@ -1,0 +1,103 @@
+namespace hgb
+
+// A Blood trap skips defer. Keep bytes pending only in a closed region of
+// scalar operations whose exceptional paths can flush before the original
+// trap. No other I/O, pool accesses or returns may cross a region boundary.
+priv struct OutputPlan {
+    regions: Map<u64, u64> = Map.new()
+    leaves: Set<u64> = Set.new()
+    guarded: bool = false
+}
+
+priv fn output_operand(mut leaves: Set<u64>, p: Program, types: Vec<Type>, id: u64, leaf: bool) -> bool {
+    if !(types[id] is .Int | .Float | .Bool) { return false }
+    match p.nodes[id].expr {
+        .Read(_) | .Integer(_) | .Float(_) | .Boolean(_) | .ArgCount => true,
+        .Binary(_, a, b) => output_operand(mut leaves, p, types, a, leaf) && output_operand(mut leaves, p, types, b, leaf),
+        .Branch(c, a, b) => output_operand(mut leaves, p, types, c, leaf) &&
+            output_operand(mut leaves, p, types, a, leaf) && output_operand(mut leaves, p, types, b, leaf),
+        .Builtin("chr", args) | .Builtin("to_f", args) | .Builtin("to_i", args) => output_operand(mut leaves, p, types, args[0], leaf),
+        .Call(f, args) => {
+            if leaf { return false }
+            for arg in args { if !output_operand(mut leaves, p, types, arg, false) { return false } }
+            if leaves.contains(f) { return true }
+            let fun = p.functions[f]
+            for param in fun.params { if !(types[param] is .Int | .Float | .Bool) { return false } }
+            for stmt in fun.statements { if !output_scalar(mut leaves, p, types, stmt, true) { return false } }
+            if !output_operand(mut leaves, p, types, fun.body, true) { return false }
+            let _ = leaves.insert(f)
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn output_scalar(mut leaves: Set<u64>, p: Program, types: Vec<Type>, stmt: Statement, leaf: bool) -> bool {
+    match stmt {
+        .Bind(id) | .If(id, _) | .While(id, _) => output_operand(mut leaves, p, types, id, leaf),
+        .Store(slot, id) => (types[slot] is .Int | .Float | .Bool) && output_operand(mut leaves, p, types, id, leaf),
+        .Else | .EndIf | .EndLoop | .Break | .Next => true,
+        .Putc(id) => !leaf && ((p.nodes[id].expr is .Text(s) && s.len() == 1) || output_operand(mut leaves, p, types, id, false)),
+        _ => false,
+    }
+}
+
+// Prefer an entire scalar loop. Otherwise a run of adjacent putc statements
+// can still share a write, even inside an effectful enclosing loop.
+priv fn output_regions(mut plan: OutputPlan, p: Program, types: Vec<Type>, stmts: Vec<Statement>, mut passes: Passes) {
+    if !(for stmt in stmts { if stmt is .Putc(_) { break true } } else { false }) { return }
+    let skip: u64 = 0
+    for at in 0..stmts.len() {
+        if at < skip { continue }
+        let .While(id, _) | .Putc(id) = stmts[at] else { continue }
+        let looping = stmts[at] is .While(_, _)
+        let leaves: Set<u64> = Set.new()
+        let depth: u64 = 0
+        let end = at
+        let writes: u64 = 0
+        while end < stmts.len() {
+            let stmt = stmts[end]
+            if !looping && !(stmt is .Putc(_)) { break }
+            if !output_scalar(mut leaves, p, types, stmt, false) { break }
+            if stmt is .Putc(_) { writes += 1 }
+            if stmt is .While(_, _) { depth += 1 }
+            end += 1
+            if stmt is .EndLoop {
+                depth -= 1
+                if depth == 0 { break }
+            }
+        }
+        if depth != 0 || writes == 0 || (!looping && writes == 1) { continue }
+        let enabled = passes.opts.local
+        if choose_pass(mut passes, p, id, "local", enabled, true) {
+            plan.regions.insert(id, end)
+            for f in leaves.items_view() { let _ = plan.leaves.insert(f) }
+        }
+        if passes.opts.explain { passes.report.push("bounded byte output, scalar region with flush before traps\n") }
+        skip = end
+    }
+}
+
+priv const OUTPUT_SUPPORT: str = """
+priv struct ByteOutput {
+    data: [u8; 4096] = [0; 4096]
+    used: u64 = 0
+    terminal: bool
+}
+
+priv fn ByteOutput.flush(mut output: ByteOutput) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if output.used > 0 {
+        std.sys.Stdio.write_out(output.data[0..output.used])?
+        output.used = 0
+    }
+}
+
+@inline
+priv fn ByteOutput.byte(mut output: ByteOutput, value: i64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if output.terminal { putc_byte(value)?; return }
+    output.data[output.used] = (value & 255).to_u8()
+    output.used += 1
+    if output.used == 4096 { output.flush()? }
+}
+
+"""

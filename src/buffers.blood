@@ -13,6 +13,7 @@ priv fn repeat_bytes(bytes: [u8], count: i64) -> std.bytes.Bytes {
     if count == 0 || bytes.len() == 0 { return std.bytes.Bytes.new() }
     assert count.to_u64() <= 9223372036854775807u64 / bytes.len()
     let size = bytes.len() * count.to_u64()
+    if bytes.len() == 1 && bytes[0] == 0 { return std.bytes.Bytes.zeroed(size) }
     let data = std.bytes.Bytes.with_capacity(size)
     if bytes.len() == 1 {
         data.resize(size, bytes[0])
@@ -20,7 +21,7 @@ priv fn repeat_bytes(bytes: [u8], count: i64) -> std.bytes.Bytes {
         data.push_bytes(bytes)
         let extra = size - bytes.len()
         if extra > 0 {
-            let _ = data.write_spare(extra, |mut w| { w.copy_within(bytes.len(), extra) })
+            repeat_tail(mut data, bytes.len(), extra)
         }
     }
     move data
@@ -62,6 +63,41 @@ priv fn append_text(mut buffers: Vec<Buffer>, id: u64, s: str) -> u64 {
     buffers[id].binary = raw
     buffers[id].data.push_str(s)
     id
+}
+
+// Seed a whole number of copies before the long overlapping copy so short
+// patterns can also use the writer's full-width vector path.
+priv fn repeat_tail(mut data: std.bytes.Bytes, width: u64, extra: u64) {
+    let _ = data.write_spare(extra, |mut w| {
+        let stride = width
+        let left = extra
+        while stride < 32 && stride < left {
+            w.copy_within(stride, stride)
+            left -= stride
+            stride *= 2
+        }
+        w.copy_within(stride, left)
+    })
+}
+
+priv fn append_repeated(mut buffers: Vec<Buffer>, id: u64, s: str, start: i64, end: i64) {
+    if s.is_empty() { return }
+    let n = if start < 0 && end >= 0 { start.unsigned_abs() + end.to_u64() } else { (end - start).to_u64() }
+    assert n <= (9223372036854775807u64 - buffers[id].data.len()) / s.len()
+    let raw = string_encoding(buffers[id].data, buffers[id].binary, s, false)
+    buffers[id].binary = raw
+    buffers[id].data.reserve(n * s.len())
+    buffers[id].data.push_str(s)
+    if n > 1 { repeat_tail(mut buffers[id].data, s.len(), (n - 1) * s.len()) }
+}
+
+@inline
+priv fn push_character(mut dest: str, s: str, i: i64, ascii: bool) {
+    let at = string_start(s, ascii, i)
+    assert at < s.len()
+    let lead = s.byte(at)
+    if lead < 128 { dest.push_byte(lead) }
+    else { dest.push(s[at..at + std.text.scalar_len(lead)]) }
 }
 
 // Append one checked character without allocating a temporary Ruby string.
@@ -228,9 +264,18 @@ priv fn buffer_key(b: Buffer) -> str {
     buffer_text(b, 0, b.data.len())
 }
 
-priv fn text_strip(s: str) -> str {
-    s.trim_bytes(|b| b == 0 || b == 32 || (b >= 9 && b <= 13))
+@inline
+priv fn strip_byte(b: u8) -> bool { b == 0 || b == 32 || (b >= 9 && b <= 13) }
+
+priv fn stripped(s: str) -> view str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && strip_byte(s.byte(start)) { start += 1 }
+    while start < end && strip_byte(s.byte(end - 1)) { end -= 1 }
+    s[start..end]
 }
+
+priv fn text_strip(s: str) -> str { stripped(s).clone() }
 
 @inline
 priv fn text_starts_text(s: str, prefix: str) -> bool { s.starts_with(prefix) }

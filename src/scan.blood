@@ -1,0 +1,85 @@
+namespace hgb
+
+@derive(Copy)
+priv struct ScanFold { id: u64, counter: u64, bound: u64, total: u64, inner_end: u64, end: u64 }
+
+@derive(Copy)
+priv struct ScanInputs { counter: u64, total: u64, indexed: bool = false }
+
+// Aliases cannot change the inputs: no stores to memory, allocations or
+// user calls are allowed anywhere in the nest. A send must resolve to a
+// field load on the actual receiver, not just have a reader-like name.
+priv fn ScanInputs.accept(mut s: ScanInputs, p: Program, types: Vec<Type>, id: u64) -> bool {
+    if !(types[id] is .Int | .Maybe | .Array | .Bool) { return false }
+    match p.nodes[id].expr {
+        .Integer(_) | .Field(_, _) => true,
+        .Read(slot) => slot != s.counter && slot != s.total,
+        .Send(_, args) => {
+            let .Object(c) = types[args[0]] else { return false }
+            let .Read(slot) = p.nodes[args[0]].expr else { return false }
+            chain_field(p, id, slot, c).is_some()
+        },
+        .Length(a) => types[a] == .Array && s.accept(p, types, a),
+        .Index(a, i) => {
+            s.indexed = true
+            types[a] == .Array && s.accept(p, types, a) && s.accept(p, types, i)
+        },
+        .Binary(_, a, b) => (types[a] is .Int | .Maybe) && (types[b] is .Int | .Maybe) &&
+            s.accept(p, types, a) && s.accept(p, types, b),
+        _ => false,
+    }
+}
+
+// Match a perfect loop nest from the inside out. Each inner counter is a
+// fresh binding at its own level; a reset of an escaping local is a Store
+// and does not qualify. Only the total and the outer counter survive.
+priv fn scan_fold(p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64) -> Option<ScanFold> {
+    let .While(id, false) = stmts[at] else { return .None }
+    let .Binary(.Lt, lhs, bound) = p.nodes[id].expr else { return .None }
+    let .Read(counter) = p.nodes[lhs].expr else { return .None }
+    if types[counter] != .Int || types[bound] != .Int { return .None }
+    let head = at + 1
+    while head + 1 < stmts.len() && stmts[head] is .Bind(_) && stmts[head + 1] is .While(_, _) { head += 2 }
+    if head == at + 1 || head >= stmts.len() { return .None }
+    let .Store(total, update) = stmts[head] else { return .None }
+    if total == counter || types[total] != .Int { return .None }
+    let .Binary(op, old, term) = p.nodes[update].expr else { return .None }
+    if !(op is .Plus | .Minus) || !reads_slot(p, old, total) { return .None }
+    let inputs = ScanInputs { counter, total }
+    if !inputs.accept(p, types, term) || !inputs.indexed || !inputs.accept(p, types, bound) { return .None }
+    let inner_end = head + 2
+    let tail = head + 1
+    while head > at + 1 {
+        head -= 2
+        let .Bind(index) = stmts[head] else { return .None }
+        let .While(guard, _) = stmts[head + 1] else { return .None }
+        if index == total || types[index] != .Int || !inputs.accept(p, types, index) || !inputs.accept(p, types, guard) { return .None }
+        if !increments(p, stmts[tail], index) || !(stmts[tail + 1] is .EndLoop) { return .None }
+        tail += 2
+    }
+    if !increments(p, stmts[tail], counter) || !(stmts[tail + 1] is .EndLoop) { return .None }
+    .Some(ScanFold { id, counter, bound, total, inner_end, end: tail + 1 })
+}
+
+// The original loop runs first, preserving zero trips, nil, and traps. Each
+// subsequent scan translates every prefix by the same signed delta. If both
+// extrema still fit at the last translation, every intermediate addition
+// also fits. A failed checked operation leaves the original backedge intact.
+priv fn scan_translation(scan: ScanFold) -> str {
+    let id = scan.id
+    let total = "v${scan.total}"
+    let counter = "v${scan.counter}"
+    let bound = "t${scan.bound}"
+    """
+    if $total == before$id {
+        $counter = $bound
+    } else if (try $bound.checked_sub($counter)) is .Ok(rest$id) &&
+              (try $total.checked_sub(before$id)) is .Ok(delta$id) &&
+              (try delta$id.checked_mul(rest$id)) is .Ok(shift$id) &&
+              (try low$id.checked_add(shift$id)) is .Ok(_) &&
+              (try high$id.checked_add(shift$id)) is .Ok(_) {
+        $total += shift$id
+        $counter = $bound
+    }
+    """
+}

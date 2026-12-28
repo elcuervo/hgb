@@ -184,6 +184,58 @@ priv fn Inference.invoke(mut s: Inference, p: Program, id: u64, f: u64, args: Ve
     s.assign(id, result, at)?
 }
 
+// Only explicit receiver calls are candidates. A user-defined receiver's
+// method still wins over a built-in of the same name.
+priv fn core_method(name: str) -> bool {
+    name is "zero?" | "positive?" | "negative?" | "abs" | "floor" | "ceil" | "truncate" |
+        "pred" | "next" | "bit_length" | "gcd" | "lcm" | "div" | "remainder" | "digits" |
+        "allbits?" | "anybits?" | "nobits?" | "at" | "first" | "last" | "take" | "drop" |
+        "compact" | "reverse" | "delete_prefix" | "delete_suffix" | "end_with?" | "ascii_only?"
+}
+
+priv fn core_result(name: str, ty: Type, count: u64) -> Type {
+    match name {
+        "zero?" | "positive?" | "negative?" | "allbits?" | "anybits?" | "nobits?" | "end_with?" | "ascii_only?" => .Bool,
+        "at" => .Maybe,
+        "first" | "last" => if count == 1 { .Maybe } else { .Array },
+        "digits" | "take" | "drop" | "compact" => .Array,
+        "delete_prefix" | "delete_suffix" => .Text,
+        "reverse" => ty,
+        "abs" => if ty == .Float { .Float } else { .Int },
+        _ => .Int,
+    }
+}
+
+priv fn Inference.core(mut s: Inference, p: Program, id: u64, name: str, args: Vec<u64>) fails { CompileError } {
+    let at = p.nodes[id].at
+    let a = args[0]
+    let optional = name is "first" | "last" | "digits"
+    let binary = name is "gcd" | "lcm" | "div" | "remainder" | "allbits?" | "anybits?" | "nobits?" |
+        "at" | "take" | "drop" | "delete_prefix" | "delete_suffix" | "end_with?"
+    if args.len() > 2 || (!optional && binary != (args.len() == 2)) || (args.len() == 2 && p.labels.contains(args[1])) {
+        fail diagnostic(at, "wrong arguments for '$name'")
+    }
+    match name {
+        "zero?" | "positive?" | "negative?" | "abs" | "ceil" | "floor" | "truncate" => s.numeric(a, at)?,
+        "delete_prefix" | "delete_suffix" | "end_with?" => {
+            s.exact(a, .Text, at)?
+            s.exact(args[1], .Text, at)?
+        },
+        "ascii_only?" => s.string(a, at)?,
+        "at" | "first" | "last" | "take" | "drop" | "compact" => s.exact(a, .Array, at)?,
+        "reverse" => {
+            s.hint(a, .Array)
+            if s.checking && !(s.types[a] is .Some(.Text) | .Some(.Array)) { fail diagnostic(at, "expected String or integer Array") }
+        },
+        _ => s.integer(a, at)?,
+    }
+    if args.len() == 2 && !(name is "delete_prefix" | "delete_suffix" | "end_with?") {
+        if name == "div" { s.numeric(args[1], at)? }
+        else { s.integer(args[1], at)? }
+    }
+    if s.types[a] is .Some(ty) { s.produce(id, core_result(name, ty, args.len()), at)? }
+}
+
 priv fn builtin_type(name: str) -> Type {
     match name {
         "to_f" | "Math.sqrt" | "Math.sin" | "Math.cos" | "Process.clock_gettime" => .Float,
@@ -290,7 +342,7 @@ priv fn Inference.builtin(mut s: Inference, p: Program, id: u64, name: str, args
     if name is "delete" | "b" | "bytesize" | "getbyte" | "setbyte" | "to_i" | "to_f" | "to_s" | "succ" |
                "even?" | "odd?" | "start_with?" | "key?" | "keys" | "split" | "strip" | "bytes" |
                "index" | "include?" | "gsub" | "round" | "inspect" | "byteslice" | "sum" |
-               "push" | "shift" | "pop" | "reverse!" | "empty?" {
+               "push" | "shift" | "pop" | "reverse!" | "empty?" || core_method(name) {
         if !s.checking && !s.defaults && (s.types[a].is_none() || (!s.shaping && s.nil_only[a])) { return }
         if s.types[a] is .Some(ty) && object_class(ty) is .Some(c) {
             let .Some(f) = p.classes[c].methods.lookup(name) else { fail diagnostic(at, "unknown method '$name' on ${p.classes[c].name}") }
@@ -298,6 +350,7 @@ priv fn Inference.builtin(mut s: Inference, p: Program, id: u64, name: str, args
             return
         }
     }
+    if core_method(name) { s.core(p, id, name, args)?; return }
     match name {
         "to_i" => if !(s.types[a] is .Some(.Text)) { s.numeric(a, at)? },
         "round" => {
@@ -365,7 +418,10 @@ priv fn Inference.builtin(mut s: Inference, p: Program, id: u64, name: str, args
             }
             return
         },
-        "shift" | "pop" | "reverse!" | "empty?" => s.exact(a, .Array, at)?,
+        "shift" | "pop" | "reverse!" => s.exact(a, .Array, at)?,
+        "empty?" => {
+            if !(s.types[a] is .Some(.Text) | .Some(.Buffer)) { s.exact(a, .Array, at)? }
+        },
         "inspect" => if s.types[a] != .Some(.MaybeArray) { s.exact(a, .Array, at)? },
         "byteslice" => {
             s.string(a, at)?
@@ -461,6 +517,7 @@ priv fn expression_type(p: Program, types: Vec<Type>, id: u64) -> Type {
             if !args.is_empty() && object_class(types[args[0]]) is .Some(c) && p.classes[c].methods.lookup(name) is .Some(f) { return types[p.functions[f].body] }
             if name == "push" { return types[args[0]] }
             if name == "round" { return round_type(p, args) }
+            if core_method(name) { return core_result(name, types[args[0]], args.len()) }
             builtin_type(name)
         },
         .Binary(op, a, b) => binary_type(op, types[a], types[b]),
@@ -814,6 +871,7 @@ priv fn Inference.node(mut s: Inference, p: Program, id: u64) fails { CompileErr
             if ty is .Dict | .TextDict | .MixedDict { s.string(index, p.nodes[index].at)? }
             else { s.integer(index, at)? }
             let result: Type = match ty {
+                .Int => .Int,
                 .Parts(c) => .Part(c),
                 .MixedDict => .Entry,
                 .Array | .MaybeArray | .Dict => .Maybe,
