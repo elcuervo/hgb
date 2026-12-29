@@ -1,0 +1,83 @@
+namespace hgb
+
+// Preserve path separators, but not URI syntax embedded in a filename (even
+// an apparent % escape is literal). Encode UTF-8 bytes, not scalar values.
+priv fn audit_uri(path: str) -> str {
+    let uri = if path.starts_with("/") { "file://" } else { "" }
+    let hex = "0123456789ABCDEF"
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '/' || c == '.' || c == '_' || c == '-' || c == '~' {
+            uri.push(path[i..i + 1])
+        } else {
+            let hi = c.to_u64() / 16
+            let lo = c.to_u64() % 16
+            uri.push("%")
+            uri.push(hex[hi..hi + 1])
+            uri.push(hex[lo..lo + 1])
+        }
+    }
+    uri
+}
+
+priv struct AuditRule { id: str, level: str, title: str, advice: str }
+
+priv fn audit_descriptor(mut out: str, rule: AuditRule) {
+    out.push("{\"id\":\"${rule.id}\",\"shortDescription\":{\"text\":${std.json.encode(rule.title)}},")
+    out.push("\"help\":{\"text\":${std.json.encode(rule.advice)}},\"defaultConfiguration\":{\"level\":\"${rule.level}\"}}")
+}
+
+priv fn audit_result(mut out: str, rule: AuditRule, uri: str, line: u64, column: u64, detail: str) {
+    if !out.ends_with("[") { out.push(",") }
+    // SARIF message text interprets braces as argument placeholders.
+    let literal = detail.replace("{", "{{").replace("}", "}}")
+    let text = std.json.encode("${rule.title}: $literal. ${rule.advice}")
+    out.push("{\"ruleId\":\"${rule.id}\",\"level\":\"${rule.level}\",\"message\":{\"text\":$text},")
+    out.push("\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"$uri\"}")
+    if line > 0 {
+        out.push(",\"region\":{\"startLine\":$line")
+        if column > 0 { out.push(",\"startColumn\":$column") }
+        out.push("}")
+    }
+    out.push("}}]}")
+}
+
+priv fn audit_sarif(report: AuditReport) -> str {
+    let rejected = AuditRule { id: "hgb/aot-rejected", level: "error", title: "AOT check rejected this file",
+        advice: "Check the reported Ruby syntax or types against the supported AOT subset." }
+    let skipped = AuditRule { id: "hgb/audit-incomplete", level: "warning", title: "Audit incomplete",
+        advice: "Resolve the reported limitation and audit the file again before relying on its results." }
+    let excluded = AuditRule { id: "hgb/impossible-outcome", level: "note", title: "Impossible branch outcome",
+        advice: "Review the condition and preceding guards with hgb --proof before removing code." }
+    let out = "{\"\x24schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{"
+    out.push("\"tool\":{\"driver\":{\"name\":\"hgb\",\"informationUri\":\"https://hgb.dev/\",\"rules\":[")
+    audit_descriptor(mut out, rejected)
+    out.push(",")
+    audit_descriptor(mut out, skipped)
+    out.push(",")
+    audit_descriptor(mut out, excluded)
+    out.push("]}},\"columnKind\":\"unicodeCodePoints\",")
+    // A rejected source is a diagnostic from a completed check, not a tool failure.
+    let complete = report.files > 0 && report.skipped == 0
+    out.push("\"invocations\":[{\"executionSuccessful\":$complete")
+    if report.files == 0 {
+        out.push(",\"toolExecutionNotifications\":[{\"level\":\"warning\",\"message\":{\"text\":\"No Ruby files found. Audit a .rb file or a directory containing Ruby files.\"}}]")
+    }
+    out.push("}],\"properties\":{\"files\":${report.files},\"checked\":${report.checked},\"rejected\":${report.rejected},")
+    out.push("\"skipped\":${report.skipped},\"decisions\":${report.decisions},\"excluded\":${report.excluded}},\"results\":[")
+    for file in report.results {
+        if file.status == "checked" && file.findings.is_empty() { continue }
+        let uri = audit_uri(file.file)
+        if file.status == "rejected" {
+            audit_result(mut out, rejected, uri, file.line, file.unicode_column, file.detail)
+        } else if file.status == "skipped" {
+            audit_result(mut out, skipped, uri, file.line, file.unicode_column, file.detail)
+        }
+        for finding in file.findings {
+            audit_result(mut out, excluded, uri, finding.line, finding.unicode_column, finding.detail)
+        }
+    }
+    out.push("]}]}")
+    out
+}

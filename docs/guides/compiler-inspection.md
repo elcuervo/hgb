@@ -78,6 +78,18 @@ For a [linked project](ruby-projects.md#find-impossible-branches-across-files), 
 
 For **trusted** code, `hgb run price.rb --runtime blood --trace` executes the interpreter and reports observed statement guards to stderr, once per outcome per loaded source line. `while skipped` can mean zero iterations or a later loop exit. Native methods and cached recurrence results do not synthesize branch events. Absence from a trace is not a proof.
 
+## Review a directory in CI or an editor
+
+From the repository root, pass a relative path so annotations point into the checkout:
+
+```sh
+hgb audit lib --sarif > hgb.sarif
+```
+
+Open `hgb.sarif` in a SARIF 2.1.0 viewer. In CI, save the report even on a nonzero exit and preserve the command's status. An **error** means the AOT front end rejected a file (exit 1); a **warning** means analysis was incomplete (exit 2, also used for no Ruby files). A **note** marks an impossible outcome and does not fail the audit. Use `hgb --proof FILE.rb` to inspect the guard.
+
+Each file is checked independently without executing it or following dependencies. `--json` gives the per-file report instead of SARIF. JSON columns count UTF-8 bytes; SARIF columns count Unicode code points, both starting at one.
+
 ## What the model lab proves
 
 The compiler model uses Blood's `verify` library to exhaustively compare parsing and folding against an independent sum-of-products evaluator. It covers all 628 expressions with one to three literals from `-1, 0, 1, 2` joined by `+`, `-` or `*` without parentheses. The verdict applies to this finite grammar, not to the open file or the entire compiler.

@@ -1,0 +1,27 @@
+namespace hgb
+
+test "SARIF paths cannot inject a scheme, query, fragment or escaped separator" {
+    assert audit_uri("a:b/~-.rb") == "a%3Ab/~-.rb"
+    assert audit_uri("/src/é #%2F?\"\\.rb") == "file:///src/%C3%A9%20%23%252F%3F%22%5C.rb"
+    assert audit_uri("./a\nb.rb") == "./a%0Ab.rb"
+}
+
+test "an incomplete SARIF audit retains a literal diagnostic without inventing a source position" {
+    let report = AuditReport { version: 1, files: 1, checked: 0, rejected: 0, skipped: 1, decisions: 0, excluded: 0,
+        results: [AuditFile { file: "partial.rb", status: "skipped", line: 0, column: 0,
+            detail: "unavailable: \"{0}\"\nretry", decisions: 0, excluded: 0, findings: [] }] }
+    let out = audit_sarif(report)
+    assert out.contains("\"executionSuccessful\":false")
+    assert out.contains("\"ruleId\":\"hgb/audit-incomplete\",\"level\":\"warning\"")
+    assert out.contains("\\\"{{0}}\\\"\\nretry") && out.contains("partial.rb")
+    assert !out.contains("\"region\"")
+}
+
+test "SARIF omits an unknown Unicode column rather than substituting a byte offset" {
+    let report = AuditReport { version: 1, files: 1, checked: 0, rejected: 1, skipped: 0, decisions: 0, excluded: 0,
+        results: [AuditFile { file: "bad.rb", status: "rejected", line: 4, column: 12, unicode_column: 0,
+            detail: "unexpected token", decisions: 0, excluded: 0, findings: [] }] }
+    let out = audit_sarif(report)
+    assert out.contains("\"startLine\":4") && !out.contains("\"startColumn\"")
+    assert out.contains("\"executionSuccessful\":true")
+}
