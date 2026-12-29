@@ -1,4 +1,4 @@
-[![hgb · Hemoglobin — Write Ruby. Drip Blood.](site/readme.png)](https://hgb.dev/)
+[![hgb — Write Ruby. Drip Blood.](site/readme.png)](https://hgb.dev/)
 
 **Ahead-of-time compiler · Built in [Blood](https://blood-lang.org/)**
 
@@ -44,6 +44,17 @@ $ ./fib
 
 hgb infers the types and generates Blood. `blood build` produces the executable. Omit `-o` to read the generated code.
 
+### Which branches are impossible?
+
+```sh
+hgb run . --proof --summary
+hgb run . --proof --excluded
+```
+
+The first command counts excluded outcomes and affected decisions across the project and by file. The second shows the original Ruby line and why the branch is impossible. Both follow literal `require_relative` links from `main.rb` without executing your app. You can also pass an entry file instead of `.`.
+
+A possible outcome is one the model allows, not one a test ran. Even an excluded branch must type-check. [Try the two-file example](https://hgb.dev/#project) · [Project guide](docs/guides/ruby-projects.md)
+
 ### Inside the compiler
 
 [![The Passes view highlights the Ruby comparison and shows the exact Blood emitted for it.](site/viewer/passes.png)](https://hgb.dev/#viewer)
@@ -86,6 +97,8 @@ blood build hgb.main -o hgb
 In the [75-program comparison](https://hgb.dev/#benchmarks), hgb ran **2.25× as fast as Spinel** by geometric mean. Both matched CRuby’s stdout on all 75 programs. hgb was faster on 60, produced smaller binaries on all 75 and used less peak memory on 69.
 
 Apple M5 Pro · macOS arm64 · 15 launches per program · startup included, compilation excluded. [Methodology and newer compiler measurements ↗](docs/performance.md)
+
+[Shipping over HTTP](docs/performance.md#shipping-over-loopback-http) measures five Rack routes over loopback with a fresh Blood interpreter or CRuby process per request. It reports median latency, p95 and requests per second separately from native AOT performance.
 
 ## 05 / Compatibility
 
