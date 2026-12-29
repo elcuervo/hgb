@@ -8,23 +8,28 @@ host=$1
 archive=$2
 output=$(cd -- "$3" && pwd)
 repo=$(cd -- "$(dirname -- "$0")/../.." && pwd)
-case $host in
-    macos-arm64) platform=arm64-darwin ;;
-    linux-arm64) platform=aarch64-linux ;;
-    linux-x86_64) platform=x86_64-linux ;;
-    *) echo "unsupported release host: $host" >&2; exit 1 ;;
-esac
+version=$(ruby "$repo/tools/release/release.rb" version)
+platform=$(ruby "$repo/tools/release/release.rb" platform "$host")
+ruby=$(ruby -e 'print Gem.ruby')
 work=$(mktemp -d "${TMPDIR:-/tmp}/hgb-gem.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/package"
-tar -xzf "$archive" -C "$work/package"
-mkdir -p "$work/package/libexec"
-mv "$work/package/hgb" "$work/package/libexec/hgb"
+mkdir -p "$work"/{home,package/exe,package/libexec,package/tools/release}
+tar -xzf "$archive" -C "$work" hgb/bin/hgb hgb/libexec/hgb
+env -i PATH=/usr/bin:/bin HOME="$work/home" "$work/hgb/bin/hgb" --version > "$work/version"
+diff -u <(printf 'hgb %s\n' "$version") "$work/version"
+
+digest=$(shasum -a 256 < "$archive")
+payload="$work/package/libexec/${digest%% *}.tar.gz"
+ln "$archive" "$payload" || cp "$archive" "$payload"
 cp "$repo/hgb.gemspec" "$repo/package.blood" "$work/package/"
-mkdir -p "$work/package/exe"
-cp "$repo/exe/hgb" "$repo/exe/hirb" "$work/package/exe/"
-chmod 755 "$work/package/exe/hgb" "$work/package/exe/hirb"
+cp "$repo/tools/release/release.rb" "$work/package/tools/release/"
+cp "$repo/exe/launch.rb" "$work/package/exe/"
+for command in hgb hirb; do
+    install -m 755 "$repo/exe/$command" "$work/package/exe/$command"
+done
 (
     cd "$work/package"
-    HGB_GEM_PLATFORM=$platform gem build hgb.gemspec --output "$output/hgb-${platform}.gem"
+    env -i PATH="${ruby%/*}:/usr/bin:/bin" HOME="$work/home" HGB_GEM_PLATFORM="$platform" \
+        "$ruby" -S gem build --norc hgb.gemspec
 )
+mv "$work"/package/hgb-*.gem "$output/"

@@ -76,7 +76,8 @@
           ];
           buildProgram = name: entry: clangStdenv.mkDerivation {
             pname = name;
-            version = "0.1.0";
+            version = builtins.head (builtins.match ''.*version: "([^"]+)".*''
+              (builtins.readFile ./package.blood));
             src = project;
             nativeBuildInputs = [ blood pkgs.makeWrapper ];
             buildInputs = lib.optionals (name == "hgb-viewer") desktopInputs;

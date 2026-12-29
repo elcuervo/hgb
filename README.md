@@ -8,7 +8,14 @@ hgb checks a [subset of Ruby](docs/ruby-subset.md) for unreachable branches and 
 
 ## 02 / Install
 
-Build the development version with [Nix](https://nixos.org/download/). This installs `hgb`, `hirb` and the matching Blood toolchain.
+The native gem bundles `hgb`, `hirb` and the matching Blood toolchain. For a published release:
+
+```sh
+gem install hgb
+hgb --version
+```
+
+Or build the development version with [Nix](https://nixos.org/download/):
 
 ```sh
 curl -fsSL https://hgb.dev/install.sh | sh -s -- --source

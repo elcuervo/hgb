@@ -8,6 +8,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - .github/workflows/rubygem.yml
       - flake.nix
       - flake.lock
       - package.blood
@@ -50,14 +51,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b # v1.353.0
+        with:
+          ruby-version: '3.4'
+      - name: Check release tag against package.blood
+        run: ruby tools/release/release.rb version
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
-      - name: Build and test the standalone distribution
+      - name: Build and test the standalone distribution and gem
+        id: build
         env:
           RELEASE_HOST: ${{ matrix.host }}
-        run: bash tools/release/package.sh
+        run: |
+          bash tools/release/package.sh
+          gem=$(ruby tools/release/release.rb filename "$RELEASE_HOST")
+          echo "gem=$gem" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hgb-${{ matrix.host }}
@@ -65,7 +75,7 @@ jobs:
             build/release/install.sh
             build/release/hgb-${{ matrix.host }}.tar.gz
             build/release/hgb-${{ matrix.host }}.tar.gz.sha256
-            build/release/hgb-*.gem
+            build/release/${{ steps.build.outputs.gem }}
           if-no-files-found: error
           compression-level: 0
           overwrite: true
@@ -80,6 +90,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b # v1.353.0
+        with:
+          ruby-version: '3.4'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: hgb-*
@@ -89,10 +102,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ "$GITHUB_REF_NAME" == *[!A-Za-z0-9.-]* ]]; then
-            echo "Invalid release tag: $GITHUB_REF_NAME" >&2
-            exit 1
-          fi
+          set -euo pipefail
+          ruby tools/release/release.rb version
           assets=(site/install.sh)
           for host in linux-arm64 linux-x86_64 macos-arm64; do
             dir="dist/hgb-$host"
@@ -100,8 +111,7 @@ jobs:
             cmp site/install.sh "$dir/install.sh"
             (cd "$dir" && sha256sum "$archive" | cmp - "$archive.sha256")
             assets+=("$dir/$archive" "$dir/$archive.sha256")
-            gem=$(find "$dir" -maxdepth 1 -name 'hgb-*.gem' -print -quit)
-            test -n "$gem"
+            gem=$(ruby tools/release/release.rb verify "$dir" "$host")
             assets+=("$gem")
           done
           flags=(--verify-tag --draft --generate-notes)

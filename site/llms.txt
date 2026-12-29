@@ -1,0 +1,27 @@
+# hgb · Hemoglobin
+
+> hgb checks a subset of Ruby, explains impossible paths and compiles Ruby through Blood to standalone executables. It is not a drop-in CRuby or Rails runtime. Start with a static check. Never execute untrusted project code.
+
+## 01 / Install
+
+- [Releases](https://github.com/elcuervo/hgb/releases): choose a published version. `gem install hgb` installs the matching native compiler, Blood toolchain and `hirb`. Run `hgb --version` to check the compiler version. RubyGems and hgb use the same release number.
+- [Installation](https://github.com/elcuervo/hgb/blob/main/docs/development.md): standalone archives, checksums, development builds and offline installation. Hosts: Apple Silicon macOS 15+ with Xcode Command Line Tools; glibc Linux x86-64 or arm64 with Clang 16+ and LTO.
+- For project linking and Rails analysis use Ruby with bundled Prism. Check `ruby --disable-gems -rprism -e 'puts Prism::VERSION'`. Single-file compiler checks do not need Prism.
+
+## 02 / Choose the smallest check
+
+- [Ruby subset](https://github.com/elcuervo/hgb/blob/main/docs/ruby-subset.md): `hgb --check file.rb` parses and type-checks one file without running it. Unsupported syntax is not evidence of a Ruby bug.
+- [Compiler proofs](https://github.com/elcuervo/hgb/blob/main/docs/guides/compiler-inspection.md): `hgb --proof file.rb` explains excluded outcomes, guard lines and type errors. `hgb --inspect file.rb --optimizations` shows compiler passes. `hgb --proof file.rb --dot | dot -Tsvg > proof.svg` draws the branch graph.
+- [Linked projects](https://github.com/elcuervo/hgb/blob/main/docs/guides/ruby-projects.md): `hgb run . --proof --summary` starts at main.rb and follows literal require_relative dependencies. Use `hgb run entry.rb --proof --excluded` for source locations. This is not a directory scan. Neither command runs the project.
+- [Rails and broader Ruby](https://github.com/elcuervo/hgb/blob/main/docs/guides/rails.md): `hgb --proof . --flow --json` reads app/**/*.rb without booting Rails. Pass a file or another directory explicitly to narrow or extend coverage. `hgb verify . --workers --json` checks direct job calls. Do not treat these as AOT type checks.
+
+## 03 / Interpret the evidence
+
+- For flow JSON, read `issues` and `skipped` first. Exit 2 means invalid, incomplete or no analyzable sites. Exit 0 can still include review findings. `proved` excludes outcomes only in the modeled projection. A guard of 0 means no single supporting line.
+- Check `review`, `lookups`, `partitions` and `writes` separately. A write trace shows one possible ordering of two workers on one row. Verify actual dispatch, locks, retries and transaction boundaries before proposing a fix. Do not report candidates as observed bugs or measured improvements.
+- Report the command, version, file and line, assumption, witness and any remaining uncertainty. Use `--flow --dot` instead of `--flow --json` to visualize a focused example.
+
+## 04 / Build and compare trusted inputs
+
+- [First build](https://hgb.dev/#build): `hgb file.rb` emits Blood to stdout. `hgb file.rb -o program` builds a native executable; `./program` runs it. Use a fresh private output directory.
+- [Differential testing](https://github.com/elcuervo/hgb/blob/main/docs/guides/differential-testing.md): `hgb --diff file.rb` executes both CRuby and the compiled program. Use only on trusted, isolated inputs. Compare behavior before benchmarking. `hirb` executes input in the interactive interpreter.

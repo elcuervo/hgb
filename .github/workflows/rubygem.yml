@@ -16,31 +16,29 @@ jobs:
     if: github.event.release.draft == false
     runs-on: ubuntu-24.04
     steps:
-      - name: Download and validate release gems
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b # v1.353.0
+        with:
+          ruby-version: '3.4'
+      - name: Download and validate all release gems before pushing any
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
-          tag="$GITHUB_REF_NAME"
-          [[ "$tag" == v* ]]
-          version=${tag#v}
-          mkdir -p dist
-          gh release download "$tag" --pattern 'hgb-*.gem' --dir dist
-          for platform in arm64-darwin aarch64-linux x86_64-linux; do
-            file="dist/hgb-$platform.gem"
-            test -f "$file"
-            ruby - "$file" "$version" "$platform" <<'RUBY'
-          require "rubygems/package"
-          spec = Gem::Package.new(ARGV.fetch(0)).spec
-          abort "wrong gem version: #{spec.version}" unless spec.version.to_s == ARGV.fetch(1)
-          abort "wrong gem platform: #{spec.platform}" unless spec.platform.to_s == ARGV.fetch(2)
-          RUBY
-          done
+          version=$(ruby tools/release/release.rb version)
+          [[ "$RELEASE_TAG" == "v$version" ]]
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern '*.gem' --pattern 'hgb-*.tar.gz.sha256' --dir "$RUNNER_TEMP/dist"
+          ruby tools/release/release.rb verify-all "$RUNNER_TEMP/dist"
       - name: Publish validated gems
         env:
           GEM_HOST_API_KEY: ${{ secrets.RUBYGEMS_API_KEY }}
         run: |
           set -euo pipefail
-          for platform in arm64-darwin aarch64-linux x86_64-linux; do
-            gem push "dist/hgb-$platform.gem"
+          for file in "$RUNNER_TEMP"/dist/*.gem; do
+            gem push --host https://rubygems.org "$file"
           done

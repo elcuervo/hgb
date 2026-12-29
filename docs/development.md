@@ -17,11 +17,13 @@ Rerun to update. This explicitly builds untagged source. Only use a repository y
 
 For a published stable release, omit `-s -- --source` from the command above. This downloads the latest package without Nix. The package contains the compiler, its private Blood distribution, the Rails host bridge and the sources required for profile builds. The optional viewer is separate. Project linking, `--diff` and Ruby host modes still need Ruby.
 
-To pin a version, use a published tag (replace `v0.1.0` in both places):
+Alternatively, install the native gem with `gem install hgb -v 0.0.1`. The gem contains the same archive and extracts it into `~/.hgb/versions` on first use. It requires `tar` and a writable home, not a separate download. Check `hgb --version` against `gem list hgb`.
+
+To pin the standalone installer, use the same published tag in both places:
 
 ```sh
-curl -fsSL https://github.com/elcuervo/hgb/releases/download/v0.1.0/install.sh \
-  | sh -s -- --version v0.1.0
+curl -fsSL https://github.com/elcuervo/hgb/releases/download/v0.0.1/install.sh \
+  | sh -s -- --version v0.0.1
 export PATH="$HOME/.hgb/bin:$PATH"
 ```
 
@@ -37,9 +39,11 @@ The installer switches `~/.hgb/bin` to the verified package under `~/.hgb/versio
 
 ## Building a release
 
-From the repository root **outside** `nix develop`, run `bash tools/release/package.sh`. Nix fetches the pinned Blood archive and SDK; the host Clang builds hgb without Nix runtime paths. The script tests the release installer, runs a native example and exercises `hirb` in a temporary home before writing the package, checksum and installer to `build/release/`.
+From the repository root **outside** `nix develop`, with Ruby 3.0+ on `PATH`, run `bash tools/release/package.sh`. Nix fetches the pinned Blood archive and SDK; the host Clang builds hgb without Nix runtime paths. The script installs both the standalone archive and the gem in isolated homes, checks their versions, runs a native example and exercises `hirb`. It writes the archive, checksum, installer and platform gem to `build/release/`.
 
 The [release workflow](../.github/workflows/release.yml) runs on packaging and compiler PRs or on demand from **Actions → Release → Run workflow**. It builds and tests natively on macOS 15 (Apple Silicon) and Ubuntu 24.04 (x86-64 and arm64). Older Linux distributions are not covered by release CI.
+
+Each host has one archive, its SHA-256 checksum and one matching native gem. The installer is shared. The gem contains the same single-host archive plus its launchers. The only source files needed at runtime are the host bridge and the subset compiled by profile builds. The compiler source tree, tests, examples, viewer and Blood development guides are not distributed in these packages.
 
 Download the artifact for your platform from the workflow run to smoke-test it without changing your own install. For example, from a checkout on Linux x86-64:
 
@@ -48,7 +52,9 @@ gh run download RUN_ID --name hgb-linux-x86_64 --dir ./release-test
 bash tools/release/smoke.sh ./release-test
 ```
 
-For a release, push a tag such as `v0.1.0` from the commit you want to ship. Configure the repository's `RUBYGEMS_API_KEY` Actions secret with a RubyGems API key that can publish `hgb`; publishing the GitHub release then publishes all three native gems. The gem version follows the tag. GitHub drafts the release only after all three packages pass. Review and publish the draft to make it available to the installer. Tags such as `v0.1.0-rc.1` are marked as prereleases and can be installed by tag without becoming the latest stable release.
+Set the hgb version in `package.blood` and `hgb --version` together. The Nix package and native gems use the manifest version, **not** the Blood toolchain pin. Build and smoke-test before pushing the matching tag (`v0.0.1` for `0.0.1`). A mismatched tag or executable fails packaging.
+
+Configure the repository's `RUBYGEMS_API_KEY` Actions secret with permission to push `hgb`. GitHub drafts the release only after all three platforms pass. Review the archives and native gems before publishing the draft: publication makes the archives available to the installer and triggers the [RubyGems workflow](../.github/workflows/rubygem.yml).
 
 ## Enter the development shell
 
