@@ -305,17 +305,34 @@ let rows = [],
   idx = 0;
 const sel = $("#results select"),
   dots = $("#dots"),
-  metrics = [...document.querySelectorAll("#benchmarks button")];
+  metrics = [...document.querySelectorAll("#results .tools button")],
+  measurements = [...document.querySelectorAll("#measurements > div")],
+  notes = [
+    "Median of 15 launches per engine, in rotating order. Includes startup, excludes compilation.",
+    "Unstripped native executables. CRuby runs the source file directly, so there’s no application binary to compare.",
+    "Median peak resident memory across 15 launches per engine, including the runtime.",
+  ];
 async function loadBenchmarks() {
-  const response = await fetch("native.csv");
-  if (!response.ok) throw new Error("Native benchmark data unavailable");
-  rows = (await response.text())
-    .trim()
-    .split(/\r?\n/)
-    .slice(1)
-    .map((row) => row.split(","));
-  idx = rows.findIndex((r) => r[0] === "bm_fib");
-  rows.forEach(([n], i) => {
+  const response = await fetch("native.csv?v=three-way");
+  if (!response.ok) throw new Error("Benchmark data unavailable");
+  const [header, ...lines] = (await response.text()).trim().split(/\r?\n/);
+  const columns = header.split(",");
+  rows = lines.map((line) => {
+    const cells = line.split(",");
+    const values = (suffix, engines) => engines.map((engine) => {
+      const value = Number(cells[columns.indexOf(`${engine}_${suffix}`)]);
+      if (!(value > 0 && Number.isFinite(value))) throw new Error("Invalid measurement");
+      return value;
+    });
+    const all = ["hgb", "spinel", "ruby"];
+    const data = [values("ms", all), values("bytes", all.slice(0, 2)), values("rss_bytes", all)];
+    return {
+      name: cells[0], data,
+      ratios: data.map(([hgb, spinel, ruby = Infinity]) => min(spinel, ruby) / hgb),
+    };
+  });
+  idx = rows.findIndex((r) => r.name === "bm_fib");
+  rows.forEach(({name: n}, i) => {
     sel.add(new Option(n, i));
     let b = document.createElement("button");
     b.title = n;
@@ -331,32 +348,33 @@ function choose(i) {
   sel.value = i;
   figures[2].dirty = true;
   if (!halt) figures[2].k = 0.8;
-  let k = 1 + metric * 2,
-    a = +rows[i][k],
-    b = +rows[i][k + 1],
-    wins = 0;
+  const row = rows[i], values = row.data[metric], largest = max(...values);
+  $("#benchmark-source").href =
+    `https://github.com/matz/spinel/blob/955e161b4b8b7ddd0b366c81505caae6a6588631/benchmark/${row.name}.rb`;
+  let wins = 0;
   rows.forEach((r, j) => {
-    let win = +r[k] < +r[k + 1];
+    const win = r.ratios[metric] > 1;
     wins += win;
     dots.children[j].className = win ? "red" : "";
     dots.children[j].setAttribute("aria-current", i === j);
   });
-  $("#legend").textContent =
-    "Red marks the " +
-    wins +
-    " programs where hgb " +
-    ["ran faster", "produced a smaller binary", "used less peak memory"][
-      metric
-    ] +
-    ".";
-  let fmt = (v) =>
-    metric ? (v / 1024).toFixed(1) + " KiB" : v.toFixed(3) + " ms";
-  $("#va").textContent = fmt(a);
-  $("#vb").textContent = fmt(b);
-  $("#ba").style.width = (a / max(a, b)) * 100 + "%";
-  $("#bb").style.width = (b / max(a, b)) * 100 + "%";
-  $("#ratio").textContent = metric ? "" : a === b ? "Equal time" :
-    `${a < b ? "hgb" : "Spinel"} ${(max(a, b) / min(a, b)).toFixed(2)}× as fast`;
+  const best = ["shortest time", "smaller binary", "lowest peak memory"][metric];
+  $("#legend").textContent = `Red: hgb had the ${best} on ${wins} of ${rows.length} programs.`;
+  $("#measurement-note").textContent = notes[metric];
+  measurements.forEach((group, j) => {
+    group.hidden = j >= values.length;
+    if (group.hidden) return;
+    const value = values[j];
+    group.querySelector(".end").textContent = metric === 0
+      ? `${value.toFixed(3)} ms`
+      : metric === 1 ? `${(value / 1024).toFixed(1)} KiB` : `${(value / 1048576).toFixed(2)} MiB`;
+    group.querySelector(".track div").style.width = `${100 * value / largest}%`;
+    if (j) {
+      const ratio = (value / values[0]).toFixed(2);
+      group.querySelector(".relative").textContent =
+        `${ratio}× hgb ${["time", "size", "memory"][metric]}`;
+    }
+  });
 }
 metrics.forEach(
   (b, j) =>
@@ -509,12 +527,11 @@ function forge(t, p, k) {
 function terrain(t, p, k) {
   if (!rows.length) return;
   let focus,
-    column = 1 + 2 * metric,
     phase = p * 6 + t * 0.75;
   ink.transform(1, -0.1, 0, 1, 0, 0);
   for (let j = 0; j < rows.length; j++) {
     let i = (j + idx + Math.ceil(rows.length / 2)) % rows.length,
-      ratio = +rows[i][column + 1] / +rows[i][column];
+      ratio = rows[i].ratios[metric];
     let base = -40 + j * 1.95,
       offset = sin(j * 0.21 + phase) * 45 + cos(i * 13) * 28;
     let amp = 17 + min(66, abs(Math.log2(ratio)) * 20) + k * 32,

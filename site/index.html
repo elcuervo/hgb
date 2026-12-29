@@ -10,8 +10,8 @@
       name="description"
       content="hgb is an experimental ahead-of-time (AOT) compiler for Ruby. Compile a subset of Ruby to optimized native executables and catch unreachable branches and type errors before running your code."
     />
-    <link rel="stylesheet" href="style.css" />
-    <script defer src="site.js"></script>
+    <link rel="stylesheet" href="style.css?v=three-way" />
+    <script defer src="site.js?v=three-way"></script>
     <script type="module" src="lab.js"></script>
   </head>
   <body>
@@ -42,7 +42,7 @@
           <a class="primary" href="#install">Install hgb</a>
           <a href="#visibility">Explore the compiler</a>
         </div>
-        <a class="speed-link" href="#benchmarks">2.23× as fast as Spinel on 75 benchmarks <span>· geometric mean</span></a>
+        <a class="speed-link" href="#benchmarks">2.55× vs Spinel · 40.64× vs CRuby <span>· 75 programs, geometric mean</span></a>
       </div>
       <div class="line bar">
         <span>01 / Hemoglobin</span
@@ -418,47 +418,54 @@ hgb fib.rb -o fib
     </article>
     <article id="benchmarks">
       <div>
-        <span class="label">Execution speed / 75 native programs</span>
-        <h2><em>2.23×</em><br />as fast as Spinel.</h2>
+        <span class="label">Execution speed / 75 Ruby programs</span>
+        <h2><em>2.55×</em> vs Spinel<br /><em>40.64×</em> vs CRuby</h2>
         <canvas
           width="448"
           height="262"
           role="img"
-          aria-label="Seventy-five ridges respond to the selected benchmark and metric"
+          aria-label="One ridge per program, comparing hgb with the best other result for the selected metric."
         ></canvas>
         <p>
-          hgb ran faster on 54 of 75 programs. It produced smaller binaries
-          and used less peak memory on all 75. Both compilers matched
-          CRuby’s stdout on every program.
+          hgb ran faster than Spinel on 72 of 75 programs and faster than
+          CRuby on all 75. Both compilers matched CRuby’s stdout on every
+          unmodified program. Spinel led on Ackermann, Splay and Tarai.
         </p>
-        <small
-          >Geometric mean speedup · Apple M5 Pro · macOS arm64 · 15 runs per
-          binary. Timings include startup and exclude compilation. Launch
-          order affected short runs.</small
-        ><a href="https://github.com/elcuervo/hgb/blob/main/docs/performance.md"
-          >Read the methodology</a
-        >
-        · <a href="native.csv">CSV</a>
+        <small>Geometric means of per-program speed ratios on an Apple M5 Pro,
+          macOS arm64. Spinel 2026.12.22.1 and CRuby 4.0.10 without JIT.
+          Short runs are sensitive to startup costs.</small>
+        <a href="https://github.com/elcuervo/hgb/blob/main/docs/performance.md#full-native-comparison-2026-12-29"
+          >Read the methodology</a>
+        · <a href="native.csv?v=three-way">Download CSV</a>
       </div>
       <div id="results" hidden>
-        <p>Pick a program to compare the two executables. Times are medians
-          of 15 launches, including startup.</p>
+        <p>Choose a program to compare hgb, Spinel and CRuby.</p>
         <div class="line tools">
           <button aria-pressed="true">Time</button
           ><button aria-pressed="false">Binary size</button
           ><button aria-pressed="false">Peak memory</button>
         </div>
-        <div id="dots"></div>
+        <div id="dots" role="group" aria-label="Benchmark programs"></div>
         <small id="legend"></small>
         <div class="line">
-          <select aria-label="Benchmark program"></select
-          ><span class="end" id="ratio"></span>
+          <select aria-label="Benchmark program"></select>
+          <a class="end" id="benchmark-source">Ruby source ↗</a>
         </div>
-        <br />
-        <div class="line">hgb<span class="end" id="va"></span></div>
-        <div class="track"><div class="red" id="ba"></div></div>
-        <div class="line">Spinel<span class="end" id="vb"></span></div>
-        <div class="track"><div id="bb"></div></div>
+        <div id="measurements" aria-live="polite" aria-atomic="true">
+          <div>
+            <div class="line">hgb<span class="end"></span></div>
+            <div class="track"><div class="red"></div></div>
+          </div>
+          <div>
+            <div class="line">Spinel<span class="relative"></span><span class="end"></span></div>
+            <div class="track"><div></div></div>
+          </div>
+          <div>
+            <div class="line">CRuby<span class="relative"></span><span class="end"></span></div>
+            <div class="track"><div></div></div>
+          </div>
+        </div>
+        <small id="measurement-note"></small>
       </div>
     </article>
     <article id="subset">

@@ -134,9 +134,16 @@ blood build hgb.main -o hgb
 
 ## 04 / Native benchmarks
 
-In the [75-program comparison](https://hgb.dev/#benchmarks), hgb ran **2.23× as fast as Spinel** by geometric mean. Both matched CRuby’s stdout on all 75 programs. hgb had a lower median launch time on 54 and smaller binaries and lower peak memory on all 75. Launch order affected the short programs.
+On [75 unmodified Ruby programs](https://hgb.dev/#benchmarks), hgb ran **2.55× as fast as Spinel** and **40.64× as fast as CRuby** by geometric mean. Both compilers matched CRuby’s stdout on every program.
 
-Apple M5 Pro · macOS arm64 · 15 launches per program · startup included, compilation excluded. [Methodology, memory and runtime throughput ↗](docs/performance.md#full-native-comparison-2026-12-29)
+| Compared with | Faster launches for hgb | Lower peak memory for hgb |
+| --- | ---: | ---: |
+| Spinel 2026.12.22.1 | 72/75 | 75/75 |
+| CRuby 4.0.10, no JIT | 75/75 | 74/75 |
+
+Spinel led on `bm_ackermann`, `bm_splay` and `bm_tarai`. Four timing pairs were within 5%. hgb produced smaller binaries than Spinel on all 75.
+
+Apple M5 Pro · macOS arm64 · median of 15 launches per engine in rotating order · startup included, compilation excluded. [Per-program CSV](site/native.csv) · [Methodology and throughput ↗](docs/performance.md#full-native-comparison-2026-12-29)
 
 [Shipping over HTTP](docs/performance.md#shipping-over-loopback-http) measures five Rack routes over loopback with a fresh Blood interpreter or CRuby process per request. It reports median latency, p95 and requests per second separately from native AOT performance.
 

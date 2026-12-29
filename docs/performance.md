@@ -6,7 +6,7 @@ Status: current methodology and recorded results. For the complete historical lo
 
 - Compare against CRuby 4 on identical trusted input.
 - Run output/exit preflight before timing; failed comparisons are not timed.
-- Current runs: [hgb `8aff014aed`](https://github.com/elcuervo/hgb/commit/8aff014aed), built with `blood build hgb.main --release`, Blood 0.0.26, Apple clang 21 and CRuby 4.0.10 on an Apple M5 Pro (macOS arm64). The earlier scalar emission and scaled comparisons used Blood 0.0.25.
+- Unless noted, [hgb `8aff014aed`](https://github.com/elcuervo/hgb/commit/8aff014aed), built with `blood build hgb.main --release`, Blood 0.0.26, Apple clang 21 and CRuby 4.0.10 on an Apple M5 Pro (macOS arm64). The earlier scalar emission and scaled comparisons used Blood 0.0.25.
 - For paired executable timing, compile once, then measure separately from compilation. Unless noted, use Hyperfine 2.0.0 without a shell, three warmups and 15 measured launches including startup.
 - Report raw medians and ratios; small differences are sensitive to startup and noise. Observed wins are not a guarantee for every machine or run.
 - Never pass untrusted programs to hgb, `--diff`, or the benchmark harnesses. Use fresh output directories and isolated environments for corpus harnesses.
@@ -75,30 +75,40 @@ Before/after: median of 30 launches per binary, 15 in each order with three warm
 
 ## Full native comparison (2026-12-29)
 
-[All 75 native pairs](../site/native.csv) come from a single run of [Spinel 2026.12.22.1](https://github.com/matz/spinel/tree/955e161b4b8b7ddd0b366c81505caae6a6588631/benchmark) against hgb `8aff014aed`. No local programs, scaled inputs, skips or replacement timings. Both compilers matched CRuby 4.0.10 stdout byte for byte and exited successfully. Stderr also matched except for `bm_sort_by`, whose variable timings were checked for the expected format and input sizes.
+[All 75 measurements](../site/native.csv) come from one run of every `bm_*.rb` in [Spinel 2026.12.22.1](https://github.com/matz/spinel/tree/955e161b4b8b7ddd0b366c81505caae6a6588631/benchmark) with [hgb `080510ce1f`](https://github.com/elcuervo/hgb/commit/080510ce1f) and regular CRuby 4.0.10 (`--disable-gems`, no JIT). The host was an Apple M5 Pro running macOS 27.3.1 arm64, with Blood 0.0.26 and Apple Clang 21. No local programs, scaled inputs, skips or replacement timings. Both compilers matched CRuby stdout byte for byte and exited successfully. Stderr also matched except for `bm_sort_by`, whose variable timings were checked for format and input sizes.
 
-| 75 unmodified programs | hgb | Spinel | Lower for hgb |
+| 75 unmodified programs | hgb | Spinel | CRuby |
 | --- | ---: | ---: | ---: |
-| Sum of median launch times | 695.128 ms | 2,421.426 ms | 54/75 |
-| Median executable | 148.3 KiB | 361.4 KiB | 75/75 |
+| Geometric mean of time / hgb time | 1.00× | 2.55× | 40.64× |
+| Median program launch time | 2.429 ms | 10.182 ms | 184.149 ms |
+| Sum of median launch times | 940.817 ms | 2,944.262 ms | 58,692.008 ms |
+| Median peak RSS | 1.77 MiB | 2.09 MiB | 11.16 MiB |
+| Median executable | 148.3 KiB | 361.4 KiB | — |
 | Combined executable size | 11.87 MiB | 24.82 MiB | — |
-| Median peak RSS | 1.77 MiB | 2.11 MiB | 75/75 |
 
-The geometric mean of **Spinel time / hgb time** was **2.23×** and the median ratio **1.50×**. Each program has equal weight. Six pairs were within 5% of parity. File sizes are unstripped. Peak RSS is the median of 15 process peaks per executable, then the median across programs.
+hgb had lower launch medians than Spinel on **72/75** programs and CRuby on **75/75**. Spinel led on `bm_ackermann` (31.159 vs 33.445 ms), `bm_tarai` (18.194 vs 19.487 ms) and `bm_splay` (9.376 vs 9.400 ms). Four Spinel/hgb ratios were within 5% of parity, including `bm_splay`. Small differences can change direction across runs.
 
-**Launch order affected the result.** The runner timed hgb first. In 19 of the 21 pairs where Spinel was faster, both medians were below 2.5 ms. Retiming those 21 pairs with the same binaries in reverse order (three warmups and 15 launches each) changed all 21 winners. The CSV retains the first run. This selective recheck does not establish a win rate in reverse order across the whole suite.
+hgb produced smaller unstripped executables and had lower peak resident memory than Spinel on all 75. Only `bm_csv_build` used more peak memory with hgb than with CRuby. CRuby runs the source directly, so there is no corresponding application executable.
+
+**Launch order matters.** The [previous comparison](https://github.com/elcuervo/hgb/blob/f1f39f5dbd/site/native.csv) always launched hgb first. This run rotated hgb → Spinel → CRuby by one position in each of three Hyperfine 2.0.0 batches per program. Each engine had one warmup and five measured launches in each position. The CSV reports the median of all 15 wall times and the median of all 15 process peaks. Timings include startup but exclude compilation. Each program has equal weight in the geometric mean of paired time ratios, not a ratio of totals. Differences between runs cannot isolate compiler changes.
 
 The benchmark name is not necessarily the operation being timed. For example, `hgb --inspect bm_range_each.rb --optimizations` reports an exact checked sum of 1,499,999,997 for 500 million terms. `bm_getivar_module`, `bm_send_bmethod` and `bm_throw` also trigger loop reductions. To measure dispatch rather than launch cost, compare multiple input sizes with a runtime-dependent result and check the generated code before attributing a difference to individual field reads or calls.
 
-The [previous run](https://github.com/elcuervo/hgb/blob/b2d885ac01/site/native.csv) used Blood 0.0.25 and recorded a 2.47× geometric mean and 71 lower hgb launch times. Even Spinel's sum changed from 4,565.614 to 2,421.426 ms. Use the matched builds below, not the difference between those runs, to assess the merge.
+### Isolating the paired XOR reduction
+
+In a separate before/after check with the runtime argument `600000`, `bm_setivar` went from 3.968 to 1.222 ms and `bm_structaset` from 3.954 to 1.211 ms. Both builds matched CRuby. Each median covers 16 launches, eight in each order with two warmups per order. These scaled runs are **not** part of the 75-program comparison. With an odd accumulator, [pairing identical XOR updates](guides/optimizations.md) eliminates half of the counter values and combines the other updates into one checked addition per even counter. This is not the cost of a general Ruby field write.
+
+### Reproduce the full comparison
 
 To reproduce with the pinned, trusted Spinel checkout in `$SPINEL_ROOT` and Hyperfine 2, run from the hgb root in Bash:
 
 ```bash
 out=$(mktemp -d)
-files=("$SPINEL_ROOT"/benchmark/bm_*.rb)
-names=("${files[@]##*/}")
-ruby --disable-gems bench/harnesses/spinel.rb ./hgb "$SPINEL_ROOT" "$out/pairs" "${names[@]%.rb}"
+blood build hgb.main --release -o "$out/hgb"
+unset RUBYOPT RUBY_YJIT_ENABLE RUBY_ZJIT_ENABLE
+# Use a private environment: bm_io_wordcount creates and removes this fixed path.
+test ! -e /tmp/spinel_io_wf.txt && test ! -L /tmp/spinel_io_wf.txt || exit 1
+ruby --disable-gems bench/harnesses/spinel.rb "$out/hgb" "$SPINEL_ROOT" "$out/results" --ruby
 ```
 
 ### Matched builds before and after the merge
@@ -121,14 +131,14 @@ We built `b2d885ac01` and `8aff014aed` with Blood 0.0.26 and default passes. Bot
 
 ### Throughput with runtime inputs
 
-The [paired harness](../bench/README.md#native-throughput-versus-spinel) checks both executables against CRuby at 1, 4 and 12 million iterations. It alternates launch order and fits a separate startup intercept for each compiler and round. These are median slopes over 12 rounds after two warmups, seed 17. The last column is the median and middle half of **paired differences**, not a confidence interval.
+The [throughput harness](../bench/README.md#native-throughput-versus-spinel) checked both executables against CRuby at 1, 4 and 12 million iterations. This separate run includes the bounded residue optimization in `45835569de`, not the later paired XOR optimization. It rotated launch order and fitted a separate startup intercept for each engine and round. These are median slopes over 12 rounds after two warmups, seed 17. The last column is the median and middle half of **paired differences**, not a confidence interval.
 
-| Loop | hgb ns/iteration | Spinel ns/iteration | hgb − Spinel, ns/iteration |
-| --- | ---: | ---: | ---: |
-| Two dependent fields on a mutable receiver | 0.681 | 0.894 | −0.211 [−0.228, −0.174] |
-| Multiply, XOR and remainder | 3.560 | 3.248 | +0.300 [+0.236, +0.482] |
+| Loop | hgb ns/iteration | Spinel ns/iteration | CRuby ns/iteration | hgb − Spinel, ns/iteration |
+| --- | ---: | ---: | ---: | ---: |
+| Two dependent fields on a mutable receiver | 0.699 | 0.895 | 36.301 | −0.198 [−0.219, −0.160] |
+| Multiply, XOR and remainder | 1.814 | 3.264 | 22.472 | −1.444 [−1.534, −1.347] |
 
-At 12 million iterations the integer loop took 44.75 ms for hgb and 41.41 ms for Spinel. This measures the optimized loop as a whole, not the cost of any one instruction.
+At 12 million iterations the integer loop took 24.04 ms for hgb, 41.37 ms for Spinel and 276.60 ms for CRuby. The previous hgb build took 44.89 ms in the same run. This measures the optimized loop as a whole, not the cost of any one instruction.
 
 ### Indexed arithmetic
 

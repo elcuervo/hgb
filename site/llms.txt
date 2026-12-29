@@ -27,5 +27,7 @@
 
 ## 04 / Build and compare trusted inputs
 
+- [Native benchmarks](https://hgb.dev/#benchmarks): on 75 unmodified Spinel programs, hgb ran 2.55× as fast as Spinel and 40.64× as fast as CRuby without JIT by geometric mean. Apple M5 Pro, 15 launches per engine, startup included. [Per-program data](https://hgb.dev/native.csv) and [methodology](https://github.com/elcuervo/hgb/blob/main/docs/performance.md#full-native-comparison-2026-12-29).
+
 - [First build](https://hgb.dev/#build): `hgb file.rb` emits Blood to stdout. `hgb file.rb -o program` builds a native executable; `./program` runs it. Use a fresh private output directory.
 - [Differential testing](https://github.com/elcuervo/hgb/blob/main/docs/guides/differential-testing.md): `hgb --diff file.rb` executes both CRuby and the compiled program. Use only on trusted, isolated inputs. Compare behavior before benchmarking. `hirb` executes input in the interactive interpreter.

@@ -109,7 +109,7 @@ Set `HGB_CACHE=0` to force a fresh build. To clear the cache, remove `${XDG_CACH
 
 ## Website
 
-The [hgb website](https://hgb.dev/) uses plain HTML, CSS and JavaScript in [`site/`](../site/). Its compiler tour uses inline SVG and selectable text. The benchmark chart reads [recorded pairs](../site/native.csv); see [performance](performance.md) for the timing and size methodology. Build the browser tools and serve `site/` over HTTP:
+The [hgb website](https://hgb.dev/) uses plain HTML, CSS and JavaScript in [`site/`](../site/). Its compiler tour uses inline SVG and selectable text. The benchmark chart reads [recorded hgb, Spinel and CRuby results](../site/native.csv); see [performance](performance.md) for the timing and size methodology. Build the browser tools and serve `site/` over HTTP:
 
 ```sh
 nix build .#web-demo --out-link site/wasm

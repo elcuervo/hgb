@@ -824,6 +824,24 @@ h1 em {
 #benchmarks h2 {
   font-size: clamp(36px, 4.35vw, 72px);
 }
+#measurements {
+  margin-top: 28px;
+}
+#measurements .line {
+  gap: 4px 12px;
+}
+#measurements .relative {
+  color: var(--dim);
+}
+#measurements .track div {
+  min-width: 1px;
+}
+#measurements > :last-child .track div {
+  color: var(--dim);
+}
+#results .tools {
+  gap: 8px 20px;
+}
 #proof .line,
 #hirb .line {
   gap: 10px 20px;
