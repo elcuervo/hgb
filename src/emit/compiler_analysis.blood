@@ -377,10 +377,18 @@ priv fn emitter_reduce(mut e: Emitter, p: Program, types: Vec<Type>, condition: 
     invalidate(mut e.passes)
 }
 
-priv fn emitter_loop_test(mut e: Emitter, p: Program, types: Vec<Type>, condition: u64, until: bool, reclaim: bool) {
+priv fn emitter_loop_test(mut e: Emitter, p: Program, types: Vec<Type>, condition: u64, until: bool, reclaim: bool, folding: Option<ScanFold>) {
     emitter_line(mut e, "while true {")
     e.depth += 1
     if reclaim { emitter_line(mut e, "collections.strings.truncate(strings$condition)") }
+    // The scan's backedge also consumes the bound. Evaluate it once, not
+    // as a single-use operand of the comparison.
+    if folding is .Some(scan) && scan.id == condition {
+        let bound = scan.bound
+        if !scalar_line(mut e, p, bound, "let t$bound = ", "") { emitter_expr(mut e, p, types, bound) }
+        emitter_line(mut e, "if v${scan.counter} >= t$bound { break }")
+        return
+    }
     emit_condition(mut e, p, types, condition, if until { "if " } else { "if !" }, " { break }")
 }
 

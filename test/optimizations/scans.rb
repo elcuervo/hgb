@@ -78,6 +78,22 @@ Dir.mktmpdir('hgb-scans') do |dir|
     p run([4611686018427387904], 3, -9223372036854775808)
     p run([9223372036854775807, 1], 1, -9223372036854775808)
     p run([-7, 7], 6, 5)
+    # The entry test and the translated backedge share a computed bound.
+    def rounds_after(values, start, limit)
+      total = 0
+      r = 0
+      while r < limit - start
+        i = 0
+        while i < values.length
+          total += values[i]
+          i += 1
+        end
+        r += 1
+      end
+      p total, r
+    end
+    rounds_after([2, -1], 4, 9)
+    rounds_after([2, -1], 5, 3)
     r = -2
     n = 14
     while r < 3

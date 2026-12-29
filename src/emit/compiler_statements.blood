@@ -214,7 +214,7 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                 // Reductions introduce new checked arithmetic outside the
                 // output proof. Emit these scalar loops in source order.
                 if e.output.guarded {
-                    emitter_loop_test(mut e, p, types, condition, until, false)
+                    emitter_loop_test(mut e, p, types, condition, until, false, .None)
                     continue
                 }
                 if !until && e.wide.slots.is_empty() &&
@@ -419,7 +419,14 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                 }
                 let reclaim = e.collections && transient_strings(p, types, stmts, at)
                 if reclaim { emitter_line(mut e, "let strings$condition = collections.strings.len()") }
-                emitter_loop_test(mut e, p, types, condition, until, reclaim)
+                if folding.is_none() && e.arrays && e.wide.slots.is_empty() &&
+                        scan_fold(p, types, stmts, at) is .Some(scan) {
+                    let enabled = e.passes.opts.reduction
+                    let apply = choose_pass(mut e.passes, p, condition, "reduction", enabled, true)
+                    if e.passes.opts.explain { e.passes.report.push("read-only integer scan, checked translation of all prefixes\n") }
+                    if apply { folding = .Some(scan) }
+                }
+                emitter_loop_test(mut e, p, types, condition, until, reclaim, folding)
                 if rewind.active {
                     for slot in rewind.carried {
                         emitter_line(mut e, "if v$slot >= arrays$condition {")
@@ -437,17 +444,10 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                     emit_batch_mark(mut e)
                 }
                 loop_guard(mut e.passes, p, condition, until)
-                if folding.is_none() && e.arrays && e.wide.slots.is_empty() &&
-                        scan_fold(p, types, stmts, at) is .Some(scan) {
-                    let enabled = e.passes.opts.reduction
-                    let apply = choose_pass(mut e.passes, p, condition, "reduction", enabled, true)
-                    if e.passes.opts.explain { e.passes.report.push("read-only integer scan, checked translation of all prefixes\n") }
-                    if apply {
-                        folding = .Some(scan)
-                        emitter_line(mut e, "let before$condition = v${scan.total}")
-                        emitter_line(mut e, "let low$condition = before$condition")
-                        emitter_line(mut e, "let high$condition = before$condition")
-                    }
+                if folding is .Some(scan) && scan.id == condition {
+                    emitter_line(mut e, "let before$condition = v${scan.total}")
+                    emitter_line(mut e, "let low$condition = before$condition")
+                    emitter_line(mut e, "let high$condition = before$condition")
                 }
             },
             .Break => emitter_line(mut e, "break"),
