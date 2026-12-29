@@ -8,14 +8,15 @@ hgb checks a [subset of Ruby](docs/ruby-subset.md) for unreachable branches and 
 
 ## 02 / Install
 
-The native gem bundles `hgb`, `hirb` and the matching Blood toolchain. For a published release:
+**[RubyGems](https://rubygems.org/gems/hgb) · Ruby 3.0+**  
+RubyGems selects the native package for your platform. It includes `hgb`, `hirb` and the matching Blood toolchain.
 
 ```sh
 gem install hgb
 hgb --version
 ```
 
-Or install the latest published binary directly:
+**Standalone installer · no Ruby required**
 
 ```sh
 curl -fsSL https://hgb.dev/install.sh | sh

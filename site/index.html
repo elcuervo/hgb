@@ -175,14 +175,20 @@
           aria-label="A capsule opens to reveal tumbling red blood cells"
         ></canvas>
         <p>
-          The native package includes the compiler, the Blood toolchain
+          Both installation methods include the compiler, the Blood toolchain
           and <a href="#hirb">hirb</a>, an interactive Ruby console.
         </p>
-        <a href="install.sh">Read the installer</a>
+        <a href="https://rubygems.org/gems/hgb">View on RubyGems</a>
       </div>
       <div>
         <div class="line tools">
-          Terminal · latest published binary<button class="end" data-copy="cmd">Copy commands</button>
+          RubyGems · Ruby 3.0+<button class="end" data-copy="gem-cmd">Copy commands</button>
+        </div>
+        <pre id="gem-cmd">gem install hgb
+hgb --version</pre>
+        <small>RubyGems selects the native package for your platform.</small>
+        <div class="line tools">
+          Standalone · no Ruby needed<button class="end" data-copy="cmd">Copy commands</button>
         </div>
         <pre id="cmd">
 curl -fsSL https://hgb.dev/install.sh | sh &amp;&amp;
@@ -190,8 +196,8 @@ export PATH="$HOME/.hgb/bin:$PATH" &amp;&amp;
 hgb --version</pre
         >
         <small
-          >Requires a <a href="https://github.com/elcuervo/hgb/releases">published release</a>.
-          The installer checks the archive’s SHA-256 before switching versions.
+          >The <a href="install.sh">installer</a> verifies the
+          <a href="https://github.com/elcuervo/hgb/releases">release archive</a>’s SHA-256.
           Add the export line to your shell profile to keep hgb on your path.</small
         >
         <small
