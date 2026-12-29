@@ -4,8 +4,6 @@ const $ = (s) => document.querySelector(s),
   W = cv.width,
   H = cv.height,
   buf = document.createElement("canvas");
-buf.width = W;
-buf.height = H;
 const g = buf.getContext("2d", { willReadFrequently: true });
 const { sin, cos, PI, exp, sqrt, abs, min, max, floor, hypot } = Math,
   T = PI * 2,
@@ -23,14 +21,16 @@ let x = 0,
   age = 99,
   last = 0,
   halt = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const mobileQuery = matchMedia("(max-width: 800px), (pointer: coarse)");
+let mobile = mobileQuery.matches;
 const screen = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5],
   grain = new Uint8Array(W * H);
 for (let i = 0; i < grain.length; i++)
   grain[i] = screen[(i % 4) + 4 * (((i / W) | 0) % 4)] * 14 + floor(25 * rnd());
 function printInk() {
-  let im = g.getImageData(0, 0, W, H),
+  let im = g.getImageData(0, 0, buf.width, buf.height),
     v = im.data;
-  for (let j = 0, i = 0; j < grain.length; j++, i += 4) {
+  for (let j = 0, i = 0; i < v.length; j++, i += 4) {
     let a = v[i],
       d = grain[j],
       red = a > d,
@@ -65,10 +65,33 @@ function debris(h, n) {
   }
   g.globalAlpha = 1;
 }
-const dust = Array.from({ length: 12600 }, () => {
-  let k = rnd();
-  return [k, 2 * PI * rnd(), rnd() - 0.5, rnd(), rnd()];
-});
+const diskSeed = seed;
+let dust;
+function prepareDisk() {
+  // Keep the same orbit coordinates and four-pixel dither grid at either size.
+  const scale = mobile ? 0.8 : 1;
+  cv.width = buf.width = W * scale;
+  cv.height = buf.height = H * scale;
+  g.scale(scale, scale);
+  seed = diskSeed;
+  dust = Array.from({ length: mobile ? 3600 : 12600 }, () => {
+    const u = rnd(),
+      angle = T * rnd() + u * 6,
+      z = rnd() - 0.5,
+      width = (0.96 + 1.65 * rnd()) * (mobile ? 1.4 : 1),
+      c = rnd();
+    return {
+      u,
+      angle,
+      width,
+      color: c > 0.95 ? "#eb0000" : c > 0.75 ? "#880000" : "#430000",
+      radius: 85 + u * u * 269,
+      speed: 1.7 / (0.42 + u * u * 3),
+      height: z * (7 + u * 32),
+      halo: u * u * 145 + z * 10,
+    };
+  });
+}
 
 // Accretion disk and gravitational collapse
 function sink() {
@@ -77,7 +100,10 @@ function sink() {
   g.rotate(-0.48 + 0.16 * x + 0.08 * sin(0.54 * t));
   cells(false, inwards, hit);
   let tilt = 0.245 + 0.14 * y + 0.095 * sin(0.95 * t),
-    R = 73 + 4 * sin(3 * t) - 48 * inwards + 31 * hit;
+    R = 73 + 4 * sin(3 * t) - 48 * inwards + 31 * hit,
+    half = dust.length / 2,
+    dilation = 1 - 0.79 * inwards + 0.32 * hit,
+    orbit = t + 1.35 * inwards;
   for (let layer = 0; layer < 2; layer++) {
     if (layer) {
       g.fillStyle = "#000";
@@ -88,27 +114,27 @@ function sink() {
         ring(R + i * 0.84, "rgb(" + floor(244 * exp(-i * 0.14)) + ",0,0)", 1.2);
     }
     g.globalCompositeOperation = "lighter";
-    for (let i = layer * 6300; i < (layer + 1) * 6300; i++) {
-      let [u, a, z, b, c] = dust[i],
-        r = (85 + u * u * 269) * (1 - 0.79 * inwards + 0.32 * hit),
-        speed = 1.7 / (0.42 + u * u * 3);
-      a += speed * (t + 1.35 * inwards) + u * 6;
-      let s = sin(a),
+    for (let i = layer * half; i < (layer + 1) * half; i++) {
+      let particle = dust[i],
+        u = particle.u,
+        r = particle.radius * dilation,
+        a = particle.angle + particle.speed * orbit,
+        s = sin(a),
         l = cos(a),
         a1 = r * l,
         depth = 1 / (1 - r * s * 0.00125);
       let bend = max(0, 1 - (a1 / (R * 1.6)) ** 2);
-      let v = r * s * tilt + z * (7 + u * 32) + sin(r * 0.16 - t * 3) * 3;
+      let v = r * s * tilt + particle.height + sin(r * 0.16 - t * 3) * 3;
       if (layer === 0) v -= bend * (R * 1.18 + u * 18) * (0.4 + 0.6 * abs(s));
       else v += bend * (R * 0.62 + u * 21) * (0.55 + 0.45 * abs(s));
       let px = a1 * depth,
         py = v * depth;
       if (layer && px * px + py * py < R * R * 0.7) continue;
-      let width = (0.96 + 1.65 * b) * depth;
-      g.fillStyle = c > 0.95 ? "#eb0000" : c > 0.75 ? "#880000" : "#430000";
+      let width = particle.width * depth;
+      g.fillStyle = particle.color;
       g.fillRect(px, py, width * (1.32 + inwards * 2), width);
-      if (layer === 0 && u < 0.7) {
-        let f = R + u * u * 145 + z * 10;
+      if (layer === 0 && !mobile && u < 0.7) {
+        let f = R + particle.halo;
         g.fillStyle = "#450000";
         g.fillRect(f * l, f * s * (s < 0 ? 1 : 0.36), 1.7, 1.5);
       }
@@ -116,11 +142,18 @@ function sink() {
     g.globalCompositeOperation = "source-over";
   }
   cells(true, inwards, hit);
-  debris(age - 0.6, 430);
+  debris(age - 0.6, mobile ? 180 : 430);
 }
 
 // Cache projected red cell surfaces by tilt
-const atlas = [];
+const atlas = [],
+  meridians = 420,
+  circleX = new Float64Array(meridians),
+  circleY = new Float64Array(meridians);
+for (let i = 0; i < meridians; i++) {
+  circleX[i] = cos((T * i) / meridians);
+  circleY[i] = sin((T * i) / meridians);
+}
 function cellFrame(i) {
   if (atlas[i]) return atlas[i];
   let c = document.createElement("canvas");
@@ -139,11 +172,12 @@ function cellFrame(i) {
       f = 0.115 + 0.62 * r * r - 0.42 * r ** 4,
       z = h * f;
     let nz = h,
-      nr = r * f - h * h * (1.24 * r - 1.68 * r ** 3);
-    for (let l = 0; l < 420; l++) {
-      let w = (T * l) / 420,
-        A = cos(w),
-        B = sin(w),
+      nr = r * f - h * h * (1.24 * r - 1.68 * r ** 3),
+      normal = sqrt(nr * nr + nz * nz),
+      shade = 30 + 32 * r ** 8 - 107 * exp(-r * r * 6);
+    for (let l = 0; l < meridians; l++) {
+      let A = circleX[l],
+        B = circleY[l],
         X = 43 + r * A * 41,
         Y = 43 + (r * B * q - z * s) * 41,
         Z = r * B * s + z * q;
@@ -154,9 +188,8 @@ function cellFrame(i) {
         (-0.39 * nr * A -
           0.62 * (nr * B * q - nz * s) +
           0.66 * (nr * B * s + nz * q)) /
-        sqrt(nr * nr + nz * nz);
-      v[idx * 4] =
-        30 + 185 * max(0, light) + 32 * r ** 8 - 107 * exp(-r * r * 6);
+        normal;
+      v[idx * 4] = shade + 185 * max(0, light);
       v[idx * 4 + 3] = 255;
     }
   }
@@ -237,25 +270,35 @@ $("#collapse").onclick = cv.onclick = () => {
   age = halt ? (age < 3 ? 99 : 0.59) : 0;
   draw();
 };
+const frameInterval = 1000 / 30;
+let nextRender = 0;
+mobileQuery.addEventListener("change", (e) => {
+  mobile = e.matches;
+  prepareDisk();
+  draw();
+});
 function loop(now) {
-  let dt = min(0.05, (now - last) * 0.001);
+  requestAnimationFrame(loop);
+  if (document.hidden) return;
+  const dt = min(0.05, (now - last) * 0.001),
+    render = !mobile || now + 1 >= nextRender;
   last = now;
-  if (!halt && !document.hidden) {
+  // Carry fractional frame time forward, but never replay missed frames.
+  if (mobile && render) {
+    if (now - nextRender >= frameInterval) nextRender = now;
+    nextRender += frameInterval;
+  }
+  if (!halt) {
     let f = 1 - exp(-dt * 6);
     x += (X - x) * f;
     y += (Y - y) * f;
     t += dt;
     age += dt;
-    if (visible) {
-      draw();
-      bleed();
-    }
+    if (visible && render) draw();
+    if (wordVisible && render) bleed();
   }
-  if (!document.hidden) {
-    animateSections(dt);
-    deliver(dt);
-  }
-  requestAnimationFrame(loop);
+  animateSections(dt, render);
+  deliver(dt);
 }
 let rows = [],
   metric = 0,
@@ -535,6 +578,7 @@ function vessels(t, p, k) {
   ink.drawImage(cellFrame(13), -23, -23, 46, 46);
 }
 let clock = 0,
+  sectionTime = 0,
   prevY = scrollY,
   inertia = 0;
 const figures = [...document.querySelectorAll("article canvas")].map(
@@ -593,21 +637,25 @@ function exhibit(s) {
   }
   s.ctx.putImageData(im, 0, 0);
 }
-function animateSections(dt) {
+function animateSections(dt, render) {
   let y = scrollY;
   if (!halt) {
     inertia += (min(1, abs(y - prevY) / 44) - inertia) * (1 - exp(-dt * 10));
     clock += dt * (1 + inertia * 3);
+    sectionTime += dt;
   }
   prevY = y;
+  if (!render && !halt) return;
+  const elapsed = sectionTime;
+  sectionTime = 0;
   for (let s of figures) {
     if (!s.on || (halt && !s.dirty)) continue;
     let r = s.el.getBoundingClientRect(),
       target = clamp((innerHeight - r.top) / (innerHeight + r.height));
     if (s.p === null) s.p = halt ? 0.5 : target;
     if (!halt) {
-      s.p += (target - s.p) * (1 - exp(-dt * 9));
-      s.k *= exp(-dt * 3.6);
+      s.p += (target - s.p) * (1 - exp(-elapsed * 9));
+      s.k *= exp(-elapsed * 3.6);
     }
     exhibit(s);
     s.dirty = false;
@@ -623,7 +671,6 @@ let path = [],
   dirty = true,
   lastScroll = -1,
   small = false,
-  unit = 1,
   runner = 0,
   started = false;
 const spriteCache = new Map();
@@ -647,16 +694,20 @@ function sprite(n, size) {
   spriteCache.set(key, c);
   return c;
 }
-function shape() {
-  dirty = false;
-  let w = document.documentElement.clientWidth,
-    h = innerHeight;
+function sizeRiver() {
+  const w = document.documentElement.clientWidth;
   small = w <= 800;
-  unit = small ? 1.5 : 2;
-  river.width = Math.ceil(w / unit);
-  river.height = Math.ceil(h / unit);
+  const unit = small ? 1.5 : 2,
+    width = Math.ceil(w / unit),
+    height = Math.ceil(innerHeight / unit);
+  if (river.width !== width) river.width = width;
+  if (river.height !== height) river.height = height;
   water.setTransform(1 / unit, 0, 0, 1 / unit, 0, 0);
   water.imageSmoothingEnabled = false;
+}
+function shape() {
+  dirty = false;
+  const w = document.documentElement.clientWidth;
   path = [];
   waypoints = [];
   lengthPx = 0;
@@ -803,8 +854,12 @@ function follow(y) {
     [c, d] = waypoints[j];
   return b + (d - b) * clamp((y - a) / (c - a));
 }
-new ResizeObserver(() => (dirty = true)).observe(document.body);
-addEventListener("resize", () => (dirty = true));
+// Mobile browser chrome changes viewport height without moving the landmarks.
+new ResizeObserver(() => {
+  sizeRiver();
+  dirty = true;
+}).observe(document.body);
+addEventListener("resize", sizeRiver);
 document
   .querySelectorAll("details")
   .forEach((el) => el.addEventListener("toggle", () => (dirty = true)));
@@ -814,11 +869,14 @@ const word = $("h1 em"),
   drops = $("#drops"),
   dc = drops.getContext("2d");
 let roots = [],
+  wordVisible = true,
+  font = 0,
   base = 0;
+new IntersectionObserver(([e]) => (wordVisible = e.isIntersecting)).observe(word);
 function lettering() {
   base = document.getElementById("baseline").offsetTop;
-  let font = parseFloat(getComputedStyle(word).fontSize),
-    w = (drops.width = Math.ceil(word.offsetWidth)),
+  font = parseFloat(getComputedStyle(word).fontSize);
+  let w = (drops.width = Math.ceil(word.offsetWidth)),
     h = (drops.height = Math.ceil(font * 1.6));
   dc.font = "italic " + font + "px f";
   dc.letterSpacing = -0.055 * font + "px";
@@ -848,13 +906,12 @@ function pulse(z) {
   );
 }
 function bleed() {
-  let f = parseFloat(getComputedStyle(word).fontSize);
   dc.clearRect(0, 0, drops.width, drops.height);
   dc.fillStyle = "#ff392b";
   for (let [x, b, i] of roots) {
     let u = life(i),
-      r = f * 0.029,
-      L = dropLength(i, f);
+      r = font * 0.029,
+      L = dropLength(i, font);
     if (u > 2.28) continue;
     let h = L * (smooth(u / 2) - ease(2, 2.28, u));
     dc.save();
@@ -896,9 +953,8 @@ function deliver(dt) {
   started = true;
   water.clearRect(0, 0, innerWidth, innerHeight);
   let rect = cv.getBoundingClientRect(),
-    label = word.getBoundingClientRect(),
-    font = parseFloat(getComputedStyle(word).fontSize);
-  let scale = rect.width / 560,
+    label = word.getBoundingClientRect();
+  let scale = rect.width / W,
     fall = clamp(y0 / innerHeight),
     pull = ease(0, 0.59, age) - ease(0.6, 1.52, age),
     hit = ease(0.57, 0.67, age) - ease(0.67, 1.35, age);
@@ -1022,7 +1078,9 @@ loadBenchmarks().catch(() => {
   $("#benchmarks canvas").hidden = true;
 });
 sync();
+prepareDisk();
 draw();
+sizeRiver();
 requestAnimationFrame(loop);
 
 const viewer = $("#viewer"),

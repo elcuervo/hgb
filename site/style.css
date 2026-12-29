@@ -310,7 +310,8 @@ footer .logo {
     margin-bottom: 18px;
   }
   h1 {
-    font-size: min(15.7vw, 104px);
+    font-size: min(14.9vw, 104px);
+    line-height: 1;
   }
   article {
     display: block;
@@ -322,7 +323,8 @@ footer .logo {
     padding: 20px 0;
   }
   .bar button {
-    padding: 7px 0;
+    min-height: 44px;
+    padding: 0 6px;
   }
   #dots {
     grid-template-columns: repeat(15, 1fr);
@@ -418,8 +420,8 @@ article canvas {
   .hero {
     width: 85%;
   }
-  h1 {
-    font-size: min(14.9vw, 104px);
+  .hero p {
+    text-wrap: balance;
   }
 }
 h1 em {
