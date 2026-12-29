@@ -39,6 +39,11 @@ printf 'Hello from hgb!\n42\n' | diff -u - "$work/hello.out"
 "$hgb_bin" --diff examples/fib.rb
 "$hgb_bin" --diff examples/arrays.rb
 "$hgb_bin" --diff examples/typed.rb
+"$hgb_bin" --diff examples/apps/savings.rb -- 25000 425 30
+"$hgb_bin" --diff examples/apps/latency.rb -- "$ROOT/examples/apps/requests.txt"
+ruby --disable-gems examples/apps/shipping/batch.rb > "$work/shipping.expected"
+"$hgb_bin" run examples/apps/shipping/batch.rb --runtime blood > "$work/shipping.actual"
+diff -u "$work/shipping.expected" "$work/shipping.actual"
 "$hgb_bin" --diff bench/programs/puts.rb
 
 cat > "$work/loops.rb" <<'RUBY'
