@@ -1,7 +1,7 @@
 # Benchmarks
 
-- `programs/` — Ruby inputs compiled by hgb: `arrays.rb`, `loop.rb`, `puts.rb`.
-- `harnesses/` — runners: `spinel.rb` (output coverage and paired benchmarking), `rubyspec.rb` (RubySpec differential adapter), `rails_batch.rb` (native batch timing inside a Rails host).
+- `programs/` — Ruby inputs compiled by hgb: `arrays.rb`, `loop.rb`, `puts.rb`, `dispatch.rb`, `integer.rb`.
+- `harnesses/` — runners: `spinel.rb` (output coverage and paired benchmarking), `throughput.rb` (native scaling), `rubyspec.rb` (RubySpec differential adapter), `rails_batch.rb` (native batch timing inside a Rails host).
 - `targets.mjs` — WASM/cdylib build, startup, and call measurements.
 
 Rules:
@@ -13,6 +13,28 @@ Rules:
 With Hyperfine 2, a successful paired `spinel.rb` run writes `native.csv` in the output directory, one row per requested program. For both executables it records median launch time (ms), file size (bytes), and median peak resident memory (bytes) from the same 15 timed launches after 3 warmups. Failed pairs prevent export. Hyperfine 1.x still produces timing results without a CSV.
 
 To regenerate the CSV without executing any programs, keep `summary.json`, each case's `hyperfine.json`, and both original binaries together and run `ruby --disable-gems bench/harnesses/spinel.rb --export build/results`.
+
+## Native throughput versus Spinel
+
+Use CRuby 4, Blood and a trusted, built Spinel checkout containing `bin/spinel`. From the repository root, set `spinel` to that checkout. No Hyperfine is needed. Each output directory must be new.
+
+```sh
+out=$(mktemp -d)
+# Fast correctness and reporting smoke, not a performance comparison
+ruby --disable-gems bench/harnesses/throughput.rb ./hgb "$spinel" "$out/smoke" \
+  --sizes 1000,4000,12000 --rounds 2 --warmups 0
+# Measurement (defaults shown)
+ruby --disable-gems bench/harnesses/throughput.rb ./hgb "$spinel" "$out/native" \
+  --sizes 1000000,4000000,12000000 --rounds 12 --warmups 2 --seed 17
+```
+
+`dispatch.rb` calls one receiver per iteration, updating two dependent integer fields. `integer.rb` mixes the index into a modular recurrence. Both read the iteration count and initial state from `ARGV` and print the final checksum. Each compiler builds each source **once**. Before timing, both binaries must exit successfully and match CRuby's stdout and stderr byte for byte at every size.
+
+Each round launches both binaries at every size, measuring monotonic wall time from spawn through exit with output discarded and exit success required. The first compiler alternates across sizes. The next round reverses the entire sequence, then the size order rotates for the next pair. Use an even number of timed rounds and at least three increasing sizes. Warmup rounds are discarded.
+
+`summary.json` retains compiler paths, arguments, CRuby outputs, ordered raw samples in nanoseconds, per-size launch medians and per-round slopes. Each slope fits `wall_ns = intercept + iterations × cost` separately for one binary in one round. The intercept absorbs constant startup costs; variable startup, scheduling and nonlinear scaling still affect the estimate. Check the launch medians for roughly linear growth and increase the size range if the slope is near zero or negative.
+
+The table shows median nanoseconds per iteration and the middle half of the round estimates (quartiles, **not** confidence limits). The last row summarizes **within-round** hgb minus Spinel slopes. If its interval crosses zero, treat the direction as unsettled. These measure optimized loops, not isolated call or field access latency: either compiler may inline calls or keep fields in registers. They supplement, not replace, the 75-program launch comparison.
 
 ## Ruby applications
 
