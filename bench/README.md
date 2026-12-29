@@ -1,7 +1,7 @@
 # Benchmarks
 
 - `programs/` — Ruby inputs compiled by hgb: `arrays.rb`, `loop.rb`, `puts.rb`, `dispatch.rb`, `integer.rb`, `indexed.rb`.
-- `harnesses/` — runners: `spinel.rb` (output coverage and paired benchmarking), `throughput.rb` (native scaling), `rubyspec.rb` (RubySpec differential adapter), `rails_batch.rb` (native batch timing inside a Rails host).
+- `harnesses/` — runners: `spinel.rb` (output coverage and paired benchmarking), `throughput.rb` (native scaling), `applications.rb` (Ruby applications), `http.rb` (loopback requests), `rubyspec.rb` (RubySpec differential adapter), `rails_batch.rb` (native batch timing inside a Rails host).
 - `targets.mjs` — WASM/cdylib build, startup, and call measurements.
 
 Rules:
@@ -19,15 +19,19 @@ To regenerate the CSV without executing any programs, keep `summary.json`, each 
 `programs/indexed.rb` takes a step count and a seed. It scales the arithmetic control in [Performance](../docs/performance.md) without baking either input into the executable. Unlike `integer.rb`, it adds the index rather than mixing it in with XOR. Compare a previous and current hgb build with default passes, or disable `reduction` to isolate the rewrite. Keep compilation outside the timer.
 
 ```sh
+set -eu
 out=$(mktemp -d)
 file=bench/programs/indexed.rb
 ./hgb "$file" --passes reserve,bounds,forward,remainder,recursion,values,local,arena -o "$out/scalar"
 ./hgb "$file" -o "$out/jump"
-ruby --disable-gems "$file" 60000000 42 > "$out/ref" || exit 1
+ruby --disable-gems "$file" 60000000 42 > "$out/ref" 2> "$out/ref.err"
 for exe in scalar jump; do
-  "$out/$exe" 60000000 42 > "$out/result" && cmp "$out/ref" "$out/result" || exit 1
+  "$out/$exe" 60000000 42 > "$out/result" 2> "$out/result.err"
+  cmp "$out/ref" "$out/result"
+  cmp "$out/ref.err" "$out/result.err"
 done
-hyperfine -N --warmup 3 --runs 15 "$out/scalar 60000000 42" "$out/jump 60000000 42"
+hyperfine -N --warmup 3 --runs 15 --export-json "$out/forward.json" "$out/scalar 60000000 42" "$out/jump 60000000 42"
+hyperfine -N --warmup 3 --runs 15 --export-json "$out/reverse.json" "$out/jump 60000000 42" "$out/scalar 60000000 42"
 ```
 
 ## Native throughput versus Spinel

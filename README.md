@@ -124,7 +124,7 @@ blood build hgb.main -o hgb
 
 ## 04 / Native benchmarks
 
-In the [75-program comparison](https://hgb.dev/#benchmarks), hgb ran **2.47× as fast as Spinel** by geometric mean. Both matched CRuby’s stdout on all 75 programs. hgb was faster on 71, produced smaller binaries on all 75 and used less peak memory on 70.
+In the [75-program comparison](https://hgb.dev/#benchmarks), hgb ran **2.23× as fast as Spinel** by geometric mean. Both matched CRuby’s stdout on all 75 programs. hgb had a lower median launch time on 54 and smaller binaries and lower peak memory on all 75. Launch order affected the short programs.
 
 Apple M5 Pro · macOS arm64 · 15 launches per program · startup included, compilation excluded. [Methodology, memory and runtime throughput ↗](docs/performance.md#full-native-comparison-2026-12-29)
 

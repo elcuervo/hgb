@@ -6,7 +6,8 @@ Status: current methodology and recorded results. For the complete historical lo
 
 - Compare against CRuby 4 on identical trusted input.
 - Run output/exit preflight before timing; failed comparisons are not timed.
-- For paired executable timing, compile once, then measure separately from compilation (process startup included unless stated otherwise). The recorded runs used Apple M5 Pro, Blood 0.0.25, Apple clang 21, Hyperfine 2.0.0, three warmups, and 15 measured samples.
+- Current runs: [hgb `8aff014aed`](https://github.com/elcuervo/hgb/commit/8aff014aed), built with `blood build hgb.main --release`, Blood 0.0.26, Apple clang 21 and CRuby 4.0.10 on an Apple M5 Pro (macOS arm64). The earlier scalar emission and scaled comparisons used Blood 0.0.25.
+- For paired executable timing, compile once, then measure separately from compilation. Unless noted, use Hyperfine 2.0.0 without a shell, three warmups and 15 measured launches including startup.
 - Report raw medians and ratios; small differences are sensitive to startup and noise. Observed wins are not a guarantee for every machine or run.
 - Never pass untrusted programs to hgb, `--diff`, or the benchmark harnesses. Use fresh output directories and isolated environments for corpus harnesses.
 
@@ -16,9 +17,9 @@ Status: current methodology and recorded results. For the complete historical lo
 
 | Workload | hgb mode | hgb ms | CRuby ms | hgb MiB | CRuby MiB |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Savings · 360 monthly deposits | Native AOT | 1.316 | 5.557 | 1.75 | 11.03 |
-| Latency · parse and sort 10,000 records | Native AOT | 1.627 | 9.936 | 2.14 | 11.52 |
-| Shipping · 100 Rack calls | Blood interpreter | 2.631 | 5.619 | 3.72 | 11.20 |
+| Savings · 360 monthly deposits | Native AOT | 1.377 | 5.535 | 1.75 | 11.02 |
+| Latency · parse and sort 10,000 records | Native AOT | 1.502 | 9.982 | 2.14 | 11.52 |
+| Shipping · 100 Rack calls | Blood interpreter | 2.313 | 5.718 | 3.72 | 11.20 |
 
 The savings run measures mostly startup. The Rack run executes the same Ruby batch driver on both sides: 20 rounds of health, local and national quotes, bad query and missing route. It prints status, content type and joined body for every request. It does **not** measure HTTP throughput, a persistent server or an AOT-compiled Rack app. The hgb command ran first, then CRuby with `--disable-gems`, using the 3-warmup, 15-sample method above.
 
@@ -37,12 +38,25 @@ Each round requests health, local and national quotes, an invalid zone and a mis
 
 By default each side runs three warmup rounds and 15 measured rounds, alternating which goes first. Set `HGB_HTTP_WARMUPS` and `HGB_HTTP_RUNS` to change these counts. The report gives median and nearest-rank p95 latency across individual requests and median requests/s across five-request rounds. `"$out/http/results.json"` records per-request nanoseconds in route order. Listener startup and response checks are outside the timer.
 
-On an Apple M5 Pro (macOS arm64), all 75 measured responses per interpreter matched the expected status, content type and body. The application and HTTP runs used the direct hgb `48170492ac` release binary and CRuby 4.0.10 with gems disabled. The earlier Nix-wrapped run included an extra launcher on every request, so its latency is not a like-for-like baseline.
+All 75 measured responses per interpreter matched the expected status, content type and body. The application and HTTP runs used the direct hgb release binary and CRuby with gems disabled, without a Nix launcher.
 
 | Shipping HTTP · one process per GET | Median (ms) | p95 (ms) | Median requests/s |
 | --- | ---: | ---: | ---: |
-| hgb · Blood interpreter | 2.773 | 3.123 | 360.1 |
-| CRuby | 6.938 | 7.332 | 143.3 |
+| hgb · Blood interpreter | 2.742 | 3.087 | 359.5 |
+| CRuby | 6.925 | 7.266 | 144.4 |
+
+### Rails pricing service
+
+The [Ledger harness](../bench/harnesses/rails_batch.rb) ran on CRuby 3.4.13 and Rails 8.1.4.1 with uncached, in-memory SQLite. Only the pricing service was compiled. All three modes returned the same totals and HTTP 200 JSON bodies. Medians over nine rounds after three warmups, rotating mode order:
+
+| Rows | Ruby dispatch (µs) | Native scalar (µs) | Native batch (µs) | Full request: Ruby / scalar / batch (µs) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.122 | 0.108 | 0.070 | 353 / 392 / 344 |
+| 8 | 0.512 | 0.422 | 0.107 | 320 / 328 / 323 |
+| 64 | 3.609 | 2.828 | 0.508 | 358 / 353 / 349 |
+| 1,024 | 55.000 | 43.625 | 5.375 | 836 / 838 / 770 |
+
+Dispatch times cover the entire group of rows, not each row. At 1,024 rows, batching cut dispatch time by 90% but request time by only 8%. The request still queries SQLite and renders JSON in Rails. See [native service setup](guides/rails.md#compiling-a-service-on-either-runtime).
 
 ## Scalar emission: six native programs (2026-12-29)
 
@@ -57,26 +71,26 @@ We built the same trusted inputs with hgb `1faeafc` and `9635740`, both with def
 | `loop` | 14 → 12 | 1.201 | 0.968 | 1.143 | 12.576 |
 | `puts` | 2 → 2 | 1.173 | 1.015 | 1.083 | 3.234 |
 
-Before/after: median of 30 launches per binary, 15 in each order with three warmups per order. Paired: a separate run of `bench/harnesses/spinel.rb` with the six names above, using the machine, toolchain and Spinel release below. Times include startup. Even `puts`, with unchanged temporary count, varied substantially. These short runs do not isolate a speedup from inlining. The six pairs do not replace the 75-program record.
+Before/after: median of 30 launches per binary, 15 in each order with three warmups per order. Paired: a separate run of `bench/harnesses/spinel.rb` with the six names above, Blood 0.0.25 and the Spinel release below. Times include startup. Even `puts`, with unchanged temporary count, varied substantially. These short runs do not isolate a speedup from inlining. The six pairs do not replace the 75-program record.
 
 ## Full native comparison (2026-12-29)
 
-[All 75 native pairs](../site/native.csv) come from a single run of [Spinel 2026.12.22.1](https://github.com/matz/spinel/tree/955e161b4b8b7ddd0b366c81505caae6a6588631/benchmark) against hgb `48170492ac` on macOS arm64 with Blood 0.0.25. No local programs, scaled inputs, skips or replacement timings. Both compilers matched CRuby 4.0.10 stdout byte for byte and exited successfully. Stderr also matched except for `bm_sort_by`, whose variable timings were checked for the expected format and input sizes.
+[All 75 native pairs](../site/native.csv) come from a single run of [Spinel 2026.12.22.1](https://github.com/matz/spinel/tree/955e161b4b8b7ddd0b366c81505caae6a6588631/benchmark) against hgb `8aff014aed`. No local programs, scaled inputs, skips or replacement timings. Both compilers matched CRuby 4.0.10 stdout byte for byte and exited successfully. Stderr also matched except for `bm_sort_by`, whose variable timings were checked for the expected format and input sizes.
 
 | 75 unmodified programs | hgb | Spinel | Lower for hgb |
 | --- | ---: | ---: | ---: |
-| Sum of median launch times | 1,250.756 ms | 4,565.614 ms | 71/75 |
+| Sum of median launch times | 695.128 ms | 2,421.426 ms | 54/75 |
 | Median executable | 148.3 KiB | 361.4 KiB | 75/75 |
-| Combined executable size | 11.78 MiB | 24.82 MiB | — |
-| Median peak RSS | 1.77 MiB | 2.09 MiB | 70/75 |
+| Combined executable size | 11.87 MiB | 24.82 MiB | — |
+| Median peak RSS | 1.77 MiB | 2.11 MiB | 75/75 |
 
-The geometric mean of **Spinel time / hgb time** was **2.47×** and the median ratio **1.81×**. Each program has equal weight. The runner timed hgb first. Seven pairs were within 5% of parity. Spinel was faster on `bm_getivar_module`, `bm_send_bmethod`, `bm_throw` and `bm_wordfreq`. Both medians were under 2 ms in all four cases.
+The geometric mean of **Spinel time / hgb time** was **2.23×** and the median ratio **1.50×**. Each program has equal weight. Six pairs were within 5% of parity. File sizes are unstripped. Peak RSS is the median of 15 process peaks per executable, then the median across programs.
 
-**Startup and launch order matter.** In the [previous comparison](https://github.com/elcuervo/hgb/blob/48170492ac/site/native.csv) of hgb `a194338155` and the same Spinel release, hgb won 60/75. Retiming those 15 losses with the same binaries, 15 launches in each order, changed 14 winners. No original loss favored Spinel in both orders. These are separate runs, not evidence of a compiler-wide speedup between revisions.
+**Launch order affected the result.** The runner timed hgb first. In 19 of the 21 pairs where Spinel was faster, both medians were below 2.5 ms. Retiming those 21 pairs with the same binaries in reverse order (three warmups and 15 launches each) changed all 21 winners. The CSV retains the first run. This selective recheck does not establish a win rate in reverse order across the whole suite.
 
 The benchmark name is not necessarily the operation being timed. For example, `hgb --inspect bm_range_each.rb --optimizations` reports an exact checked sum of 1,499,999,997 for 500 million terms. `bm_getivar_module`, `bm_send_bmethod` and `bm_throw` also trigger loop reductions. To measure dispatch rather than launch cost, compare multiple input sizes with a runtime-dependent result and check the generated code before attributing a difference to individual field reads or calls.
 
-File lengths are for the executables as built, with no additional stripping. Peak RSS is the median of the 15 process peaks, then the median across programs. In `bm_ao_render`, hgb now reclaims temporary vectors after each pixel without invalidating the scene's long-lived vectors. Peak RSS fell from **183.39 to 2.28 MiB** (Spinel: 2.42 MiB). The largest remaining memory gap is `bm_ruby_xor`: 28.36 MiB for hgb vs 2.17 MiB for Spinel.
+The [previous run](https://github.com/elcuervo/hgb/blob/b2d885ac01/site/native.csv) used Blood 0.0.25 and recorded a 2.47× geometric mean and 71 lower hgb launch times. Even Spinel's sum changed from 4,565.614 to 2,421.426 ms. Use the matched builds below, not the difference between those runs, to assess the merge.
 
 To reproduce with the pinned, trusted Spinel checkout in `$SPINEL_ROOT` and Hyperfine 2, run from the hgb root in Bash:
 
@@ -87,16 +101,40 @@ names=("${files[@]##*/}")
 ruby --disable-gems bench/harnesses/spinel.rb ./hgb "$SPINEL_ROOT" "$out/pairs" "${names[@]%.rb}"
 ```
 
+### Matched builds before and after the merge
+
+We built `b2d885ac01` and `8aff014aed` with Blood 0.0.26 and default passes. Both matched CRuby on exit and both streams for these seven unmodified Spinel inputs. Each cell compares medians of 30 launches per binary, 15 in each order with three warmups per order. These measurements are separate from the CSV.
+
+| Program | Wall time (ms), before → after | Peak RSS (MiB), before → after |
+| --- | ---: | ---: |
+| `bm_binary_trees` | 1.749 → 1.484 | 1.92 → 1.92 |
+| `bm_handle_read_loop` | 23.250 → 24.871 | 1.72 → 1.73 |
+| `bm_hash_delete` | 14.784 → 14.815 | 1.75 → 1.75 |
+| `bm_life` | 3.958 → 3.636 | 7.30 → 1.84 |
+| `bm_ruby_xor` | 19.002 → 19.242 | 28.36 → 1.72 |
+| `bm_splay` | 6.431 → 5.659 | 8.50 → 2.78 |
+| `bm_tree_walker_frames` | 8.354 → 6.921 | 16.48 → 1.77 |
+
+`bm_ruby_xor` discards 10,000 temporary strings before keeping the final result. Reclaiming those buffers cut peak RSS by 94%, but the executable grew by 16,512 bytes. The other six file sizes were unchanged. `bm_tree_walker_frames` can now release dictionary frames when recursive calls return. See [optimization guards](guides/optimizations.md).
+
+`bm_handle_read_loop` was **7% slower**. Repeating both orders gave 22.666 → 24.533 ms. The emitted code adds buffer recycling around `grow(s)` before the loop, not inside it; these timings do not isolate the cause. Conversely, `bm_binary_trees` had identical generated Blood and machine-code text, so its shorter launch time is not evidence of an optimization.
+
 ### Throughput with runtime inputs
 
 The [paired harness](../bench/README.md#native-throughput-versus-spinel) checks both executables against CRuby at 1, 4 and 12 million iterations. It alternates launch order and fits a separate startup intercept for each compiler and round. These are median slopes over 12 rounds after two warmups, seed 17. The last column is the median and middle half of **paired differences**, not a confidence interval.
 
 | Loop | hgb ns/iteration | Spinel ns/iteration | hgb − Spinel, ns/iteration |
 | --- | ---: | ---: | ---: |
-| Two dependent fields on a mutable receiver | 0.695 | 0.900 | −0.205 [−0.242, −0.199] |
-| Multiply, XOR and remainder | 3.554 | 3.293 | +0.275 [+0.237, +0.439] |
+| Two dependent fields on a mutable receiver | 0.681 | 0.894 | −0.211 [−0.228, −0.174] |
+| Multiply, XOR and remainder | 3.560 | 3.248 | +0.300 [+0.236, +0.482] |
 
-Spinel's advantage on the integer loop grows with input size: at 12 million iterations the launch medians were 44.83 ms for hgb and 41.60 ms for Spinel. This measures the optimized loop as a whole, not the cost of any one instruction.
+At 12 million iterations the integer loop took 44.75 ms for hgb and 41.41 ms for Spinel. This measures the optimized loop as a whole, not the cost of any one instruction.
+
+### Indexed arithmetic
+
+With [60 million steps and seed 42](../bench/README.md#indexed-arithmetic), `indexed.rb` printed `6405` under CRuby and both hgb builds. Disabling only `reduction` took **214.046 ms** versus **1.163 ms** with default passes (median of 15 launches in each order, three warmups per order). The index is added rather than XORed. After checking the first step and the remaining range, hgb can apply precomputed blocks of updates instead of executing each iteration. The optimized time mostly measures startup. This rewrite does not apply to the XOR loop above.
+
+The other [local programs](../bench/programs/) also matched CRuby. Launch medians in ms (hgb / Spinel): `arrays` 2.204 / 3.704, `loop` 1.210 / 12.688, `puts` 1.665 / 3.397. None of these local inputs contribute to the 75-program result.
 
 ## Memory before and after
 
@@ -141,11 +179,11 @@ The separate arithmetic control (`x = 42`, then `x = (x * 31 + i) % 65521` for `
 
 | Ruby input | hgb executable | Artichoke CLI |
 | --- | ---: | ---: |
-| [Hello and arithmetic](../examples/hello.rb) | 1.11 ms | 5.59 ms |
-| [Fibonacci](../examples/fib.rb) | 1.60 ms | 5.84 ms |
-| [4,000,000 recurrence steps](../bench/programs/loop.rb) | 1.08 ms | 81.97 ms |
+| [Hello and arithmetic](../examples/hello.rb) | 1.36 ms | 5.71 ms |
+| [Fibonacci](../examples/fib.rb) | 1.17 ms | 6.15 ms |
+| [4,000,000 recurrence steps](../bench/programs/loop.rb) | 1.07 ms | 83.43 ms |
 
-Apple M5 Pro, macOS arm64, Blood 0.0.25 and [Artichoke nightly 2025-11-03](https://github.com/artichoke/nightly/releases/tag/nightly-2025-11-03) (`0.1.0-pre.0`). Both matched CRuby 3.4.13 stdout and exited successfully before timing. Each cell is the median of 15 fresh processes after three warmups, hgb first, Hyperfine 2.0.0 without a shell. Artichoke reads and interprets the Ruby file on each launch. Startup matters on these short examples.
+Both hgb and [Artichoke nightly 2025-11-03](https://github.com/artichoke/nightly/releases/tag/nightly-2025-11-03) (`0.1.0-pre.0`) matched CRuby 4.0.10 on both streams and exited successfully before timing. Each cell is the median of 15 fresh processes after three warmups, hgb first, Hyperfine 2.0.0 without a shell. Artichoke reads and interprets the Ruby file on each launch. Startup matters on these short examples.
 
 The compiler replaces calls to `fib` in the proven range with table lookups. It recognizes the modular recurrence in `advance` and uses precomputed powers instead of stepping through the entire loop. These are examples of specific optimizations, not a general Ruby speed ratio.
 
@@ -155,20 +193,25 @@ To reproduce the timings, put the pinned `artichoke` on `PATH` and run from the 
 out=$(mktemp -d)
 for file in examples/hello.rb examples/fib.rb bench/programs/loop.rb; do
   ./hgb "$file" -o "$out/program" || exit 1
-  ruby --disable-gems "$file" > "$out/ref" || exit 1
-  "$out/program" > "$out/native" && cmp "$out/ref" "$out/native" || exit 1
-  artichoke "$file" > "$out/interpreted" && cmp "$out/ref" "$out/interpreted" || exit 1
+  ruby --disable-gems "$file" > "$out/ref" 2> "$out/ref.err" || exit 1
+  "$out/program" > "$out/native" 2> "$out/native.err" || exit 1
+  artichoke "$file" > "$out/interpreted" 2> "$out/interpreted.err" || exit 1
+  for exe in native interpreted; do
+    cmp "$out/ref" "$out/$exe" && cmp "$out/ref.err" "$out/$exe.err" || exit 1
+  done
   hyperfine -N --warmup 3 --runs 15 "$out/program" "artichoke $file"
 done
 ```
 
 ## WebAssembly output
 
-With Blood 0.0.25 and unwrapped Clang and wasm-ld 21.1.8 on the same Mac, `bench/programs/loop.rb` produced a 3,661-byte freestanding module with zero imports. The 15,622-byte WASI command imports `fd_write` and `proc_exit`. Sizes are uncompressed and exclude the JavaScript binding and manifests. The function returns `111912599` for `4000000`; the command prints the same value. Build both with `nix build .#web-demo` or follow the [target guide](guides/targets.md).
+With Blood 0.0.26 and unwrapped Clang and wasm-ld 21.1.8 on the same Mac, `bench/programs/loop.rb` produced a 3,661-byte freestanding module with zero imports. The 7,291-byte WASI command imports `fd_write` and `proc_exit`. Sizes are uncompressed and exclude the JavaScript binding and manifests. The function returns `111912599` for `4000000`; the command prints the same value. Build both with `nix build .#web-demo` or follow the [target guide](guides/targets.md).
+
+The [target harness](../bench/targets.mjs) measured 14.63 ns per bound call from Node 26.15.1 to WebAssembly and 11.53 ns from C to the 118,343-byte shared library (median of seven samples of 100,000 calls to `advance(1)`). A fresh WASI command took 0.061 ms with the module already compiled. These timings exclude host startup.
 
 ## RubySpec coverage
 
-On 2026-12-29, hgb `a194338155` matched CRuby 4.0.10 on 206 complete examples (503 expectations) from [68 pinned files](guides/differential-testing.md#rubyspec-differential-checks). No compiled probe failed or differed. This selection measures the native compiler, not hirb or RubySpec as a whole.
+On 2026-12-29, hgb `8aff014aed` matched CRuby 4.0.10 on 206 complete examples (503 expectations) from [68 pinned files](guides/differential-testing.md#rubyspec-differential-checks). No compiled probe failed or differed. This selection measures the native compiler, not hirb or RubySpec as a whole.
 
 | Area | Matched | Rejected by compiler | Not translated | Selected |
 | --- | ---: | ---: | ---: | ---: |

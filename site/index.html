@@ -42,7 +42,7 @@
           <a class="primary" href="#install">Install hgb</a>
           <a href="#visibility">Explore the compiler</a>
         </div>
-        <a class="speed-link" href="#benchmarks">2.47× as fast as Spinel on 75 benchmarks <span>· geometric mean</span></a>
+        <a class="speed-link" href="#benchmarks">2.23× as fast as Spinel on 75 benchmarks <span>· geometric mean</span></a>
       </div>
       <div class="line bar">
         <span>01 / Hemoglobin</span
@@ -413,7 +413,7 @@ hgb fib.rb -o fib
     <article id="benchmarks">
       <div>
         <span class="label">Execution speed / 75 native programs</span>
-        <h2><em>2.47×</em><br />as fast as Spinel.</h2>
+        <h2><em>2.23×</em><br />as fast as Spinel.</h2>
         <canvas
           width="448"
           height="262"
@@ -421,13 +421,14 @@ hgb fib.rb -o fib
           aria-label="Seventy-five ridges respond to the selected benchmark and metric"
         ></canvas>
         <p>
-          hgb ran faster than Spinel on 71 of 75 programs. It produced smaller
-          binaries on all 75 and used less peak memory on 70. Both compilers
-          matched CRuby’s stdout on every program.
+          hgb ran faster on 54 of 75 programs. It produced smaller binaries
+          and used less peak memory on all 75. Both compilers matched
+          CRuby’s stdout on every program.
         </p>
         <small
           >Geometric mean speedup · Apple M5 Pro · macOS arm64 · 15 runs per
-          binary. Timings include startup and exclude compilation.</small
+          binary. Timings include startup and exclude compilation. Launch
+          order affected short runs.</small
         ><a href="https://github.com/elcuervo/hgb/blob/main/docs/performance.md"
           >Read the methodology</a
         >
