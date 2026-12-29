@@ -10,6 +10,18 @@ Status: current methodology and recorded results. For the complete historical lo
 - Report raw medians and ratios; small differences are sensitive to startup and noise. Observed wins are not a guarantee for every machine or run.
 - Never pass untrusted programs to hgb, `--diff`, or the benchmark harnesses. Use fresh output directories and isolated environments for corpus harnesses.
 
+## Ruby applications (2026-12-29)
+
+[Run these examples](../examples/README.md#applications) or [reproduce the measurements](../bench/README.md#ruby-applications). All three matched CRuby 4.0.10 on stdout, stderr and successful exit before timing. The table reports median wall time and median peak resident memory **per process**.
+
+| Workload | hgb mode | hgb ms | CRuby ms | hgb MiB | CRuby MiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Savings · 360 monthly deposits | Native AOT | 1.173 | 5.722 | 1.73 | 11.00 |
+| Latency · parse and sort 10,000 records | Native AOT | 1.605 | 9.566 | 2.14 | 11.50 |
+| Shipping · 100 Rack calls | Blood interpreter | 2.401 | 5.397 | 3.58 | 11.17 |
+
+The savings run measures mostly startup. The Rack run executes the same Ruby batch driver on both sides: 20 rounds of health, local and national quotes, bad query and missing route. It prints status, content type and joined body for every request. It does **not** measure HTTP throughput, a persistent server or an AOT-compiled Rack app. The hgb command ran first, then CRuby with `--disable-gems`, using the 3-warmup, 15-sample method above.
+
 ## Scalar emission: six native programs (2026-12-29)
 
 We built the same trusted inputs with hgb `1faeafc` and `9635740`, both with default passes. The number of `let tN` declarations in generated Blood fell from **237 to 147**. These are source temporaries, not heap allocations. Both revisions and Spinel passed the CRuby 4.0.10 output and exit checks.
