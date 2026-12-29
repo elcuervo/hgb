@@ -22,6 +22,28 @@ Status: current methodology and recorded results. For the complete historical lo
 
 The savings run measures mostly startup. The Rack run executes the same Ruby batch driver on both sides: 20 rounds of health, local and national quotes, bad query and missing route. It prints status, content type and joined body for every request. It does **not** measure HTTP throughput, a persistent server or an AOT-compiled Rack app. The hgb command ran first, then CRuby with `--disable-gems`, using the 3-warmup, 15-sample method above.
 
+### Shipping over loopback HTTP
+
+From the repository root, run the [HTTP harness](../bench/harnesses/http.rb) with CRuby 4 and a trusted hgb executable. No Rack gem, external server or Hyperfine is required.
+
+```sh
+out=$(mktemp -d)
+ruby --disable-gems bench/harnesses/http.rb ./hgb "$out/http"
+```
+
+A CRuby client sends one HTTP/1.1 GET at a time, with a new TCP connection for each request. Two identical CRuby adapters listen on OS-assigned `127.0.0.1` ports. Each request launches a **fresh process** running the [same Ruby driver](../bench/harnesses/shipping_get.rb) and [shipping app](../examples/apps/shipping/app.rb), either `hgb run … --runtime blood` or `ruby --disable-gems`. Both pay for the client, loopback transport, adapter, process launch, app loading and response transfer. This measures end-to-end latency for a process-per-request setup, **not** native hgb networking, AOT, a resident Rack worker or maximum concurrent throughput.
+
+Each round requests health, local and national quotes, an invalid zone and a missing route, in that order. Both listeners must pass a full round before warmup. Every request, including timed ones, must match the expected status (200/200/200/400/404), content type and body; child failures or stderr also abort the comparison.
+
+By default each side runs three warmup rounds and 15 measured rounds, alternating which goes first. Set `HGB_HTTP_WARMUPS` and `HGB_HTTP_RUNS` to change these counts. The report gives median and nearest-rank p95 latency across individual requests and median requests/s across five-request rounds. `"$out/http/results.json"` records per-request nanoseconds in route order. Listener startup and response checks are outside the timer.
+
+On an Apple M5 Pro (macOS arm64), all 75 measured responses per interpreter matched the expected status, content type and body. This run used the Nix-wrapped hgb release build, including its launcher, and CRuby 4.0.10 with gems disabled.
+
+| Shipping HTTP · one process per GET | Median (ms) | p95 (ms) | Median requests/s |
+| --- | ---: | ---: | ---: |
+| hgb · Blood interpreter | 9.899 | 10.903 | 99.3 |
+| CRuby | 12.178 | 12.996 | 82.0 |
+
 ## Scalar emission: six native programs (2026-12-29)
 
 We built the same trusted inputs with hgb `1faeafc` and `9635740`, both with default passes. The number of `let tN` declarations in generated Blood fell from **237 to 147**. These are source temporaries, not heap allocations. Both revisions and Spinel passed the CRuby 4.0.10 output and exit checks.
