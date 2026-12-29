@@ -145,6 +145,45 @@ Dir.mktmpdir('hgb-arena') do |dir|
     puts keep.number
   RUBY
 
+  # A fresh parent can keep a scratch child for one iteration. A read-only
+  # reference to the same class on an older object is unaffected.
+  compare.call([%w[Point Pair]], <<~'RUBY')
+    Point = Struct.new(:x)
+    Pair = Struct.new(:point)
+    class Scene
+      attr_reader :origin
+      def initialize
+        @origin = Point.new(91)
+      end
+    end
+    scene = Scene.new
+    5.times do |i|
+      point = Point.new(i)
+      pair = Pair.new(point)
+      pair.point = Point.new(i + 1)
+      puts pair.point.x + scene.origin.x
+    end
+    puts scene.origin.x
+  RUBY
+
+  # Old receiver -> immutable field -> mutable field -> fresh parent ->
+  # child. A write in a helper must keep both new handles alive.
+  compare.call([], <<~'RUBY')
+    Leaf = Struct.new(:n)
+    Tree = Struct.new(:leaf)
+    Slot = Struct.new(:tree)
+    Root = Struct.new(:slot)
+    def publish(root, tree)
+      root.slot.tree = tree
+    end
+    root = Root.new(Slot.new(Tree.new(Leaf.new(-1))))
+    5.times do |i|
+      tree = Tree.new(Leaf.new(i))
+      publish(root, tree) if i == 1
+    end
+    puts root.slot.tree.leaf.n
+  RUBY
+
   # Neither of these pools is isolated: an older object of another class
   # or an array could retain a handle even with no loop-carried local.
   compare.call([], <<~'RUBY')

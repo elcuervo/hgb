@@ -83,6 +83,31 @@ puts saved.label
     assert other.error.is_empty() && !other.types.contains("single-byte search in borrowed text")
 }
 
+test "scratch fields can share a type with read-only roots but not escape through an old alias" {
+    let src = """
+Point = Struct.new(:x)
+Box = Struct.new(:point)
+class Frame
+  attr_reader :box
+  def initialize(box)
+    @box = box
+  end
+end
+frame = Frame.new(Box.new(Point.new(7)))
+4.times do |i|
+  point = Point.new(i)
+  puts frame.box.point.x + point.x
+end
+puts frame.box.point.x
+"""
+    let opts = PassOptions { explain: true, values: false }
+    let held = inspect_with(src, false, opts)
+    assert held.error.is_empty() && !held.types.contains("iteration-local pools: Point")
+    let readonly = src.replace("Box = Struct.new(:point)", "class Box\n  attr_reader :point\n  def initialize(point)\n    @point = point\n  end\nend")
+    let scratch = inspect_with(readonly, false, opts)
+    assert scratch.error.is_empty() && scratch.types.contains("iteration-local pools: Point")
+}
+
 test "batch rewind rejects carried handles and mutable reference fields" {
     let source = """
 class Page

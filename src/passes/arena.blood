@@ -79,29 +79,55 @@ priv fn emit_batch_reset(mut e: Emitter) {
     emitter_line(mut e, "}")
 }
 
-// Analyze each pool separately. In an isolated pool the only possible roots
-// are local slots: neither a singleton, a different class nor an array can
-// hold a handle. Consequently a call given only fresh handles can access only
-// fresh objects in this pool, even through recursive calls and field writers.
-priv fn isolated_pools(p: Program, types: Vec<Type>, values: Vec<bool>) -> Vec<bool> {
-    let isolated: Vec<bool> = []
-    for c in 0..p.classes.len() { isolated.push(!values[c] && !p.classes[c].singleton) }
-    for c in 0..p.classes.len() {
-        for field in p.classes[c].fields {
-            if object_class(types[field]) is .Some(target) && target != c { isolated[target] = false }
+// An old receiver can reach its existing fields, but an initializer-only
+// field cannot publish a new handle into that receiver. Keep these edges
+// distinct: marking every field type as escaping retains entire scratch
+// graphs just because an unrelated long-lived object has the same field.
+priv struct PoolGraph {
+    roots: Vec<bool>
+    fields: Vec<Vec<u64>>
+    writes: Vec<(u64, u64)> = []
+}
+
+priv fn PoolGraph.close(g: PoolGraph, mut live: Vec<bool>) {
+    let work: Vec<u64> = []
+    for c in 0..live.len() { if live[c] { work.push(c) } }
+    while work.try_pop() is .Some(owner) {
+        for child in g.fields[owner] {
+            if !live[child] { live[child] = true; work.push(child) }
         }
     }
-    for ty in types { if ty is .Objects(c) | Type.MaybeObjects(c) | .Parts(c) | .Part(c) { isolated[c] = false } }
-    // A constant can supply an old receiver through a call with no arguments.
-    for slot in p.runtime_constants {
-        if object_class(types[slot]) is .Some(c) { isolated[c] = false }
+}
+
+priv fn pool_graph(p: Program, types: Vec<Type>, values: Vec<bool>) -> PoolGraph {
+    let graph = PoolGraph { roots: values.clone(), fields: [] }
+    for c in 0..p.classes.len() {
+        if p.classes[c].singleton { graph.roots[c] = true }
+        let children: Vec<u64> = []
+        for field in p.classes[c].fields {
+            if object_class(types[field]) is .Some(target) { children.push(target) }
+        }
+        graph.fields.push(move children)
     }
-    move isolated
+    for ty in types {
+        if ty is .Objects(c) | Type.MaybeObjects(c) | .Parts(c) | .Part(c) { graph.roots[c] = true }
+    }
+    for slot in p.runtime_constants {
+        if object_class(types[slot]) is .Some(c) { graph.roots[c] = true }
+    }
+    for node in p.nodes {
+        if node.expr is .SetField(slot, field, _) && types[slot] is .Object(owner) &&
+                object_class(types[field]) is .Some(target) {
+            graph.writes.push((owner, target))
+        }
+    }
+    move graph
 }
 
 priv struct ArenaLoop {
     fresh: Vec<u64> = []
     blocked: Vec<bool>
+    stored: Vec<bool>
     candidates: Vec<bool>
 }
 
@@ -157,8 +183,10 @@ priv fn ArenaLoop.body(mut s: ArenaLoop, p: Program, types: Vec<Type>, stmts: Ve
             },
             .Store(slot, value) => {
                 s.expr(p, types, value)
-                if depth != 0 { s.read(types, slot) }
-                else if object_class(types[slot]).is_some() { s.fresh.push(slot) }
+                if object_class(types[slot]) is .Some(c) {
+                    s.stored[c] = true
+                    if depth != 0 { s.read(types, slot) } else { s.fresh.push(slot) }
+                }
             },
             .Evaluate(id) | .Print(.Some(id)) | .PrintRaw(id) | .Debug(id) | .Putc(id) | .Raise(id) => s.expr(p, types, id),
             .Push(slot, value) => {
@@ -185,23 +213,40 @@ priv fn ArenaLoop.body(mut s: ArenaLoop, p: Program, types: Vec<Type>, stmts: Ve
     false
 }
 
-priv fn Arena.scan(mut a: Arena, p: Program, types: Vec<Type>, isolated: Vec<bool>, stmts: Vec<Statement>, mut passes: Passes) {
+priv fn Arena.scan(mut a: Arena, p: Program, types: Vec<Type>, graph: PoolGraph, stmts: Vec<Statement>, mut passes: Passes) {
     for at in 0..stmts.len() {
         let .While(condition, _) = stmts[at] else { continue }
         // The test runs before the rewind. Keep only scalar tests which
         // cannot allocate, retain a handle or mutate a previous iteration.
         let .Binary(_, lhs, rhs) = p.nodes[condition].expr else { continue }
         if !scalar_term(p, types, lhs) || !scalar_term(p, types, rhs) { continue }
-        let s = ArenaLoop { blocked: Vec.filled(isolated.len(), false), candidates: Vec.filled(isolated.len(), false) }
+        let count = graph.roots.len()
+        let s = ArenaLoop { blocked: graph.roots.clone(), stored: Vec.filled(count, false), candidates: Vec.filled(count, false) }
         if !s.body(p, types, stmts, at + 1) || !s.candidates.contains(true) { continue }
+        // Reads expose old receivers to callees. A carried assignment or a
+        // write through any reachable receiver can retain a fresh subgraph.
+        // Follow *all* fields from such a publication, including immutable
+        // fields, before deciding which pools may be rewound together.
+        let retained = graph.roots.clone()
+        for c in 0..count {
+            if s.blocked[c] && s.stored[c] { retained[c] = true }
+        }
+        if !graph.writes.is_empty() {
+            let exposed = s.blocked.clone()
+            graph.close(mut exposed)
+            for (owner, child) in graph.writes {
+                if exposed[owner] { retained[child] = true }
+            }
+        }
+        graph.close(mut retained)
         let pools: Vec<u64> = []
-        for c in 0..isolated.len() {
-            if isolated[c] && s.candidates[c] && !s.blocked[c] { pools.push(c) }
+        for c in 0..count {
+            if s.candidates[c] && !s.blocked[c] && !retained[c] { pools.push(c) }
         }
         let enabled = passes.opts.arena
         let apply = choose_pass(mut passes, p, condition, "arena", enabled, !pools.is_empty())
         if passes.opts.explain {
-            if pools.is_empty() { passes.report.push("requires isolated pools with no incoming handles") }
+            if pools.is_empty() { passes.report.push("no iteration-local pools: incoming or retained handles") }
             else {
                 passes.report.push("iteration-local pools:")
                 for c in pools { passes.report.push(" ${p.classes[c].name}") }
@@ -214,12 +259,12 @@ priv fn Arena.scan(mut a: Arena, p: Program, types: Vec<Type>, isolated: Vec<boo
 
 priv fn object_arena(p: Program, types: Vec<Type>, values: Vec<bool>, mut passes: Passes) -> Arena {
     if !passes.opts.arena && !passes.opts.explain { return Arena {} }
-    let isolated = isolated_pools(p, types, values)
     let a = Arena {}
     a.collect_batches(p, types, mut passes)
-    if !passes.opts.explain && !isolated.contains(true) { return a }
-    for f in p.functions { a.scan(p, types, isolated, f.statements, mut passes) }
-    a.scan(p, types, isolated, p.main, mut passes)
+    let graph = pool_graph(p, types, values)
+    if !passes.opts.explain && !graph.roots.contains(false) { return a }
+    for f in p.functions { a.scan(p, types, graph, f.statements, mut passes) }
+    a.scan(p, types, graph, p.main, mut passes)
     move a
 }
 
