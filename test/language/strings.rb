@@ -152,6 +152,16 @@ Dir.mktmpdir('hgb-strings') do |dir|
     vars["e"] = "five"
     p vars["missing"].nil?
     puts vars["e"]
+    suffix = vars["b"]
+    output = ""
+    3.times do |i|
+      output = output + suffix
+    end
+    puts output
+    repeated = [items[0] * 2, items[-1], items[1] * 3]
+    puts repeated[0]
+    puts repeated[1]
+    puts repeated[2]
     seq = ['abc', 'abc']
     alias_seq = seq
     seq[-1] = 'é'
@@ -192,15 +202,21 @@ Dir.mktmpdir('hgb-strings') do |dir|
       puts text[0, -1]
     elsif mode == 3
       puts text[3, 0]
-    else
+    elsif mode == 4
       puts text.b[0]
+    else
+      parts = {"field" => "value"}
+      missing = parts["absent"]
+      output = "never"
+      output = output + missing
+      puts output
     end
   RUBY
   exe = File.join(dir, 'trap')
   out, status = Open3.capture2e(hgb, file, '-o', exe)
   raise out unless status.success?
 
-  5.times do |mode|
+  6.times do |mode|
     out, err, status = Open3.capture3(exe, mode.to_s)
     raise "#{mode}: #{out}#{err}" if status.success? || !out.empty?
   end

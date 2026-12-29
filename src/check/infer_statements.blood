@@ -176,14 +176,14 @@ priv fn inference_array(mut s: Inference, p: Program, id: u64, items: Vec<u64>) 
         // A direct repetition of Text has no aliases yet. In a text literal
         // keep it inline; a read of an existing Buffer must retain identity.
         let array = ty
-        if ty == Type.Buffers && p.nodes[items[0]].expr is .Binary(.Star, base, _) && s.types[base] == .Some(.Text) {
+        if ty == Type.Buffers && p.nodes[items[0]].expr is .Binary(.Star, base, _) && s.types[base] is .Some(.Text) | .Some(.MaybeText) {
             for item in items {
-                if s.types[item] == .Some(.Text) { array = .Strings; break }
+                if s.types[item] is .Some(.Text) | .Some(.MaybeText) { array = .Strings; break }
                 if s.types[item].is_none() && !s.defaults { return }
             }
         }
         for item in items {
-            if array == .Strings && p.nodes[item].expr is .Binary(.Star, base, _) && s.types[base] == .Some(.Text) { continue }
+            if array == .Strings && p.nodes[item].expr is .Binary(.Star, base, _) && s.types[base] is .Some(.Text) | .Some(.MaybeText) { continue }
             inference_element(mut s, array, item, .None, p.nodes[item].at)?
         }
         inference_require(mut s, id, array, at)?

@@ -30,6 +30,17 @@ test "a missing text lookup stays nullable across a method and a fallback discha
     assert result is .Err(error) && error.line == 3 && error.message.contains("String?")
 }
 
+test "a fresh repetition of a nullable string fits either end of a text literal" {
+    let src = """
+def pair(words, i)
+  [words[i] * 2, words[i], words[i] * 3]
+end
+puts pair(['a'], 0)[0]
+"""
+    let view = inspect(src, false)
+    assert view.error.is_empty() && view.types.contains("pair(Array[String], Integer) -> Array[String]")
+}
+
 test "declared identities are checked even without callers" {
     let names = ["Integer", "String", "bool", "Array[Integer]"]
     for input in names {

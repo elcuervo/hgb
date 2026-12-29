@@ -308,7 +308,7 @@ priv fn emit_text_push(mut e: Emitter, p: Program, types: Vec<Type>, slot: u64, 
             return
         }
     }
-    if p.nodes[tail].expr is .Read(src) && src != slot { emitter_line(mut e, "v$slot.push(v$src)"); return }
+    if types[tail] == .Text && p.nodes[tail].expr is .Read(src) && src != slot { emitter_line(mut e, "v$slot.push(v$src)"); return }
     emitter_expr(mut e, p, types, tail)
     emitter_line(mut e, "v$slot.push(t$tail)")
 }
