@@ -124,9 +124,9 @@ blood build hgb.main -o hgb
 
 ## 04 / Native benchmarks
 
-In the [75-program comparison](https://hgb.dev/#benchmarks), hgb ran **2.25× as fast as Spinel** by geometric mean. Both matched CRuby’s stdout on all 75 programs. hgb was faster on 60, produced smaller binaries on all 75 and used less peak memory on 69.
+In the [75-program comparison](https://hgb.dev/#benchmarks), hgb ran **2.47× as fast as Spinel** by geometric mean. Both matched CRuby’s stdout on all 75 programs. hgb was faster on 71, produced smaller binaries on all 75 and used less peak memory on 70.
 
-Apple M5 Pro · macOS arm64 · 15 launches per program · startup included, compilation excluded. [Methodology and newer compiler measurements ↗](docs/performance.md)
+Apple M5 Pro · macOS arm64 · 15 launches per program · startup included, compilation excluded. [Methodology, memory and runtime throughput ↗](docs/performance.md#full-native-comparison-2026-12-29)
 
 [Shipping over HTTP](docs/performance.md#shipping-over-loopback-http) measures five Rack routes over loopback with a fresh Blood interpreter or CRuby process per request. It reports median latency, p95 and requests per second separately from native AOT performance.
 

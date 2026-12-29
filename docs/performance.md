@@ -16,9 +16,9 @@ Status: current methodology and recorded results. For the complete historical lo
 
 | Workload | hgb mode | hgb ms | CRuby ms | hgb MiB | CRuby MiB |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Savings · 360 monthly deposits | Native AOT | 1.173 | 5.722 | 1.73 | 11.00 |
-| Latency · parse and sort 10,000 records | Native AOT | 1.605 | 9.566 | 2.14 | 11.50 |
-| Shipping · 100 Rack calls | Blood interpreter | 2.401 | 5.397 | 3.58 | 11.17 |
+| Savings · 360 monthly deposits | Native AOT | 1.316 | 5.557 | 1.75 | 11.03 |
+| Latency · parse and sort 10,000 records | Native AOT | 1.627 | 9.936 | 2.14 | 11.52 |
+| Shipping · 100 Rack calls | Blood interpreter | 2.631 | 5.619 | 3.72 | 11.20 |
 
 The savings run measures mostly startup. The Rack run executes the same Ruby batch driver on both sides: 20 rounds of health, local and national quotes, bad query and missing route. It prints status, content type and joined body for every request. It does **not** measure HTTP throughput, a persistent server or an AOT-compiled Rack app. The hgb command ran first, then CRuby with `--disable-gems`, using the 3-warmup, 15-sample method above.
 
@@ -37,12 +37,12 @@ Each round requests health, local and national quotes, an invalid zone and a mis
 
 By default each side runs three warmup rounds and 15 measured rounds, alternating which goes first. Set `HGB_HTTP_WARMUPS` and `HGB_HTTP_RUNS` to change these counts. The report gives median and nearest-rank p95 latency across individual requests and median requests/s across five-request rounds. `"$out/http/results.json"` records per-request nanoseconds in route order. Listener startup and response checks are outside the timer.
 
-On an Apple M5 Pro (macOS arm64), all 75 measured responses per interpreter matched the expected status, content type and body. This run used the Nix-wrapped hgb release build, including its launcher, and CRuby 4.0.10 with gems disabled.
+On an Apple M5 Pro (macOS arm64), all 75 measured responses per interpreter matched the expected status, content type and body. The application and HTTP runs used the direct hgb `48170492ac` release binary and CRuby 4.0.10 with gems disabled. The earlier Nix-wrapped run included an extra launcher on every request, so its latency is not a like-for-like baseline.
 
 | Shipping HTTP · one process per GET | Median (ms) | p95 (ms) | Median requests/s |
 | --- | ---: | ---: | ---: |
-| hgb · Blood interpreter | 9.899 | 10.903 | 99.3 |
-| CRuby | 12.178 | 12.996 | 82.0 |
+| hgb · Blood interpreter | 2.773 | 3.123 | 360.1 |
+| CRuby | 6.938 | 7.332 | 143.3 |
 
 ## Scalar emission: six native programs (2026-12-29)
 
@@ -61,22 +61,22 @@ Before/after: median of 30 launches per binary, 15 in each order with three warm
 
 ## Full native comparison (2026-12-29)
 
-[All 75 native pairs](../site/native.csv) come from a single run of [Spinel 2026.12.22.1](https://github.com/matz/spinel/tree/955e161b4b8b7ddd0b366c81505caae6a6588631/benchmark) against hgb `a194338155` on macOS arm64. No local programs, scaled inputs, skips or replacement timings. Both compilers matched CRuby 4.0.10 stdout byte for byte and exited successfully. Stderr also matched except for `bm_sort_by`, whose variable timings were checked for the expected format and input sizes.
+[All 75 native pairs](../site/native.csv) come from a single run of [Spinel 2026.12.22.1](https://github.com/matz/spinel/tree/955e161b4b8b7ddd0b366c81505caae6a6588631/benchmark) against hgb `48170492ac` on macOS arm64 with Blood 0.0.25. No local programs, scaled inputs, skips or replacement timings. Both compilers matched CRuby 4.0.10 stdout byte for byte and exited successfully. Stderr also matched except for `bm_sort_by`, whose variable timings were checked for the expected format and input sizes.
 
 | 75 unmodified programs | hgb | Spinel | Lower for hgb |
 | --- | ---: | ---: | ---: |
-| Sum of median launch times | 714.511 ms | 2,443.794 ms | 60/75 |
+| Sum of median launch times | 1,250.756 ms | 4,565.614 ms | 71/75 |
 | Median executable | 148.3 KiB | 361.4 KiB | 75/75 |
-| Combined executable size | 11.75 MiB | 24.82 MiB | — |
-| Median peak RSS | 1.77 MiB | 2.09 MiB | 69/75 |
+| Combined executable size | 11.78 MiB | 24.82 MiB | — |
+| Median peak RSS | 1.77 MiB | 2.09 MiB | 70/75 |
 
-The geometric mean of **Spinel time / hgb time** was **2.25×**, the median ratio **1.53×**. These ratios weight each program equally, unlike the sums. The runner timed hgb first. Ten pairs were within 5% of parity. Both medians were under 5 ms on all 15 programs where Spinel was faster, so startup matters.
+The geometric mean of **Spinel time / hgb time** was **2.47×** and the median ratio **1.81×**. Each program has equal weight. The runner timed hgb first. Seven pairs were within 5% of parity. Spinel was faster on `bm_getivar_module`, `bm_send_bmethod`, `bm_throw` and `bm_wordfreq`. Both medians were under 2 ms in all four cases.
 
-**Launch-order check, not a replacement for the 75 pairs.** We retimed only those 15 losses using the exact saved executables. Each pair matched again on both output streams. Hyperfine ran 3 warmups and 15 launches per executable in each order, alternating which order ran first across programs. On the combined 30-launch medians, 14 of the 15 changed winner. Only `bm_getivar_module` still favored Spinel (1.1040 vs 1.1219 ms); hgb was 26 µs slower when timed first and 1 µs faster when timed second. No original loss favored Spinel in both orders. This selected rerun cannot estimate a new overall win rate or isolate the effect of process startup.
+**Startup and launch order matter.** In the [previous comparison](https://github.com/elcuervo/hgb/blob/48170492ac/site/native.csv) of hgb `a194338155` and the same Spinel release, hgb won 60/75. Retiming those 15 losses with the same binaries, 15 launches in each order, changed 14 winners. No original loss favored Spinel in both orders. These are separate runs, not evidence of a compiler-wide speedup between revisions.
 
 The benchmark name is not necessarily the operation being timed. For example, `hgb --inspect bm_range_each.rb --optimizations` reports an exact checked sum of 1,499,999,997 for 500 million terms. `bm_getivar_module`, `bm_send_bmethod` and `bm_throw` also trigger loop reductions. To measure dispatch rather than launch cost, compare multiple input sizes with a runtime-dependent result and check the generated code before attributing a difference to individual field reads or calls.
 
-File lengths are for the executables as built, with no additional stripping. For each executable, peak RSS is the median of the 15 process peaks from those same launches. The table takes the median across programs, not the sum of their peaks. The largest memory loss was `bm_ao_render`: 183.4 MiB for hgb and 2.4 MiB for Spinel. On `bm_template_render` the peaks were 2.36 vs 22.69 MiB, and on `bm_threaded_render` 162.67 vs 574.88 MiB.
+File lengths are for the executables as built, with no additional stripping. Peak RSS is the median of the 15 process peaks, then the median across programs. In `bm_ao_render`, hgb now reclaims temporary vectors after each pixel without invalidating the scene's long-lived vectors. Peak RSS fell from **183.39 to 2.28 MiB** (Spinel: 2.42 MiB). The largest remaining memory gap is `bm_ruby_xor`: 28.36 MiB for hgb vs 2.17 MiB for Spinel.
 
 To reproduce with the pinned, trusted Spinel checkout in `$SPINEL_ROOT` and Hyperfine 2, run from the hgb root in Bash:
 
@@ -86,6 +86,17 @@ files=("$SPINEL_ROOT"/benchmark/bm_*.rb)
 names=("${files[@]##*/}")
 ruby --disable-gems bench/harnesses/spinel.rb ./hgb "$SPINEL_ROOT" "$out/pairs" "${names[@]%.rb}"
 ```
+
+### Throughput with runtime inputs
+
+The [paired harness](../bench/README.md#native-throughput-versus-spinel) checks both executables against CRuby at 1, 4 and 12 million iterations. It alternates launch order and fits a separate startup intercept for each compiler and round. These are median slopes over 12 rounds after two warmups, seed 17. The last column is the median and middle half of **paired differences**, not a confidence interval.
+
+| Loop | hgb ns/iteration | Spinel ns/iteration | hgb − Spinel, ns/iteration |
+| --- | ---: | ---: | ---: |
+| Two dependent fields on a mutable receiver | 0.695 | 0.900 | −0.205 [−0.242, −0.199] |
+| Multiply, XOR and remainder | 3.554 | 3.293 | +0.275 [+0.237, +0.439] |
+
+Spinel's advantage on the integer loop grows with input size: at 12 million iterations the launch medians were 44.83 ms for hgb and 41.60 ms for Spinel. This measures the optimized loop as a whole, not the cost of any one instruction.
 
 ## Memory before and after
 
