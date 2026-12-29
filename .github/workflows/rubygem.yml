@@ -1,0 +1,46 @@
+name: Publish RubyGems
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rubygem-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.event.release.draft == false
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download and validate release gems
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" == v* ]]
+          version=${tag#v}
+          mkdir -p dist
+          gh release download "$tag" --pattern 'hgb-*.gem' --dir dist
+          for platform in arm64-darwin aarch64-linux x86_64-linux; do
+            file="dist/hgb-$platform.gem"
+            test -f "$file"
+            ruby - "$file" "$version" "$platform" <<'RUBY'
+          require "rubygems/package"
+          spec = Gem::Package.new(ARGV.fetch(0)).spec
+          abort "wrong gem version: #{spec.version}" unless spec.version.to_s == ARGV.fetch(1)
+          abort "wrong gem platform: #{spec.platform}" unless spec.platform.to_s == ARGV.fetch(2)
+          RUBY
+          done
+      - name: Publish validated gems
+        env:
+          GEM_HOST_API_KEY: ${{ secrets.RUBYGEMS_API_KEY }}
+        run: |
+          set -euo pipefail
+          for platform in arm64-darwin aarch64-linux x86_64-linux; do
+            gem push "dist/hgb-$platform.gem"
+          done

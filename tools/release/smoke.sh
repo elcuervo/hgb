@@ -39,4 +39,13 @@ env -i PATH="$system_path" HOME="$work/home" ./fib > fib.out
 diff -u <(printf '0\n1\n55\n6765\n') fib.out
 printf 'n = 21\nn * 2\n' | env -i PATH="$path" HOME="$work/home" hirb > hirb.out
 diff -u <(printf '=> 21\n=> 42\n') hirb.out
-echo 'Release installer, native compile/run, and hirb passed.'
+
+mkdir -p "$work/gem-home"
+gem install --local --no-document --install-dir "$work/gem-home" --bindir "$work/gem-home/bin" "$release"/hgb-*.gem
+gem_path="$work/gem-home/bin:$system_path"
+env -i PATH="$gem_path" GEM_HOME="$work/gem-home" HOME="$work/home" HGB_CACHE=0 hgb fib.rb -o gem-fib
+env -i PATH="$system_path" HOME="$work/home" ./gem-fib > gem-fib.out
+diff -u <(printf '0\n1\n55\n6765\n') gem-fib.out
+printf 'n = 21\nn * 2\n' | env -i PATH="$gem_path" GEM_HOME="$work/gem-home" HOME="$work/home" hirb > gem-hirb.out
+diff -u <(printf '=> 21\n=> 42\n') gem-hirb.out
+echo 'Release installer, native compile/run, hirb, and gem install passed.'

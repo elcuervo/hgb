@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+if [[ ${GITHUB_REF_TYPE:-} == tag && ${GITHUB_REF_NAME:-} == v* ]]; then
+    export HGB_GEM_VERSION=${GITHUB_REF_NAME#v}
+fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/hgb-release.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 
@@ -36,7 +39,8 @@ cp -R LICENSE host src "$work/hgb/"
     shasum -a 256 "$archive" > "$archive.sha256"
 )
 cp site/install.sh "$work/dist/"
+bash tools/release/gem.sh "$host" "$work/dist/$archive" "$work/dist"
 bash tools/release/smoke.sh "$work/dist"
 mkdir -p build/release
 cp "$work"/dist/* build/release/
-echo "Built and tested build/release/$archive"
+echo "Built and tested build/release/$archive and its Ruby gem"

@@ -48,7 +48,7 @@ gh run download RUN_ID --name hgb-linux-x86_64 --dir ./release-test
 bash tools/release/smoke.sh ./release-test
 ```
 
-For a release, push a tag such as `v0.1.0` from the commit you want to ship. GitHub drafts the release only after all three packages pass. Review and publish the draft to make it available to the installer. Tags such as `v0.1.0-rc.1` are marked as prereleases and can be installed by tag without becoming the latest stable release.
+For a release, push a tag such as `v0.1.0` from the commit you want to ship. Configure the repository's `RUBYGEMS_API_KEY` Actions secret with a RubyGems API key that can publish `hgb`; publishing the GitHub release then publishes all three native gems. The gem version follows the tag. GitHub drafts the release only after all three packages pass. Review and publish the draft to make it available to the installer. Tags such as `v0.1.0-rc.1` are marked as prereleases and can be installed by tag without becoming the latest stable release.
 
 ## Enter the development shell
 
