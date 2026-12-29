@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { WASI } from 'node:wasi';
 
 const hgb = process.argv[2] ?? './hgb';
-const source = fileURLToPath(new URL('./loop.rb', import.meta.url));
+const source = fileURLToPath(new URL('./programs/loop.rb', import.meta.url));
 const dir = mkdtempSync(join(tmpdir(), 'hgb-deploy-'));
 const calls = 100_000;
 const report = {};

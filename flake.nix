@@ -92,6 +92,7 @@
                 --set-default HGB_RUNTIME_SRC ${./src} \
                 --set HGB_RAILS_FRONTEND ${./host/rails}/extract.rb \
                 --set HGB_RAILS_RUBY ${pkgs.ruby_4_0}/bin/ruby
+              makeWrapper $out/bin/hgb $out/bin/hirb --add-flags hirb
             '';
             meta = {
               description = if name == "hgb"
@@ -105,8 +106,28 @@
           hgb = buildProgram "hgb" "hgb.main";
           viewer = buildProgram "hgb-viewer" "viewer.main";
         in {
-          packages = { inherit blood hgb; default = hgb; }
-            // lib.optionalAttrs clangStdenv.hostPlatform.isDarwin { inherit viewer; };
+          packages = {
+            inherit blood hgb;
+            default = hgb;
+            # The wrapped host compiler adds hardening flags unsupported by wasm32.
+            web-demo = pkgs.runCommand "hgb-web-demo" {
+              nativeBuildInputs = [ hgb ];
+              BLOOD_CC = "${clangStdenv.cc.cc}/bin/clang";
+            } ''
+              export HOME="$TMPDIR" HGB_CACHE=0
+              mkdir "$out"
+              hgb ${./bench/programs/loop.rb} --target wasm -o "$out/loop.wasm"
+              hgb ${./bench/programs/loop.rb} --target wasi -o "$out/command.wasm"
+            '';
+            # Keep the original upstream binary: the Linux Nix wrapper uses
+            # a store-specific ELF interpreter that cannot ship in a tarball.
+            release-inputs = pkgs.runCommand "hgb-release-inputs" { } ''
+              mkdir "$out"
+              ln -s ${blood.src} "$out/blood.tar.gz"
+              ln -s ${sdk} "$out/pkg"
+              echo ${host} > "$out/host"
+            '';
+          } // lib.optionalAttrs clangStdenv.hostPlatform.isDarwin { inherit viewer; };
           shell = (pkgs.mkShell.override { stdenv = clangStdenv; }) {
             packages = [ blood pkgs.ruby_4_0 ];
             buildInputs = desktopInputs;
@@ -140,6 +161,9 @@
         });
     in {
       packages = forEachSystem (system: projects.${system}.packages);
+      apps = forEachSystem (system: {
+        hirb = { type = "app"; program = "${projects.${system}.packages.hgb}/bin/hirb"; };
+      });
       devShells = forEachSystem (system: { default = projects.${system}.shell; });
       checks = forEachSystem (system: { default = projects.${system}.check; }
         // nixpkgs.lib.optionalAttrs (projects.${system}.packages ? viewer) {
