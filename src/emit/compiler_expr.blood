@@ -1,5 +1,11 @@
 namespace hgb
 
+priv fn quoted_text(text: str) -> str {
+    let literal = ""
+    literal.push_quoted(text)
+    literal.replace("$", "\\x24")
+}
+
 priv fn emitter_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
     if !e.wide.slots.is_empty() && emitter_wide_expr(mut e, p, types, id) { return }
     match p.nodes[id].expr {
@@ -177,7 +183,16 @@ priv fn emitter_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
             }
         },
         .New(c, args) => {
-            for arg in args { emitter_expr(mut e, p, types, arg) }
+            // A terminal initializer constructs from distinct field bindings.
+            // Transfer those owned locals, never a borrowed parameter or a
+            // field still in use after an early materialization of self.
+            let terminal = !p.classes[c].record && p.classes[c].constructor is .Some(f) && p.functions[f].body == id
+            for arg in args {
+                if terminal && types[arg] == .Text && p.nodes[arg].expr is .Read(slot) &&
+                        !(p.nodes[slot].expr is .Param) && text_decision(mut e.passes, p, arg, true, "move final text field into object") {
+                    emitter_line(mut e, "let t$arg = move v$slot")
+                } else { emitter_expr(mut e, p, types, arg) }
+            }
             if e.values[c] { emitter_line(mut e, "let t$id = Instance$c {") }
             else {
                 emitter_line(mut e, "let t$id = objects.pool$c.len()")
@@ -212,14 +227,7 @@ priv fn emitter_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
         },
         .Send(name, args) => emitter_call(mut e, p, types, id, method_id(p, types, name, args), args),
         .Boolean(value) => emitter_line(mut e, "let t$id = $value"),
-        .Text(text) => {
-            let literal = ""
-            literal.push_quoted(text)
-            emitter_indent(mut e)
-            e.out.push("let t$id = ")
-            e.out.push(literal.replace("$", "\\x24"))
-            e.out.push("\n")
-        },
+        .Text(text) => emitter_line(mut e, "let t$id = ${quoted_text(text)}"),
         .Template(segments, values) => {
             let literal = "\""
             for i in 0..segments.len() {
@@ -229,14 +237,25 @@ priv fn emitter_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
                         literal.push("\x24{v$slot}")
                     } else if types[value] == .Buffer {
                         if p.nodes[value].expr is .Binary(.Star, text, count) && types[text] == .Text {
-                            emitter_expr(mut e, p, types, text)
-                            emitter_expr(mut e, p, types, count)
-                            emitter_line(mut e, "let text$value = repeat_text_value(t$text, ${as_int(types, count)})")
+                            // Let Blood format a few copies into the final owned
+                            // string. Keep the original repetition limit and
+                            // evaluate even a nontrivial source exactly once.
+                            let copies = if p.nodes[count].expr is .Integer(n) && n > 0 && n <= 8 { n.to_u64() } else { 0u64 }
+                            if text_decision(mut e.passes, p, value, copies > 0, "bounded repeated interpolation") {
+                                let source = emitter_borrow_text(mut e, p, types, text, false)
+                                emitter_line(mut e, "assert $source.len() <= ${9223372036854775807u64 / copies}u64")
+                                for _ in 0..copies { literal.push("\x24{$source}") }
+                            } else {
+                                emitter_expr(mut e, p, types, text)
+                                emitter_expr(mut e, p, types, count)
+                                emitter_line(mut e, "let text$value = repeat_text_value(t$text, ${as_int(types, count)})")
+                                literal.push("\x24{text$value}")
+                            }
                         } else {
                             emitter_expr(mut e, p, types, value)
                             emitter_line(mut e, "let text$value = buffer_text(buffers[t$value], 0, buffers[t$value].data.len())")
+                            literal.push("\x24{text$value}")
                         }
-                        literal.push("\x24{text$value}")
                     } else {
                         emitter_expr(mut e, p, types, value)
                         if types[value] == .Maybe { literal.push("\x24{maybe_text(t$value)}") }
@@ -244,9 +263,7 @@ priv fn emitter_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
                         else { literal.push("\x24{t$value}") }
                     }
                 }
-                let quoted = ""
-                quoted.push_quoted(segments[i])
-                let escaped = quoted.replace("$", "\\x24")
+                let escaped = quoted_text(segments[i])
                 literal.push(escaped[1..escaped.len() - 1])
             }
             emitter_line(mut e, "let t$id = $literal\"")

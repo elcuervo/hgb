@@ -39,6 +39,15 @@ Dir.mktmpdir('hgb-buffers') do |dir|
       raw << "界"
     elsif mode == 6
       puts "界".start_with?("é".b)
+    elsif mode == 7
+      raw = "é".b
+      raw << "before #{s}界"
+    elsif mode == 8
+      raw = "é".b
+      raw << "aλ".gsub("a", "")
+    elsif mode == 9
+      part = "λ"
+      puts "x#{part * -1}y"
     else
       literal = "aé界𝄞\0"
       puts literal.length
@@ -119,7 +128,7 @@ Dir.mktmpdir('hgb-buffers') do |dir|
     output, status = Open3.capture2e(hgb, source, '--passes', passes, '-o', exe)
     raise output unless status.success?
 
-    7.times do |mode|
+    10.times do |mode|
       expected, ruby_err, ruby = Open3.capture3('ruby', '--disable-gems', source, mode.to_s, binmode: true)
       raise ruby_err unless ruby.success? == mode.zero?
 

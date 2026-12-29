@@ -11,6 +11,78 @@ test "pass selection accepts named subsets and rejects unknown names" {
     assert pass_selection("all,reserve").is_none()
 }
 
+test "append planning distinguishes stable text from observable intermediate values" {
+    let source = """
+def observe(buf)
+  buf.length.to_s
+end
+buf = +""
+name = "λ"
+buf << "<" << name << ">"
+buf << ":" << observe(buf)
+buf << "#{name}:#{buf.length}"
+buf << "#{buf}"
+buf << buf.length.to_s
+buf << name.gsub("a", "aa")
+buf << name.gsub("λ", "a")
+puts "#{name * 6}/#{name * 9}"
+"""
+    let checked = compile(source)?
+    let on = generate(checked.program, checked.types, PassOptions { explain: true })
+    let off = generate(checked.program, checked.types, PassOptions { explain: true, limit: 0 })
+    assert on.passes.decisions == off.passes.decisions
+    let report = on.passes.report
+    assert report.contains("stable text append chain") && report.contains("reject unstable receiver or observable append operand")
+    assert report.contains("direct decimal append") && report.contains("reject direct text and decimal interpolation")
+    assert report.contains("reject literal byte replacement into buffer") && report.contains("reject bounded repeated interpolation")
+    let lines = report.split("\n")
+    for reason in ["direct decimal append", "direct text and decimal interpolation", "stable text append chain",
+            "literal byte replacement into buffer", "bounded repeated interpolation"] {
+        let applied = for line in lines { if line.contains("apply #") && line.ends_with(reason) { break true } } else { false }
+        assert applied
+    }
+}
+
+test "row reservation counts UTF-8 bytes but refuses an observing helper" {
+    let source = """
+def row(out, item)
+  out << "λ" << item << "!"
+end
+def render(out, items)
+  items.each_with_index { |item, i| row(out, item) }
+  out
+end
+puts render(+"", ["a", "b"])
+"""
+    let opts = PassOptions { explain: true }
+    let view = inspect_with(source, false, opts)
+    assert view.error.is_empty() && view.types.contains("3 literal bytes per row")
+    let observing = inspect_with(source.replace("out <<", "puts out.length\n  out <<"), false, opts)
+    assert observing.error.is_empty() && !observing.types.contains("literal bytes per row")
+}
+
+test "text can be borrowed across a call but must be owned by a retained field" {
+    let source = """
+class Saved
+  attr_reader :label
+  def initialize(label)
+    @label = label
+  end
+end
+name = "a long string with a, delimiter"
+saved = Saved.new(name)
+puts name.include?(",")
+puts saved.label
+"""
+    let options = PassOptions { explain: true }
+    let view = inspect_with(source, false, options)
+    assert view.error.is_empty()
+    assert view.types.contains("borrow immutable text arguments") && view.types.contains("move final text field into object")
+    assert view.types.contains("single-byte search in borrowed text")
+    let other = inspect_with(source.replace("include?(\",\")", "include?(\"λ\")"), false, options)
+    assert other.error.is_empty() && !other.types.contains("single-byte search in borrowed text")
+}
+
 test "choose_pass counts valid passes and honors limit and explain" {
     let p = parse("puts 1 + 2\nputs 3")?
     let s = Passes { opts: PassOptions { limit: 1, explain: true } }

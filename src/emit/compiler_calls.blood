@@ -12,6 +12,12 @@ priv fn emitter_builtin(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, n
         emitter_line(mut e, "let t$id = ${primitive(types, name, args)}")
         return
     }
+    if name == "include?" && types[args[0]] == .Text && p.nodes[args[1]].expr is .Text(needle) && needle.len() == 1 &&
+            text_decision(mut e.passes, p, id, true, "single-byte search in borrowed text") {
+        let text = emitter_borrow_text(mut e, p, types, args[0], true)
+        emitter_line(mut e, "let t$id = std.bytes.find_byte($text, 0, $text.len(), ${needle.byte(0)}) < $text.len()")
+        return
+    }
     if name == "slice" && types[args[0]] == .Text {
         let start = args[1]
         let count = args[2]
@@ -141,6 +147,105 @@ priv fn emitter_builtin(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, n
     }
 }
 
+// A saturated length means "skip the hint". Bytes.reserve checks the
+// addition to the current length; the normal writes still check growth.
+priv fn emit_text_reserve(mut e: Emitter, id: u64, receiver: u64, size: str) {
+    emitter_line(mut e, "let extra$id = $size")
+    emitter_line(mut e, "if extra$id <= 8388608 { buffers[t$receiver].data.reserve(extra$id) }")
+}
+
+// Visit a proven chain once, even with reserve disabled. This keeps the
+// decision list stable under --limit and avoids reserving every prefix.
+priv fn emit_append_chain(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) -> bool {
+    let base = append_chain(p, types, id)
+    let enabled = e.passes.opts.reserve
+    let reserve = choose_pass(mut e.passes, p, id, "reserve", enabled, base.is_some())
+    if e.passes.opts.explain {
+        e.passes.report.push(if base.is_some() { "stable text append chain\n" } else { "unstable receiver or observable append operand\n" })
+    }
+    let .Some(root) = base else { return false }
+    let parts: Vec<u64> = []
+    let cursor = id
+    let bytes: u64 = 0
+    while p.nodes[cursor].expr is .Binary(.Left, lhs, rhs) {
+        parts.push(rhs)
+        if p.nodes[rhs].expr is .Text(s) { bytes += s.len() }
+        cursor = lhs
+    }
+    emitter_expr(mut e, p, types, root)
+    if reserve {
+        let size = "${bytes}u64"
+        for part in parts {
+            if p.nodes[part].expr is .Read(slot) { size.push(".saturating_add(v$slot.len())") }
+        }
+        emit_text_reserve(mut e, id, root, size)
+    }
+    while parts.try_pop() is .Some(part) {
+        let text = emitter_borrow_text(mut e, p, types, part, true)
+        if reserve { emitter_line(mut e, "append_piece(mut buffers, t$root, $text)") }
+        else { emitter_line(mut e, "let _ = append_text(mut buffers, t$root, $text)") }
+    }
+    emitter_line(mut e, "let t$id = t$root")
+    true
+}
+
+priv fn emit_direct_append(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, a: u64, b: u64) -> bool {
+    match p.nodes[b].expr {
+        .Builtin("to_s", args) => {
+            let n = args[0]
+            let valid = args.len() == 1 && types[n] == .Int && !wide_value(e.wide, n)
+            if !text_decision(mut e.passes, p, id, valid, "direct decimal append") { return false }
+            emitter_expr(mut e, p, types, n)
+            emitter_line(mut e, "append_decimal(mut buffers[t$a].data, t$n)")
+        },
+        .Builtin("gsub", args) => {
+            let valid = args.len() == 3 && types[args[0]] == .Text &&
+                p.nodes[args[1]].expr is .Text(pattern) && pattern.len() == 1 &&
+                p.nodes[args[2]].expr is .Text(replacement) && std.bytes.is_ascii(replacement) && !replacement.contains("\\")
+            if !text_decision(mut e.passes, p, id, valid, "literal byte replacement into buffer") { return false }
+            let source = emitter_borrow_text(mut e, p, types, args[0], true)
+            emitter_expr(mut e, p, types, args[1])
+            emitter_expr(mut e, p, types, args[2])
+            emitter_line(mut e, "append_replaced(mut buffers[t$a], $source, t${args[1]}.byte(0), t${args[2]})")
+        },
+        .Template(segments, values) => {
+            let valid = scalar_template(types, e.wide, values)
+            if !text_decision(mut e.passes, p, id, valid, "direct text and decimal interpolation") { return false }
+            // Evaluate calls and snapshot fields in Ruby order before touching
+            // the destination. No pool borrow survives an operand evaluation.
+            let fixed: u64 = 0
+            for segment in segments { fixed += segment.len() }
+            let size = "${fixed}u64"
+            for value in values {
+                if types[value] == .Text && p.nodes[value].expr is .Read(slot) {
+                    size.push(".saturating_add(v$slot.len())")
+                    continue
+                }
+                emitter_expr(mut e, p, types, value)
+                if types[value] == .Int { size.push(".saturating_add(std.text.i64_len(t$value))") }
+                else { size.push(".saturating_add(t$value.len())") }
+            }
+            emit_text_reserve(mut e, id, a, size)
+            for i in 0..segments.len() {
+                if !segments[i].is_empty() {
+                    let literal = quoted_text(segments[i])
+                    emitter_line(mut e, "append_piece(mut buffers, t$a, $literal)")
+                }
+                if i == values.len() { break }
+                let value = values[i]
+                if types[value] == .Int { emitter_line(mut e, "append_decimal(mut buffers[t$a].data, t$value)") }
+                else {
+                    let text = if p.nodes[value].expr is .Read(slot) { "v$slot" } else { "t$value" }
+                    emitter_line(mut e, "append_piece(mut buffers, t$a, $text)")
+                }
+            }
+        },
+        _ => return false,
+    }
+    emitter_line(mut e, "let t$id = t$a")
+    true
+}
+
 priv fn emitter_binary_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, op: Operator, a: u64, b: u64) {
     if op == .Left && types[a] == .Buffer && p.nodes[b].expr is .Index(s, i) && types[s] == .Text {
         emitter_expr(mut e, p, types, a)
@@ -151,7 +256,9 @@ priv fn emitter_binary_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u6
         return
     }
     if op == .Left && types[a] == .Buffer && types[b] == .Text {
+        if p.nodes[a].expr is .Binary(.Left, _, _) && emit_append_chain(mut e, p, types, id) { return }
         emitter_expr(mut e, p, types, a)
+        if emit_direct_append(mut e, p, types, id, a, b) { return }
         let text = emitter_borrow_text(mut e, p, types, b, true)
         emitter_line(mut e, "let t$id = append_text(mut buffers, t$a, $text)")
         return
@@ -275,9 +382,16 @@ priv fn emitter_array_items(mut e: Emitter, p: Program, types: Vec<Type>, id: u6
             .Strings => "collections.strings", Type.Buffers => "collections.buffers", _ => "objects.refs",
         }
         emitter_line(mut e, "let t$id = $pool.len()")
-        emitter_line(mut e, "$pool.push(Vec.with_capacity(${items.len()}))")
+        // All operands are ready. Move one complete vector into its pool
+        // rather than indexing and checking capacity for every element.
         let prefix = if types[id] == .Strings { "move " } else { "" }
-        for item in items { emitter_line(mut e, "$pool[t$id].push(${prefix}t$item)") }
+        emitter_indent(mut e)
+        e.out.push("$pool.push([")
+        for i in 0..items.len() {
+            if i > 0 { e.out.push(", ") }
+            e.out.push("${prefix}t${items[i]}")
+        }
+        e.out.push("])\n")
         return
     }
     if types[id] == .Pair {

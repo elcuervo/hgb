@@ -1,5 +1,110 @@
 namespace hgb
 
+// Only count bytes that must be appended to the same handle. Calls, mutable
+// operands and subscripts can observe a partial write or fail between writes.
+priv fn append_chain(p: Program, types: Vec<Type>, id: u64) -> Option<u64> {
+    let cursor = id
+    while p.nodes[cursor].expr is .Binary(.Left, lhs, rhs) {
+        if types[lhs] != .Buffer || types[rhs] != .Text || !(p.nodes[rhs].expr is .Text(_) | .Read(_)) { return .None }
+        cursor = lhs
+    }
+    if !(p.nodes[cursor].expr is .Read(_) | .Field(_, _)) { return .None }
+    .Some(cursor)
+}
+
+priv fn text_decision(mut s: Passes, p: Program, id: u64, valid: bool, reason: str) -> bool {
+    let enabled = s.opts.local
+    let apply = choose_pass(mut s, p, id, "local", enabled, valid)
+    if s.opts.explain { s.report.push("$reason\n") }
+    apply
+}
+
+// Only scalar formatting and immutable strings can be staged before writing.
+// In particular an interpolated buffer may alias the destination.
+priv fn scalar_template(types: Vec<Type>, wide: Wide, values: Vec<u64>) -> bool {
+    for value in values {
+        if types[value] == .Text { continue }
+        if types[value] != .Int || wide_value(wide, value) { return false }
+    }
+    true
+}
+
+// Minimum literal payload of a straight-line renderer. Nonliteral values
+// contribute zero; accept a method only when it is just a field reader.
+priv fn render_bytes(p: Program, types: Vec<Type>, id: u64) -> Option<u64> {
+    match p.nodes[id].expr {
+        .Text(s) => .Some(s.len()),
+        .Read(_) | .Integer(_) => .Some(0),
+        .Builtin(name, args) => {
+            if !(name is "to_s" | "even?" | "odd?") || args.len() != 1 || types[args[0]] != .Int { return .None }
+            render_bytes(p, types, args[0])
+        },
+        .Send(_, args) => {
+            let .Read(slot) = p.nodes[args[0]].expr else { return .None }
+            let .Some(c) = object_class(types[slot]) else { return .None }
+            if chain_field(p, id, slot, c).is_some() { .Some(0) } else { .None }
+        },
+        .Branch(cond, a, b) => {
+            if render_bytes(p, types, cond).is_none() { return .None }
+            let .Some(left) = render_bytes(p, types, a) else { return .None }
+            let .Some(right) = render_bytes(p, types, b) else { return .None }
+            .Some(std.num.min(left, right))
+        },
+        _ => .None,
+    }
+}
+
+priv fn rendered_chain(p: Program, types: Vec<Type>, id: u64, buffer: u64) -> Option<u64> {
+    let cursor = id
+    let bytes: u64 = 0
+    while p.nodes[cursor].expr is .Binary(.Left, lhs, rhs) {
+        if types[lhs] != .Buffer || types[rhs] != .Text { return .None }
+        let .Some(n) = render_bytes(p, types, rhs) else { return .None }
+        bytes += n
+        cursor = lhs
+    }
+    if reads_slot(p, cursor, buffer) { .Some(bytes) } else { .None }
+}
+
+@derive(Copy)
+priv struct RenderLoop { items: u64, buffer: u64, bytes: u64 }
+
+// each / each_with_index lower to a zero-based loop with element and
+// optional index bindings. Only reserve; never drop the loop or its checks.
+priv fn render_loop(p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64, cond: u64) -> Option<RenderLoop> {
+    if at < 2 || at + 4 >= stmts.len() { return .None }
+    let .Binary(.Lt, lhs, rhs) = p.nodes[cond].expr else { return .None }
+    let .Read(i) = p.nodes[lhs].expr else { return .None }
+    let .Length(base) = p.nodes[rhs].expr else { return .None }
+    let .Read(items) = p.nodes[base].expr else { return .None }
+    if !(types[items] is .Objects(_) | .Strings) || !(p.nodes[i].expr is .Integer(0)) { return .None }
+    let .Bind(start) = stmts[at - 2] else { return .None }
+    let .Bind(source) = stmts[at - 1] else { return .None }
+    if start != i || source != items { return .None }
+    let .Bind(item) = stmts[at + 1] else { return .None }
+    let .Index(array, sub) = p.nodes[item].expr else { return .None }
+    if !reads_slot(p, array, items) || !reads_slot(p, sub, i) { return .None }
+    let pos = at + 2
+    if stmts[pos] is .Bind(index) && reads_slot(p, index, i) { pos += 1 }
+    if pos + 2 >= stmts.len() || !increments(p, stmts[pos + 1], i) || !(stmts[pos + 2] is .EndLoop) { return .None }
+    let .Evaluate(call) = stmts[pos] else { return .None }
+    let .Call(f, args) = p.nodes[call].expr else { return .None }
+    if args.is_empty() || !p.functions[f].keywords.is_empty() { return .None }
+    for arg in args { if !(p.nodes[arg].expr is .Read(_)) { return .None } }
+    let .Read(buffer) = p.nodes[args[0]].expr else { return .None }
+    if types[buffer] != .Buffer { return .None }
+    let renderer = p.functions[f]
+    let target = renderer.params[0]
+    let .Some(bytes) = rendered_chain(p, types, renderer.body, target) else { return .None }
+    for stmt in renderer.statements {
+        let .Evaluate(expr) = stmt else { return .None }
+        let .Some(n) = rendered_chain(p, types, expr, target) else { return .None }
+        bytes += n
+    }
+    if bytes == 0 || bytes > 8388608 { return .None }
+    .Some(RenderLoop { items, buffer, bytes })
+}
+
 // Text is immutable, but a local holding the literal can be rebound.
 priv fn literal_text_size(mut passes: Passes, p: Program, id: u64, ascii_only: bool) -> Option<u64> {
     let source = id

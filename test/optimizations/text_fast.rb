@@ -35,6 +35,94 @@ Dir.mktmpdir('hgb-text') do |dir|
       items[0] = "new"
       0
     end
+    class Saved
+      attr_reader :label
+      def initialize(label)
+        @label = label
+      end
+    end
+
+    def row(out, item, i)
+      out << "λ" << item << (i.even? ? "!" : "??")
+      out << i.to_s << "\n"
+    end
+
+    def render(out, items)
+      items.each_with_index { |item, i| row(out, item, i) }
+      out
+    end
+
+    def observe(out, item)
+      puts out.bytesize
+      out << item
+    end
+
+    def inspect_tail(buffer)
+      puts buffer
+      buffer << "!"
+      buffer.length
+    end
+
+    def field(value)
+      row = +""
+      row << '"' << value.gsub('"', '""') << '"'
+      row << value.gsub(",", "")
+      row << value.gsub("β", "b")
+      row << value.gsub(",", '<\\&>')
+      row
+    end
+
+    def repeated(value)
+      puts "once"
+      value
+    end
+
+    name = "Λ界 long enough to require heap storage"
+    saved_label = Saved.new(name)
+    puts saved_label.label
+    puts name.include?("Λ")
+    puts name.include?("!")
+    puts name.include?(" ")
+    labels = ["", name, "β", name, "quoted"]
+    rows = +""
+    kept = render(rows, labels)
+    rows << "footer"
+    puts kept
+    empty = "".split(",")
+    puts render(rows, empty)
+    labels.each { |item| observe(rows, item) }
+    puts rows
+    copy = name
+    puts copy
+    rebound_copy = name
+    prior = rebound_copy
+    rebound_copy = "new"
+    puts prior
+    puts rebound_copy
+    puts -9223372036854775808
+    p 9223372036854775807
+    puts 0
+    page = +""
+    retained = page << "<" << name << ">" << name << "</" << name << ">"
+    retained << ":" << inspect_tail(page).to_s
+    page << "[$#{name}:#{inspect_tail(retained)}:#{page.length}]"
+    puts retained
+    alias_page = page
+    page << "snapshot: #{alias_page}"
+    puts page
+    minimum = -9223372036854775808
+    page << minimum.to_s << "#{minimum},#{name}"
+    puts page
+    puts "x#{repeated(name) * 6}/#{name * 0}/#{name * 9}y"
+    puts field("")
+    puts field('a,β,"quoted"')
+    puts field('"""')
+    puts field(name)
+    encoded = "ascii".b
+    encoded << "β#{name}#{minimum}"
+    puts encoded.length
+    puts encoded.bytesize
+
     path = ARGV[0]
     seen = {}
     File.open(path, 'r') do |file|
@@ -153,7 +241,7 @@ Dir.mktmpdir('hgb-text') do |dir|
     puts zero.getbyte(-1)
     puts zero.length
   RUBY
-  %w[none all].each do |passes|
+  %w[none reserve local all].each do |passes|
     out, status = Open3.capture2e(hgb, '--diff', source, '--passes', passes, '--', path)
     raise "#{passes}: #{out}" unless status.success? && out.include?('native output matches CRuby')
   end

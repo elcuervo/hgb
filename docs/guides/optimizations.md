@@ -9,4 +9,12 @@
 
 `--passes` takes `all` (default), `none`, or a comma-separated subset of `reserve`, `bounds`, `forward`, `remainder`, `recursion`, `values`, `local`, `reduction`, `arena`. `recursion` tabulates small proven domains of additive recurrences and caches recursive visitors when neither their receiver nor their arguments can change. `reduction` can reuse a nonnegative sum over an immutable linked chain when the same head is traversed again. `values` passes immutable scalar objects by value. `forward` can combine a hash deletion and matching reinsertion into one order-preserving operation. `local` keeps unaliased lookup keys out of the buffer pool, reuses owned string accumulators and reclaims non-escaping filled or split arrays at scope exit. `arena` reuses loop-local object pools only after proving no pointer escapes.
 
+For string-heavy programs, look for these decisions in `--inspect --optimizations`:
+
+- **`reserve`** counts UTF-8 bytes in a `<<` chain of literals and immutable text reads. For an append-only helper called by `each` or `each_with_index`, it can reserve the minimum literal bytes per row. Hints above 8 MiB are skipped. The loop and all bounds checks still run.
+- **`local`** writes decimal integers, scalar interpolation and simple literal `gsub` replacements directly to a buffer. It evaluates interpolation arguments before writing. An interpolated buffer that could alias the destination, a wide integer or a replacement with backreferences keeps its normal conversion. Small constant repetitions inside interpolation can go straight into the final string.
+- **`local`** can also borrow immutable text for a method call and transfer a completed initializer's text into the object. A retained field still owns its string.
+
+Compare `--passes reserve`, `--passes local` and `--passes none` to isolate these decisions. The generated runtime's integer output and collection layout are shared across pass configurations.
+
 `--diff FILE [--bisect NEW_DIRECTORY] [-- ARGS...]` compares one snapshot with CRuby. A mismatch saves the snapshot, invocation and decision log when bisection is requested. If the zero-pass baseline agrees, bisection identifies adjacent passing and failing prefixes. Rerun those limits to confirm: nondeterminism or interacting passes can produce multiple boundaries. Use only trusted, deterministic, side-effect-free inputs; generated executables can be run more than once. See [Optimization history](../history/optimizations.md) for raw measurements.

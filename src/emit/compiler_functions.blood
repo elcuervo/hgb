@@ -10,6 +10,11 @@ priv fn emitter_print_value(mut e: Emitter, p: Program, types: Vec<Type>, id: u6
         return
     }
     emitter_expr(mut e, p, types, id)
+    if types[id] == .Int && !wide_value(e.wide, id) {
+        e.output.decimal = true
+        emitter_line(mut e, "puts_i64(t$id)?")
+        return
+    }
     match types[id] {
         .Array => {
             if debug { emitter_line(mut e, "debug_array(arrays[t$id])?") }

@@ -144,11 +144,24 @@ priv fn emitter_list(mut e: Emitter, p: Program, ids: Vec<u64>) {
 }
 
 priv fn emitter_call(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, f: u64, args: Vec<u64>) {
-    emitter_operands(mut e, p, types, args)
+    // A call borrows text. Writers return the owned RHS and a polymorphic
+    // argument moves into a tag, so neither may use a view.
+    let writer = p.functions[f].name.ends_with("=")
+    let borrow = false
+    for arg in args {
+        if !writer && types[arg] == .Text && p.nodes[arg].expr is .Read(_) {
+            let plain = for param in p.functions[f].params { if types[param] == Type.Poly { break false } } else { true }
+            borrow = text_decision(mut e.passes, p, id, plain, "borrow immutable text arguments")
+            break
+        }
+    }
+    for arg in args {
+        if p.nodes[arg].expr is .Integer(_) || (borrow && types[arg] == .Text && p.nodes[arg].expr is .Read(_)) { continue }
+        emitter_expr(mut e, p, types, arg)
+    }
     invalidate(mut e.passes)
     emitter_indent(mut e)
     // Ruby assignment evaluates to the RHS, not the writer method's return.
-    let writer = p.functions[f].name.ends_with("=")
     let result = if writer { "_" } else { "t$id" }
     e.out.push("let $result = ${aot_symbol(p, f)}(")
     if e.io && !e.output.regions.is_empty() { e.out.push("mut output, ") }
@@ -164,6 +177,10 @@ priv fn emitter_call(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, f: u
         if i > 0 { e.out.push(", ") }
         let .Some(arg) = argument_at(p, f, args, i) else { assert false; return }
         let target = types[p.functions[f].params[i]]
+        if borrow && types[arg] == .Text && p.nodes[arg].expr is .Read(slot) {
+            e.out.push("v$slot")
+            continue
+        }
         if target == Type.Poly {
             let value = if p.nodes[arg].expr is .Integer(n) { "$n" } else { "t$arg" }
             e.out.push(tagged(types[arg], value, false))
@@ -345,11 +362,12 @@ priv fn emit_with(p: Program, types: Vec<Type>, opts: PassOptions) -> str {
 
 priv fn generate(p: Program, types: Vec<Type>, opts: PassOptions) -> Emitter {
     if p.visitor && !p.threaded { return visitor_code(p, opts) }
+    let dictionaries = types.contains(.Dict) || types.contains(.TextDict) || types.contains(.MixedDict) || types.contains(.Entry)
     let e = Emitter {
         arrays: types.contains(.Rows) || types.contains(.Array) || types.contains(.MaybeArray) || !p.array_constants.is_empty(),
         floats: types.contains(.Floats), buffers: types.contains(.Buffer),
         clock: has_builtin(p, "Process.clock_gettime"),
-        collections: types.contains(.Strings) || types.contains(Type.Buffers) || types.contains(.Dict) || types.contains(.TextDict) || types.contains(.MixedDict),
+        collections: types.contains(.Strings) || types.contains(Type.Buffers) || dictionaries,
         passes: Passes { opts, facts: slot_facts(p, types) },
     }
     for f in p.functions {
@@ -461,7 +479,7 @@ priv fn generate(p: Program, types: Vec<Type>, opts: PassOptions) -> Emitter {
     if p.argv || has_builtin(p, "to_i") { e.out.push(ARG_INT_SUPPORT) }
     if e.arrays || e.floats || p.argv || e.collections || e.references { e.out.push(INDEX_SUPPORT) }
     if e.arrays || e.floats || e.collections || e.references || types.contains(.Maybe) || types.contains(.Pair) { e.out.push(NIL_SUPPORT) }
-    if e.collections { e.out.push(COLLECTION_SUPPORT) }
+    if e.collections { emit_collections(mut e.out, dictionaries) }
     if e.objects || types.contains(.MaybeArray) { e.out.push(REF_SUPPORT) }
     if e.references { e.out.push(OBJECT_ARRAY_SUPPORT) }
     if has_builtin(p, "power") { e.out.push(INT_POWER_SUPPORT) }
@@ -503,6 +521,7 @@ priv fn generate(p: Program, types: Vec<Type>, opts: PassOptions) -> Emitter {
     e.out.push("}\n")
     affine_tables(mut e)
     if e.dense_sweeps { e.out.push(DENSE_SWEEP_SUPPORT) }
+    if e.output.decimal { e.out.push(DECIMAL_OUTPUT_SUPPORT) }
     e
 }
 

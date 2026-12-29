@@ -8,6 +8,7 @@ priv struct OutputPlan {
     leaves: Set<u64> = Set.new()
     magnitudes: Map<u64, i64> = Map.new()
     guarded: bool = false
+    decimal: bool = false
 }
 
 priv fn output_operand(mut leaves: Set<u64>, p: Program, types: Vec<Type>, id: u64, leaf: bool) -> bool {
@@ -143,6 +144,19 @@ priv fn output_magnitude(bounds: Map<u64, i64>, p: Program, id: u64) -> Option<i
         _ => bounds.lookup(id),
     }
 }
+
+// Every signed i64 fits in 20 bytes, including the sign of MIN. One
+// extra byte keeps the newline in the same write as the digits.
+priv const DECIMAL_OUTPUT_SUPPORT: str = """
+@inline(never)
+priv fn puts_i64(value: i64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line: [u8; 21] = [0; 21]
+    let end = std.text.write_i64(mut line, 0, value)
+    line[end] = 10
+    std.sys.Stdio.write_out(line[0..end + 1])?
+}
+
+"""
 
 priv const OUTPUT_SUPPORT: str = """
 priv struct ByteOutput {

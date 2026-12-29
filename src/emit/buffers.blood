@@ -57,12 +57,22 @@ priv fn string_encoding(a: [u8], binary: bool, b: [u8], other: bool) -> bool {
     other
 }
 
+@inline(never)
+priv fn append_decimal(mut data: std.bytes.Bytes, n: i64) { data.push_i64(n) }
+
 @inline
 priv fn append_text(mut buffers: Vec<Buffer>, id: u64, s: str) -> u64 {
     let raw = string_encoding(buffers[id].data, buffers[id].binary, s, false)
     buffers[id].binary = raw
     buffers[id].data.push_str(s)
     id
+}
+
+// A chain or interpolation has several writes at the same site. Share the
+// encoding and growth checks there, but keep standalone appends inline.
+@inline(never)
+priv fn append_piece(mut buffers: Vec<Buffer>, id: u64, s: str) {
+    let _ = append_text(mut buffers, id, s)
 }
 
 // Seed a whole number of copies before the long overlapping copy so short
@@ -467,6 +477,20 @@ priv fn string_index(s: [u8], binary: bool, needle: [u8], other: bool, offset: i
 """
 
 priv const GSUB_SUPPORT: str = """
+// One ASCII byte and a literal ASCII replacement cannot remove or
+// introduce non-ASCII bytes. Check encoding once against the source.
+priv fn append_replaced(mut dest: Buffer, src: str, byte: u8, replacement: str) {
+    dest.binary = string_encoding(dest.data, dest.binary, src, false)
+    let start: u64 = 0
+    while start < src.len() {
+        let at = std.bytes.find_byte(src, start, src.len(), byte)
+        dest.data.push_str(src[start..at])
+        if at == src.len() { break }
+        dest.data.push_str(replacement)
+        start = at + 1
+    }
+}
+
 // A String pattern is literal, but a String replacement still expands
 // Ruby's references to the match, its prefix and its suffix.
 priv fn text_gsub(s: str, pattern: str, replacement: str) -> str {

@@ -1,21 +1,20 @@
 namespace hgb
 
+// Thread workers clone the whole pool. Even empty dictionaries retain
+// their map clone/drop routines if they are part of the generated type.
+priv fn emit_collections(mut out: str, dictionaries: bool) {
+    out.push("priv struct Collections {\n")
+    out.push("    parts: Vec<Vec<Part>> = []\n    strings: Vec<Vec<str>> = []\n    buffers: Vec<Vec<u64>> = []\n")
+    if dictionaries {
+        out.push("    mixed: Vec<Map<str, HashEntry>> = []\n    dicts: Vec<Dict> = []\n")
+        out.push("    text_dicts: Vec<TextDict> = []\n    text_maps: Vec<Map<str, str>> = []\n")
+    }
+    out.push("}\n\n")
+    out.push(COLLECTION_SUPPORT)
+    if dictionaries { out.push(DICT_SUPPORT) }
+}
+
 priv const COLLECTION_SUPPORT: str = """
-// Replacement preserves insertion order; deletion uses shift_remove, not
-// swap removal. Dense key/value indexing requires stable iteration slots.
-priv struct Dict {
-    entries: Map<str, i64> = Map.new()
-    iterators: u64 = 0
-}
-
-// Small parameter hashes need only one contiguous allocation. On growth
-// promote once, retaining the same pool handle and insertion order.
-priv struct TextPair { key: str, value: str }
-priv struct TextDict {
-    pairs: Vec<TextPair> = []
-    map: u64 = std.u64.MAX
-}
-
 priv enum Part { Text(str), Ref(u64) }
 
 priv fn part_object(part: Part) -> u64 {
@@ -26,16 +25,6 @@ priv fn part_object(part: Part) -> u64 {
 priv fn part_text(part: Part) -> str {
     let .Text(s) = part else { assert false; return "" }
     s.clone()
-}
-
-priv struct Collections {
-    parts: Vec<Vec<Part>> = []
-    mixed: Vec<Map<str, HashEntry>> = []
-    strings: Vec<Vec<str>> = []
-    buffers: Vec<Vec<u64>> = []
-    dicts: Vec<Dict> = []
-    text_dicts: Vec<TextDict> = []
-    text_maps: Vec<Map<str, str>> = []
 }
 
 @inline
@@ -138,6 +127,24 @@ priv fn split_parts(s: str, delim: str) -> Vec<str> {
 
 priv fn text_split(mut c: Collections, s: str, delim: str) -> u64 {
     strings_new(mut c, split_parts(s, delim))
+}
+
+"""
+
+priv const DICT_SUPPORT: str = """
+// Replacement preserves insertion order; deletion uses shift_remove, not
+// swap removal. Dense key/value indexing requires stable iteration slots.
+priv struct Dict {
+    entries: Map<str, i64> = Map.new()
+    iterators: u64 = 0
+}
+
+// Small parameter hashes need only one contiguous allocation. On growth
+// promote once, retaining the same pool handle and insertion order.
+priv struct TextPair { key: str, value: str }
+priv struct TextDict {
+    pairs: Vec<TextPair> = []
+    map: u64 = std.u64.MAX
 }
 
 priv fn dict_new(mut c: Collections) -> u64 {

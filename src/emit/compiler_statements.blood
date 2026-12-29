@@ -228,6 +228,19 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                     skip = at + 4
                     continue
                 }
+                if e.buffers && !until && render_loop(p, types, stmts, at, condition) is .Some(render) {
+                    let enabled = e.passes.opts.reserve
+                    if choose_pass(mut e.passes, p, condition, "reserve", enabled, true) {
+                        let src = render.items
+                        let items = if types[src] == .Strings {
+                            if e.locals[src] { "v$src" } else { "collections.strings[v$src]" }
+                        } else { "objects.refs[v$src]" }
+                        let bytes = render.bytes
+                        emitter_line(mut e, "let rows$condition = $items.len()")
+                        emitter_line(mut e, "if rows$condition <= ${8388608u64 / bytes} { buffers[v${render.buffer}].data.reserve(rows$condition * $bytes) }")
+                    }
+                    if e.passes.opts.explain { e.passes.report.push("at least ${render.bytes} literal bytes per row, append-only helper\n") }
+                }
                 if e.buffers && !until && append_loop(p, types, e.wide, stmts, at, condition) is .Some(loop_info) {
                     let enabled = e.passes.opts.reduction
                     let apply = choose_pass(mut e.passes, p, condition, "reduction", enabled, true)
