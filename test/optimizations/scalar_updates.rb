@@ -76,6 +76,14 @@ Dir.mktmpdir('hgb-scalar-updates') do |dir|
       def initialize(seed)
         @value = seed
       end
+      def pairs(i, stop)
+        while i < stop
+          @value = (@value ^ i) + 1
+          @value = (@value ^ i) + 1
+          i += 1
+        end
+        i
+      end
       def advance(i, stop, mask)
         while i < stop
           @value = (@value ^ mask) + i
@@ -84,6 +92,18 @@ Dir.mktmpdir('hgb-scalar-updates') do |dir|
         end
         i
       end
+    end
+
+    Cell = Struct.new(:value)
+    def pairs(cell, i, stop)
+      while i < stop
+        cell.value = (cell.value ^ i) + 1
+        cell.value = (cell.value ^ i) + 1
+        cell.value = (cell.value ^ i) + 1
+        cell.value = (cell.value ^ i) + 1
+        i += 1
+      end
+      i
     end
 
     def advance_local(x, i, stop, mask)
@@ -128,6 +148,15 @@ Dir.mktmpdir('hgb-scalar-updates') do |dir|
     if mode == 4
       puts apply(seed, first)
     end
+    if mode == 6
+      cell = Cell.new(seed)
+      last = pairs(cell, first, stop)
+      puts last
+      puts cell.value
+      counter = Counter.new(seed)
+      puts counter.pairs(first, stop)
+      puts counter.value
+    end
     if mode == 5
       counter = Counter.new(seed)
       mask = ARGV[4].to_i
@@ -148,7 +177,12 @@ Dir.mktmpdir('hgb-scalar-updates') do |dir|
   cases += [0, 1, 3, 8, 37, 128, 501, -9, 1 << 62].map { |mask| [5, 17, 3, 4099, mask] }
   cases += [[5, min, 2, 14, 3], [5, 0, -3, 46, 7], [5, max, 0, 0, 0],
             [5, 3, 2, 13, 3], [5, 3, 2, 14, 3], [5, 3, 2, 15, 3]]
-  failures = [[0, max, 0, 1], [0, max - 15, 0, 16], [0, max - 127, 0, 64],
+  cases += [-5, -2, 0, 1, 7].product([[-9, 8], [1, 2], [0, 23], [4, 4], [7, 3]]).map do |x, (i, stop)|
+    [6, x, i, stop]
+  end
+  cases += [[6, max, 1, 2], [6, max - 4, 0, 1], [6, 9, max - 1, max]]
+  failures = [[6, max, 0, 1], [6, max - 2, 0, 1],
+              [0, max, 0, 1], [0, max - 15, 0, 16], [0, max - 127, 0, 64],
               [1, max - 3, -1, 1], [3, 0, max - 1, max],
               [4, max - 5, 1, 0], [4, min, -1, 0],
               [5, max - 500, 0, 40, 7], [5, max - 1, 0, 128, 0], [5, 17, 3, 4099, max]]

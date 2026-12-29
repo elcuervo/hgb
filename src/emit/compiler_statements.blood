@@ -231,7 +231,7 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                     continue
                 }
                 if !until && e.wide.slots.is_empty() &&
-                        stride_prefix(mut e.passes, p, types, stmts, at, condition) is .Some(prefix) {
+                        stride_prefix(mut e.passes, e.stack, p, types, stmts, at, condition) is .Some(prefix) {
                     emitter_line(mut e, prefix)
                 }
                 if emit_rectangular(mut e, p, types, stmts, at, condition) is .Some(next) {

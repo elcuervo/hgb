@@ -12,7 +12,9 @@ Rules:
 
 With Hyperfine 2, a successful paired `spinel.rb` run writes `native.csv` in the output directory, one row per requested program. For both executables it records median launch time (ms), file size (bytes), and median peak resident memory (bytes) from the same 15 timed launches after 3 warmups. Failed pairs prevent export. Hyperfine 1.x still produces timing results without a CSV.
 
-To regenerate the CSV without executing any programs, keep `summary.json`, each case's `hyperfine.json`, and both original binaries together and run `ruby --disable-gems bench/harnesses/spinel.rb --export build/results`.
+For a three-way comparison use `ruby --disable-gems bench/harnesses/spinel.rb ./hgb "$SPINEL_ROOT" build/results --ruby` on a quiet machine with Hyperfine 2 and CRuby 4 without JIT. This runs every `benchmark/bm_*.rb`; append names to select a subset. Use an isolated host: `bm_io_wordcount` writes and removes `/tmp/spinel_io_wf.txt`. Each engine runs first, second and third once, with a warmup and five timed launches per position. The CSV adds `ruby_ms` and `ruby_rss_bytes` from the same 15 launches; interpreter size is not an application binary size.
+
+To regenerate the CSV without executing any programs, keep `summary.json`, each case's `hyperfine*.json`, and both original binaries together and run `ruby --disable-gems bench/harnesses/spinel.rb --export build/results`.
 
 ## Indexed arithmetic
 

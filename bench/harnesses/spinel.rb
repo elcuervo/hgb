@@ -4,6 +4,7 @@
 require 'json'
 require 'open3'
 require 'rbconfig'
+require 'shellwords'
 
 def run(label, *command, **options)
   out, err, status = Open3.capture3(*command, binmode: true, **options)
@@ -118,13 +119,42 @@ def native_pair(dir)
     hgb_rss_bytes: median_rss(hgb), spinel_rss_bytes: median_rss(spinel) }
 end
 
+# Pool raw launches, not medians of batches. Each engine occupies every
+# position exactly once, avoiding a systematic first-command startup cost.
+def three_way(dir, commands)
+  samples = commands.to_h { |cmd| [cmd, []] }
+  commands.size.times do |batch|
+    path = File.join(dir, "hyperfine-#{batch}.json")
+    rows = JSON.parse(File.read(path)).fetch('results')
+    raise "wrong command order in #{path}" unless rows.map { |r| r.fetch('command') } == commands.rotate(batch)
+    rows.each do |row|
+      launches = row.fetch('measurements')
+      raise "incomplete batch in #{path}" unless launches.size == SAMPLES / commands.size
+      samples.fetch(row.fetch('command')).concat(launches)
+    end
+  end
+  result = { hgb_bytes: File.size(File.join(dir, 'hgb')), spinel_bytes: File.size(File.join(dir, 'spinel')) }
+  %w[hgb spinel ruby].zip(commands) do |engine, cmd|
+    launches = samples.fetch(cmd)
+    result[:"#{engine}_rss_bytes"] = median_rss('measurements' => launches)
+    times = launches.map do |launch|
+      wall = launch.fetch('time_wall_clock')
+      seconds = wall.fetch('value')
+      raise 'invalid wall time' unless wall.fetch('unit') == 'second' && seconds.finite? && seconds.positive?
+      seconds
+    end
+    result[:"#{engine}_ms"] = times.sort![SAMPLES / 2] * 1000
+  end
+  result
+end
+
 def export_native(output, results)
   # Case names accepted by source_path contain no CSV delimiters.
-  csv = +"program,hgb_ms,spinel_ms,hgb_bytes,spinel_bytes,hgb_rss_bytes,spinel_rss_bytes\n"
+  columns = %i[name hgb_ms spinel_ms hgb_bytes spinel_bytes hgb_rss_bytes spinel_rss_bytes]
+  columns += %i[ruby_ms ruby_rss_bytes] if results.first.key?(:ruby_ms)
+  csv = "program,#{columns.drop(1).join(',')}\n"
   results.each do |row|
-    csv << format("%s,%.6f,%.6f,%d,%d,%d,%d\n", *row.fetch_values(
-      :name, :hgb_ms, :spinel_ms, :hgb_bytes, :spinel_bytes, :hgb_rss_bytes, :spinel_rss_bytes
-    ))
+    csv << columns.map { |key| key.to_s.end_with?('_ms') ? format('%.6f', row.fetch(key)) : row.fetch(key) }.join(',') << "\n"
   end
   File.write(File.join(output, 'native.csv'), csv)
 end
@@ -140,11 +170,10 @@ if ARGV.first == '--export'
     name = record.fetch('name')
     source_path(name, output) # Validate saved names before using them as paths.
     abort "#{name}: #{record['error']}" if record.key?('error')
-    pair = native_pair(File.join(output, name))
+    dir = File.join(output, name)
+    pair = record.key?('commands') ? three_way(dir, record.fetch('commands')) : native_pair(dir)
     abort "#{name}: peak resident memory requires Hyperfine 2" unless pair.key?(:hgb_rss_bytes)
-    unless record.fetch_values('hgb_ms', 'spinel_ms') == pair.fetch_values(:hgb_ms, :spinel_ms)
-      abort "#{name}: wall times do not match summary.json"
-    end
+    abort "#{name}: measurements do not match summary.json" unless pair.all? { |key, value| record.fetch(key.to_s) == value }
     { name:, **pair }
   end
   export_native(output, results)
@@ -152,7 +181,7 @@ if ARGV.first == '--export'
 end
 
 hgb, root, output, *names = ARGV
-abort "usage: ruby --disable-gems #{$PROGRAM_NAME} HGB SPINEL_ROOT NEW_OUTPUT_DIR (--coverage | CASE ...)" if names.empty?
+abort "usage: ruby --disable-gems #{$PROGRAM_NAME} HGB SPINEL_ROOT NEW_OUTPUT_DIR (--coverage | --ruby [CASE ...] | CASE ...)" if names.empty?
 abort 'run with CRuby 4' unless RUBY_ENGINE == 'ruby' && RUBY_VERSION.start_with?('4.')
 root = File.expand_path(root)
 compilers = { 'hgb' => File.expand_path(hgb), 'spinel' => File.join(root, 'bin', 'spinel') }
@@ -192,16 +221,37 @@ if names == ['--coverage']
   exit(matches + timed == total && timed <= 1)
 end
 
-printf "%-24s %12s %12s\n", 'Native median (ms)', 'hgb', 'Spinel'
+with_ruby = names.first == '--ruby'
+if with_ruby
+  names.shift
+  if names.empty?
+    names = Dir[File.join(root, 'benchmark', 'bm_*.rb')].map { |file| File.basename(file, '.rb') }
+    abort 'no benchmark/bm_*.rb files found' if names.empty?
+  end
+  abort 'use regular CRuby without JIT' if RubyVM::YJIT.enabled? || (defined?(RubyVM::ZJIT) && RubyVM::ZJIT.enabled?)
+end
+$stdout.sync = true
+puts format('%-24s %12s %12s', 'Launch median (ms)', 'hgb', 'Spinel') + (with_ruby ? '        CRuby' : '')
 results = names.map do |name|
   source = source_path(name, root)
   dir = File.join(output, name)
   Dir.mkdir(dir)
   comparison = preflight(compilers, source, dir)
-  run('hyperfine', 'hyperfine', '-N', '--warmup', '3', '--runs', SAMPLES.to_s,
-      '--export-json', 'hyperfine.json', './hgb', './spinel', chdir: dir)
-  pair = native_pair(dir)
-  printf "%-24s %12.3f %12.3f\n", name, pair[:hgb_ms], pair[:spinel_ms]
+  if with_ruby
+    commands = ['./hgb', './spinel', Shellwords.join([RbConfig.ruby, '--disable-gems', source])]
+    commands.size.times do |batch|
+      run('hyperfine', 'hyperfine', '-N', '--warmup', '1', '--runs', (SAMPLES / commands.size).to_s,
+          '--export-json', "hyperfine-#{batch}.json", *commands.rotate(batch), chdir: dir)
+    end
+    pair = three_way(dir, commands)
+    comparison[:commands] = commands
+  else
+    run('hyperfine', 'hyperfine', '-N', '--warmup', '3', '--runs', SAMPLES.to_s,
+        '--export-json', 'hyperfine.json', './hgb', './spinel', chdir: dir)
+    pair = native_pair(dir)
+  end
+  line = format('%-24s %12.3f %12.3f', name, pair[:hgb_ms], pair[:spinel_ms])
+  puts with_ruby ? line + format(' %12.3f', pair.fetch(:ruby_ms)) : line
   { name:, **pair, **comparison }
 rescue RuntimeError, SystemCallError, JSON::ParserError, KeyError => e
   warn "#{name}: #{e.message}"

@@ -11,6 +11,18 @@ test "pass selection accepts named subsets and rejects unknown names" {
     assert pass_selection("all,reserve").is_none()
 }
 
+test "pairing requires identical unobserved increments and a stable bound" {
+    let update = "x = (x ^ i) + 1"
+    let cases: [(str, str, bool); 4] = [(update.clone(), "n", true), ("$update\n$update", "n", false),
+        ("x = (x ^ i) + 2", "n", false), (update.clone(), "x", false)]
+    for (last, bound, enabled) in cases {
+        let source = "n = ARGV[0].to_i\nx = 1\ni = 0\nwhile i < $bound\n$update\n$last\ni += 1\nend\nputs x\n"
+        let checked = compile(source)?
+        let result = generate(checked.program, checked.types, PassOptions { explain: true })
+        assert result.passes.report.contains("paired XOR increments") == enabled
+    }
+}
+
 test "mixed residue requires a low-bit mask and an invariant limit" {
     let cases: [(i64, i64, str, bool); 5] = [(31, 31, "n", true), (32, 13, "n", false),
         (31, 32, "n", false), (31, 13, "x", false), (31, 13, "33", false)]

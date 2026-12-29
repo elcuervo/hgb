@@ -3,17 +3,30 @@ namespace hgb
 @derive(Copy, Eq)
 priv struct XorStride { receiver: Option<u64>, slot: u64, mask: u64 }
 
-// Only identical writes to one integer local or field. Neither an accessor
-// send nor an intervening statement may observe or alter a partial update.
+// Only identical writes to one integer local or field. For accessor sends
+// require a plain field load and store, with no other work in either method.
 priv fn xor_stride(p: Program, types: Vec<Type>, stmt: Statement, i: u64) -> Option<XorStride> {
     let receiver: Option<u64> = .None
     let (slot, rhs) = match stmt {
         .Store(dst, expr) => (dst, expr),
         .Evaluate(id) => {
-            let .SetField(obj, field, expr) = p.nodes[id].expr else { return .None }
-            if !(types[obj] is .Object(_)) { return .None }
-            receiver = .Some(obj)
-            (field, expr)
+            if p.nodes[id].expr is .SetField(obj, field, expr) {
+                if !(types[obj] is .Object(_)) { return .None }
+                receiver = .Some(obj)
+                (field, expr)
+            } else {
+                let .Send(name, args) = p.nodes[id].expr else { return .None }
+                if args.len() != 2 || !name.ends_with("=") { return .None }
+                let .Read(obj) = p.nodes[args[0]].expr else { return .None }
+                let .Object(c) = types[obj] else { return .None }
+                let .Some(index) = p.classes[c].methods.lookup(name) else { return .None }
+                let f = p.functions[index]
+                if !f.statements.is_empty() || f.params.len() != 2 || !f.keywords.is_empty() { return .None }
+                let .SetField(dst, field, value) = p.nodes[f.body].expr else { return .None }
+                if dst != f.params[0] || !reads_slot(p, value, f.params[1]) { return .None }
+                receiver = .Some(obj)
+                (field, args[1])
+            }
         },
         _ => return .None,
     }
@@ -21,14 +34,39 @@ priv fn xor_stride(p: Program, types: Vec<Type>, stmt: Statement, i: u64) -> Opt
     let .Binary(.Plus, xor, step) = p.nodes[rhs].expr else { return .None }
     let .Binary(.BitXor, prev, operand) = p.nodes[xor].expr else { return .None }
     let .Read(mask) = p.nodes[operand].expr else { return .None }
-    if mask == i || mask == slot || types[mask] != .Int || !reads_slot(p, step, i) { return .None }
+    if mask == slot || types[mask] != .Int { return .None }
+    if mask == i {
+        if !(p.nodes[step].expr is .Integer(1)) { return .None }
+    } else if !reads_slot(p, step, i) { return .None }
     if receiver is .Some(obj) {
-        if !(p.nodes[prev].expr is .Field(src, field) && src == obj && field == slot) { return .None }
+        let .Object(c) = types[obj] else { return .None }
+        if !(p.nodes[prev].expr is .Field(src, field) && src == obj && field == slot) &&
+            chain_field(p, prev, obj, c) != .Some(slot) { return .None }
     } else if !reads_slot(p, prev, slot) { return .None }
     .Some(XorStride { receiver, slot, mask })
 }
 
-priv fn stride_prefix(mut passes: Passes, p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64, condition: u64) -> Option<str> {
+// For odd x, two applications of (x ^ i) + 1 restore parity. If i is
+// odd, each increment merely sets bit zero and the pair cancels. If i
+// is even, only the first increment can carry: the pair is ((x ^ i) + 2)
+// ^ i. Adjacent masks cancel across pairs. The combined checked addition
+// crosses MAX exactly when a constituent increment would have overflowed.
+priv fn xor_pairs(dst: str, i: u64, limit: str, repeats: u64) -> str {
+    """
+    if v$i < $limit && ($dst & 1) != 0 {
+        let x = $dst
+        if (v$i & 1) != 0 { v$i += 1 }
+        while v$i < $limit {
+            x = ((x ^ v$i) + $repeats) ^ v$i
+            v$i += 1
+            if v$i < $limit { v$i += 1 }
+        }
+        $dst = x
+    }
+    """
+}
+
+priv fn stride_prefix(mut passes: Passes, stack: StackObjects, p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64, condition: u64) -> Option<str> {
     if at + 3 >= stmts.len() { return .None }
     let .Binary(.Lt, lhs, rhs) = p.nodes[condition].expr else { return .None }
     let .Read(i) = p.nodes[lhs].expr else { return .None }
@@ -43,12 +81,18 @@ priv fn stride_prefix(mut passes: Passes, p: Program, types: Vec<Type>, stmts: V
     while pos < stmts.len() && xor_stride(p, types, stmts[pos], i) == .Some(s) { pos += 1 }
     if pos + 1 >= stmts.len() || !increments(p, stmts[pos], i) || !(stmts[pos + 1] is .EndLoop) { return .None }
     let repeats = pos - at - 1
+    if s.mask == i && repeats % 2 != 0 { return .None }
     let dst = if s.receiver is .Some(obj) {
         let .Object(c) = types[obj] else { return .None }
-        "objects.pool$c[v$obj].f${s.slot}"
+        if stack.instances.contains(obj) { "v$obj.f${s.slot}" } else { "objects.pool$c[v$obj].f${s.slot}" }
     } else { "v${s.slot}" }
     let enabled = passes.opts.reduction
     let apply = choose_pass(mut passes, p, condition, "reduction", enabled, true)
+    if s.mask == i {
+        if passes.opts.explain { passes.report.push("paired XOR increments, odd accumulator guard, checked carry\n") }
+        if !apply { return .None }
+        return .Some(xor_pairs(dst, i, limit, repeats))
+    }
     if passes.opts.explain { passes.report.push("stable XOR mask, check low-bit cycle before skipping monotone strides\n") }
     if !apply { return .None }
     let mask = "v${s.mask}"

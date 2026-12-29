@@ -15,6 +15,8 @@ For `x = (k * x + i) % m` with a unit-step counter `i`, `reduction` can advance 
 
 For a bitwise mix such as `x = ((x * k) ^ i) % m` in `bench/programs/integer.rb`, every iteration still runs. If `m = 2^b - 1` for `2 ≤ b ≤ 31`, `reduction` can replace `%` with a mask, shift, sum and at most one subtraction. This works because `2^b` leaves remainder 1. With `0 ≤ x < m`, `0 ≤ k ≤ m` and `0 ≤ i ≤ m`, the product fits and mixing the low bits with `^`, `|` or `&` keeps the sum below `2m`. The compiler requires a stable limit, unit increment and no other loop effects. Inputs outside the guard take the original checked loop.
 
+For an even number of consecutive `x = (x ^ i) + 1` updates, an odd starting `x` stays odd after each pair. On odd `i` the pair cancels. On even `i` it becomes `((x ^ i) + 2) ^ i`, so adjacent pairs share one checked addition. Only the first increment in each pair can overflow, and the combined addition detects exactly that overflow. The loop must have no other effects beyond incrementing `i`; field accessors must be plain reads and writes. Even seeds keep the original loop.
+
 For string-heavy programs, look for these decisions in `--inspect --optimizations`:
 
 - **`reserve`** counts UTF-8 bytes in a `<<` chain of literals and immutable text reads. For an append-only helper called by `each` or `each_with_index`, it can reserve the minimum literal bytes per row. Hints above 8 MiB are skipped. The loop and all bounds checks still run.
