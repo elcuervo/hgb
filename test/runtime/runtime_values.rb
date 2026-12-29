@@ -6,6 +6,24 @@ require 'tmpdir'
 
 hgb = File.expand_path(ARGV.fetch(0))
 Dir.mktmpdir do |dir|
+  # Each line runs once in the same session, even after an evaluation error.
+  session = <<~'RUBY'
+    n = 20
+    n += 1
+    def twice(value)
+      value * 2
+    end
+    puts twice(n)
+  RUBY
+  expected, errors, status = Open3.capture3(RbConfig.ruby, stdin_data: session)
+  abort "CRuby failed: #{errors}" unless status.success?
+  input = session + "missing_hirb_method()\ntwice(n)\n_ + 1\n:reset\ntwice(1)\n6 * 7\nexit\nputs 0\n"
+  out, errors, status = Open3.capture3({ 'PATH' => '' }, hgb, 'hirb', stdin_data: input)
+  abort "hirb failed: #{errors}" unless status.success?
+  abort "hirb replayed or lost output: #{out.inspect}" unless out.lines.reject { |line| line.start_with?('=> ') }.join == expected
+  abort "hirb lost state or failed to reset: #{out.inspect}" unless out.lines.last(3) == ["=> 42\n", "=> 43\n", "=> 42\n"]
+  abort "missing hirb diagnostics: #{errors}" unless errors.include?('missing_hirb_method') && errors.include?('twice')
+
   script = File.join(dir, 'values.rb')
   run = lambda do |source|
     File.write(script, source)

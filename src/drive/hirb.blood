@@ -1,0 +1,114 @@
+namespace hgb
+
+priv struct HirbPending {
+    expected: Vec<Kind> = []
+    loop_header: bool = false
+    words: str = ""
+}
+
+// Match the runtime's physical-line lexer. Only a %w(...) literal needs
+// re-lexing across lines; keep the originals for the evaluator's locations.
+priv fn hirb_more(mut pending: HirbPending, line: str) -> bool {
+    if pending.words.is_empty() { return hirb_scan(mut pending, line) }
+    pending.words.push(" ")
+    pending.words.push(line)
+    if !line.contains(")") { return true }
+    let source = std.mem.replace(mut pending.words, "")
+    hirb_scan(mut pending, source)
+}
+
+// A bad token or mismatched closer is ready for a diagnostic, not another
+// prompt. Count statement heads, not postfix guards, symbols or method names.
+priv fn hirb_scan(mut pending: HirbPending, source: str) -> bool {
+    let tokens = lex_tokens(source, true) catch {
+        CompileError { message, .. } => {
+            if message != "unterminated word list" { return false }
+            pending.words = source.clone()
+            return true
+        },
+    }
+    let prev: Kind = .Newline
+    for t in tokens {
+        let head = prev is .Newline | .Semicolon | .Assign
+        match t.kind {
+            .Open => pending.expected.push(.Close),
+            .LeftBracket => pending.expected.push(.RightBracket),
+            .LeftBrace => pending.expected.push(.RightBrace),
+            .Close | .RightBracket | .RightBrace | .End => {
+                if t.kind != .End || !(prev is .Colon | .Dot | .Scope | .Instance) {
+                    let .Some(close) = pending.expected.try_pop() else { return false }
+                    if close != t.kind { return false }
+                }
+            },
+            .If | .Def => if head { pending.expected.push(.End) },
+            .While | .Until => if head {
+                pending.expected.push(.End)
+                pending.loop_header = true
+            },
+            .Name => if head && (source[t.start..t.end] is "class" | "module" | "unless" | "begin" | "case") {
+                pending.expected.push(.End)
+            },
+            .Do => if !(prev is .Colon | .Dot | .Scope | .Instance) {
+                if !pending.loop_header { pending.expected.push(.End) }
+                pending.loop_header = false
+            },
+            .Semicolon => pending.loop_header = false,
+            .Annotation | .Eof => break,
+            _ => {},
+        }
+        prev = t.kind
+    }
+    // A multiline loop condition may still end with an optional `do`.
+    if pending.expected.is_empty() || pending.expected[pending.expected.len() - 1] == .End {
+        pending.loop_header = false
+    }
+    !pending.expected.is_empty()
+}
+
+priv fn hirb() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+    let session = hirb_session()?
+    let interactive = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(std.u64.MAX))
+    let lines: Vec<str> = []
+    let pending = HirbPending {}
+    loop {
+        if interactive { std.sys.Stdio.write_out(if lines.is_empty() { "hirb> " } else { "... " })? }
+        let next = reader.next_line() catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("hirb: expected UTF-8 source")
+                lines = []
+                pending = HirbPending {}
+                continue
+            },
+            std.io.TooLong { .. } => { std.sys.Stdio.eprintln("hirb: input line too long"); return 1 },
+            _ => ?,
+        }
+        let line = match move next {
+            .Some(text) => move text,
+            .None => {
+                if interactive { std.sys.Stdio.write_out("\n")? }
+                if !lines.is_empty() { std.sys.Stdio.eprintln("hirb: unexpected end of input") }
+                return 0
+            },
+        }
+        let command = std.text.trim_view(line)
+        if command is "exit" | "quit" { return 0 }
+        if command == ":help" {
+            std.sys.Stdio.write_out(":help    Show this help\n:reset   Clear the session and pending input\nexit, quit or EOF    Leave hirb\n")?
+            continue
+        }
+        if command == ":reset" {
+            session = hirb_session()?
+            lines = []
+            pending = HirbPending {}
+            continue
+        }
+        if pending.words.is_empty() && (command.is_empty() || command.starts_with("#")) { continue }
+        let more = hirb_more(mut pending, line)
+        lines.push(move line)
+        if more { continue }
+        pending = HirbPending {}
+        let value = hirb_eval(mut session, std.mem.replace(mut lines, []))?
+        if !value.is_empty() { std.sys.Stdio.write_out("=> $value\n")? }
+    }
+}

@@ -165,6 +165,8 @@ priv fn ruby_load_file(mut vm: RubyVm, move path: str, at: Token) -> Value needs
     let file = vm.files.len()
     let end = lines.len()
     vm.files.push(RubyFile { path: move path, lines: move lines })
+    // Only a failed load should evict this key, not a later call into its methods.
+    errdefer { let _ = vm.features.loaded.remove(vm.files[file].path) }
     let scope = RubyScope {}
     let _ = ruby_execute(mut vm, file, 0, end, mut scope)?
     .Bool(true)
@@ -179,6 +181,26 @@ priv fn blood_runtime_requested(args: Vec<str>) -> bool {
     false
 }
 
+priv fn ruby_initialize(mut vm: RubyVm, argv: [str], at: Token) needs { std.sys.Env } fails { CompileError } {
+    if std.sys.Env.var("RUBYLIB") is .Some(paths) {
+        for dir in std.text.split(paths, ":") { if !dir.is_empty() { vm.features.add_path(dir) } }
+    }
+    ruby_install_core(mut vm, at)?
+    let values: Vec<Value> = Vec.with_capacity(argv.len())
+    for arg in argv { values.push(ruby_text(mut vm, arg.clone())) }
+    let arguments = ruby_array(mut vm, move values)
+    vm.constants.insert("ARGV", arguments)
+}
+
+priv fn ruby_diagnostic(vm: RubyVm, entry: str, line: u64, column: u64, message: str) needs { std.sys.Stdio } {
+    let file = if vm.files.is_empty() { entry.clone() } else { vm.files[vm.file].path.clone() }
+    std.sys.Stdio.eprintln("$file:$line:$column: $message")
+    for i in 0..vm.stack.len() {
+        let frame = vm.stack[vm.stack.len() - 1 - i]
+        std.sys.Stdio.eprintln("  from ${vm.files[frame.file].path}:${frame.line}")
+    }
+}
+
 // Recording and running a specialized executable have no Process capability.
 priv fn interpret_blood(path: str, rails: bool, trace: bool, record: str, move targets: Vec<NativeTarget>, request: str, argv: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
     let cwd = if rails { path.clone() } else { std.path.resolve(".")? }
@@ -189,16 +211,9 @@ priv fn interpret_blood(path: str, rails: bool, trace: bool, record: str, move t
         vm.recorder.data.entry = path.clone()
         vm.recorder.data.rails = rails
     }
-    if std.sys.Env.var("RUBYLIB") is .Some(paths) {
-        for dir in std.text.split(paths, ":") { if !dir.is_empty() { vm.features.add_path(dir) } }
-    }
     let at = Token { kind: .Eof, start: 0, end: 0, line: 1, column: 1 }
     try {
-        ruby_install_core(mut vm, at)?
-        let values: Vec<Value> = Vec.with_capacity(argv.len())
-        for arg in argv { values.push(ruby_text(mut vm, arg.clone())) }
-        let arguments = ruby_array(mut vm, move values)
-        vm.constants.insert("ARGV", arguments)
+        ruby_initialize(mut vm, argv, at)?
         let _ = ruby_load_file(mut vm, std.path.resolve(entry)?, at)?
         if !request.is_empty() { rack_get(mut vm, request, at)? }
         if rails {
@@ -209,12 +224,7 @@ priv fn interpret_blood(path: str, rails: bool, trace: bool, record: str, move t
         }
     } catch {
         CompileError { line, column, message } | MissingFeature { line, column, message } => {
-            let file = if vm.files.is_empty() { entry.clone() } else { vm.files[vm.file].path.clone() }
-            std.sys.Stdio.eprintln("$file:$line:$column: $message")
-            for i in 0..vm.stack.len() {
-                let frame = vm.stack[vm.stack.len() - 1 - i]
-                std.sys.Stdio.eprintln("  from ${vm.files[frame.file].path}:${frame.line}")
-            }
+            ruby_diagnostic(vm, entry, line, column, message)
             return 1
         },
         _ => ?,

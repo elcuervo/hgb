@@ -1,0 +1,35 @@
+namespace hgb
+
+test "hirb restores the prompt scope and releases a lock when a method fails" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+        let session = hirb_session()?
+        let _ = hirb_eval(mut session, ["require 'thread'", "lock = Mutex.new", "n = 6"])?
+        let _ = hirb_eval(mut session, ["def divide(x)", "  42 / x", "end"])?
+        assert hirb_eval(mut session, ["class Broken", "  1 / 0", "end"])? == ""
+        assert hirb_eval(mut session, ["lock.synchronize { divide(0) }"])? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("  from (hirb):1")
+        assert hirb_eval(mut session, ["lock.synchronize { divide(n) }"])? == "7"
+    }
+}
+
+test "hirb distinguishes shared values from recursive arrays and hashes" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let session = hirb_session()?
+        let _ = hirb_eval(mut session, ["a = ['hi', :ok, nil]"])?
+        assert hirb_eval(mut session, ["[a, a]"])? == "[[\"hi\", :ok, nil], [\"hi\", :ok, nil]]"
+        assert hirb_eval(mut session, ["a << a"])? == "[\"hi\", :ok, nil, [...]]"
+        assert hirb_eval(mut session, ["h = {}", "h[:self] = h"])? == "{:self=>{...}}"
+    }
+}
+
+test "hirb retries a failed require without reloading a successful one" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let session = hirb_session()?
+        std.sys.write_text("feature.rb", "1 / 0\n")?
+        assert hirb_eval(mut session, ["require_relative 'feature'"])? == ""
+        std.sys.write_text("feature.rb", "Answer = 42\n")?
+        assert hirb_eval(mut session, ["require_relative 'feature'"])? == "true"
+        assert hirb_eval(mut session, ["require_relative 'feature'"])? == "false"
+        assert hirb_eval(mut session, ["Answer"])? == "42"
+    }
+}

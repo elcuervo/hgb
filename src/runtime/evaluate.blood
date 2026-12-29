@@ -243,6 +243,10 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
     if vm.file != file || start != 0 { vm.stack.push(caller) }
     vm.file = file
     let outer: Vec<RubyScope> = []
+    // A failed class/module body must not replace the caller's live scope.
+    errdefer {
+        while outer.try_pop() is .Some(previous) { scope = move previous }
+    }
     let result: Value = .Nil
     let i = start
     while i < end {

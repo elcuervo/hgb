@@ -1,0 +1,49 @@
+namespace hgb
+
+test "hirb waits for nested blocks but not guards or words in strings and comments" {
+    let pending = HirbPending {}
+    assert hirb_more(mut pending, "class Counter")
+    assert hirb_more(mut pending, "  def count(n)")
+    assert hirb_more(mut pending, "    return 'end' if n < 0 # end")
+    assert hirb_more(mut pending, "    if n > 0")
+    assert hirb_more(mut pending, "      puts 'class A do (['")
+    assert hirb_more(mut pending, "    else")
+    assert hirb_more(mut pending, "      n.class")
+    assert hirb_more(mut pending, "    end")
+    assert hirb_more(mut pending, "  end")
+    assert !hirb_more(mut pending, "end # class Counter")
+    assert !hirb_more(mut pending, "class Empty; end")
+    assert !hirb_more(mut pending, "puts :end if true")
+}
+
+test "hirb counts an optional loop do once, including after a multiline guard" {
+    let pending = HirbPending {}
+    assert hirb_more(mut pending, "while (")
+    assert hirb_more(mut pending, "  n > 0) do")
+    assert hirb_more(mut pending, "  until done do")
+    assert hirb_more(mut pending, "    n -= 1")
+    assert hirb_more(mut pending, "  end")
+    assert !hirb_more(mut pending, "end")
+    assert hirb_more(mut pending, "items.each do |item|")
+    assert !hirb_more(mut pending, "end")
+}
+
+test "hirb matches nested delimiters and word lists without treating text as Ruby" {
+    let pending = HirbPending {}
+    assert hirb_more(mut pending, "f([ # ])")
+    assert hirb_more(mut pending, "  { ']' => %w(if end")
+    assert hirb_more(mut pending, "    class [")
+    assert hirb_more(mut pending, "    do) }")
+    assert !hirb_more(mut pending, "])")
+}
+
+test "hirb submits mismatched delimiters and lexical errors instead of swallowing later input" {
+    let mismatch = HirbPending {}
+    assert hirb_more(mut mismatch, "f([")
+    assert !hirb_more(mut mismatch, ")")
+    let invalid = HirbPending {}
+    assert hirb_more(mut invalid, "if true")
+    assert !hirb_more(mut invalid, "  'unterminated")
+    let extra = HirbPending {}
+    assert !hirb_more(mut extra, "end")
+}

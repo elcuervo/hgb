@@ -112,8 +112,15 @@ priv fn run(move source: str, args: Vec<str>, cmd: Command) -> u8 needs { std.sy
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Random } {
     let args = std.os.args()
-    if args.len() > 0 && (args[0] == "verify" || args[0] == "run" || args[0] == "rails") {
+    if args.len() > 0 && (args[0] == "hirb" || args[0] == "verify" || args[0] == "run" || args[0] == "rails") {
         return try {
+            if args[0] == "hirb" {
+                if args.len() != 1 {
+                    std.sys.Stdio.eprintln("usage: hirb")
+                    return 2
+                }
+                return hirb()?
+            }
             if (args[0] == "run" || args[0] == "rails") && blood_runtime_requested(args) {
                 return blood_runtime(args)?
             }
@@ -131,7 +138,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         }
     }
     let .Some(cmd) = compiler_args(args) else {
-        std.sys.Stdio.eprintln("usage: hgb FILE.rb [--target wasi|wasm|cdylib] [-o PATH] [--passes all|none|LIST] [--limit N] | hgb --check FILE.rb | hgb --inspect FILE.rb [--optimizations] | hgb --diff [FILE.rb [--bisect DIR] [-- ARGS...]] | hgb run ENTRY [OPTIONS] | hgb rails ROOT [OPTIONS] | hgb verify PATH [OPTIONS]")
+        std.sys.Stdio.eprintln("usage: hgb FILE.rb [--target wasi|wasm|cdylib] [-o PATH] [--passes all|none|LIST] [--limit N] | hgb hirb | hgb --check FILE.rb | hgb --inspect FILE.rb [--optimizations] | hgb --diff [FILE.rb [--bisect DIR] [-- ARGS...]] | hgb run ENTRY [OPTIONS] | hgb rails ROOT [OPTIONS] | hgb verify PATH [OPTIONS]")
         return 2
     }
     let model = args.len() == 1 && args[0] == "--diff"

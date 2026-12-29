@@ -42,14 +42,9 @@ priv fn rescue_load(mut vm: RubyVm, mut scope: RubyScope, start: u64, block: Rub
     ruby_execute(mut vm, file, start, block.alternate, mut scope) catch {
         MissingFeature { line, column, message } => {
             if block.alternate == block.last { fail MissingFeature { line, column, message: move message } }
-            // Keep successfully required children cached but allow retry of
-            // every file whose top-level initialization was unwound.
-            while vm.stack.len() > depth {
-                let .Some(caller) = vm.stack.try_pop() else { fail diagnostic(at, "invalid require stack") }
-                if caller.file != vm.file { let _ = vm.features.loaded.remove(vm.files[vm.file].path) }
-                vm.file = caller.file
-                vm.line = caller.line
-            }
+            vm.stack.truncate(depth)
+            vm.file = file
+            vm.line = at.line
             if !target.is_empty() {
                 scope.locals.insert(move target, .Missing(vm.errors.len()))
                 vm.errors.push(MissingFeature { line, column, message: move message })
@@ -94,8 +89,8 @@ priv fn ruby_sync(mut vm: RubyVm, mut p: Parser, scope: RubyScope, receiver: Val
     // The evaluator owns one Ruby thread. Reentry is an error, not a no-op.
     if vm.objects[id].locked { fail diagnostic(at, "recursive locking of Mutex") }
     vm.objects[id].locked = true
+    defer { vm.objects[id].locked = false }
     let value = ruby_expr(mut vm, mut p, scope, 1)?
-    vm.objects[id].locked = false
     let _ = token_expect(mut p, .RightBrace, "expected '}'")?
     value
 }
