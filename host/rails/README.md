@@ -8,7 +8,7 @@ Files here run at compile time or host runtime; they are not part of the Blood p
 | `project.rb` | Static `require_relative` project linker. |
 | `lifecycle.rb` | Interprets enum lifecycle actions for verification models. |
 | `workers.rb` | Static Active Job worker call/queue checks. |
-| `flow.rb` | Local guard and iterator lookup extraction for `verify --flow`. |
+| `flow.rb`, `flow_writes.rb` | Guard, batch and overlapping-write extraction for `verify --flow`. |
 | `replay.rb`, `once.rb` | Replay and harness helpers for external tests. |
 | `host.rb`, `jvm_host.rb`, `jvm.c`, `batch.h` | CRuby/JRuby host preparation and JNI/native batch bridge. |
 

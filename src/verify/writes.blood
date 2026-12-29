@@ -1,0 +1,115 @@
+namespace hgb
+
+@derive(std.Json)
+priv struct WriteSite {
+    file: str, method: str, kind: str, field: str, line: u64, read: u64
+    guard: u64 = 0, success: u64 = 0, strict: bool = false
+}
+
+@derive(std.Json)
+priv struct WriteStep { line: u64, action: str }
+
+@derive(std.Json)
+priv struct WriteReport {
+    file: str, method: str, kind: str, field: str, line: u64
+    verdict: str = "UNKNOWN", detail: str = "", trace: Vec<WriteStep> = []
+}
+
+// Two successful writes to one row. Unit increments suffice to exhibit lost
+// updates. A lease instead orders two different settlements of the same work.
+@derive(Copy, Eq, Hash)
+priv enum WritePhase { Idle, ReadZero, ReadOne, Done }
+
+@derive(Copy, Eq, Hash)
+priv enum LeaseAge { Fresh, Boundary, Past }
+
+@derive(Copy, Eq, Hash)
+priv struct WriteState {
+    a: WritePhase = .Idle, b: WritePhase = .Idle, age: LeaseAge = .Fresh
+    total: u64 = 0, stale: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+priv enum WriteAction { ReadA, ReadB, Advance, WriteA, WriteB }
+
+priv fn pending_write(p: WritePhase) -> bool { p == .ReadZero || p == .ReadOne }
+
+impl verify.Model<WriteState, WriteAction> for WriteSite {
+    fn init(_m: Self, mut out: Vec<WriteState>) { out.push(WriteState {}) }
+
+    fn actions(m: Self, s: WriteState, mut out: Vec<WriteAction>) {
+        if m.kind == "lease" {
+            if s.a == .Idle { out.push(.ReadA) }
+            if pending_write(s.a) && s.b == .Idle {
+                if s.age != .Past { out.push(.Advance) }
+                if s.age == .Past || (s.age == .Boundary && m.strict) { out.push(.ReadB) }
+            }
+        } else {
+            if s.a == .Idle { out.push(.ReadA) }
+            if s.b == .Idle { out.push(.ReadB) }
+        }
+        if pending_write(s.a) { out.push(.WriteA) }
+        if pending_write(s.b) { out.push(.WriteB) }
+    }
+
+    fn step(m: Self, s: WriteState, a: WriteAction) -> Option<WriteState> {
+        let next = s
+        let snapshot = if s.total == 0 { WritePhase.ReadZero } else { WritePhase.ReadOne }
+        match a {
+            .ReadA => next.a = snapshot,
+            .ReadB => next.b = snapshot,
+            .Advance => next.age = if s.age == .Fresh { LeaseAge.Boundary } else { LeaseAge.Past },
+            .WriteA | .WriteB => {
+                let read = if a == .WriteA { s.a } else { s.b }
+                if a == .WriteA { next.a = .Done } else { next.b = .Done }
+                if m.kind == "lease" { next.stale = a == .WriteA && s.b == .Done }
+                else if m.kind == "atomic" { next.total += 1 }
+                else { next.total = if read == .ReadZero { 1 } else { 2 } }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(m: Self, s: WriteState, mut broken: Vec<verify.FailureId>) {
+        if s.stale || (m.kind != "lease" && s.a == .Done && s.b == .Done && s.total != 2) {
+            broken.push(verify.FailureId.invariant(m.field, .Custom("preserve both writes")))
+        }
+    }
+}
+
+priv fn write_step(m: WriteSite, s: WriteState, a: WriteAction, next: WriteState) -> WriteStep {
+    if m.kind == "lease" {
+        return match a {
+            .ReadA => WriteStep { line: m.read, action: "A claims the row" },
+            .ReadB => WriteStep { line: m.read, action: "B reclaims it" },
+            .Advance => WriteStep { line: m.guard, action: if s.age == .Fresh { "Timeout reached" } else { "Timeout passed" } },
+            .WriteB => WriteStep { line: m.success, action: "B records completion" },
+            .WriteA => WriteStep { line: m.line, action: "A records failure over B’s completion" },
+        }
+    }
+    let actor = if a == .ReadA || a == .WriteA { "A" } else { "B" }
+    if a == .ReadA || a == .ReadB { return WriteStep { line: m.read, action: "$actor reads ${s.total}" } }
+    WriteStep { line: m.line, action: "$actor writes ${next.total}" }
+}
+
+priv fn verify_writes(move site: WriteSite, options: verify.ExploreOptions) -> (WriteReport, u64) {
+    let spec = verify.spec<WriteSite, WriteState, WriteAction>(move site)
+    let run = spec.try_explore(options)
+    let m = spec.model
+    let report = WriteReport { file: m.file.clone(), method: m.method.clone(), kind: m.kind.clone(), field: m.field.clone(), line: m.line }
+    if run.verdict is .Violated { witness, .. } && witness is .Trace { steps, .. } {
+        report.verdict = "REVIEW"
+        report.detail = if m.kind == "lease" { "An expired owner can overwrite a completed row. Check ownership at settlement." }
+            else { "Two increments can leave 1 instead of 2. Check row locking or an atomic increment." }
+        let state = WriteState {}
+        for action in steps {
+            let .Some(next) = m.step(state, action) else { break }
+            report.trace.push(write_step(m, state, action, next))
+            state = next
+        }
+    } else if run.verdict is .Proved { .. } && m.kind == "atomic" {
+        report.verdict = "PROVED"
+        report.detail = "Two atomic increments preserve both updates."
+    } else { report.detail = "No complete write proof or counterexample" }
+    (move report, run.space.states_len())
+}

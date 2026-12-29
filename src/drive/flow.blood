@@ -54,6 +54,20 @@ priv fn flow_graph(mut out: str, m: FlowSlice, reach: Vec<FlowReach>, index: u64
     out.push(" }\n")
 }
 
+priv fn write_graph(mut graph: str, w: WriteReport, index: u64) {
+    let prefix = "w${index}_"
+    let color = if w.verdict == "PROVED" { "#ff877a" } else { "#ffba80" }
+    graph.push(" subgraph cluster_write$index {\n  label=\"${flow_title(w.file)}:${w.line}  /  ${flow_quote(w.method)}  /  ${flow_quote(w.field)}\";\n")
+    for i in 0..w.trace.len() {
+        let step = w.trace[i]
+        graph.push("  $prefix$i [label=\"L${step.line}  ${step.action}\"];\n")
+        if i != 0 { graph.push("  $prefix${i - 1} -> $prefix$i;\n") }
+    }
+    graph.push("  ${prefix}result [label=\"${w.verdict}\\n${w.detail}\",fontcolor=\"$color\",color=\"$color\"];\n")
+    if !w.trace.is_empty() { graph.push("  $prefix${w.trace.len() - 1} -> ${prefix}result;\n") }
+    graph.push(" }\n")
+}
+
 priv fn flow_location(file: str, base: str) -> view str from { file } {
     if file.starts_with(base) { file[base.len()..file.len()] } else { file }
 }
@@ -61,8 +75,26 @@ priv fn flow_location(file: str, base: str) -> view str from { file } {
 priv fn flow_text(r: FlowReport, base: str) -> str {
     let out = "hgb  /  proof  /  Ruby flow\nFiles ${r.files}  /  Methods ${r.methods}  /  Local checks ${r.projections}  /  States ${r.states}\n"
     let section: u64 = 1
+    let schedules = ""
+    for w in r.writes {
+        if w.verdict != "REVIEW" { continue }
+        schedules.push("  REVIEW  ${flow_location(w.file, base)}:${w.line}  /  ${w.method}  /  ${w.field}\n")
+        schedules.push("          ${w.detail}\n")
+        for step in w.trace { schedules.push("          L${step.line}  ${step.action}\n") }
+    }
+    if !schedules.is_empty() {
+        out.push("\n0$section / Overlapping writes  ·  two workers, one row\n$schedules")
+        section += 1
+    }
     for proved in [true, false] {
         let entries = ""
+        if proved {
+            for w in r.writes {
+                if w.verdict == "PROVED" {
+                    entries.push("  PROVED  ${flow_location(w.file, base)}:${w.line}  /  ${w.method}  /  ${w.field}\n          ${w.detail}\n")
+                }
+            }
+        }
         for p in r.partitions {
             if (p.verdict == "PROVED") != proved { continue }
             entries.push("  ${p.verdict}  ${flow_location(p.file, base)}:${p.line}  /  uniq → group_by L${p.group_line}\n")
@@ -117,6 +149,13 @@ priv fn verify_flow(text: str, json: bool, dot: bool) -> u8 needs { std.sys.Env,
             graph.push(" l$i [label=\"${flow_title(q.file)}:${q.start}\\n${q.iterator}\"]; q$i [label=\"L${q.line}  ${flow_quote(q.call)}\\nREVIEW  /  repeated lookup\",fontcolor=\"#ffba80\",color=\"#ffba80\"]; l$i -> q$i [label=\"${flow_quote(q.parameter)}\"];\n")
         }
     }
+    for site in move input.writes {
+        let (write, count) = verify_writes(move site, .{ name: "overlapping writes", max_states: .Some(256) })
+        report.states += count
+        if write.verdict == "UNKNOWN" { report.issues.push("${write.file}:${write.line} ${write.detail}") }
+        if dot { write_graph(mut graph, write, report.writes.len()) }
+        report.writes.push(move write)
+    }
     for partition in move input.partitions {
         let p = partition_result(move partition)
         if dot {
@@ -139,8 +178,8 @@ priv fn verify_flow(text: str, json: bool, dot: bool) -> u8 needs { std.sys.Env,
         if dot { flow_graph(mut graph, m, reach, report.projections) }
         else { flow_findings(mut report, m, reach) }
     }
-    if report.projections == 0 && report.lookups.is_empty() && report.partitions.is_empty() {
-        report.issues.push("no analyzable guard, partition or loop lookup sites")
+    if report.projections == 0 && report.lookups.is_empty() && report.partitions.is_empty() && report.writes.is_empty() {
+        report.issues.push("no analyzable guard, write, partition or loop lookup sites")
     }
     if dot {
         for skip in report.skipped { std.sys.Stdio.eprintln("SKIPPED $skip") }

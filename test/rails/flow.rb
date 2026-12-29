@@ -104,6 +104,76 @@ Dir.mktmpdir('hgb-flow') do |root|
     raise partitions.inspect unless partitions.one? && partitions.first['verdict'] == expected
     raise lost.inspect unless lost == [lost.first, lost.first, false, false]
   end
+  # A result is a schedule to replay, not a claim that the jobs overlap.
+  source = <<~'RUBY'
+    def bump(row, delta)
+      row.update(total: row.total + delta)
+    end
+    def snapshot
+      update_columns(units: self.units += 1)
+    end
+    def current(item) = item.quantity || 0
+    def increment(item)
+      item.quantity = current(item) + 1
+      item.save!
+    end
+    def atomic(id)
+      Tally.increment_counter(:total, id)
+    end
+    def unrelated(row, other)
+      row.update(total: other.total + 1)
+      row.update(total: row.other + 1)
+      row.update(total: row.total + 0)
+      row.with_lock { row.update(total: row.total + 1) }
+      row.total = row.total + 1
+      other.save
+    end
+  RUBY
+  File.write(file, source)
+  writes = JSON.parse(run.call(0, '--json')).fetch('writes')
+  expected = [['bump', 'total', 'REVIEW'], ['snapshot', 'units', 'REVIEW'], ['increment', 'quantity', 'REVIEW'], ['atomic', 'total', 'PROVED']]
+  raise writes.inspect unless writes.map { |w| w.values_at('method', 'field', 'verdict') } == expected
+  # Compare the actual keyword expression on concurrent and serial snapshots.
+  counter = Class.new { class_eval(source) }.new
+  row = Struct.new(:total) { def update(total:) = self.total = total }
+  snapshots = [row.new(0), row.new(0)]
+  lost = snapshots.map { |r| counter.bump(r, 1) }
+  serial = row.new(0)
+  2.times { counter.bump(serial, 1) }
+  raise writes.inspect unless lost == [1, 1] && serial.total == 2 &&
+                              writes.first.fetch('trace').last(2).map { |s| s['action'].split.last.to_i } == lost
+
+  lease = <<~'RUBY'
+    def reserve(id)
+      row = Ticket.find(id)
+      row.with_lock do
+        raise Busy if row.started_at && row.started_at > LIMIT.ago
+        row.update!(state: :working, started_at: Time.now)
+      end
+      row
+    end
+    def deliver(id)
+      ticket = reserve(id)
+      begin
+        perform_work
+        ticket.update!(state: :delivered, started_at: nil, finished_at: Time.now)
+      rescue StandardError
+        ticket.update!(state: :failed, started_at: nil)
+        raise
+      end
+    end
+  RUBY
+  { '>' => [5, 4, 5, 13, 15], '>=' => [5, 4, 4, 5, 13, 15] }.each do |operator, lines|
+    File.write(file, lease.sub('> LIMIT', "#{operator} LIMIT"))
+    report = JSON.parse(run.call(0, '--json'))
+    write = report.fetch('writes').fetch(0)
+    raise write.inspect unless write['verdict'] == 'REVIEW' && write['trace'].map { |s| s['line'] } == lines
+    raise write.inspect if write.to_s.include?('delivered')
+    raise unless run.call(0).include?('B records completion') && run.call(0, '--dot').include?('B reclaims it')
+  end
+  File.write(file, lease.sub('ticket.update!(state: :failed', 'Ticket.where(id: id, token: token).update_all(state: :failed'))
+  excluded = JSON.parse(run.call(2, '--json'))
+  raise excluded.inspect unless excluded.fetch('writes').empty? && excluded['issues'].first.start_with?('no analyzable')
   File.write(file, "def broken(\n")
   report = JSON.parse(run.call(2, '--json'))
   raise report.inspect unless report['proved'].empty? && report['issues'].first.include?('worker.rb:')

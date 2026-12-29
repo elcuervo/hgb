@@ -1,0 +1,30 @@
+namespace hgb
+
+priv fn counter_site() -> WriteSite {
+    WriteSite { file: "tally.rb", method: "bump", kind: "snapshot", field: "total", line: 8, read: 7 }
+}
+
+test "a counterexample needs overlapping reads; atomic increments retain both" {
+    let site = counter_site()
+    let (split, _) = verify_writes(site.clone(), .{})
+    assert split.verdict == "REVIEW" && split.trace.len() == 4
+    assert split.trace[0].line == 7 && split.trace[1].line == 7
+    assert split.trace[2].line == 8 && split.trace[3].line == 8
+    assert split.trace[2].action.ends_with("writes 1") && split.trace[3].action.ends_with("writes 1")
+    site.kind = "atomic"
+    let (partial, _) = verify_writes(site.clone(), .{ max_states: .Some(1) })
+    assert partial.verdict == "UNKNOWN" && partial.trace.is_empty()
+    let (atomic, _) = verify_writes(move site, .{})
+    assert atomic.verdict == "PROVED" && atomic.trace.is_empty()
+}
+
+test "lease replacement respects strict and inclusive cutoff comparisons" {
+    let site = WriteSite { file: "worker.rb", method: "run", kind: "lease", field: "state", line: 11, read: 4, guard: 3, success: 9, strict: true }
+    let (strict, _) = verify_writes(site.clone(), .{})
+    assert strict.verdict == "REVIEW" && strict.trace.len() == 5
+    assert strict.trace[0].line == 4 && strict.trace[1].line == 3 && strict.trace[2].line == 4
+    assert strict.trace[3].line == 9 && strict.trace[4].line == 11
+    site.strict = false
+    let (inclusive, _) = verify_writes(move site, .{})
+    assert inclusive.trace.len() == 6 && inclusive.trace[2].action == "Timeout passed"
+}

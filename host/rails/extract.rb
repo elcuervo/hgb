@@ -201,7 +201,7 @@ end
 options = {}
 parser = OptionParser.new do |p|
   p.banner = 'usage: hgb verify PATH [--terminal Model.field=label | --forbid Model.field=label] [OPTIONS] [--json]'
-  p.on('--flow', 'Explore local guards and flag loop lookups without loading the app') { options[:flow] = true }
+  p.on('--flow', 'Explore guards, writes and batch operations without loading the app') { options[:flow] = true }
   p.on('--dot', 'Render --flow as a Graphviz graph') { options[:dot] = true }
   p.on('--workers', 'Check direct Active Job calls without booting the application') { options[:workers] = true }
   p.on('--worker-base NAME', 'Additional Active Job superclass (repeatable)') { |s| (options[:worker_bases] ||= []) << s }

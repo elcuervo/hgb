@@ -46,7 +46,7 @@ priv fn partition_result(move p: PartitionInput) -> PartitionResult {
 priv struct FlowInput {
     base: str
     files: u64, methods: u64, slices: Vec<FlowSlice>, lookups: Vec<LoopLookup>, partitions: Vec<PartitionInput>
-    skipped: Vec<str>, issues: Vec<str>
+    writes: Vec<WriteSite>, skipped: Vec<str>, issues: Vec<str>
 }
 
 // One independent projection per local. A lookup miss carries its source line
@@ -154,6 +154,7 @@ priv struct FlowReport {
     files: u64, methods: u64, projections: u64 = 0, states: u64 = 0
     proved: Vec<FlowFinding> = [], review: Vec<FlowFinding> = [], lookups: Vec<LoopLookup>
     partitions: Vec<PartitionResult> = []
+    writes: Vec<WriteReport> = []
     skipped: Vec<str>, issues: Vec<str>
 }
 

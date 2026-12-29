@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require_relative 'flow_writes'
+
 module Hgb
   # Source only: send names and locations, never Ruby arguments or literal contents.
   class Flow < Extractor
@@ -10,6 +12,7 @@ module Hgb
       @slices = []
       @lookups = []
       @partitions = []
+      @writes_model = []
       @skipped = []
       @methods = 0
       root = File.directory?(File.join(@path, 'app')) ? File.join(@path, 'app') : @path
@@ -22,13 +25,15 @@ module Hgb
       end
       base = File.directory?(@path) ? @path : File.dirname(@path)
       { base: File.join(base, ''), files: files.size, methods: @methods, slices: @slices, lookups: @lookups, partitions: @partitions,
-        skipped: @skipped, issues: @issues }
+        writes: @writes_model, skipped: @skipped, issues: @issues }
     end
 
     private
 
     def visit(node)
-      if node.is_a?(Prism::DefNode)
+      if node.is_a?(Prism::StatementsNode) && node.body.any? { |child| child.is_a?(Prism::DefNode) }
+        FlowWrites.new(@file, @writes_model).collect(node.body.grep(Prism::DefNode))
+      elsif node.is_a?(Prism::DefNode)
         @methods += 1
         project(node) if node.body
       elsif node.is_a?(Prism::CallNode) && node.name == :group_by && node.receiver.is_a?(Prism::CallNode) && node.receiver.name == :uniq
