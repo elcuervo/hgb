@@ -217,6 +217,11 @@ priv fn emitter_pool_types(mut e: Emitter, p: Program, types: Vec<Type>) {
     if !e.objects { return }
     emitter_line(mut e, "priv struct Objects {")
     if e.references { emitter_line(mut e, "    refs: Vec<Vec<u64>> = []") }
+    if !e.arena.batches.is_empty() {
+        emitter_line(mut e, "    old_refs: u64 = 0")
+        if e.arena.parts { emitter_line(mut e, "    old_parts: u64 = 0") }
+        emitter_line(mut e, "    retained: bool = false")
+    }
     for c in 0..p.classes.len() {
         if !e.values[c] { emitter_line(mut e, "    pool$c: Vec<Instance$c> = []") }
     }
@@ -287,10 +292,18 @@ priv fn emitter_push_item(mut e: Emitter, types: Vec<Type>, array: Type, receive
         .Strings => emitter_line(mut e, "collections.strings[$receiver].push(move t$value)"),
         .Parts(_) => {
             let part = if types[value] == .Text { "Part.Text(move t$value)" } else { "Part.Ref(t$value)" }
+            if !e.arena.batches.is_empty() && types[value] != .Text {
+                emitter_line(mut e, "if $receiver < objects.old_parts { objects.retained = true }")
+            }
             emitter_line(mut e, "collections.parts[$receiver].push($part)")
         },
         Type.Buffers => emitter_line(mut e, "collections.buffers[$receiver].push(t$value)"),
-        .Objects(_) => emitter_line(mut e, "objects.refs[$receiver].push(t$value)"),
+        .Objects(_) => {
+            if !e.arena.batches.is_empty() {
+                emitter_line(mut e, "if $receiver < objects.old_refs { objects.retained = true }")
+            }
+            emitter_line(mut e, "objects.refs[$receiver].push(t$value)")
+        },
         .Rows => emitter_line(mut e, "arrays[$receiver].push(row_handle(t$value))"),
         _ => emitter_line(mut e, "arrays[$receiver].push(${optional(types, value)})"),
     }

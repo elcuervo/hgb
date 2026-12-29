@@ -28,6 +28,7 @@ priv fn chain_fold(p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64,
     let .Some(item) = chain_field(p, term, cursor, c) else { return .None }
     let .Some(link) = chain_field(p, rhs, cursor, c) else { return .None }
     if types[item] != .Int || types[link] != .MaybeObject(c) { return .None }
+    if !arena.batches.is_empty() { return .None }
     for pools in arena.pools.values_view() { if pools.contains(c) { return .None } }
     for node in p.nodes {
         if node.expr is .SetField(_, field, _) && (field == item || field == link) { return .None }

@@ -22,6 +22,7 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
     let repeated: Option<RepeatedScan> = .None
     let folding: Option<ScanFold> = .None
     let output_end = std.u64.MAX
+    let batch_end = std.u64.MAX
     let restored: Option<u64> = .None
     for at in 0..stmts.len() {
         if at < skip || restored == .Some(at) { continue }
@@ -430,6 +431,10 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                     emitter_line(mut e, "arrays.truncate(arrays$condition)")
                 }
                 if e.objects { arena_reset(mut e, condition) }
+                if e.arena.batches.lookup(condition) is .Some(end) {
+                    batch_end = end
+                    emit_batch_mark(mut e)
+                }
                 loop_guard(mut e.passes, p, condition, until)
                 if folding.is_none() && e.arrays && e.wide.slots.is_empty() &&
                         scan_fold(p, types, stmts, at) is .Some(scan) {
@@ -448,6 +453,7 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
             .Next => emitter_line(mut e, "continue"),
             .EndLoop | .EndIf => {
                 invalidate(mut e.passes)
+                if at == batch_end { emit_batch_reset(mut e) }
                 if folding is .Some(scan) {
                     if at == scan.inner_end {
                         emitter_line(mut e, "low${scan.id} = std.num.min(low${scan.id}, v${scan.total})")

@@ -18,6 +18,54 @@ Dir.mktmpdir('hgb-arena') do |dir|
     end
   end
 
+  # A helper can publish through an alias. Keep those pages and their mutable
+  # buffers while reusing the intervening iterations' handles.
+  compare.call([%w[objects buffers]], <<~'RUBY')
+    class Page
+      attr_reader :text
+      def initialize
+        @text = +""
+      end
+    end
+
+    def publish(pages, page, index)
+      pages << page if index.even?
+      page.text.bytesize
+    end
+
+    first = Page.new
+    first.text << "first"
+    kept = [first]
+    archive = kept
+    8.times do |i|
+      page = Page.new
+      page.text << "entry #{i}: λ"
+      puts publish(archive, page, i)
+    end
+    kept.each_with_index do |item, i|
+      item.text << " / " << i.to_s
+      puts item.text
+    end
+    puts first.text
+  RUBY
+
+  compare.call([], <<~'RUBY')
+    class Holder
+      attr_accessor :text
+      def initialize
+        @text = +""
+      end
+    end
+    old = Holder.new
+    kept = [old]
+    3.times do |i|
+      fresh = Holder.new
+      fresh.text << i.to_s
+      old.text = fresh.text if i == 1
+    end
+    puts kept[0].text
+  RUBY
+
   # The prefix, last iteration and zero-trip result must all remain live.
   # The inner list-building loop carries a handle; only the outer loop may
   # reclaim the list, after proving that head is killed on every entry.

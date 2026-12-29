@@ -83,6 +83,34 @@ puts saved.label
     assert other.error.is_empty() && !other.types.contains("single-byte search in borrowed text")
 }
 
+test "batch rewind rejects carried handles and mutable reference fields" {
+    let source = """
+class Page
+  attr_reader :text
+  def initialize
+    @text = +""
+  end
+end
+pages = []
+prior = Page.new
+4.times do |i|
+  page = Page.new
+  page.text << i.to_s
+  pages << page if i.even?
+end
+puts prior.text
+"""
+    let opts = PassOptions { explain: true }
+    let view = inspect_with(source, false, opts)
+    assert view.error.is_empty() && view.types.contains("rewind unless an older array retains a handle")
+    for other in [source.replace("page.text << i.to_s", "prior = page"),
+                  source.replace("attr_reader", "attr_accessor"),
+                  source.replace("page.text << i.to_s", "next if i.even?")] {
+        let blocked = inspect_with(other, false, opts)
+        assert blocked.error.is_empty() && !blocked.types.contains("rewind unless an older array retains a handle")
+    }
+}
+
 test "choose_pass counts valid passes and honors limit and explain" {
     let p = parse("puts 1 + 2\nputs 3")?
     let s = Passes { opts: PassOptions { limit: 1, explain: true } }

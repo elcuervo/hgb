@@ -1,6 +1,83 @@
 namespace hgb
 
-priv struct Arena { pools: Map<u64, Vec<u64>> = Map.new() }
+priv struct Arena {
+    pools: Map<u64, Vec<u64>> = Map.new()
+    batches: Map<u64, u64> = Map.new()
+    parts: bool = false
+}
+
+// A batch owns the suffix of the buffer, object and reference pools. It
+// may publish an object through an older array (including in a callee).
+// Keep that whole iteration on publication; no scanning or remapping IDs.
+// Only main and independent thread roots can own a mark. They never share
+// a heap, and the innermost-loop restriction prevents overlapping marks.
+priv fn Arena.batches_in(mut a: Arena, p: Program, types: Vec<Type>, stmts: Vec<Statement>, mut passes: Passes) {
+    for at in 0..stmts.len() {
+        let .While(cond, _) = stmts[at] else { continue }
+        let .Binary(_, x, y) = p.nodes[cond].expr else { continue }
+        if !scalar_term(p, types, x) || !scalar_term(p, types, y) { continue }
+        let candidate = false
+        let end = at + 1
+        while end < stmts.len() {
+            match stmts[end] {
+                .While(_, _) | .EndLoop | .Break | .Next | .Exit(_) => break,
+                .Bind(id) | .Evaluate(id) => {
+                    if p.runtime_constants.contains(id) { break }
+                    if (types[id] is .Buffer | .Object(_)) && p.nodes[id].expr is .Call(_, _) | .New(_, _) | .Dup(_) | .Builtin("mutable", _) {
+                        candidate = true
+                    }
+                },
+                .Store(slot, _) => if !value_field(types[slot]) && types[slot] != .Text { break },
+                _ => {},
+            }
+            end += 1
+        }
+        if !candidate || end == stmts.len() || !(stmts[end] is .EndLoop) { continue }
+        let enabled = passes.opts.arena
+        if choose_pass(mut passes, p, cond, "arena", enabled, true) { a.batches.insert(cond, end) }
+        if passes.opts.explain { passes.report.push("rewind unless an older array retains a handle: objects buffers\n") }
+    }
+}
+
+// Field writers could publish a handle without touching an array. Buffer
+// arrays also allow indexed writes, which the append barrier cannot see.
+priv fn Arena.collect_batches(mut a: Arena, p: Program, types: Vec<Type>, mut passes: Passes) {
+    if !types.contains(.Buffer) || types.contains(Type.Buffers) { return }
+    let refs = false
+    for ty in types {
+        if ty is .Objects(_) | Type.MaybeObjects(_) { refs = true }
+        if ty is .Parts(_) { a.parts = true }
+    }
+    if !refs { return }
+    for node in p.nodes {
+        if node.expr is .SetField(_, field, _) && !value_field(types[field]) && types[field] != .Text { return }
+    }
+    a.batches_in(p, types, p.main, mut passes)
+    for f in p.workers.values_view() { a.batches_in(p, types, p.functions[f].statements, mut passes) }
+}
+
+priv fn emit_batch_mark(mut e: Emitter) {
+    emitter_line(mut e, "objects.retained = false")
+    emitter_line(mut e, "objects.old_refs = objects.refs.len()")
+    if e.arena.parts { emitter_line(mut e, "objects.old_parts = collections.parts.len()") }
+    emitter_line(mut e, "let old_buffers = buffers.len()")
+    for c in 0..e.values.len() {
+        if !e.values[c] { emitter_line(mut e, "let old_pool$c = objects.pool$c.len()") }
+    }
+}
+
+priv fn emit_batch_reset(mut e: Emitter) {
+    emitter_line(mut e, "if !objects.retained {")
+    e.depth += 1
+    emitter_line(mut e, "buffers.truncate(old_buffers)")
+    emitter_line(mut e, "objects.refs.truncate(objects.old_refs)")
+    if e.arena.parts { emitter_line(mut e, "collections.parts.truncate(objects.old_parts)") }
+    for c in 0..e.values.len() {
+        if !e.values[c] { emitter_line(mut e, "objects.pool$c.truncate(old_pool$c)") }
+    }
+    e.depth -= 1
+    emitter_line(mut e, "}")
+}
 
 // Analyze each pool separately. In an isolated pool the only possible roots
 // are local slots: neither a singleton, a different class nor an array can
@@ -138,8 +215,9 @@ priv fn Arena.scan(mut a: Arena, p: Program, types: Vec<Type>, isolated: Vec<boo
 priv fn object_arena(p: Program, types: Vec<Type>, values: Vec<bool>, mut passes: Passes) -> Arena {
     if !passes.opts.arena && !passes.opts.explain { return Arena {} }
     let isolated = isolated_pools(p, types, values)
-    if !passes.opts.explain && !isolated.contains(true) { return Arena {} }
     let a = Arena {}
+    a.collect_batches(p, types, mut passes)
+    if !passes.opts.explain && !isolated.contains(true) { return a }
     for f in p.functions { a.scan(p, types, isolated, f.statements, mut passes) }
     a.scan(p, types, isolated, p.main, mut passes)
     move a
