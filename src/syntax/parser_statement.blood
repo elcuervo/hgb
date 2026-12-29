@@ -66,6 +66,7 @@ priv fn parser_parallel(mut p: Parser, scoped: bool, mut stmts: Vec<Statement>) 
             stmts.push(.Store(slot, value))
         } else {
             if guarded { fail diagnostic(t, "initialize a conditional local before its guard") }
+            if p.track_names { p.bindings.insert(values[i], t) }
             p.locals.insert(key.clone(), values[i])
         }
     }
@@ -132,6 +133,7 @@ priv fn parser_assignment(mut p: Parser, scoped: bool, mut stmts: Vec<Statement>
             return .Store(id, value)
         }
         if parser_modifier(p) { fail diagnostic(t, "initialize a conditional local before its guard") }
+        if p.track_names { p.bindings.insert(value, t) }
         p.locals.insert(p.source[t.start..t.end].clone(), value)
         return .Bind(value)
     }
@@ -145,6 +147,7 @@ priv fn parser_assignment(mut p: Parser, scoped: bool, mut stmts: Vec<Statement>
     let rhs = parser_expression(mut p, 1)?
     let value = parser_node(mut p, at, .Binary(op, old, rhs))
     if scoped || parser_modifier(p) { return .Store(id, value) }
+    if p.track_names { p.bindings.insert(value, t) }
     p.locals.insert(p.source[t.start..t.end].clone(), value)
     .Bind(value)
 }
@@ -321,6 +324,7 @@ priv fn parser_iterate(mut p: Parser, mut stmts: Vec<Statement>, bound: u64, top
                     parser_node(mut p, param, .Builtin("key_at", [values, index]))
                 } else { parser_node(mut p, param, .Index(values, index)) }
             } else { index }
+            if p.track_names { p.bindings.insert(slot, param) }
             p.locals.insert(p.source[param.start..param.end].clone(), slot)
             stmts.push(.Bind(slot))
             if indexed || pair {
@@ -334,6 +338,7 @@ priv fn parser_iterate(mut p: Parser, mut stmts: Vec<Statement>, bound: u64, top
                     let values = parser_node(mut p, at, .Read(bound))
                     parser_node(mut p, second, .Builtin("value_at", [values, pos]))
                 } else { pos }
+                if p.track_names { p.bindings.insert(value, second) }
                 p.locals.insert(second_name.clone(), value)
                 stmts.push(.Bind(value))
             }
@@ -651,6 +656,7 @@ priv fn parser_file_statement(mut p: Parser, mut stmts: Vec<Statement>, top: boo
     let param = parser_file_param(mut p)?
     let key = p.source[param.start..param.end].clone()
     let slot = parser_node(mut p, at, .Builtin(move op, [path]))
+    if p.track_names { p.bindings.insert(slot, param) }
     p.files.insert(key.clone(), slot)
     stmts.push(.Bind(slot))
     // A transfer targeting an enclosing loop would instead exit the file block.
@@ -680,6 +686,7 @@ priv fn parser_file_action(mut p: Parser, mut stmts: Vec<Statement>, top: bool, 
         let param = parser_file_param(mut p)?
         let more = parser_node(mut p, at, .Builtin("file_more", [slot]))
         let line = parser_node(mut p, param, .Builtin("file_line", [slot]))
+        if p.track_names { p.bindings.insert(line, param) }
         stmts.push(.While(more, false))
         stmts.push(.Bind(line))
         let key = p.source[param.start..param.end].clone()

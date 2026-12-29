@@ -1,0 +1,187 @@
+namespace hgb
+
+priv fn sight_op(op: Operator) -> str {
+    match op { .Div => "/", .Mod => "%", .Left => "<<", .Right => ">>", _ => infix_symbol(op) }
+}
+
+priv fn sight_builtin(name: str) -> str {
+    match name {
+        "sort!" | "rotate!" | "reverse!" | "setbyte" | "push" | "pop" | "shift" | "delete" => "mutate",
+        "global_get" => "read global", "global_set" => "write global",
+        "file_read" | "file_more" | "file_line" => "read file",
+        "file_write" | "file_puts" | "file_delete" => "write file",
+        "file_close" => "close file", "stderr_puts" => "stderr",
+        "Process.clock_gettime" => "clock", "thread_pass" => "schedule", "Integer" => "ARGV",
+        _ => "",
+    }
+}
+
+priv fn sight_args(mut v: Vision, c: Checked, args: Vec<u64>, callee: Option<u64>, mut out: str) {
+    for i in 0..args.len() {
+        if i > 0 { out.push(", ") }
+        let arg = args[i]
+        if c.program.labels.lookup(arg) is .Some(label) { out.push("$label: ") }
+        let start = out.len()
+        // File primitives receive the bound handle directly, not a Read.
+        if c.types[arg] is .InputFile | .OutputFile { out.push(sight_name(v, c.program, arg)) }
+        else { sight_expr(mut v, c, arg, mut out) }
+        if callee is .Some(f) {
+            let pos = i
+            if !c.program.functions[f].keywords.is_empty() {
+                for j in 0..args.len() { if argument_at(c.program, f, args, j) == .Some(arg) { pos = j; break } }
+            }
+            let param = c.program.functions[f].params[pos]
+            let target = "${v.names[f + 1]}.${sight_name(v, c.program, param)}"
+            let name = v.names[f + 1].clone()
+            sight_row(mut v, Sight { line: c.program.nodes[arg].at.line, kind: "pass", callee: move name,
+                value: out[start..].clone(), target: move target, ty: ruby_type(c.types[arg]) }, false)
+        }
+    }
+}
+
+// Render operands into one buffer. Reads stop at the binding (including loop
+// back edges); calls schedule a separate body, never inline a recursive tree.
+priv fn sight_expr(mut v: Vision, c: Checked, id: u64, mut out: str) {
+    let at = c.program.nodes[id].at
+    let start = out.len()
+    let effect = ""
+    let target = ""
+    let impact = ""
+    match c.program.nodes[id].expr {
+        .Integer(n) => out.push("$n"), .Boolean(b) => out.push("$b"), .Float(n) => out.push(n),
+        .Nil => out.push("nil"), .Text(text) => out.push_quoted(text),
+        .Param => out.push(sight_name(v, c.program, id)),
+        .Read(slot) => out.push(sight_name(v, c.program, slot)),
+        .Narrow(slot, ty) => out.push("${sight_name(v, c.program, slot)} as ${ruby_type(ty)}"),
+        .ArrayConstant(i) => out.push(std.json.encode(c.program.array_constants[i])),
+        .Singleton(i) => out.push(c.program.classes[i].name),
+        .Field(_, field) | .SetField(_, field, _) => {
+            let token = c.program.nodes[field].at
+            out.push("@${v.source[token.start..token.end]}")
+            if c.program.nodes[id].expr is .SetField(_, _, value) {
+                effect = "mutate"
+                target = out[start..].clone()
+                out.push(" = ")
+                sight_expr(mut v, c, value, mut out)
+            }
+        },
+        .ArgCount => { out.push("ARGV.length"); effect = "ARGV" },
+        .Arg(index) | .ArgInt(index, _) => {
+            effect = "ARGV"
+            out.push("ARGV["); sight_expr(mut v, c, index, mut out); out.push("]")
+            if c.program.nodes[id].expr is .ArgInt(_, fallback) {
+                out.push(".to_i or "); sight_expr(mut v, c, fallback, mut out)
+            }
+        },
+        .Length(a) | .Dup(a) | .Not(a) | .IsNil(a) | .IsA(a, _) => {
+            if c.program.nodes[id].expr is .Not(_) { out.push("!(") }
+            sight_expr(mut v, c, a, mut out)
+            out.push(match c.program.nodes[id].expr {
+                .Length(_) => ".length", .Dup(_) => ".dup", .IsNil(_) => ".nil?",
+                .IsA(_, ty) => ".is_a?(${ruby_type(ty)})", _ => ")",
+            })
+        },
+        .Index(a, b) => {
+            sight_expr(mut v, c, a, mut out); out.push("["); sight_expr(mut v, c, b, mut out); out.push("]")
+        },
+        .Binary(_, a, b) | .Logical(_, a, b) => {
+            let op = match c.program.nodes[id].expr {
+                .Binary(k, _, _) => sight_op(k), .Logical(true, _, _) => "&&", _ => "||",
+            }
+            out.push("("); sight_expr(mut v, c, a, mut out)
+            if op == "<<" && sight_reference(c.types[a]) {
+                effect = "mutate"
+                if c.program.nodes[a].expr is .Read(slot) {
+                    let (storage, note) = sight_storage(v, c, slot)
+                    target = move storage
+                    impact = move note
+                } else { target = out[start + 1..].clone() }
+            }
+            if c.program.nodes[id].expr is .Logical(and_op, _, _) {
+                let kind = if and_op { "if" } else { "unless" }
+                v.conditions.push("$kind ${out[start + 1..]}")
+            }
+            out.push(" $op "); sight_expr(mut v, c, b, mut out); out.push(")")
+            if c.program.nodes[id].expr is .Logical(_, _, _) { let _ = v.conditions.try_pop() }
+        },
+        .Branch(condition, yes, no) => {
+            out.push("("); sight_expr(mut v, c, condition, mut out)
+            let label = out[start + 1..].clone()
+            sight_guard(mut v, c, condition, label.clone(), "branch")
+            v.conditions.push("if $label")
+            out.push(" ? "); sight_expr(mut v, c, yes, mut out)
+            let _ = v.conditions.try_pop()
+            v.conditions.push("unless $label")
+            out.push(" : "); sight_expr(mut v, c, no, mut out); out.push(")")
+            let _ = v.conditions.try_pop()
+        },
+        .Array(items) => { out.push("["); sight_args(mut v, c, items, .None, mut out); out.push("]") },
+        .Template(parts, args) => {
+            out.push("interpolate(")
+            for i in 0..parts.len() {
+                if i != 0 { out.push(", ") }
+                out.push_quoted(parts[i])
+                if i < args.len() { out.push(", "); sight_expr(mut v, c, args[i], mut out) }
+            }
+            out.push(")")
+        },
+        .Filled(count, fill) => {
+            out.push("Array.new("); sight_expr(mut v, c, count, mut out); out.push(", "); sight_expr(mut v, c, fill, mut out); out.push(")")
+        },
+        .Generate(first, index, body) | .MapRange(first, _, _, index, body) => {
+            let range = c.program.nodes[id].expr is .MapRange(_, _, _, _, _)
+            out.push(if range { "(" } else { "Array.new(" })
+            sight_expr(mut v, c, first, mut out)
+            if c.program.nodes[id].expr is .MapRange(_, last, exclusive, _, _) {
+                out.push(if exclusive { "..." } else { ".." }); sight_expr(mut v, c, last, mut out)
+            }
+            out.push(if range { ").map" } else { ")" })
+            out.push(" { |${sight_name(v, c.program, index)}| "); sight_expr(mut v, c, body, mut out); out.push(" }")
+        },
+        .New(owner, args) => {
+            out.push("${c.program.classes[owner].name}.new(")
+            sight_args(mut v, c, args, .None, mut out); out.push(")")
+            if c.program.workers.contains(id) { effect = "schedule" }
+        },
+        .Call(_, args) | .Send(_, args) | .Builtin(_, args) => {
+            let callee: Option<u64> = match c.program.nodes[id].expr {
+                .Call(f, _) => .Some(f),
+                .Send(name, _) | .Builtin(name, _) => {
+                    if !args.is_empty() && object_class(c.types[args[0]]) is .Some(owner) {
+                        c.program.classes[owner].methods.lookup(name)
+                    } else { .None }
+                },
+                _ => .None,
+            }
+            if callee is .Some(f) {
+                let scope = f + 1
+                if v.routes[scope].is_empty() {
+                    v.routes[scope] = "${v.routes[v.scope]} → ${v.names[scope]}"
+                    v.queue.push(scope)
+                }
+                out.push(v.names[scope])
+            } else if c.program.nodes[id].expr is .Builtin(name, _) {
+                if name == "constant" { out.push(v.source[at.start..at.end]); return }
+                effect = sight_builtin(name)
+                if effect == "mutate" && c.program.nodes[args[0]].expr is .Read(slot) {
+                    let (storage, note) = sight_storage(v, c, slot)
+                    target = move storage
+                    impact = move note
+                }
+                if name is "global_get" | "global_set" { target = v.source[at.start..at.end].clone() }
+                out.push(name)
+            }
+            out.push("("); sight_args(mut v, c, args, callee, mut out); out.push(")")
+            if callee is .Some(f) && args.is_empty() {
+                let name = v.names[f + 1].clone()
+                sight_row(mut v, Sight { line: at.line, kind: "call", callee: move name,
+                    value: out[start..].clone(), target: "result", ty: ruby_type(c.types[id]) }, false)
+            }
+        },
+    }
+    if !effect.is_empty() {
+        if target.is_empty() { target = effect.clone() }
+        sight_row(mut v, Sight { line: at.line, kind: move effect, value: out[start..].clone(),
+            target: move target, impact: move impact, ty: ruby_type(c.types[id]) }, true)
+    }
+}

@@ -33,6 +33,30 @@ Press **8** for **Passes**. Select a numbered tile to locate its token in Ruby a
 
 Keys **1–8** select `--stage tokens`, `tree`, `types`, `blood`, `model`, `graph`, `proof` or `passes`. `--png` renders the selected view offscreen into an existing directory. The terminal command works without a display. Neither inspection mode executes Ruby. A failed stage leaves earlier stages visible.
 
+## Review a change without running it
+
+[Open Visibility](https://hgb.dev/#visibility) and select **Shared cart**. The proposed edit removes `.dup` from `basket = items.dup`. Both versions return the same length, but only one leaves the caller’s cart alone. Select a row to find its source line. **Use after as baseline** saves the current text as Before, so you can paste a proposed edit into After.
+
+```sh
+hgb --inspect after.rb --ownership
+hgb --inspect after.rb --effects
+hgb --semantic-diff before.rb after.rb
+```
+
+In the native viewer, press **O** for Ownership Vision, **E** for Effect Map, **D** for Semantic Diff, or **8** for optimization decisions. Select a row to highlight its source. Removed rows show Before; added rows show After. Try the built-in **Cart** example or open a pair:
+
+```sh
+hgb-viewer --stage ownership
+hgb-viewer after.rb --stage effects
+hgb-viewer after.rb --before before.rb
+```
+
+An **unlinked** method has no static call path from this file’s entry point. Check external callers before deleting it. The **Optimizations** tab in the browser shows the folded values and inline expressions behind `hgb --inspect after.rb --optimizations`; click a rewrite to find its source line. These counts don’t predict a speedup.
+
+- **Ownership Vision** follows typed Ruby bindings, arguments, returns and writes. An alias shares storage; `dup` makes a shallow copy. A write through a stable local can point back to its source. Conditional reassignment can hide that relationship. This is not a proof of unique ownership or a count of Blood moves or allocations.
+- **Effect Map** shows potential mutations, I/O, explicit raises, global access, argument reads, clock and scheduling operations. It gives one static call route per method, not an execution trace. Unlinked methods are still checked. Both arms are included; use `--proof` for reachability.
+- **Semantic Diff** compares ordered compiler facts by method after constant folding. Spacing, comments and source line numbers don't determine a match. A changed operation appears as a removal and an addition; renames and changes to synthesized temporaries can also appear. No reported changes does **not** prove equivalence. Both versions must pass hgb's single-file type check. Unlike `--diff`, this command never executes either program.
+
 ## Is a path impossible, or just unobserved?
 
 Select **Failure** or save this as `price.rb` and run `hgb --proof price.rb`:

@@ -11,10 +11,49 @@ priv layer NoEntropy: std.sys.Random {
 @derive(std.Json)
 priv struct ProofView { proof: str, decisions: Vec<hgb.ProofDecision>, traces: Vec<hgb.ProofStep>, spans: Vec<u64> = [] }
 
-priv fn proof() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+// Preserve source locations and exact generated expressions; the browser
+// need not parse the human-readable pass log to establish what changed.
+@derive(std.Json)
+priv struct Rewrite { line: u64, kind: str, result: str, label: str }
+
+@derive(std.Json)
+priv struct Optimizations {
+    error: str, changes: str, folded: u64, inlined: u64, rewrites: Vec<Rewrite> = []
+}
+
+priv fn optimizations(source: str) -> Optimizations {
+    let view = hgb.inspect(source, true)
+    let report = Optimizations { error: move view.error, changes: move view.changes,
+        folded: view.folded, inlined: view.inlined }
+    for id in 0..view.nodes.len() {
+        let node = view.nodes[id]
+        if node.folded is .Some(n) {
+            report.rewrites.push(Rewrite { line: node.line, kind: "fold", result: "$n", label: hgb.rewrite_label(view.nodes, id) })
+        } else if node.direct is .Some(span) {
+            let (start, end) = span
+            report.rewrites.push(Rewrite { line: node.line, kind: "inline",
+                result: view.blood[start..end].clone(), label: hgb.rewrite_label(view.nodes, id) })
+        }
+    }
+    report
+}
+
+priv fn inspect_source(mode: u8) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let bytes = std.bytes.Bytes.new()
     while std.sys.Stdio.read_in(mut bytes)? != 0 {}
     let source = std.bytes.Bytes.into_str(move bytes) catch { std.Malformed { .. } => return 2 }
+    if mode == 'o' {
+        std.sys.Stdio.write_out(std.json.encode(optimizations(source)))?
+        return 0
+    }
+    if mode == 'v' {
+        let pair = std.json.decode<Vec<str>>(source) catch { std.json.Bad { .. } => return 2 }
+        let .Some(current) = pair.try_pop() else { return 2 }
+        if pair.len() > 1 { return 2 }
+        let report = hgb.visibility(current, pair.try_pop())
+        std.sys.Stdio.write_out(std.json.encode(report))?
+        return 0
+    }
     let result = hgb.check_proof(source, true)
     let view = ProofView { proof: move result.proof, decisions: move result.decisions, traces: move result.traces }
     for t in result.syntax {
@@ -28,13 +67,12 @@ priv fn proof() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if result.error.is_empty() { 0 } else { 1 }
 }
 
-// The worker sends one byte before the source: 'p' for a single static check,
-// 'h' for the persistent, line-oriented interpreter. No host files or processes.
+// 'p' checks proof, 'v' inspects revisions, 'o' explains rewrites, 'h' runs the REPL.
 pub fn main() -> u8 needs { std.sys.Stdio } {
     try {
         let mode = std.bytes.Bytes.new()
         if std.sys.Stdio.read_in_max(mut mode, 1)? != 1 { return 2 }
-        if mode.byte(0) == 'p' { return proof()? }
+        if mode.byte(0) is 'p' | 'v' | 'o' { return inspect_source(mode.byte(0))? }
         if mode.byte(0) != 'h' { return 2 }
         provide { std.sys.MemFs, std.sys.Env.Test, NoEntropy } {
             return hgb.hirb(true)?

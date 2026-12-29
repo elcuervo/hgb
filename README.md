@@ -89,6 +89,8 @@ Add this to your `Rakefile`, set `path: app` in `.hgb.yml`, then run `bundle exe
 
 `hgb --inspect fib.rb --optimizations` explains the rewrites. `hgb --proof fib.rb` reports branch exclusions and type errors without running the file. [Open the native viewer ↗](docs/guides/compiler-inspection.md)
 
+[Review a change without running Ruby](https://hgb.dev/#visibility). Follow shared objects with `hgb --inspect after.rb --ownership`, trace writes with `hgb --inspect after.rb --effects`, or compare compiler facts with `hgb --semantic-diff before.rb after.rb`. The native GUI opens the same comparison with `hgb-viewer after.rb --before before.rb`.
+
 <details>
 <summary>Try Ruby interactively</summary>
 

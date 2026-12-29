@@ -15,7 +15,7 @@ function fd_write(fd, ptr, count, result) {
     const len = iov[i + 1];
     written += len;
     if (mode === "h" && written > 65536) throw new Error("Output exceeded 64 KiB.");
-    if (mode === "p" && written > 1048576) throw new Error("Proof exceeded 1 MiB.");
+    if (mode !== "h" && written > 1048576) throw new Error("Report exceeded 1 MiB.");
     output += decoder.decode(new Uint8Array(memory, iov[i], len), { stream: true });
     total += len;
   }
@@ -51,9 +51,9 @@ function fd_read(fd, ptr, count, result) {
 async function run(request) {
   written = 0;
   output = "";
-  if (!api || request.mode === "p") {
-    // A proof needs fresh memory, not another download on every slider step.
-    compiled ??= await WebAssembly.compileStreaming(fetch("wasm/browser.wasm?v=4"));
+  if (!api || request.mode !== "h") {
+    // Static checks need fresh memory, not another download on each edit.
+    compiled ??= await WebAssembly.compileStreaming(fetch("wasm/browser.wasm?v=7"));
     mode = request.mode;
     started = false;
     status = 0;
@@ -79,7 +79,7 @@ async function run(request) {
   if (waiting) api.asyncify_stop_unwind();
   if (status === 2) throw new Error("Blood could not read the source or write the result.");
   const text = output + decoder.decode();
-  postMessage(mode === "p" ? JSON.parse(text) : { text, done: !waiting, elapsed });
+  postMessage(mode === "h" ? { text, done: !waiting, elapsed } : JSON.parse(text));
 }
 
 onmessage = ({ data }) => {

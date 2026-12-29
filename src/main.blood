@@ -39,6 +39,7 @@ priv struct Command {
     target: Option<u64> = .None
     bisect: Option<u64> = .None
     proof_dot: bool = false
+    review: Option<u64> = .None
     first: u64
     opts: PassOptions = PassOptions {}
 }
@@ -46,6 +47,21 @@ priv struct Command {
 priv fn compiler_args(args: Vec<str>) -> Option<Command> {
     if args.is_empty() { return .None }
     let cmd = Command { first: args.len() }
+    if args[0] == "--semantic-diff" {
+        if args.len() != 3 { return .None }
+        cmd.file = 2
+        cmd.review = .Some(0)
+        return .Some(move cmd)
+    }
+    if args[0] == "--inspect" && args.len() == 3 {
+        for i in 1..3 {
+            if args[i] is "--ownership" | "--effects" {
+                cmd.file = 3 - i
+                cmd.review = .Some(i)
+                return .Some(move cmd)
+            }
+        }
+    }
     let diff = args[0] == "--diff"
     let view = args[0] == "--inspect"
     let check = args[0] == "--check" || args[0] == "--proof"
@@ -115,6 +131,14 @@ priv fn run(move source: str, args: Vec<str>, cmd: Command) -> u8 needs { std.sy
     if write_output(code) { 0 } else { 1 }
 }
 
+priv fn read_compiler_source(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("$path: cannot read file"); return .None },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("$path: expected UTF-8 source"); return .None },
+    }
+    .Some(move text)
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Random } {
     let args = std.os.args()
     if args.len() == 1 && (args[0] == "--version" || args[0] == "-V") {
@@ -150,22 +174,28 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         }
     }
     let .Some(cmd) = compiler_args(args) else {
-        std.sys.Stdio.eprintln("usage: hgb FILE.rb [--target wasi|wasm|cdylib] [-o PATH] [--passes all|none|LIST] [--limit N] | hgb --version | hgb hirb | hgb --check FILE.rb | hgb --proof FILE.rb [--dot] | hgb --proof PATH --flow [--json|--dot] | hgb --inspect FILE.rb [--optimizations] | hgb --diff [FILE.rb [--bisect DIR] [-- ARGS...]] | hgb run ENTRY [OPTIONS] | hgb run ENTRY.rb|DIR --proof [--excluded|--summary] | hgb rails ROOT [OPTIONS] | hgb verify PATH [OPTIONS]")
+        std.sys.Stdio.eprintln("usage: hgb FILE.rb [--target wasi|wasm|cdylib] [-o PATH] [--passes all|none|LIST] [--limit N] | hgb --version | hgb hirb | hgb --check FILE.rb | hgb --proof FILE.rb [--dot] | hgb --proof PATH --flow [--json|--dot] | hgb --inspect FILE.rb [--optimizations|--ownership|--effects] | hgb --semantic-diff BEFORE.rb AFTER.rb | hgb --diff [FILE.rb [--bisect DIR] [-- ARGS...]] | hgb run ENTRY [OPTIONS] | hgb run ENTRY.rb|DIR --proof [--excluded|--summary] | hgb rails ROOT [OPTIONS] | hgb verify PATH [OPTIONS]")
         std.sys.Stdio.eprintln("       hgb audit FILE.rb|DIR [--json|--sarif]")
         return 2
     }
     let model = args.len() == 1 && args[0] == "--diff"
     let path = if model { "folding model" } else { args[cmd.file] }
-    let source = if model { "" } else { std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("$path: cannot read file")
-            return 1
-        },
-        std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("$path: expected UTF-8 source")
-            return 1
-        },
-    } }
+    let source = if model { "" } else {
+        let .Some(text) = read_compiler_source(path) else { return 1 }
+        move text
+    }
+    if cmd.review is .Some(mode) {
+        let before: Option<str> = .None
+        if args[mode] == "--semantic-diff" {
+            before = read_compiler_source(args[1])
+            if before.is_none() { return 1 }
+        }
+        let view = visibility(source, before)
+        if !view.error.is_empty() { std.sys.Stdio.eprintln("$path:${view.error}"); return 1 }
+        if !view.before_error.is_empty() { std.sys.Stdio.eprintln("${args[1]}:${view.before_error}"); return 1 }
+        if write_output(sight_report(view, args[mode])) { return 0 }
+        return 1
+    }
     if cmd.proof_dot { return compiler_proof_graph(source, path) }
     if args[0] == "--inspect" || args[0] == "--proof" {
         let proof_only = args[0] == "--proof"

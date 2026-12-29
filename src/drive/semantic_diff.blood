@@ -1,0 +1,90 @@
+namespace hgb
+
+// Match repeated operations in occurrence order, independently for each
+// method. Inserting a log line must not turn the rest of the method into a
+// diff; swapping two writes must not disappear as a set comparison would.
+priv fn sight_key(row: Sight) -> str {
+    "${row.scope}\0${row.kind}\0${row.value}\0${row.target}\0${row.ty}\0${row.route}\0${row.detail}"
+}
+
+priv fn compare_sights(move before: Vec<Sight>, mut view: Visibility) {
+    let heads = Map.new<str, u64>()
+    let next = Vec.filled(before.len(), before.len())
+    let matched = Vec.filled(before.len(), false)
+    let i = before.len()
+    while i > 0 {
+        i -= 1
+        let key = sight_key(before[i])
+        next[i] = heads.lookup(key) ?? before.len()
+        heads.insert(move key, i)
+    }
+    let cursors = Map.new<str, u64>()
+    for j in 0..view.facts.len() {
+        let key = sight_key(view.facts[j])
+        let first = cursors.lookup(view.facts[j].scope) ?? 0
+        let pos = heads.lookup(key) ?? before.len()
+        while pos < first { pos = next[pos] }
+        if pos == before.len() { view.facts[j].added = true; continue }
+        heads.insert(move key, next[pos])
+        matched[pos] = true
+        cursors.insert(view.facts[j].scope.clone(), pos + 1)
+    }
+    for j in 0..before.len() {
+        if !matched[j] { view.removed.push(before[j].clone()) }
+    }
+}
+
+/// Compare checked Ruby without emitting code or executing either version.
+pub fn visibility(source: str, before: Option<str>) -> Visibility {
+    let view = Visibility {}
+    view.facts = sight_program(source) catch {
+        CompileError { line, column, message } => { view.error = "$line:$column: $message"; return view },
+    }
+    if before is .Some(original) {
+        let old = sight_program(original) catch {
+            CompileError { line, column, message } => { view.before_error = "$line:$column: $message"; return view },
+        }
+        compare_sights(move old, mut view)
+    }
+    view
+}
+
+priv fn sight_print(mut out: str, row: Sight, prefix: str) {
+    let scope = if row.route.is_empty() { row.scope } else { row.route }
+    out.push("$prefix$scope")
+    if row.line != 0 { out.push(":${row.line}") }
+    out.push("  ${row.kind}  ${row.value}")
+    if !row.target.is_empty() { out.push(" → ${row.target}") }
+    if !row.ty.is_empty() { out.push("  · ${row.ty}") }
+    if !row.detail.is_empty() { out.push("  · ${row.detail}") }
+    if !row.impact.is_empty() { out.push("\n    ${row.impact}") }
+    out.push("\n")
+}
+
+priv fn sight_report(view: Visibility, mode: str) -> str {
+    let out = match mode {
+        "--ownership" => "Ownership Vision  /  static value flow\n",
+        "--effects" => "Effect Map  /  potential effects, one static route per method\n",
+        _ => "Semantic Diff  /  − before, + after\n",
+    }
+    let found = false
+    if mode == "--semantic-diff" {
+        for row in view.removed { sight_print(mut out, row, "− "); found = true }
+    }
+    for row in view.facts {
+        if mode == "--semantic-diff" {
+            if !row.added { continue }
+        } else if mode == "--effects" {
+            if row.route.is_empty() { continue }
+        } else if row.kind == "control" { continue }
+        sight_print(mut out, row, if mode == "--semantic-diff" { "+ " } else { "  " })
+        found = true
+    }
+    if !found {
+        out.push(match mode {
+            "--semantic-diff" => "No changes in tracked facts. This does not prove equivalence.\n",
+            "--effects" => "No tracked effects.\n", _ => "No value flow.\n",
+        })
+    }
+    out
+}

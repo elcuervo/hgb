@@ -1,14 +1,14 @@
 namespace viewer
 
 @derive(Copy, Eq)
-priv enum Input { File, Fib, Arrays, Loop, Math, Failure }
+priv enum Input { File, Fib, Arrays, Loop, Math, Failure, Cart }
 
 @derive(Copy, Eq)
-priv enum Stage { Tokens, Tree, Types, Blood, Model, Graph, Proof, Passes }
+priv enum Stage { Tokens, Tree, Types, Blood, Model, Graph, Proof, Passes, Ownership, Effects, Diff }
 
 @derive(Copy, Eq)
 priv enum Msg {
-    Select(Input), Show(Stage), Focus(u64), Back, Home,
+    Select(Input), Show(Stage), Focus(u64), Locate(u64), Back, Home,
     Page(u64), Cycle(u64), Reset, FoldStep(u64),
 }
 
@@ -21,11 +21,24 @@ priv struct State {
     graph: Graph
     proof: str
     lab: Lab
+    baseline: Option<Baseline> = .None
+    review: Review = Review {}
 }
 
 priv fn source_text(input: Input, file: str) -> view str from { file } {
     match input {
         .File => file,
+        .Cart => """
+def add_gift(items)
+  basket = items
+  basket << 9
+  basket.length
+end
+
+cart = [3, 7]
+puts add_gift(cart)
+p cart
+""",
         .Failure => """
 #: (Integer) -> Integer
 def price(n)
@@ -82,6 +95,10 @@ puts advance(20)
 
 priv fn initial(path: str, move source: str) -> State {
     let input = if path.is_empty() { Input.Fib } else { Input.File }
+    initial_sample(input, path, move source)
+}
+
+priv fn initial_sample(input: Input, path: str, move source: str) -> State {
     let filename = std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
     let snapshot = hgb.inspect(source_text(input, source), true)
     let graph = graph_for(snapshot.nodes)
@@ -92,17 +109,10 @@ priv fn initial(path: str, move source: str) -> State {
     }
 }
 
-priv fn output(s: State) -> view str {
-    match s.stage {
-        .Tokens => s.snapshot.tokens,
-        .Tree => s.snapshot.tree,
-        .Types => s.snapshot.types,
-        .Blood => s.snapshot.blood,
-        .Model => s.proof,
-        .Proof => s.snapshot.proof,
-        .Passes => s.snapshot.changes,
-        .Graph => s.snapshot.tree,
-    }
+priv fn show_stage(mut s: State, stage: Stage) {
+    if stage == .Graph && s.stage == .Passes { focus(mut s.graph, s.graph.rewrite) }
+    s.stage = stage
+    if reviewing(stage) { prepare_review(mut s) }
 }
 
 priv fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
@@ -112,12 +122,12 @@ priv fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.input = input
             s.snapshot = hgb.inspect(source_text(input, s.file), true)
             s.graph = graph_for(s.snapshot.nodes)
+            s.review = Review {}
             if !s.snapshot.error.is_empty() { s.stage = .Proof }
+            else if reviewing(s.stage) { prepare_review(mut s) }
         },
-        .Show(stage) => {
-            if stage == .Graph && s.stage == .Passes { focus(mut s.graph, s.graph.rewrite) }
-            s.stage = stage
-        },
+        .Show(stage) => show_stage(mut s, stage),
+        .Locate(index) => s.review.active = index,
         .Focus(id) => {
             s.graph.rewrite = id
             if s.stage == .Graph { focus(mut s.graph, id) }
@@ -193,6 +203,7 @@ priv fn toolbar(s: State, mut v: ui.View<Msg>, width: f32) {
                 if !s.filename.is_empty() { choice(mut v, "File", .Hug, s.input == .File, .Select(.File)) }
                 choice(mut v, "Fibonacci", .Hug, s.input == .Fib, .Select(.Fib))
                 choice(mut v, "Arrays", .Hug, s.input == .Arrays, .Select(.Arrays))
+                choice(mut v, "Cart", .Hug, s.input == .Cart, .Select(.Cart))
                 choice(mut v, "Loop", .Hug, s.input == .Loop, .Select(.Loop))
                 choice(mut v, "Math", .Hug, s.input == .Math, .Select(.Math))
                 choice(mut v, "Failure", .Hug, s.input == .Failure, .Select(.Failure))
@@ -211,6 +222,12 @@ priv fn toolbar(s: State, mut v: ui.View<Msg>, width: f32) {
         choice(mut v, if wide { "7   Proof" } else { "Proof" }, .Fill, s.stage == .Proof, .Show(.Proof))
         choice(mut v, if wide { "8   Passes" } else { "Passes" }, .Fill, s.stage == .Passes, .Show(.Passes))
     }
+    v.row("visibility", ui.Box { style: well, gap: 3.0, align: .Center }) { mut v =>
+        if width >= 800.0 { v.text_box("label", "VISIBILITY", .Fixed(130.0), .Hug, centered(mut v, 12.0, MUTED)) }
+        choice(mut v, if width >= 680.0 { "O   Ownership Vision" } else { "Ownership" }, .Fill, s.stage == .Ownership, .Show(.Ownership))
+        choice(mut v, if width >= 680.0 { "E   Effect Map" } else { "Effects" }, .Fill, s.stage == .Effects, .Show(.Effects))
+        choice(mut v, if width >= 680.0 { "D   Semantic Diff" } else { "Diff" }, .Fill, s.stage == .Diff, .Show(.Diff))
+    }
 }
 
 // Keep the gutter beside its logical line even when the code wraps. Borrow each
@@ -220,6 +237,9 @@ priv fn listing(s: State, mut v: ui.View<Msg>, text: str, numbered: bool, source
     let width = v.width()
     let room = if width < 800.0 { width - 120.0 } else { width * 0.39 - 88.0 }
     let linked = source && (s.stage is .Graph | .Passes)
+    let review = source && reviewing(s.stage) && !s.review.rows.is_empty()
+    let old = review && s.review.rows[s.review.active].before
+    let marked = if review { review_fact(s.review, s.review.active).line } else { 0 }
     let focus = if s.stage == .Passes { s.graph.rewrite } else { s.graph.focus }
     let highlight_bg = v.style(ui.Style { bg: .Some(rgb(GOLD)) })
     let code = type_style(mut v, 14.0, ui.FACE_MONO, INK)
@@ -236,18 +256,19 @@ priv fn listing(s: State, mut v: ui.View<Msg>, text: str, numbered: bool, source
         n += 1
         if numbered {
             let first = token
-            if source {
+            if source && !old {
                 while token < s.snapshot.syntax.len() && s.snapshot.syntax[token].start < end { token += 1 }
             }
             let selected = !s.snapshot.nodes.is_empty() && s.snapshot.nodes[focus].line == n
             let failed = source && s.snapshot.error_line == n
-            let active = failed || (linked && selected)
+            let active = failed || (linked && selected) || marked == n
             let bg = v.style(ui.Style { bg: .Some(rgb(if active { 0x381510 } else { PANEL })) })
             v.row_ix(n, ui.Box { gap: 16.0, align: .Center }) { mut v =>
                 v.text_box("number", "$n", .Fixed(36.0), .Hug, gutter)
                 if source && first < token && line.len().to_f32() * 9.0 <= room && !line.contains("\t") {
                     v.row("code", ui.Box { style: bg }) { mut v =>
                         if linked && s.graph.lines.lookup(n) is .Some(id) { v.on_click(.Focus(id)) }
+                        if review && review_line(s.review, n) is .Some(index) { v.on_click(.Locate(index)) }
                         let cursor = start
                         for i in first..token {
                             let t = s.snapshot.syntax[i]
@@ -271,6 +292,7 @@ priv fn listing(s: State, mut v: ui.View<Msg>, text: str, numbered: bool, source
                     let highlight = active || line.starts_with("priv fn ") || line.starts_with("pub fn ")
                     v.text_box("code", line, .Fill, .Hug, if highlight { signature } else { code })
                     if linked && s.graph.lines.lookup(n) is .Some(id) { v.on_click(.Focus(id)) }
+                    if review && review_line(s.review, n) is .Some(index) { v.on_click(.Locate(index)) }
                 }
             }
         } else {
@@ -312,19 +334,23 @@ priv fn pane(s: State, mut v: ui.View<Msg>, key: str, width: ui.Sizing, name: st
 priv fn filename(s: State) -> view str {
     match s.input {
         .File => s.filename, .Fib => "fib.rb", .Arrays => "arrays.rb", .Loop => "loop.rb",
-        .Math => "math.rb", .Failure => "price.rb",
+        .Math => "math.rb", .Failure => "price.rb", .Cart => "cart.rb",
     }
 }
 
 priv fn panels(s: State, mut v: ui.View<Msg>, left: ui.Sizing) {
+    if reviewing(s.stage) { draw_review(s, mut v, left); return }
     pane(s, mut v, "source", left, "Ruby", filename(s), source_text(s.input, s.file), true)
-    let title = match s.stage {
-        .Tokens => "Token stream", .Tree => "Parsed nodes", .Types => "Inferred types",
-        .Blood => "Generated Blood", .Model => "Finite model results",
-        .Proof => "Paths & types", .Passes => "AOT decisions",
-        .Graph => { draw_graph(s, mut v); return },
+    match s.stage {
+        .Tokens => pane(s, mut v, "result", .Fill, "Token stream", "", s.snapshot.tokens, false),
+        .Tree => pane(s, mut v, "result", .Fill, "Parsed nodes", "", s.snapshot.tree, false),
+        .Types => pane(s, mut v, "result", .Fill, "Inferred types", "", s.snapshot.types, false),
+        .Blood => pane(s, mut v, "result", .Fill, "Generated Blood", "", s.snapshot.blood, true),
+        .Proof => pane(s, mut v, "result", .Fill, "Paths & types", "", s.snapshot.proof, false),
+        .Passes => pane(s, mut v, "result", .Fill, "AOT decisions", "", s.snapshot.changes, false),
+        .Graph => draw_graph(s, mut v),
+        _ => assert false,
     }
-    pane(s, mut v, "result", .Fill, title, "", output(s), s.stage == .Blood)
 }
 
 priv fn draw(s: State, mut v: ui.View<Msg>) {
@@ -339,6 +365,9 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(.Char('6'), ui.Mods {}, .Show(.Graph))
         v.key(.Char('7'), ui.Mods {}, .Show(.Proof))
         v.key(.Char('8'), ui.Mods {}, .Show(.Passes))
+        v.key(.Char('o'), ui.Mods {}, .Show(.Ownership))
+        v.key(.Char('e'), ui.Mods {}, .Show(.Effects))
+        v.key(.Char('d'), ui.Mods {}, .Show(.Diff))
         toolbar(s, mut v, width)
         if s.stage != .Model && !s.snapshot.error.is_empty() {
             let error = v.style(ui.Style {
@@ -363,24 +392,36 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
             .Graph => "Select a Ruby line or a node to inspect its inputs and generated code.",
             .Proof => "Static analysis only. Observe trusted code with hgb run FILE.rb --runtime blood --trace.",
             .Passes => "Select a node to see its Ruby location and rewrite. Counts refer to source nodes, not allocations.",
+            .Ownership => "An alias shares storage. A shallow copy has its own container. Select a flow to locate the Ruby.",
+            .Effects => "One static route per method. A guard can prevent the effect. Use Proof to check unreachable branches.",
+            .Diff => "Select a change to see that revision. Matching compiler facts do not prove equivalent behavior.",
         }
         let hint = type_style(mut v, 13.0, ui.FACE_REGULAR, MUTED)
         v.row("footer", ui.Box.row(12.0)) { mut v =>
             v.text_box("note", note, .Fill, .Hug, hint)
-            if width >= 800.0 { v.text("keys", "1–8   /   Switch views", hint) }
+            if width >= 800.0 { v.text("keys", "1–8  /  O  E  D", hint) }
         }
     }
 }
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: hgb-viewer [FILE.rb] [--stage tokens|tree|types|blood|model|graph|proof|passes] [--png PATH]")
+    std.sys.Stdio.eprintln("usage: hgb-viewer [FILE.rb [--before BASE.rb]] [--stage tokens|tree|types|blood|model|graph|proof|passes|ownership|effects|diff] [--png PATH]")
     2
+}
+
+priv fn load_source(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("$path: cannot read file"); return .None },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("$path: expected UTF-8 source"); return .None },
+    }
+    .Some(move text)
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
         let args = std.os.args()
         let file: Option<u64> = .None
+        let before: Option<u64> = .None
         let png: Option<u64> = .None
         let stage: Option<Stage> = .None
         let i: u64 = 0
@@ -395,8 +436,14 @@ pub fn main() -> u8 {
                     stage = .Some(match args[i] {
                         "tokens" => Stage.Tokens, "tree" => Stage.Tree, "types" => Stage.Types,
                         "blood" => Stage.Blood, "model" => Stage.Model, "graph" => Stage.Graph,
-                        "proof" => Stage.Proof, "passes" => Stage.Passes, _ => return usage(),
+                        "proof" => Stage.Proof, "passes" => Stage.Passes,
+                        "ownership" => Stage.Ownership, "effects" => Stage.Effects, "diff" => Stage.Diff,
+                        _ => return usage(),
                     })
+                },
+                "--before" if before.is_none() && i + 1 < args.len() => {
+                    i += 1
+                    before = .Some(i)
                 },
                 "--png" if png.is_none() && i + 1 < args.len() => {
                     i += 1
@@ -407,23 +454,19 @@ pub fn main() -> u8 {
             }
             i += 1
         }
+        if before.is_some() && file.is_none() { return usage() }
         let state = if file is .Some(index) {
-            let path = args[index]
-            let text = std.sys.Fs.read_text(path) catch {
-                std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("$path: cannot read file")
-                    return 1
-                },
-                std.Malformed { .. } => {
-                    std.sys.Stdio.eprintln("$path: expected UTF-8 source")
-                    return 1
-                },
-            }
-            initial(path, move text)
-        } else {
-            initial("", "")
+            let .Some(text) = load_source(args[index]) else { return 1 }
+            initial(args[index], move text)
+        } else if stage is .Some(selected) && reviewing(selected) {
+            initial_sample(.Cart, "", "")
+        } else { initial("", "") }
+        if before is .Some(index) {
+            let .Some(text) = load_source(args[index]) else { return 1 }
+            state.baseline = .Some(Baseline { name: args[index].clone(), text: move text })
+            if stage.is_none() { stage = .Some(.Diff) }
         }
-        if stage is .Some(selected) { state.stage = selected }
+        if stage is .Some(selected) { show_stage(mut state, selected) }
         if png is .Some(index) {
             let path = args[index]
             if export_png(state, path) { return 0 }
@@ -436,26 +479,3 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn scene_on(mut s: State, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    on(mut s, move m, mut cmds)
-    move cmds
-}
-
-test "a failed file remains inspectable after switching to a working sample" {
-    let s = initial("broken.rb", "puts missing(1)\n")
-    s.stage = .Blood
-    let w = ui.Scene.open<Msg>(256, 1120.0, 740.0)
-    defer w.close()
-    let shell = ui.FakeShell {}
-    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
-    assert !s.snapshot.error.is_empty()
-    let samples = ui.key("root").child("toolbar").child("samples")
-    w.input_with(mut s, .Activate(samples.child("Fibonacci")), draw, scene_on)
-    assert s.snapshot.error.is_empty() && output(s).contains("rb_fib")
-    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
-    w.input_with(mut s, .Activate(samples.child("File")), draw, scene_on)
-    assert !s.snapshot.error.is_empty() && !output(s).contains("rb_fib")
-    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
-    w.input_with(mut s, .Key { key: .Char('5') }, draw, scene_on)
-    assert s.stage == .Model && s.proof.contains("628 states")
-}

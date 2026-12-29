@@ -8,7 +8,7 @@
     <meta name="theme-color" content="#080506" />
     <meta
       name="description"
-      content="Find unreachable Ruby branches and type errors before you run the code. Try the proof checker, then compile a subset of Ruby to native executables with hgb."
+      content="hgb is an experimental ahead-of-time (AOT) compiler for Ruby. Compile a subset of Ruby to optimized native executables and catch unreachable branches and type errors before running your code."
     />
     <link rel="stylesheet" href="style.css" />
     <script defer src="site.js"></script>
@@ -19,6 +19,7 @@
       <header>
         <img class="logo" src="hgb.svg?v=2" alt="hgb" /><a class="end" href="#proof"
           >Proof lab</a
+        ><a href="#visibility">Visibility</a
         ><a href="#install">Install</a
         ><a class="extra" href="#project">CLI</a
         ><a href="#benchmarks">Speed</a
@@ -40,12 +41,13 @@
           ></em>
         </h1>
         <p>
-          Find branches your Ruby code can never take. Catch a wrong return
-          type before you run a test. Then compile to a native executable.
+          hgb is an experimental ahead-of-time (AOT) compiler for Ruby.
+          It turns a subset of Ruby into optimized native executables and
+          helps you catch unreachable branches and type errors before you run your code.
         </p>
         <div class="actions">
-          <a class="primary" href="#proof">Try the proof checker</a>
-          <a href="#install">Install hgb</a>
+          <a class="primary" href="#install">Install hgb</a>
+          <a href="#visibility">Explore the compiler</a>
         </div>
         <a class="speed-link" href="#benchmarks">2.25× as fast as Spinel on 75 benchmarks <span>· geometric mean</span></a>
       </div>
@@ -122,6 +124,57 @@
       <div id="report" hidden>
         <div class="line tools">Full compiler output<button class="end" data-copy="proof-output">Copy proof</button></div>
         <pre id="proof-output"></pre>
+      </div>
+    </article>
+    <article id="visibility" class="lab">
+      <div class="lab-intro">
+        <span class="label">hgb visibility / Live compiler</span>
+        <h2>Find the bug. <em>See the optimization.</em></h2>
+        <p>Follow a write back to the object it changes, compare two revisions, or see which calculations hgb moves out of runtime. Edit the Ruby to check your own code.</p>
+        <div class="sight-tabs" role="group" aria-label="Compiler view">
+          <button aria-pressed="true">Ownership Vision<span>Which object did I change?</span></button>
+          <button aria-pressed="false">Effect Map<span>Which call writes to stdout?</span></button>
+          <button aria-pressed="false">Semantic Diff<span>Did this edit change behavior?</span></button>
+          <button aria-pressed="false">Optimizations<span>What work did hgb remove?</span></button>
+        </div>
+      </div>
+      <div>
+        <div class="line tools">
+          <select id="sight-example" aria-label="Visibility example">
+            <option>Shared cart</option>
+            <option>Hidden logging</option>
+            <option>Refund cutoff</option>
+            <option>Price calculation</option>
+            <option>Uncalled method</option>
+          </select>
+          <button class="end" id="sight-reset">Reset example</button>
+        </div>
+        <p id="sight-question"></p>
+        <div class="line tools" id="sight-revisions" role="group" aria-label="Edit revision">
+          <button aria-pressed="false">Before</button>
+          <button aria-pressed="true">After</button>
+          <button class="end" id="sight-save">Use after as baseline</button>
+        </div>
+        <div class="editor">
+          <pre id="sight-lines" aria-hidden="true"></pre>
+          <textarea id="sight-source" aria-label="After Ruby" rows="11" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" maxlength="16384"></textarea>
+        </div>
+        <small>Runs locally in your browser. Neither revision executes. Try the same check in your terminal:</small>
+        <code id="sight-command"></code>
+        <small><a href="https://github.com/elcuervo/hgb/blob/main/docs/guides/compiler-inspection.md#review-a-change-without-running-it">Open these views in the native GUI</a> · <a href="#proof">Check impossible branches</a></small>
+      </div>
+      <div class="sight-results">
+        <div class="line tools">
+          <strong id="sight-count" role="status">Reading Ruby…</strong>
+          <select class="end" id="sight-scope" aria-label="Filter by method"></select>
+        </div>
+        <div id="sight-impact" aria-live="polite" hidden></div>
+        <div id="sight-map"></div>
+        <details id="sight-log" hidden>
+          <summary>Compiler pass decisions</summary>
+          <pre></pre>
+        </details>
+        <small id="sight-tip"></small>
       </div>
     </article>
     <article id="install">

@@ -1,6 +1,6 @@
 # Development
 
-The Nix flake pins Blood 0.0.25, its standard library and matching package sources for Apple Silicon macOS and x86-64 or arm64 Linux.
+The Nix flake pins Blood 0.0.26, its standard library and matching package sources for Apple Silicon macOS and x86-64 or arm64 Linux.
 
 ## Development install
 
@@ -75,7 +75,7 @@ blood build hgb.main -o hgb
 
 ## Direct commands
 
-Without entering the Nix shell, ensure `pkg/` matches the pinned SDK and use a Blood 0.0.25 toolchain on `PATH`. The repository's `tools/check.sh` runs the full gate (Blood unit tests, type check, lint, grouped Ruby differential tests, shell harnesses, examples smoke checks and compiler inspection checks).
+Without entering the Nix shell, ensure `pkg/` matches the pinned SDK and use a Blood 0.0.26 toolchain on `PATH`. The repository's `tools/check.sh` runs the full gate (Blood unit tests, type check, lint, grouped Ruby differential tests, shell harnesses, examples smoke checks and compiler inspection checks).
 
 ```sh
 blood test src/
@@ -133,4 +133,4 @@ For GitHub Pages, choose **Settings → Pages → Build and deployment → Sourc
 
 ## Reference
 
-See the [Blood guide](https://github.com/anomalyco/blood/blob/v0.0.25/skills/blood/SKILL.md) or `blood guide` for language help. Contracts live in `docs/architecture.md`, `docs/testing.md`, and `AGENTS.md`.
+See the [Blood guide](https://github.com/anomalyco/blood/blob/v0.0.26/skills/blood/SKILL.md) or `blood guide` for language help. Contracts live in `docs/architecture.md`, `docs/testing.md`, and `AGENTS.md`.

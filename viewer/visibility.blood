@@ -1,0 +1,153 @@
+namespace viewer
+
+priv struct Baseline { name: str, text: str }
+
+@derive(Copy)
+priv struct ReviewRow { before: bool, index: u64 }
+
+priv struct Review {
+    ready: bool = false
+    sample: str = ""
+    report: hgb.Visibility = hgb.Visibility {}
+    rows: Vec<ReviewRow> = []
+    lines: Map<u64, u64> = Map.new()
+    old_lines: Map<u64, u64> = Map.new()
+    active: u64 = 0
+    notice: str = ""
+}
+
+priv fn reviewing(stage: Stage) -> bool { stage is .Ownership | .Effects | .Diff }
+
+priv fn review_fact(r: Review, i: u64) -> view hgb.Sight {
+    let row = r.rows[i]
+    if row.before { r.report.removed[row.index] } else { r.report.facts[row.index] }
+}
+
+priv fn review_line(r: Review, line: u64) -> Option<u64> {
+    if r.rows[r.active].before { r.old_lines.lookup(line) } else { r.lines.lookup(line) }
+}
+
+priv fn load_review(input: Input, file: str, baseline: Option<Baseline>) -> Review {
+    if input == .File {
+        let before: Option<str> = if baseline is .Some(base) { .Some(base.text.clone()) } else { .None }
+        return Review { ready: true, report: hgb.visibility(file, before) }
+    }
+    let source = source_text(input, "").clone()
+    let sample = if input == .Cart { source.replace("basket = items", "basket = items.dup") } else { "" }
+    let before: Option<str> = if input == .Cart { .Some(sample.clone()) } else { .None }
+    Review { ready: true, sample: move sample, report: hgb.visibility(source, before) }
+}
+
+// Cache the checked pair only for the current input. Tabs index the same
+// facts rather than re-running the compiler or copying strings per frame.
+priv fn prepare_review(mut s: State) {
+    if !s.snapshot.error.is_empty() { s.review.notice = "Fix the source error to inspect this file."; return }
+    if !s.review.ready { s.review = load_review(s.input, s.file, s.baseline) }
+    s.review.active = 0
+    s.review.rows.clear()
+    s.review.lines.clear()
+    s.review.old_lines.clear()
+    s.review.notice = s.review.report.error.clone()
+    if !s.review.notice.is_empty() { return }
+    if s.stage == .Diff {
+        if s.input != .Cart && (s.input != .File || s.baseline.is_none()) {
+            s.review.notice = "Compare two files with hgb-viewer after.rb --before before.rb, or choose Cart to review a change that removes a copy."
+            return
+        }
+        if !s.review.report.before_error.is_empty() {
+            s.review.notice = "Before: ${s.review.report.before_error}"
+            return
+        }
+        for i in 0..s.review.report.removed.len() {
+            s.review.old_lines.insert(s.review.report.removed[i].line, s.review.rows.len())
+            s.review.rows.push(ReviewRow { before: true, index: i })
+        }
+    }
+    let picked = false
+    for i in 0..s.review.report.facts.len() {
+        let fact = s.review.report.facts[i]
+        if s.stage == .Effects && fact.route.is_empty() { continue }
+        if s.stage == .Ownership && fact.kind == "control" { continue }
+        if s.stage == .Diff && !fact.added { continue }
+        if !picked && (fact.kind is "mutate" | "guard" | "raise" | "unlinked") {
+            s.review.active = s.review.rows.len()
+            picked = true
+        }
+        s.review.lines.insert(fact.line, s.review.rows.len())
+        s.review.rows.push(ReviewRow { before: false, index: i })
+    }
+    if s.review.rows.is_empty() {
+        s.review.notice = match s.stage {
+            .Effects => "No tracked effects in this file.", .Diff => "No changes in tracked compiler facts.",
+            _ => "No value flow in this file.",
+        }
+    }
+}
+
+priv fn review_source(s: State, old: bool) -> view str from { s } {
+    if !old { return source_text(s.input, s.file) }
+    if s.input == .File && s.baseline is .Some(base) { return base.text }
+    s.review.sample
+}
+
+priv fn review_card(s: State, mut v: ui.View<Msg>, i: u64) {
+    let fact = review_fact(s.review, i)
+    let old = s.review.rows[i].before
+    let active = s.review.active == i
+    let tint = if s.stage == .Diff { if old { CORAL } else { 0x9AD5B9u32 } }
+        else if !fact.route.is_empty() { CORAL } else { GOLD }
+    let prefix = if s.stage != .Diff { "" } else if old { "− Before   " } else { "+ After   " }
+    let scope = if s.stage == .Effects { fact.route } else { fact.scope }
+    let line = if fact.line == 0 { "" } else { "L${fact.line}   " }
+    let card = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(tint, if active { 0.13 } else { 0.025 })), hover_bg: .Some(rgb(EDGE)),
+        border: .Some(ui.Color.from_rgb(tint, if active { 0.9 } else { 0.16 })), border_w: 1.0,
+    })
+    v.col_ix(i, ui.Box { style: card, pad: ui.Insets.xy(12.0, 8.0), gap: 4.0 }) { mut v =>
+        v.on_click(.Locate(i))
+        v.row("meta", ui.Box { gap: 10.0 }) { mut v =>
+            v.text_box("location", "$prefix$line$scope", .Fill, .Hug, type_style(mut v, 12.0, ui.FACE_MONO, tint))
+            v.text("type", fact.ty, type_style(mut v, 12.0, ui.FACE_MONO, MUTED))
+        }
+        v.row("flow", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            v.text("kind", fact.kind, type_style(mut v, 13.0, ui.FACE_MONO, tint))
+            v.text_box("value", fact.value, .Fill, .Hug, type_style(mut v, 14.0, ui.FACE_MONO, INK))
+            if !fact.target.is_empty() {
+                v.text("arrow", "→", type_style(mut v, 16.0, ui.FACE_MONO, tint))
+                v.text_box("target", fact.target, .Fill, .Hug, type_style(mut v, 14.0, ui.FACE_MONO, INK))
+            }
+        }
+        if !fact.detail.is_empty() { v.text_box("detail", fact.detail, .Fill, .Hug, type_style(mut v, 13.0, ui.FACE_MONO, tint)) }
+    }
+}
+
+priv fn review_file(s: State, old: bool) -> view str from { s } {
+    if !old { return filename(s) }
+    if s.input == .File && s.baseline is .Some(base) { return base.name }
+    "cart-before.rb"
+}
+
+priv fn draw_review(s: State, mut v: ui.View<Msg>, left: ui.Sizing) {
+    let old = !s.review.rows.is_empty() && s.review.rows[s.review.active].before
+    let revision = if old { "Before" } else if s.stage == .Diff { "After" } else { "Ruby" }
+    pane(s, mut v, "source", left, revision, review_file(s, old), review_source(s, old), true)
+    let title = match s.stage { .Ownership => "Ownership Vision", .Effects => "Effect Map", _ => "Semantic Diff" }
+    let meta = type_style(mut v, 13.0, ui.FACE_REGULAR, MUTED)
+    v.col("review", ui.Box { w: .Fill, h: .Fill, style: panel_style(mut v), pad: ui.Insets.all(14.0), gap: 10.0 }) { mut v =>
+        v.row("summary", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+            v.text("title", title, type_style(mut v, 16.0, ui.FACE_SEMIBOLD, INK))
+            v.space()
+            if !s.review.rows.is_empty() { v.text("count", "${s.review.active + 1} / ${s.review.rows.len()}", meta) }
+        }
+        if !s.review.notice.is_empty() {
+            v.text_box("notice", s.review.notice, .Fill, .Hug, meta)
+            if s.stage == .Diff && s.input != .Cart { choice(mut v, "Compare shared cart", .Hug, true, .Select(.Cart)) }
+        } else {
+            let selected = review_fact(s.review, s.review.active)
+            if !selected.impact.is_empty() { v.text_box("impact", selected.impact, .Fill, .Hug, type_style(mut v, 15.0, ui.FACE_REGULAR, GOLD)) }
+            v.scroll(title, ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+                for i in 0..s.review.rows.len() { review_card(s, mut v, i) }
+            }
+        }
+    }
+}

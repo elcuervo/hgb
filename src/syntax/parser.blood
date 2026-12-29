@@ -68,6 +68,9 @@ priv struct Parser {
     tokens: Vec<Token>
     pos: u64 = 0
     locals: Map<str, u64> = Map.new()
+    // Inspection only: retain the token naming each initializer after scope exit.
+    track_names: bool = false
+    bindings: Map<u64, Token> = Map.new()
     globals: Map<str, u64> = Map.new()
     files: Map<str, u64> = Map.new()
     yields: Map<u64, bool> = Map.new()
@@ -593,6 +596,11 @@ priv fn parser_resolve_forward(mut p: Parser) fails { CompileError } {
 
 priv fn parse_tokens(move source: str, move tokens: Vec<Token>) -> Program fails { CompileError } {
     let p = Parser { source: move source, tokens: move tokens }
+    parser_program(mut p)?
+    move p.program
+}
+
+priv fn parser_program(mut p: Parser) fails { CompileError } {
     let statements: Vec<Statement> = []
     parser_separators(mut p)
     while token_peek(p).kind != .Eof {
@@ -642,7 +650,6 @@ priv fn parse_tokens(move source: str, move tokens: Vec<Token>) -> Program fails
     }
     parser_lift_locals(mut p, mut statements, 0)
     p.program.main = move statements
-    move p.program
 }
 
 // A class has one layout and one implementation of each method. Field IDs

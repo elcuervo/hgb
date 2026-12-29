@@ -589,13 +589,15 @@ h1 em {
   padding-block: 10px;
 }
 #proof,
+#visibility,
 #project,
 #hirb {
   position: relative;
   z-index: 2;
   border-block-start: 1px solid var(--rule);
 }
-#proof {
+#proof,
+#visibility {
   grid-template-columns: 45% 49%;
   align-items: start;
   row-gap: 24px;
@@ -607,7 +609,8 @@ h1 em {
 .lab-intro .label {
   margin-bottom: 16px;
 }
-#proof h2 {
+#proof h2,
+#visibility h2 {
   font-size: clamp(38px, 4.45vw, 72px);
 }
 #proof .cases {
@@ -848,7 +851,8 @@ button:disabled {
 }
 textarea,
 #highlight,
-#numbers {
+#numbers,
+#sight-lines {
   margin: 0;
   border: 0;
   padding: 0;
@@ -871,7 +875,8 @@ textarea {
   grid-template-columns: 3ch minmax(0, 1fr);
   gap: 12px;
 }
-#numbers {
+#numbers,
+#sight-lines {
   color: var(--dim);
   text-align: right;
   overflow: hidden;
@@ -1043,7 +1048,8 @@ textarea {
   }
   textarea,
   #highlight,
-  #numbers {
+  #numbers,
+  #sight-lines {
     font-size: 16px;
   }
   #proof .line,
@@ -1056,4 +1062,148 @@ textarea {
 }
 article > div {
   min-width: 0;
+}
+#visibility .lab-intro p {
+  max-width: 75ch;
+  margin: 16px 0 0;
+}
+#sight-impact {
+  margin: 16px 0;
+  padding: 12px 16px;
+  font-size: 17px;
+  line-height: 1.45;
+  border-left: 2px solid #ffd099;
+  background: #211612;
+}
+#sight-impact strong {
+  color: #ffd099;
+  display: block;
+  margin-bottom: 4px;
+  font: 13px/1.5 Menlo, monospace;
+}
+#sight-log pre {
+  max-height: 320px;
+  overflow: auto;
+  font-size: 13px;
+}
+#sight-log summary {
+  font-size: 16px;
+}
+.sight-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  border-bottom: 1px solid var(--rule);
+  margin-top: 26px;
+}
+.sight-tabs button {
+  font: 650 clamp(16px, 1.5vw, 22px)/1.3 system-ui, sans-serif;
+  text-align: left;
+  padding: 12px 8px 14px 0;
+}
+.sight-tabs span {
+  display: block;
+  color: var(--dim);
+  font: 14px/1.5 system-ui, sans-serif;
+  margin-top: 4px;
+}
+.sight-tabs [aria-pressed="true"],
+#sight-revisions [aria-pressed="true"] {
+  box-shadow: inset 0 -2px currentColor;
+}
+#visibility .tools {
+  padding-block: 6px;
+  gap: 8px 18px;
+  min-height: 48px;
+}
+#visibility select {
+  border-bottom: none;
+}
+#sight-question {
+  margin: 18px 0 10px;
+  color: inherit;
+}
+#sight-revisions button {
+  padding-block: 8px;
+}
+#sight-source {
+  background: linear-gradient(90deg, #473223, #241712) 0 calc(var(--row, -1) * 1.6em) / 100% 1.6em no-repeat local;
+}
+#sight-map {
+  max-height: clamp(250px, 36vh, 420px);
+  overflow: auto;
+  padding: 3px;
+}
+#sight-map h3 {
+  color: var(--dim);
+  margin: 16px 0 7px;
+  font: 13px/1.6 Menlo, monospace;
+  overflow-wrap: anywhere;
+}
+#sight-map h3:first-child {
+  margin-top: 0;
+}
+#sight-map h3 button {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  color: #ffd099;
+}
+#sight-map h3 button:is(:hover, [aria-pressed="true"]) {
+  background: #473223;
+  color: #ffeedc;
+}
+.sight-row .detail {
+  grid-column: 2 / -1;
+  color: var(--tone);
+}
+.sight-row {
+  display: grid;
+  grid-template-columns: 4ch minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 4px 12px;
+  width: 100%;
+  padding: 9px;
+  text-align: left;
+  border-left: 2px solid var(--rule);
+  border-bottom: 1px solid #281614;
+  overflow-wrap: anywhere;
+  --tone: #ffd099;
+}
+.sight-row:is(:hover, [aria-pressed="true"]) {
+  color: inherit;
+  background: #241712;
+  border-left-color: var(--tone);
+}
+.sight-row .location {
+  grid-row: 1 / span 2;
+  font-size: 12px;
+  color: var(--dim);
+}
+.sight-row .kind {
+  grid-column: 2 / -1;
+  font-size: 12px;
+  color: var(--tone);
+}
+.sight-row b {
+  color: var(--tone);
+  font-size: 18px;
+}
+.sight-row .sink {
+  color: #ffeedc;
+  font-weight: 600;
+}
+.sight-row.effect, .sight-row.removed { --tone: #ff877a; }
+.sight-row.added { --tone: #9ad5b9; }
+.sight-row.added, .sight-row.removed { border-left-color: var(--tone); }
+@media (max-width: 800px) {
+  #visibility { display: flex; flex-direction: column; align-items: stretch; gap: 14px; }
+  #visibility > div { margin-top: 0; }
+  #visibility .lab-intro { order: -2; }
+  .sight-results { display: contents; }
+  #sight-impact { order: -1; margin: 0; font-size: 16px; overflow-wrap: anywhere; }
+  #sight-source { height: 15em; }
+  .sight-tabs { grid-template-columns: 1fr 1fr; }
+  .sight-tabs button { font-size: 14px; align-self: stretch; display: flex; flex-direction: column; }
+  .sight-tabs span { margin-top: auto; padding-top: 4px; font-size: 12px; }
+  #visibility .line { gap: 6px 12px; }
+  .sight-row { font-size: 12px; gap: 4px 8px; }
 }

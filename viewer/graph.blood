@@ -161,7 +161,7 @@ priv fn pass_map(s: State, mut v: ui.View<Msg>) {
         if end < nodes.len() { choice(mut v, "›", .Hug, false, .Focus(end)) }
     }
     v.row("rewrite", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
-        v.button_box("source", "#$id  ${node.label}  ·  ${node.line}:${node.column}", .Fill, .Hug, tile(mut v, INK, 14.0), .Show(.Graph))
+        v.button_box("source", "#$id  ${hgb.rewrite_label(nodes, id)}  ·  ${node.line}:${node.column}", .Fill, .Hug, tile(mut v, INK, 14.0), .Show(.Graph))
         v.text("arrow", "→", type_style(mut v, 21.0, ui.FACE_MONO, CORAL))
         if node.direct is .Some(span) {
             let (first, last) = span

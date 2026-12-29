@@ -208,12 +208,28 @@ pub struct Expression {
     pub line: u64
     pub column: u64
     pub label: str
+    binary: Option<Operator> = .None
     pub inputs: Vec<u64> = []
     pub target: Option<u64> = .None
     pub inferred: str = ""
     pub folded: Option<i64> = .None
     // Byte range of the actual expression in Snapshot.blood.
     pub direct: Option<(u64, u64)> = .None
+}
+
+priv fn operand_label(nodes: Vec<Expression>, id: u64) -> str {
+    let node = nodes[id]
+    if node.folded is .Some(value) { return "$value" }
+    if !node.inputs.is_empty() { return "#$id" }
+    node.label.clone()
+}
+
+/// Show the operands of this step, including results of earlier folds.
+pub fn rewrite_label(nodes: Vec<Expression>, id: u64) -> str {
+    let node = nodes[id]
+    let .Some(op) = node.binary else { return node.label.clone() }
+    let symbol = if op == .Star { "×" } else { sight_op(op) }
+    "${operand_label(nodes, node.inputs[0])} $symbol ${operand_label(nodes, node.inputs[1])}"
 }
 
 priv fn describe(p: Program, source: str, id: u64) -> Expression {
@@ -277,6 +293,7 @@ priv fn describe(p: Program, source: str, id: u64) -> Expression {
         },
         .Binary(op, a, b) => {
             node.inputs = [a, b]
+            node.binary = .Some(op)
             operator_label(op)
         },
         .Call(f, args) => {
@@ -308,7 +325,7 @@ priv fn inspect_stages(source: str, graph: bool, mode: InspectionMode, opts: Pas
     }
     let p = parse_tokens(source.clone(), move tokens)?
     if !proof_only { snapshot.tree = tree_listing(p) }
-    if graph && !proof_only {
+    if (graph || opts.explain) && !proof_only {
         for id in 0..p.nodes.len() { snapshot.nodes.push(describe(p, source, id)) }
     }
     fold(mut p)?
@@ -336,6 +353,12 @@ priv fn inspect_stages(source: str, graph: bool, mode: InspectionMode, opts: Pas
         snapshot.changes.push(generated.passes.report)
     } else if opts.explain {
         snapshot.types.push("\nOPTIMIZATIONS\n${snapshot.inlined} source nodes emitted inline\n")
+        for id in 0..snapshot.nodes.len() {
+            let node = snapshot.nodes[id]
+            if node.folded is .Some(result) {
+                snapshot.types.push("  ${node.line}:${node.column}  fold  ${rewrite_label(snapshot.nodes, id)} → $result\n")
+            }
+        }
         snapshot.types.push(generated.passes.report)
         snapshot.types.push("\nARRAY MODEL\n${array_model_report()}\n")
     }

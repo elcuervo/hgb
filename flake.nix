@@ -10,15 +10,15 @@
       releases = {
         aarch64-darwin = {
           host = "macos-arm64";
-          hash = "sha256-1IDxPIBaEagpKX/V3MnLDO9x+8u6yuh3Jd0+2qvb5WY=";
+          hash = "sha256-0FepiXMal11o2jIqXO5Ua3Lf9aBVOumn3wvzzb4r8Cg=";
         };
         aarch64-linux = {
           host = "linux-arm64";
-          hash = "sha256-aKDdCfQ4buijnEEghX4BX8lK+hgwypg0G7eg+ylLIkk=";
+          hash = "sha256-Xft1E8lRuAaqMsr2wr/t79B+UJVxY0Yk9fJwYq0hmHA=";
         };
         x86_64-linux = {
           host = "linux-x86_64";
-          hash = "sha256-DF6Qh37aKhdFANvgLzezWwxedxp+YJGbPrQstRf9foQ=";
+          hash = "sha256-SNhVlUCDERKuNdVpnbmQ7sUXZWbu6OOsKVBf005iweY=";
         };
       };
       forEachSystem = nixpkgs.lib.genAttrs (builtins.attrNames releases);
@@ -31,7 +31,7 @@
             owner = "anomalyco";
             repo = "blood";
             tag = "v${version}";
-            hash = "sha256-2u4qny62ikTgKrgdQzO0ZXVj7nXwHL4GJCtEB6c1bFE=";
+            hash = "sha256-HQdj0UvUekbx+k2jWiTTFpbZkV0RNyBfunzKDUxFvcw=";
           };
           # Blood's workspace reader needs regular files, not symlinks into the store.
           sdk = pkgs.runCommand "blood-packages-${version}" { } ''
@@ -65,6 +65,7 @@
               mkdir -p $out/libexec/blood $out/bin
               tar -xzf $src -C $out/libexec/blood blood std-store share LICENSE
               makeWrapper $out/libexec/blood/blood $out/bin/blood \
+                --unset BLOOD_TOOLCHAIN \
                 --set-default BLOOD_WASM_LD ${pkgs.llvmPackages.lld}/bin/wasm-ld \
                 --set-default BLOOD_CC ${clangStdenv.cc}/bin/clang
             '';
@@ -153,6 +154,7 @@
             buildInputs = desktopInputs;
             shellHook = ''
               if [ -f workspace.blood ]; then
+                unset BLOOD_TOOLCHAIN
                 export HGB_RAILS_FRONTEND="$PWD/host/rails/extract.rb"
                 export HGB_RUNTIME_SRC="$PWD/src"
                 if [ ! -e pkg ]; then

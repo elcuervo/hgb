@@ -24,8 +24,8 @@ esac
 export HGB_RUNTIME_SRC=${HGB_RUNTIME_SRC:-"$ROOT/src"}
 export HGB_RAILS_FRONTEND=${HGB_RAILS_FRONTEND:-"$ROOT/host/rails/extract.rb"}
 
-blood check src/ viewer/
-blood lint src/ viewer/
+blood check src/ viewer/ tools/web/
+blood lint --dead --entry hgb.main --entry viewer.main --entry web.main src/ viewer/ tools/web/
 
 bash "$ROOT/tools/coverage.sh" "$hgb_bin"
 

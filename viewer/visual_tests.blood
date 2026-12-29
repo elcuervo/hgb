@@ -1,5 +1,69 @@
 namespace viewer
 
+priv fn scene_on(mut s: State, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    on(mut s, move m, mut cmds)
+    move cmds
+}
+
+test "a failed file remains inspectable after switching to a working sample" {
+    let s = initial("broken.rb", "puts missing(1)\n")
+    s.stage = .Blood
+    let w = ui.Scene.open<Msg>(256, 1120.0, 740.0)
+    defer w.close()
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert !s.snapshot.error.is_empty()
+    let samples = ui.key("root").child("toolbar").child("samples")
+    w.input_with(mut s, .Activate(samples.child("Fibonacci")), draw, scene_on)
+    assert s.snapshot.error.is_empty() && s.snapshot.blood.contains("rb_fib")
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate(samples.child("File")), draw, scene_on)
+    assert !s.snapshot.error.is_empty() && !s.snapshot.blood.contains("rb_fib")
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .Char('5') }, draw, scene_on)
+    assert s.stage == .Model && s.proof.contains("628 states")
+}
+
+test "visibility follows the selected revision and never carries a file baseline into another sample" {
+    let s = initial("after.rb", "values = [1, 2]\ncopy = values\ncopy << 3\np values")
+    s.baseline = .Some(Baseline { name: "before.rb", text: "values = [1, 2]\ncopy = values.dup\ncopy << 3\np values" })
+    let w = ui.Scene.open<Msg>(512, 1120.0, 740.0)
+    defer w.close()
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .Char('o') }, draw, scene_on)
+    assert s.stage == .Ownership && review_fact(s.review, s.review.active).target.contains("aliases values")
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .Char('e') }, draw, scene_on)
+    assert s.stage == .Effects && s.review.rows.len() == 2
+    assert review_fact(s.review, 1).target == "stdout"
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .Char('d') }, draw, scene_on)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let list = ui.key("root").child("panes").child("review").child("Semantic Diff")
+    w.input_with(mut s, .Activate(list.index(0)), draw, scene_on)
+    assert s.review.rows[s.review.active].before && review_fact(s.review, s.review.active).kind == "copy"
+    assert review_source(s, true).contains("values.dup")
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate(ui.key("root").child("toolbar").child("samples").child("Arrays")), draw, scene_on)
+    assert s.review.rows.is_empty() && s.review.notice.contains("--before")
+}
+
+test "visibility distinguishes invalid baseline, identical source, and no effects" {
+    let s = initial("same.rb", "total = 2 + 2")
+    s.baseline = .Some(Baseline { name: "original.rb", text: "total = 4" })
+    show_stage(mut s, .Diff)
+    assert s.review.notice.contains("No changes")
+    show_stage(mut s, .Effects)
+    assert s.review.notice.contains("No tracked effects")
+    let bad = initial("after.rb", "puts 1")
+    bad.baseline = .Some(Baseline { name: "original.rb", text: "puts 2 +" })
+    show_stage(mut bad, .Diff)
+    assert bad.review.notice.starts_with("Before: 1:")
+    show_stage(mut bad, .Effects)
+    assert review_fact(bad.review, 0).target == "stdout"
+}
+
 test "graph distinguishes block parameters, receivers and slice lengths" {
     let s = initial("flow.rb", "a = Array.new(4) { |i| i + 1 }\nputs 'abc'[0, 2].length")
     assert s.snapshot.error.is_empty()
@@ -50,13 +114,13 @@ test "proof distinguishes failed source from later successful pass decisions" {
     let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
     let samples = ui.key("root").child("toolbar").child("samples")
     w.input_with(mut s, .Activate(samples.child("Failure")), draw, scene_on)
-    assert s.stage == .Proof && output(s).contains("excluded") && output(s).contains("Integer and String")
+    assert s.stage == .Proof && s.snapshot.proof.contains("excluded") && s.snapshot.proof.contains("Integer and String")
     let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
     w.input_with(mut s, .Activate(samples.child("Math")), draw, scene_on)
-    assert output(s).contains("Type check passed") && s.snapshot.error.is_empty()
+    assert s.snapshot.proof.contains("Type check passed") && s.snapshot.error.is_empty()
     let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
     w.input_with(mut s, .Key { key: .Char('8') }, draw, scene_on)
-    assert s.stage == .Passes && output(s).contains("inline scalar expression") && s.snapshot.folded == 6
+    assert s.stage == .Passes && s.snapshot.changes.contains("inline scalar expression") && s.snapshot.folded == 6
 }
 
 test "pass selection links a folded node back to the right occurrence in Ruby" {

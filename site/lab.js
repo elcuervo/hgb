@@ -1,3 +1,5 @@
+import { mountVisibility } from "./visibility.js";
+
 const $ = (selector) => document.querySelector(selector);
 
 // Each console owns its interpreter until reset. Proofs always start fresh.
@@ -14,14 +16,14 @@ function tool(mode, receive) {
     if (result.done || result.error) stop();
     receive(result);
   }
-  function send(source) {
+  function send(source, requestMode = mode) {
     if (!worker) {
-      worker = new Worker("blood-worker.js?v=4");
+      worker = new Worker("blood-worker.js?v=7");
       worker.onmessage = ({ data }) => finish(data);
       worker.onerror = () => finish({ error: "The browser worker could not start." });
     }
     timeout = setTimeout(() => finish({ error: "Stopped after 8 seconds." }), 8000);
-    worker.postMessage({ mode, source });
+    worker.postMessage({ mode: requestMode, source });
   }
   return { send, stop, cancel() { if (timeout) stop(); } };
 }
@@ -524,6 +526,10 @@ const proof = tool("p", ({ proof: text, spans, decisions, traces, error }) => {
     state.textContent = `${error} Try hgb --proof ${current.file} locally.`;
     return;
   }
+  // A jump from the hero can cross this lazy section while its WASM
+  // request is pending. Keep the destination in place as the tree opens.
+  const destination = $("#visibility");
+  const top = destination.getBoundingClientRect().top;
   highlight(spans);
   report.hidden = false;
   report.querySelector("pre").textContent = text;
@@ -545,6 +551,10 @@ const proof = tool("p", ({ proof: text, spans, decisions, traces, error }) => {
   }
   verdict.classList.toggle("failure", !!diagnostic);
   verdict.hidden = false;
+  if (top <= 1) {
+    const shift = destination.getBoundingClientRect().top - top;
+    if (shift) window.scrollBy({ top: shift, behavior: "instant" });
+  }
 });
 function invalidate() {
   proof.cancel();
@@ -594,9 +604,11 @@ editor.onkeydown = (event) => {
     check.click();
   }
 };
+// Touching the top viewport edge at #visibility isn't a visit to #proof.
 const lazyCheck = new IntersectionObserver(([entry]) => {
-  if (!entry.isIntersecting) return;
+  if (entry.intersectionRatio < 0.01) return;
   lazyCheck.disconnect();
   if (!editor.value && version !== null) selectCase(current);
-});
+}, { threshold: 0.01 });
 lazyCheck.observe($("#proof"));
+mountVisibility(tool);

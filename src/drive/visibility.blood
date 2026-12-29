@@ -1,0 +1,213 @@
+namespace hgb
+
+// Each row describes a relation in the checked, folded program. Location is
+// evidence for the reader, never part of the identity used for comparison.
+@derive(std.Json)
+pub struct Sight {
+    pub scope: str = "", pub line: u64, pub kind: str, pub value: str, pub target: str = ""
+    pub ty: str = "", pub route: str = "", pub added: bool = false
+    pub detail: str = "", pub callee: str = "", pub impact: str = ""
+}
+
+@derive(std.Json)
+pub struct Visibility {
+    pub facts: Vec<Sight> = [], pub removed: Vec<Sight> = []
+    pub error: str = "", pub before_error: str = ""
+}
+
+priv struct Vision {
+    source: str, bindings: Map<u64, Token>
+    names: Vec<str> = ["<main>"], routes: Vec<str> = ["<main>"]
+    queue: Vec<u64> = [0], scope: u64 = 0
+    facts: Vec<Sight> = []
+    stores: Set<u64> = Set.new()
+    receivers: Set<u64> = Set.new()
+    conditions: Vec<str> = []
+}
+
+priv fn sight_name(v: Vision, p: Program, id: u64) -> str {
+    if v.receivers.contains(id) { return "self" }
+    if v.bindings.lookup(id) is .Some(t) { return v.source[t.start..t.end].clone() }
+    let at = p.nodes[id].at
+    if p.nodes[id].expr is .Param | .Narrow(_, _) { return v.source[at.start..at.end].clone() }
+    "temp#$id"
+}
+
+priv fn sight_row(mut v: Vision, move row: Sight, effect: bool) {
+    row.scope = v.names[v.scope].clone()
+    if effect { row.route = v.routes[v.scope].clone() }
+    if row.target == "stdout" && v.scope != 0 {
+        row.impact = "${row.scope} can write to stdout, even when the caller only uses its return value."
+    } else if row.kind == "alias" {
+        row.impact = "${row.target} and ${row.value} refer to the same object. This assignment does not copy it."
+    } else if row.kind == "copy" {
+        row.impact = "${row.target} receives a shallow copy. Changes to the container stay local to that copy."
+    }
+    if effect || !row.callee.is_empty() {
+        for condition in v.conditions {
+            if !row.detail.is_empty() { row.detail.push(" / ") }
+            row.detail.push(condition)
+        }
+    }
+    v.facts.push(move row)
+}
+
+// At equality the comparison result is known without choosing a test input
+// or claiming that any path reaches this condition.
+priv fn sight_guard(mut v: Vision, c: Checked, id: u64, move value: str, move target: str) {
+    let detail = ""
+    if c.program.nodes[id].expr is .Binary(op, a, b) && comparison(op) {
+        let (lhs, rhs) = if c.program.nodes[a].expr is .Integer(_) { (b, a) } else { (a, b) }
+        if c.types[lhs] == .Int && c.program.nodes[lhs].expr is .Read(slot) && c.program.nodes[rhs].expr is .Integer(n) {
+            let result = op is .Eq | .Ge | .Le
+            detail = "At ${sight_name(v, c.program, slot)} = $n, test is $result"
+        }
+    }
+    sight_row(mut v, Sight { line: c.program.nodes[id].at.line, kind: "guard", value: move value,
+        target: move target, ty: ruby_type(c.types[id]), detail: move detail }, false)
+}
+
+priv fn sight_reference(ty: Type) -> bool {
+    ty is .Array | .MaybeArray | .Strings | .Rows | .Floats | .Buffers | .Buffer | .Dict | .MixedDict | .TextDict |
+        .Object(_) | .MaybeObject(_) | .Objects(_) | .MaybeObjects(_) | .InputFile | .OutputFile
+}
+
+// Only follow stable bindings. A store on either arm of a branch, or in a
+// later loop iteration, makes the initializer insufficient to prove identity.
+priv fn sight_storage(v: Vision, c: Checked, slot: u64) -> (str, str) {
+    let id = slot
+    let name = sight_name(v, c.program, id)
+    while !v.stores.contains(id) {
+        if id == slot && c.program.nodes[id].expr is .Dup(_) {
+            return ("$name (copy)", "This write changes the copy in $name, not the original container.")
+        }
+        let .Read(next) = c.program.nodes[id].expr else { break }
+        if v.stores.contains(next) { break }
+        id = next
+    }
+    if id == slot { return (move name, "") }
+    let source = sight_name(v, c.program, id)
+    ("$name (aliases $source)", "Writing through $name can change $source. Both names refer to the same object.")
+}
+
+priv fn sight_expression(mut v: Vision, c: Checked, id: u64) -> str {
+    let text = ""
+    sight_expr(mut v, c, id, mut text)
+    text
+}
+
+priv fn sight_result(mut v: Vision, c: Checked, id: u64, kind: str, move target: str, effect: bool) {
+    let value = sight_expression(mut v, c, id)
+    sight_row(mut v, Sight { line: c.program.nodes[id].at.line, kind: kind.clone(), value: move value,
+        target: move target, ty: ruby_type(c.types[id]) }, effect)
+}
+
+priv fn sight_statements(mut v: Vision, c: Checked, stmts: Vec<Statement>) {
+    for stmt in stmts { if stmt is .Store(slot, _) { let _ = v.stores.insert(slot) } }
+    let guards: Vec<u64> = []
+    for stmt in stmts {
+        match stmt {
+            .Bind(id) | .Store(_, id) => {
+                let slot = if stmt is .Store(dest, _) { dest } else { id }
+                let kind = if c.program.nodes[id].expr is .Dup(_) { "copy" }
+                    else if c.program.nodes[id].expr is .Read(_) && sight_reference(c.types[id]) { "alias" }
+                    else if stmt is .Store(_, _) { "store" } else { "bind" }
+                let name = sight_name(v, c.program, slot)
+                sight_result(mut v, c, id, kind, move name, false)
+            },
+            .Evaluate(id) => {
+                let start = v.facts.len()
+                let text = sight_expression(mut v, c, id)
+                if v.facts.len() == start || v.facts[v.facts.len() - 1].value != text {
+                    sight_row(mut v, Sight { line: c.program.nodes[id].at.line, kind: "evaluate",
+                        value: move text, target: "discard", ty: ruby_type(c.types[id]) }, false)
+                }
+            },
+            .Print(.Some(id)) => sight_result(mut v, c, id, "puts", "stdout", true),
+            .Print(.None) => sight_row(mut v, Sight { line: 0, kind: "puts", value: "newline", target: "stdout" }, true),
+            .PrintRaw(id) => sight_result(mut v, c, id, "print", "stdout", true),
+            .Debug(id) => sight_result(mut v, c, id, "p", "stdout", true),
+            .Putc(id) => sight_result(mut v, c, id, "putc", "stdout", true),
+            .Raise(id) => sight_result(mut v, c, id, "raise", "exception", true),
+            .Exit(.Some(id)) => sight_result(mut v, c, id, "return", "caller", false),
+            .Exit(.None) => sight_row(mut v, Sight { line: 0, kind: "return", value: "nil", target: "caller" }, false),
+            .While(id, invert) | .If(id, invert) => {
+                guards.push(c.program.nodes[id].at.line)
+                let kind = if stmt is .If(_, _) { if invert { "unless" } else { "if" } }
+                    else if invert { "until" } else { "while" }
+                let value = sight_expression(mut v, c, id)
+                v.conditions.push("$kind $value")
+                sight_guard(mut v, c, id, move value, move kind)
+            },
+            .Else | .Break | .Next | .EndLoop | .EndIf => {
+                let line = guards[guards.len() - 1]
+                let action = match stmt { .Else => "else", .Break => "break", .Next => "next", _ => "end" }
+                if stmt is .Else {
+                    let i = v.conditions.len() - 1
+                    v.conditions[i] = "else of ${v.conditions[i]}"
+                }
+                if stmt is .EndLoop | .EndIf { let _ = guards.try_pop(); let _ = v.conditions.try_pop() }
+                sight_row(mut v, Sight { line, kind: "control", value: move action }, false)
+            },
+            .Push(slot, id) | .Write(slot, _, _, id) => {
+                let (target, impact) = sight_storage(v, c, slot)
+                let op = if stmt is .Write(_, index, update, _) {
+                    let key = sight_expression(mut v, c, index)
+                    let prefix = if update is .Some(k) { sight_op(k) } else { "" }
+                    "[$key] $prefix="
+                } else { "<<" }
+                let value = sight_expression(mut v, c, id)
+                sight_row(mut v, Sight { line: c.program.nodes[id].at.line, kind: "mutate",
+                    value: "$op $value", target: move target, impact: move impact, ty: ruby_type(c.types[slot]) }, true)
+            },
+        }
+    }
+}
+
+priv fn sight_program(source: str) -> Vec<Sight> fails { CompileError } {
+    let parser = Parser { source: source.clone(), tokens: lex(source)?, track_names: true }
+    parser_program(mut parser)?
+    let c = check_program(move parser.program)?
+    let v = Vision { source: move parser.source, bindings: move parser.bindings }
+    for f in c.program.functions {
+        let name = if f.owner is .Some(owner) { "${c.program.classes[owner].name}#${f.name}" } else { f.name.clone() }
+        v.names.push(move name)
+        v.routes.push("")
+        if f.owner.is_some() && f.name != "initialize" && !f.params.is_empty() {
+            let id = f.params[0]
+            if object_class(c.types[id]).is_some() { let _ = v.receivers.insert(id) }
+        }
+    }
+    // Discover one shortest static call route per method. Each body is visited
+    // once even in recursive programs. Uncalled methods remain inspectable.
+    let pos: u64 = 0
+    for root in 0..v.names.len() {
+        if root != 0 {
+            if !v.routes[root].is_empty() { continue }
+            v.routes[root] = "unlinked → ${v.names[root]}"
+            v.queue.push(root)
+        }
+        while pos < v.queue.len() {
+            let scope = v.queue[pos]
+            pos += 1
+            v.scope = scope
+            if scope == 0 { sight_statements(mut v, c, c.program.main); continue }
+            let f = c.program.functions[scope - 1]
+            if root != 0 {
+                let at = if f.params.is_empty() { f.body } else { f.params[0] }
+                let name = v.names[scope].clone()
+                sight_row(mut v, Sight { line: c.program.nodes[at].at.line, kind: "unlinked",
+                    value: move name, target: "no call from main",
+                    impact: "No static call path from this file's entry point. Check other entry points before removing it." }, false)
+            }
+            for param in f.params {
+                let name = sight_name(v, c.program, param)
+                sight_row(mut v, Sight { line: c.program.nodes[param].at.line, kind: "input", value: "caller",
+                    target: move name, ty: ruby_type(c.types[param]) }, false)
+            }
+            sight_statements(mut v, c, f.statements)
+            if !ends_in_raise(f.statements) { sight_result(mut v, c, f.body, "return", "caller", false) }
+        }
+    }
+    move v.facts
+}

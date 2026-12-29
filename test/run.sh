@@ -55,7 +55,7 @@ run_group() {
   local group=$1
   case "$group" in
     language)
-      for name in syntax core strings text_selectors lists records objects modules blocks poly visitors value_objects files csv; do
+      for name in syntax core strings text_selectors lists records objects modules blocks poly visitors value_objects files csv visibility; do
         run_ruby "language/$name.rb" "$HGB_BIN"
       done
       ;;

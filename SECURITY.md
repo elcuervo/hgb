@@ -19,10 +19,10 @@ hgb is a compiler for trusted source code, not a sandbox:
 - `host/rails/` scripts are selected through `HGB_RAILS_FRONTEND` or the executable's `host/rails/` fallback; point the variable only at trusted repository files.
 - Profile runtime builds copy an explicit allowlist from `HGB_RUNTIME_SRC`; do not expand or point it at untrusted sources.
 - `printf` format strings, Rails lifecycle proofs, and worker checks are static analyses over stated models/assumptions; they are not certificates for a deployed application.
-- Dependencies are pinned by `flake.lock` and `workspace.blood` (`toolchain: "0.0.25"`); keep toolchains and package sources matched.
+- Dependencies are pinned by `flake.lock` and `workspace.blood` (`toolchain: "0.0.26"`); keep toolchains and package sources matched.
 
 ## Dependency and supply-chain notes
 
-- The Nix flake fetches Blood 0.0.25 and its `pkg/` sources by fixed hashes. `pkg/` is generated and ignored.
+- The Nix flake fetches Blood 0.0.26 and its `pkg/` sources by fixed hashes. `pkg/` is generated and ignored.
 - GitHub Actions in `.github/workflows/` are pinned to commit SHAs. Keep dependency updates intentional and review workflow changes.
 - The parser and runtime reject unsupported or invalid constructs instead of silently dropping them; report cases where invalid input is accepted or a diagnostic lacks source position.

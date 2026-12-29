@@ -59,6 +59,8 @@ test "inspect exposes completed stages and rejects invalid input after earlier s
     assert view.error.is_empty()
     assert !view.tokens.is_empty() && !view.tree.is_empty() && !view.types.is_empty() && !view.blood.is_empty()
     assert !view.nodes.is_empty()
+    let explanation = inspect_with("puts 1 + 2 * 3", false, PassOptions { explain: true })
+    assert explanation.types.contains("2 × 3 → 6") && explanation.types.contains("1 + 6 → 7")
     let invalid = inspect("puts 1\nputs 2 +", false)
     assert !invalid.error.is_empty()
     assert !invalid.tokens.is_empty()

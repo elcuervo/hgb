@@ -1,0 +1,65 @@
+namespace hgb
+
+test "visibility distinguishes reference aliases and copies across a call" {
+    let src = "def gift(items)\n  basket = items\n  basket << 9\n  basket.length\nend\ncart = [3, 7]\nputs gift(cart)\np cart"
+    let view = visibility(src, .Some(src.replace("basket = items", "basket = items.dup")))
+    assert view.error.is_empty() && view.before_error.is_empty()
+    let values = sight_report(view, "--ownership")
+    assert values.contains("cart → gift.items") && values.contains("basket.length → caller")
+    let changes = sight_report(view, "--semantic-diff")
+    assert changes.contains("items.dup → basket") && changes.contains("alias  items → basket")
+    assert changes.contains("basket (copy)") && changes.contains("basket (aliases items)")
+    assert changes.contains("Writing through basket can change items")
+    assert !changes.contains("stdout")
+}
+
+test "visibility follows nested and recursive calls without treating integer shifts as writes" {
+    let src = "def log(n)\n  puts n\n  return 0 if n < 1\n  log(n - 1)\nend\ndef run(n)\n  log(n << 1)\nend\nrun(2)"
+    let view = visibility(src, .None)
+    assert view.error.is_empty()
+    let effects = sight_report(view, "--effects")
+    assert effects.contains("<main> → run → log:2") && effects.contains("n → stdout")
+    assert !effects.contains("mutate") && !effects.contains("log → log")
+}
+
+test "visibility separates unreachable call chains from methods linked through main" {
+    let helper = "def old(n)\n  n * 2\nend\ndef wrapper(n)\n  old(n)\nend\n"
+    let detached = visibility("${helper}puts 1", .None)
+    assert detached.error.is_empty()
+    let text = sight_report(detached, "--ownership")
+    assert text.contains("old → no call from main") && text.contains("wrapper → no call from main")
+    let linked = visibility("${helper}puts wrapper(1)", .None)
+    assert linked.error.is_empty() && !sight_report(linked, "--ownership").contains("unlinked")
+}
+
+test "visibility preserves effect order, multiplicity and folded equality" {
+    let same = visibility("# relocated\nputs 3\nputs 2", .Some("puts 1 + 2\nputs 2"))
+    assert same.error.is_empty() && same.before_error.is_empty()
+    assert sight_report(same, "--semantic-diff").contains("No changes")
+    let reverse = visibility("puts 2\nputs 3", .Some("puts 3\nputs 2"))
+    assert !reverse.removed.is_empty() && reverse.facts[1].added
+    let fewer = visibility("puts 2", .Some("puts 2\nputs 2"))
+    assert fewer.removed.len() == 1 && fewer.removed[0].line == 2 && !fewer.facts[0].added
+}
+
+test "visibility identifies guards and reports the rejected revision instead of an empty diff" {
+    let src = "def refund(days, amount)\n  return 0 if days >= 30\n  amount\nend\nputs refund(30, 125)"
+    let diff = visibility(src, .Some(src.replace(">=", ">")))
+    let report = sight_report(diff, "--semantic-diff")
+    assert report.contains("days >= 30") && report.contains("days > 30") && report.contains("guard")
+    assert report.contains("At days = 30, test is true") && report.contains("At days = 30, test is false")
+    assert !visibility(src, .Some("puts 1 +")).before_error.is_empty()
+    assert !visibility("puts 1 +", .Some(src)).error.is_empty()
+}
+
+test "visibility names guarded file writes without reopening the handle for each use" {
+    let view = visibility("File.open(\"data\", \"w\") do |file|\n  file.puts \"ok\" if ARGV.length > 0\nend", .None)
+    assert view.error.is_empty()
+    let opens: u64 = 0
+    for row in view.facts {
+        if row.kind == "write file" && row.value.starts_with("file_write(") { opens += 1 }
+    }
+    assert opens == 1
+    let effects = sight_report(view, "--effects")
+    assert effects.contains("file_puts(file, \"ok\")") && effects.contains("if (ARGV.length > 0)")
+}
