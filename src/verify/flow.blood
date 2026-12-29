@@ -1,0 +1,174 @@
+namespace hgb
+
+@derive(std.Json)
+priv struct FlowNode {
+    op: str, name: str, line: u64, column: u64, yes: u64, no: u64
+}
+
+@derive(std.Json)
+priv struct FlowSlice {
+    file: str, method: str, line: u64, local: str, nodes: Vec<FlowNode>, root: u64
+}
+
+@derive(std.Json)
+priv struct LoopLookup {
+    file: str, line: u64, iterator: str, start: u64, parameter: str, call: str
+}
+
+@derive(Copy, std.Json)
+priv struct TupleField { slot: u64, whole: bool }
+
+@derive(std.Json)
+priv struct PartitionInput { file: str, line: u64, group_line: u64, key: Vec<TupleField>, group: u64 }
+
+@derive(std.Json)
+priv struct PartitionResult { file: str, line: u64, group_line: u64, group: u64, verdict: str, detail: str }
+
+// For plain tuples, equality of a compound key implies equality of each
+// component. A projection within a slot is not equality of the whole slot.
+priv fn partition_result(move p: PartitionInput) -> PartitionResult {
+    let verdict = "REVIEW"
+    let detail = "vary only slot ${p.group}: distinct groups can share one uniq key; the second row is dropped"
+    for field in p.key {
+        if field.slot != p.group { continue }
+        if field.whole {
+            verdict = "PROVED"
+            detail = "uniq includes slot ${p.group}; cross-group collision excluded"
+            break
+        }
+        verdict = "UNKNOWN"
+        detail = "uniq projects part of group slot ${p.group}"
+    }
+    PartitionResult { file: move p.file, line: p.line, group_line: p.group_line, group: p.group, verdict: move verdict, detail: move detail }
+}
+
+@derive(std.Json)
+priv struct FlowInput {
+    base: str
+    files: u64, methods: u64, slices: Vec<FlowSlice>, lookups: Vec<LoopLookup>, partitions: Vec<PartitionInput>
+    skipped: Vec<str>, issues: Vec<str>
+}
+
+// One independent projection per local. A lookup miss carries its source line
+// until the next assignment, even across a join with another definition.
+@derive(Copy, Eq, Hash)
+priv enum FlowValue { Nil, False, Truthy }
+
+@derive(Copy, Eq, Hash)
+priv struct FlowState { pc: u64, value: FlowValue, miss: u64 = 0, guard: u64 = 0 }
+
+priv fn flow_binding(op: str) -> bool {
+    op == "bind" || op == "find_by" || op == "set_nil" || op == "set_false" || op == "set_truthy"
+}
+
+impl verify.Model<FlowState, FlowValue> for FlowSlice {
+    fn init(m: Self, mut out: Vec<FlowState>) {
+        for value in [FlowValue.Nil, FlowValue.False, FlowValue.Truthy] {
+            out.push(FlowState { pc: m.root, value })
+        }
+    }
+
+    fn actions(m: Self, s: FlowState, mut out: Vec<FlowValue>) {
+        if s.pc == 0 { return }
+        match m.nodes[s.pc - 1].op {
+            "bind" | "find_by" => { out.push(.Nil); out.push(.False); out.push(.Truthy) },
+            "set_nil" => out.push(.Nil), "set_false" => out.push(.False), "set_truthy" => out.push(.Truthy),
+            "split" => { out.push(.False); out.push(.Truthy) },
+            _ => out.push(s.value),
+        }
+    }
+
+    fn step(m: Self, s: FlowState, a: FlowValue) -> Option<FlowState> {
+        let n = m.nodes[s.pc - 1]
+        let yes = match n.op {
+            "nil" => s.value == .Nil, "safe" => s.value != .Nil,
+            _ => a == .Truthy,
+        }
+        let pc = if yes { n.yes } else { n.no }
+        if flow_binding(n.op) {
+            let miss = if n.op == "find_by" && a == .Nil { n.line } else { 0 }
+            return .Some(FlowState { pc, value: a, miss })
+        }
+        // Only cite a test if its selected edge actually rules out nil.
+        let guard = s.guard
+        if guard == 0 && n.yes != n.no && s.value != .Nil &&
+            (n.op == "safe" || n.op == "nil" || (n.op == "truth" && yes)) { guard = n.line }
+        .Some(FlowState { pc, value: s.value, miss: s.miss, guard })
+    }
+}
+
+@derive(Copy)
+priv struct FlowReach {
+    nil_seen: bool = false, false_seen: bool = false, truthy: bool = false, miss: u64 = 0
+    guard: Option<u64> = .None
+}
+
+priv fn flow_reach(move slice: FlowSlice, options: verify.ExploreOptions) -> (FlowSlice, Vec<FlowReach>, u64) {
+    let spec = verify.spec<FlowSlice, FlowState, FlowValue>(move slice)
+    let run = spec.try_explore(options)
+    if !(run.verdict is .Proved { .. }) { return (move spec.model, [], 0) }
+    let reach = Vec.filled(spec.model.nodes.len() + 1, FlowReach {})
+    for i in 0..run.space.states_len() {
+        let .Some(s) = run.space.get_cloned(i) else { continue }
+        match s.value {
+            .Nil => reach[s.pc].nil_seen = true,
+            .False => reach[s.pc].false_seen = true,
+            .Truthy => reach[s.pc].truthy = true,
+        }
+        if s.miss != 0 { reach[s.pc].miss = s.miss }
+        if reach[s.pc].guard is .Some(first) && first != s.guard { reach[s.pc].guard = .Some(0) }
+        else { reach[s.pc].guard = .Some(s.guard) }
+    }
+    (move spec.model, move reach, run.space.states_len())
+}
+
+priv fn flow_event(n: FlowNode, local: str) -> str {
+    match n.op {
+        "nil" => "$local.nil?", "truth" => "test $local", "safe" => "$local&.${n.name}",
+        "send" => "$local.${n.name}", "pass" => "${n.name}(...$local...)", "split" => "unknown test", "return" => "return",
+        "set_nil" => "$local = nil", "set_false" => "$local = false", "set_truthy" => "$local = truthy",
+        _ => if n.name.is_empty() { "$local = unknown" } else { "$local = ${n.name}(...)" },
+    }
+}
+
+priv fn flow_exclusion(op: str, r: FlowReach) -> str {
+    let non_nil = r.false_seen || r.truthy
+    if !r.nil_seen && !non_nil { return "unreachable" }
+    if op == "truth" {
+        if !r.truthy { return "truthy excluded" }
+        if !r.nil_seen && !r.false_seen { return "falsy excluded" }
+    } else if op == "nil" || op == "safe" || op == "send" || op == "pass" {
+        if !r.nil_seen { return "nil excluded" }
+        if !non_nil { return "non-nil excluded" }
+    }
+    ""
+}
+
+@derive(std.Json)
+priv struct FlowFinding {
+    file: str, line: u64, column: u64, method: str, local: str, event: str, detail: str, guard: u64
+}
+
+@derive(std.Json)
+priv struct FlowReport {
+    files: u64, methods: u64, projections: u64 = 0, states: u64 = 0
+    proved: Vec<FlowFinding> = [], review: Vec<FlowFinding> = [], lookups: Vec<LoopLookup>
+    partitions: Vec<PartitionResult> = []
+    skipped: Vec<str>, issues: Vec<str>
+}
+
+priv fn flow_findings(mut report: FlowReport, m: FlowSlice, reach: Vec<FlowReach>) {
+    let pc = m.nodes.len()
+    while pc > 0 {
+        let n = m.nodes[pc - 1]
+        let r = reach[pc]
+        pc -= 1
+        if flow_binding(n.op) || n.op == "split" || n.op == "return" { continue }
+        let risk = n.op == "send" && r.miss != 0
+        let detail = if risk { "possible nil receiver from find_by at line ${r.miss}" } else { flow_exclusion(n.op, r) }
+        if detail.is_empty() { continue }
+        let finding = FlowFinding { file: m.file.clone(), line: n.line, column: n.column,
+            method: m.method.clone(), local: m.local.clone(), event: flow_event(n, m.local), detail: move detail, guard: r.guard ?? 0 }
+        if risk { report.review.push(move finding) } else { report.proved.push(move finding) }
+    }
+}

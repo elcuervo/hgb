@@ -1,0 +1,106 @@
+namespace hgb
+
+priv fn project_scope(mut out: str, p: Program, origins: ProjectOrigins, names: Map<str, u64>, scope: u64) {
+    if scope == 0 { out.push("\nmain"); return }
+    let symbol = p.functions[scope - 1].name
+    if names.lookup(symbol) is .Some(i) {
+        let info = origins.methods[i]
+        out.push("\ndef ${info.name}  ${origins.files[info.file]}:${info.line}")
+    } else { out.push("\ndef $symbol") }
+}
+
+priv fn project_arm(mut out: str, label: str, possible: bool, last: bool) {
+    let edge = if last { "└─" } else { "├─" }
+    let status = if possible { "possible" } else { "excluded" }
+    out.push("    $edge $label $status\n")
+}
+
+priv fn project_tree(mut out: str, p: Program, source: str, origins: ProjectOrigins, paths: PathAnalysis, excluded_only: bool) {
+    // Dependencies can be emitted before their callers. Match linker symbols,
+    // not discovery order, and keep synthetic compiler functions separate.
+    let names: Map<str, u64> = Map.new()
+    for i in 0..origins.methods.len() { names.insert(origins.methods[i].symbol.clone(), i) }
+    let cursor: u64 = 0
+    for scope in 0..p.functions.len() + 1 {
+        let shown = false
+        while cursor < paths.sites.len() && paths.sites[cursor].scope == scope {
+            let site = paths.sites[cursor]
+            cursor += 1
+            let yes = paths.reached[site.arms.yes]
+            let no = paths.reached[site.arms.no]
+            if excluded_only && yes && no { continue }
+            if !shown {
+                project_scope(mut out, p, origins, names, scope)
+                out.push("\n")
+                shown = true
+            }
+            let loc = origins.locations[site.at.line - 1]
+            let (kind, a, b) = path_labels(site.kind)
+            let cause = path_cause(paths, site)
+            let line = if cause != 0 && origins.locations[cause - 1].file == loc.file { origins.locations[cause - 1].line } else { 0 }
+            out.push("  ${origins.files[loc.file]}:${loc.line}  $kind  (${path_reason(p, source, site.condition, yes, no, line)})\n")
+            let show_b = !excluded_only || !no
+            if !excluded_only || !yes { project_arm(mut out, a, yes, !show_b) }
+            if show_b { project_arm(mut out, b, no, true) }
+        }
+        if !shown && !excluded_only {
+            project_scope(mut out, p, origins, names, scope)
+            out.push("  /  no conditional sites\n")
+        }
+    }
+}
+
+priv fn project_paths(mut out: str, p: Program, source: str, origins: ProjectOrigins, move search: PathSearch, excluded_only: bool) -> bool {
+    out.push("Project proof: ${origins.files[0]}\nFiles: ${origins.files.len()}   /   Linked methods: ${origins.methods.len()}\n")
+    if !excluded_only {
+        for i in 1..origins.files.len() { out.push("  ${origins.files[i]}\n") }
+    }
+    let paths = match move search {
+        .Incomplete(reason) => { out.push("\n$reason"); return false },
+        .Complete(result) => move result,
+    }
+    out.push("\n")
+    if paths.sites.is_empty() { out.push("No conditional sites in the folded program.\n") }
+    else {
+        out.push("Blood verify   /   exhaustive finite reachability\nStates: ${paths.states}   /   Transitions: ${paths.transitions}\n")
+    }
+    out.push("Sites: ${paths.sites.len()}   /   ${paths.excluded} of ${2 * paths.sites.len()} outcomes excluded.\n")
+    if excluded_only && paths.excluded == 0 { out.push("No excluded outcomes to show.\n") }
+    else {
+        if excluded_only { out.push("Showing excluded outcomes only.\n") }
+        paths.sites.sort_by(|a, b| if a.scope == b.scope { std.Ord.cmp(a.at.start, b.at.start) } else { std.Ord.cmp(a.scope, b.scope) })
+        project_tree(mut out, p, source, origins, paths, excluded_only)
+    }
+    if !paths.sites.is_empty() {
+        out.push("\nExcluded means unreachable in the folded model. Possible does not mean observed.\n")
+        out.push("Main and each linked method start independently. Unknown tests allow both outcomes.\n")
+    }
+    true
+}
+
+// The report survives a failed type check, even when the bad expression is
+// in an excluded arm. No emission, native toolchain or application execution.
+priv fn project_proof(move source: str, origins: ProjectOrigins, excluded_only: bool) -> u8 needs { std.sys.Stdio } {
+    let out = ""
+    let complete = try {
+        let p = parse(source.clone())?
+        fold(mut p)?
+        let search = analyze_paths(p, .{ name: "folded Ruby paths", max_states: .Some(50_000) })
+        let finished = project_paths(mut out, p, source, origins, move search, excluded_only)
+        let _ = program_types(p)?
+        finished
+    } catch {
+        CompileError { line, column, message } => {
+            let error = project_diagnostic(origins, line, column, message)
+            if out.is_empty() { out.push("Path analysis and type checking unavailable: compilation stopped before inference.\n") }
+            else { out.push("\nType check failed. Excluded paths still have to type-check.\n") }
+            out.push("$error\n")
+            let _ = write_output(out)
+            std.sys.Stdio.eprintln(error)
+            return 1
+        },
+    }
+    out.push("\nType check passed. Excluded paths still have to type-check.\n")
+    if !write_output(out) { return 1 }
+    if complete { 0 } else { 2 }
+}

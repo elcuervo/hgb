@@ -20,6 +20,72 @@ def compare(path, *args, harness: nil)
   puts out
 end
 
+def proof_projects(dir, entry, helper)
+  File.write(File.join(dir, 'lib', 'unused.rb'), "def unused\n  unknown_backend.fetch(:value)\nend\n")
+  source = <<~'RUBY'
+    require_relative 'unused'
+    class Rate
+      #: (Integer) -> Integer
+      def self.apply(n)
+        if 2 * 3 < 7
+          n * 7
+        else
+          0
+        end
+      end
+    end
+    module Label
+      def total(n)
+        Rate.apply(n)
+      end
+    end
+  RUBY
+  File.write(helper, source)
+  File.write(entry, <<~'RUBY')
+    require_relative 'lib/label'
+    require_relative 'lib/unused'
+    include Label
+    if ARGV.size > 0
+      puts total(3)
+    end
+    raise 'must never execute'
+  RUBY
+  report = project(dir, '--proof')
+  raise report unless report.include?('Files: 3') && report.include?('Linked methods: 2') &&
+                      report.include?('lib/unused.rb') && !report.include?('def unused') &&
+                      !report.include?('hgb_link_') && !report.include?('must never execute')
+  raise report unless report.match?(/def Rate\.apply .*label\.rb:4\n .*label\.rb:5 .*6 < 7 is truthy/) &&
+                      report.match?(/def Label#total .*label\.rb:13 .*no conditional sites/) &&
+                      report.match?(/main\.rb:4 .*unknown test/) && report.include?('1 of 4 outcomes excluded')
+  focused = project(entry, '--proof', '--excluded')
+  raise focused unless focused.include?('1 of 4 outcomes excluded') && focused.include?('6 < 7 is truthy') &&
+                       focused.include?('falsy excluded') && !focused.include?('unknown test') &&
+                       !focused.include?('truthy possible') && !focused.include?('def Label#total')
+
+  # The impossible result still violates the signature in the dependency.
+  File.write(helper, source.sub('0', "'free'"))
+  out, err, status = Open3.capture3({ 'HGB_HARNESS' => nil }, HGB, 'run', dir, '--proof', '--excluded')
+  raise out + err unless status.exitstatus == 1 && out.include?('falsy excluded') && out.include?('Type check failed') &&
+                         out.include?('label.rb:8:') && err.include?('label.rb:8:') && err.include?('incompatible types')
+
+  File.write(entry, "puts ARGV[0] ? 1 : 2\n")
+  focused = project(dir, '--proof', '--excluded')
+  raise focused unless focused.include?('0 of 2 outcomes excluded') && focused.include?('No excluded outcomes')
+  File.write(entry, "puts 7\n")
+  empty = project(entry, '--proof')
+  raise empty unless empty.include?('No conditional sites') && empty.include?('Type check passed')
+  [%w[--excluded], %w[--proof --], %w[--proof --excluded --excluded], %w[--proof --diff],
+   %w[--proof --runtime blood]].each do |args|
+    raise unless project(entry, *args, exit_code: 2).include?('--proof [--excluded]')
+  end
+  raise unless project('--proof', exit_code: 2).include?('usage:')
+  raise unless project('--proof', '--runtime', 'blood', exit_code: 2).include?('usage:')
+  File.write(entry, "puts 3 / 0\n")
+  raise unless project(dir, '--proof', exit_code: 1).include?('main.rb:1:')
+  File.write(entry, "require_relative ARGV[0]\n")
+  raise unless project(dir, '--proof', exit_code: 1).include?('literal require_relative')
+end
+
 def harness_projects(dir, entry)
   loader = File.join(dir, 'loader.rb')
   File.write(loader, <<~'RUBY')
@@ -191,6 +257,7 @@ Dir.mktmpdir('hgb-project') do |dir|
   raise unless project(dir) == "0\n"
   project(dir, '--check')
   project(dir, '-o', exit_code: 2)
+  proof_projects(dir, entry, helper)
   harness_projects(dir, entry)
   puts 'Native project checks passed'
 end

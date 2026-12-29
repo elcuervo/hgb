@@ -73,6 +73,7 @@ run_group() {
     rails)
       run_ruby "rails/rails.rb" "$HGB_BIN" "$ROOT/host/rails/replay.rb"
       run_ruby "rails/workers.rb" "$HGB_BIN"
+      run_ruby "rails/flow.rb" "$HGB_BIN"
       run_ruby "rails/rack.rb" "$HGB_BIN"
       ;;
     projects)

@@ -1,9 +1,16 @@
 namespace hgb
 
-// A state is a control point, not an execution history. Each arm gets its
-// own point even if the two arms immediately rejoin. State zero is a stop.
+// Project the most recent local fact, not the whole environment. Forgetting
+// an unrelated guard can admit extra paths, never eliminate a real one.
+// Bits: nil = 1, false = 2, truthy = 4. Point zero stops the search.
+@derive(Copy, Eq, Hash)
+priv struct PathCursor { pc: u64, slot: u64 = 0, values: u8 = 7, line: u64 = 0 }
+
 @derive(Copy)
-priv struct PathEdges { yes: u64, no: u64 }
+priv enum PathRule { Plain, Test(u64, u8, u64), Assign(u64, u8, u64) }
+
+@derive(Copy)
+priv struct PathEdges { yes: u64, no: u64, rule: PathRule = .Plain }
 
 @derive(Copy)
 priv enum PathKind { If, Unless, While, Until, Branch, And, Or, Argument }
@@ -16,19 +23,41 @@ priv struct PathModel {
     sites: Vec<PathSite> = []
 }
 
-impl verify.Model<u64, bool> for PathModel {
-    fn init(m: Self, mut out: Vec<u64>) {
-        for root in m.roots { out.push(root) }
+impl verify.Model<PathCursor, bool> for PathModel {
+    fn init(m: Self, mut out: Vec<PathCursor>) {
+        for root in m.roots { out.push(PathCursor { pc: root }) }
     }
 
-    fn actions(m: Self, s: u64, mut out: Vec<bool>) {
-        if s == 0 { return }
+    fn actions(m: Self, s: PathCursor, mut out: Vec<bool>) {
+        if s.pc == 0 { return }
+        let edge = m.states[s.pc]
+        if edge.rule is .Test(slot, mask, _) && s.slot == slot {
+            if (s.values & mask) != 0 { out.push(true) }
+            if (s.values & (7 ^ mask)) != 0 { out.push(false) }
+            return
+        }
         out.push(true)
-        if m.states[s].yes != m.states[s].no { out.push(false) }
+        if edge.yes != edge.no { out.push(false) }
     }
 
-    fn step(m: Self, s: u64, a: bool) -> Option<u64> {
-        .Some(if a { m.states[s].yes } else { m.states[s].no })
+    fn step(m: Self, s: PathCursor, a: bool) -> Option<PathCursor> {
+        let edge = m.states[s.pc]
+        let pc = if a { edge.yes } else { edge.no }
+        if pc == 0 { return .Some(PathCursor { pc: 0 }) }
+        match edge.rule {
+            .Test(slot, mask, line) => {
+                let prior: u8 = if s.slot == slot { s.values } else { 7 }
+                let values = prior & (if a { mask } else { 7 ^ mask })
+                let origin = if prior == values { s.line } else { line }
+                return .Some(PathCursor { pc, slot, values, line: origin })
+            },
+            .Assign(slot, values, line) => {
+                if values != 7 { return .Some(PathCursor { pc, slot, values, line }) }
+                if slot == s.slot { return .Some(PathCursor { pc }) }
+            },
+            .Plain => {},
+        }
+        .Some(PathCursor { pc, slot: s.slot, values: s.values, line: s.line })
     }
 }
 
@@ -46,7 +75,7 @@ priv fn path_site(mut m: PathModel, at: Token, kind: PathKind, condition: u64, y
     arms
 }
 
-// Reads are deliberately opaque: the binding may have been overwritten.
+// Only classify values independently of earlier program state here.
 priv fn path_truth(p: Program, id: u64) -> Option<bool> {
     match p.nodes[id].expr {
         .Nil => .Some(false),
@@ -70,6 +99,15 @@ priv fn path_truth(p: Program, id: u64) -> Option<bool> {
         },
         _ => .None,
     }
+}
+
+priv fn path_assignment(mut m: PathModel, p: Program, slot: u64, id: u64, next: u64) -> u64 {
+    let values: u8 = match p.nodes[id].expr {
+        .Nil => 1, .Boolean(false) => 2,
+        _ => if path_truth(p, id) == .Some(true) { 4 } else { 7 },
+    }
+    let store = path_state(mut m, PathEdges { yes: next, no: next, rule: .Assign(slot, values, p.nodes[id].at.line) })
+    path_value(mut m, p, id, store)
 }
 
 priv fn path_value(mut m: PathModel, p: Program, id: u64, next: u64) -> u64 {
@@ -108,6 +146,13 @@ priv fn path_expr(mut m: PathModel, p: Program, root: u64, targets: PathEdges) -
                 continue
             },
             _ => {},
+        }
+        if dest.yes != dest.no {
+            if p.nodes[id].expr is .Read(slot) {
+                dest.rule = .Test(slot, 4, at.line)
+            } else if p.nodes[id].expr is .IsNil(arg) && p.nodes[arg].expr is .Read(slot) {
+                dest.rule = .Test(slot, 1, at.line)
+            }
         }
         let next = if dest.yes == dest.no { dest.yes }
             else if path_truth(p, id) is .Some(b) { if b { dest.yes } else { dest.no } }
@@ -200,7 +245,9 @@ priv fn path_scope(mut m: PathModel, p: Program, stmts: Vec<Statement>, tail: u6
                 next = path_value(mut m, p, value, next)
                 next = path_value(mut m, p, index, next)
             },
-            .Bind(id) | .Store(_, id) | .Print(.Some(id)) | .PrintRaw(id) | .Debug(id) | .Putc(id) |
+            .Bind(id) => next = path_assignment(mut m, p, id, id, next),
+            .Store(slot, id) => next = path_assignment(mut m, p, slot, id, next),
+            .Print(.Some(id)) | .PrintRaw(id) | .Debug(id) | .Putc(id) |
             .Evaluate(id) | .Push(_, id) => next = path_value(mut m, p, id, next),
             .Print(.None) => {},
         }
@@ -217,9 +264,21 @@ priv fn path_labels(kind: PathKind) -> (str, str, str) {
     }
 }
 
-priv fn path_reason(p: Program, id: u64, yes: bool, no: bool) -> str {
+priv fn path_reason(p: Program, source: str, id: u64, yes: bool, no: bool, cause: u64) -> str {
     if !yes && !no { return "test unreachable by prior control flow" }
     if yes && no { return "unknown test" }
+    let predicate = id
+    let positive = yes
+    while p.nodes[predicate].expr is .Not(inner) { predicate = inner; positive = !positive }
+    let read = if p.nodes[predicate].expr is .IsNil(arg) { arg } else { predicate }
+    if p.nodes[read].expr is .Read(_) {
+        let at = p.nodes[read].at
+        let name = source[at.start..at.end]
+        let fact = if read != predicate { if positive { "is nil" } else { "cannot be nil" } }
+            else if positive { "is truthy" } else { "is falsy" }
+        if cause != 0 { return "$name $fact after L$cause" }
+        return "$name $fact on every incoming path"
+    }
     let value = match p.nodes[id].expr {
         .Nil => "nil", .Boolean(b) => "$b", .Integer(n) => "integer $n", .Float(_) => "float",
         .Text(_) | .Template(_, _) => "string", .Builtin("hash", _) => "hash",
@@ -235,49 +294,128 @@ priv fn path_reason(p: Program, id: u64, yes: bool, no: bool) -> str {
     if yes { "$value is truthy" } else { "$value is falsy" }
 }
 
-priv fn path_evidence(p: Program, options: verify.ExploreOptions) -> str {
+// Only an exhaustive walk supplies arm reachability. Never let a renderer
+// mistake an unvisited state from a partial search for an impossible arm.
+priv struct PathAnalysis {
+    sites: Vec<PathSite> = []
+    reached: Vec<bool> = []
+    causes: Vec<u64> = []
+    states: u64 = 0
+    transitions: u64 = 0
+    excluded: u64 = 0
+}
+
+priv enum PathSearch { Complete(PathAnalysis), Incomplete(str) }
+
+priv fn analyze_paths(p: Program, options: verify.ExploreOptions) -> PathSearch {
     let m = PathModel {}
     path_scope(mut m, p, p.main, 0)
     for f in p.functions {
         let body = path_value(mut m, p, f.body, 0)
         path_scope(mut m, p, f.statements, body)
     }
-    if m.sites.is_empty() { return "No conditional sites in the folded program." }
-    m.sites.sort_by(|a, b| std.Ord.cmp(a.at.start, b.at.start))
-    let spec = verify.spec<PathModel, u64, bool>(move m)
+    if m.sites.is_empty() { return .Complete(PathAnalysis {}) }
+    let spec = verify.spec<PathModel, PathCursor, bool>(move m)
     let run = spec.try_explore(options)
     match run.verdict {
         .Proved { .. } => {},
         .Bounded { reason, .. } => {
             let limit = if reason is .MaxStates { "state" } else { "depth" }
-            return "Bounded: Blood verify reached the $limit limit; no exclusions proved.\n"
+            return .Incomplete("Bounded: Blood verify reached the $limit limit; no exclusions proved.\n")
         },
-        .Unknown { detail, .. } | .Violated { detail, .. } => return "Unknown: Blood verify: $detail\n",
-        .Sampled { .. } => return "Unknown: Blood verify search was not exhaustive.\n",
+        .Unknown { detail, .. } | .Violated { detail, .. } => return .Incomplete("Unknown: Blood verify: $detail\n"),
+        .Sampled { .. } => return .Incomplete("Unknown: Blood verify search was not exhaustive.\n"),
     }
     let reached = Vec.filled(spec.model.states.len(), false)
+    let causes = Vec.filled(spec.model.states.len(), 0u64)
     for i in 0..run.space.states_len() {
-        if run.space.get_cloned(i) is .Some(s) { reached[s] = true }
+        let .Some(s) = run.space.get_cloned(i) else { continue }
+        reached[s.pc] = true
+        let edge = spec.model.states[s.pc]
+        if edge.rule is .Test(slot, mask, _) && slot == s.slot && s.line != 0 {
+            let arm = if (s.values & mask) == 0 { edge.no } else { edge.yes }
+            if causes[arm] == 0 { causes[arm] = s.line }
+            else if causes[arm] != s.line { causes[arm] = std.u64.MAX }
+        }
     }
-    let out = "Blood verify   /   exhaustive finite reachability\nStates: ${run.space.states_len()}   /   Transitions: ${run.space.generated_edges()}\n\n"
     let excluded: u64 = 0
     for site in spec.model.sites {
-        let yes = reached[site.arms.yes]
-        let no = reached[site.arms.no]
-        let (kind, a, b) = path_labels(site.kind)
-        let left = if yes { "possible" } else { excluded += 1; "excluded" }
-        let right = if no { "possible" } else { excluded += 1; "excluded" }
-        out.push("${site.at.line}:${site.at.column}  ")
-        if site.scope == 0 { out.push("main") }
-        else { out.push("def ${p.functions[site.scope - 1].name}") }
-        out.push("  $kind: $a $left, $b $right (${path_reason(p, site.condition, yes, no)})\n")
+        if !reached[site.arms.yes] { excluded += 1 }
+        if !reached[site.arms.no] { excluded += 1 }
     }
-    out.push("$excluded of ${2 * spec.model.sites.len()} outcomes excluded.\n\n")
-    out.push("Each method and main are independent entry points.\nCalls may return, blocks may run, unknown tests allow both outcomes.\n")
-    out.push("Possible means the model allows it, not that Ruby ran it.")
+    .Complete(PathAnalysis { sites: move spec.model.sites, reached: move reached, causes: move causes, excluded,
+        states: run.space.states_len(), transitions: run.space.generated_edges() })
+}
+
+priv fn path_cause(paths: PathAnalysis, site: PathSite) -> u64 {
+    let cause = paths.causes[if paths.reached[site.arms.yes] { site.arms.yes } else { site.arms.no }]
+    if cause == std.u64.MAX { 0 } else { cause }
+}
+
+priv fn path_header(paths: PathAnalysis) -> str {
+    "hgb  /  proof\n${paths.excluded} of ${2 * paths.sites.len()} outcomes excluded.  ${paths.states} states  /  ${paths.transitions} edges\n"
+}
+
+priv fn path_semantics(mut out: str) {
+    out.push("Blood checked each entry separately. Possible ≠ observed.")
+}
+
+priv fn path_subject(p: Program, source: str, id: u64, kind: str) -> str {
+    let read = if p.nodes[id].expr is .IsNil(arg) { arg } else { id }
+    if p.nodes[read].expr is .Read(_) {
+        let at = p.nodes[read].at
+        let name = source[at.start..at.end]
+        if read != id { return "$name.nil?" }
+        return "$kind $name"
+    }
+    kind.clone()
+}
+
+priv fn path_evidence(p: Program, source: str, options: verify.ExploreOptions, records: bool) -> str {
+    let search = analyze_paths(p, options)
+    let paths = match move search {
+        .Incomplete(reason) => return move reason,
+        .Complete(result) => move result,
+    }
+    if paths.sites.is_empty() { return "No conditional sites in the folded program." }
+    paths.sites.sort_by(|a, b| std.Ord.cmp(a.at.start, b.at.start))
+    let out = path_header(paths)
+    let open_paths = ""
+    if paths.excluded != 0 { out.push("\n01 / Impossible\n") }
+    for site in paths.sites {
+        let yes = paths.reached[site.arms.yes]
+        let no = paths.reached[site.arms.no]
+        let (kind, a, b) = path_labels(site.kind)
+        let left = if yes { "possible" } else { "excluded" }
+        let right = if no { "possible" } else { "excluded" }
+        let scope = if site.scope == 0 { "main" } else { "def ${p.functions[site.scope - 1].name}" }
+        let reason = path_reason(p, source, site.condition, yes, no, path_cause(paths, site))
+        let loc = "${site.at.line}:${site.at.column}"
+        if records {
+            let row = "$loc  $scope  $kind: $a $left, $b $right ($reason)\n"
+            if yes && no { open_paths.push(row) } else { out.push(row) }
+            continue
+        }
+        let subject = path_subject(p, source, site.condition, kind)
+        let heading = "  $loc  /  $scope  /  $subject\n"
+        if yes && no {
+            open_paths.push(heading)
+            open_paths.push("    └─ $a or $b\n")
+        } else {
+            out.push(heading)
+            let ruled_out = if yes { b } else if no { a } else { "$a and $b" }
+            out.push("    └─ $ruled_out excluded  ·  $reason\n")
+        }
+    }
+    if !open_paths.is_empty() {
+        let number = if paths.excluded == 0 { "01" } else { "02" }
+        out.push("\n$number / Both paths open\n$open_paths")
+    }
+    out.push("\n")
+    path_semantics(mut out)
     out
 }
 
-priv fn path_report(p: Program) -> str {
-    path_evidence(p, .{ name: "folded Ruby paths" })
+priv fn path_report(p: Program, source: str, records: bool) -> str {
+    path_evidence(p, source, .{ name: "folded Ruby paths", max_states: .Some(50_000) }, records)
 }

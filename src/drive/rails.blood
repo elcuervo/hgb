@@ -50,6 +50,10 @@ priv fn rails_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process
     for i in 1..args.len() {
         if args[i] == "--json" { json = true } else { std.sys.arg(mut cmd, args[i]) }
     }
+    if json && args.contains("--dot") {
+        std.sys.Stdio.eprintln("hgb verify: choose --json or --dot")
+        return 2
+    }
     let extracted = std.sys.Process.run_status(cmd)?
     if !extracted.stderr.is_empty() { std.sys.Stdio.eprintln(extracted.stderr) }
     if !(extracted.status is .Code(0)) { return 2 }
@@ -57,6 +61,7 @@ priv fn rails_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process
         std.sys.Stdio.write_out(extracted.stdout)?
         return 0
     }
+    if args.contains("--flow") { return verify_flow(extracted.stdout, json, args.contains("--dot"))? }
     if args.contains("--workers") { return verify_workers(extracted.stdout, json)? }
     let input = std.json.decode<RailsInput>(extracted.stdout) catch {
         std.json.Bad { at, expected, .. } => {

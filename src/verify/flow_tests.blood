@@ -1,0 +1,48 @@
+namespace hgb
+
+priv fn flow_example() -> FlowSlice {
+    // x = find_by(...); return if x.nil?; x&.active?
+    FlowSlice { file: "job.rb", method: "perform", local: "x", line: 1, root: 3, nodes: [
+        FlowNode { op: "safe", name: "active?", line: 4, column: 6, yes: 0, no: 0 },
+        FlowNode { op: "nil", name: "", line: 3, column: 15, yes: 0, no: 1 },
+        FlowNode { op: "find_by", name: "find_by", line: 2, column: 3, yes: 2, no: 2 },
+    ] }
+}
+
+test "flow excludes a guarded miss but false still dispatches" {
+    let (_, reach, _) = flow_reach(flow_example(), .{})
+    assert reach[2].miss == 2
+    assert reach[1].false_seen && reach[1].truthy && !reach[1].nil_seen
+    assert flow_exclusion("safe", reach[1]) == "nil excluded"
+    assert flow_exclusion("truth", reach[1]).is_empty()
+}
+
+test "flow distinguishes a truthy guard from nil and forgets it on assignment" {
+    let slice = flow_example()
+    slice.nodes[1].op = "truth"
+    slice.nodes[1].yes = 1
+    slice.nodes[1].no = 0
+    let (_, reach, _) = flow_reach(move slice, .{})
+    assert flow_exclusion("truth", reach[1]) == "falsy excluded"
+    let changed = flow_example()
+    changed.nodes[1].no = 4
+    changed.nodes.push(FlowNode { op: "bind", name: "reload", line: 3, column: 22, yes: 1, no: 1 })
+    let (_, reset, _) = flow_reach(move changed, .{})
+    assert reset[1].nil_seen && reset[1].miss == 0
+    assert flow_exclusion("safe", reset[1]).is_empty()
+}
+
+test "flow requires an entire partition key for deduplication to preserve groups" {
+    let p = PartitionInput { file: "worker.rb", line: 5, group_line: 6, group: 0,
+        key: [TupleField { slot: 1, whole: false }] }
+    assert partition_result(p.clone()).verdict == "REVIEW"
+    p.key.push(TupleField { slot: 0, whole: false })
+    assert partition_result(p.clone()).verdict == "UNKNOWN"
+    p.key.push(TupleField { slot: 0, whole: true })
+    assert partition_result(move p).verdict == "PROVED"
+}
+
+test "flow never turns a bounded search into a proof" {
+    let (_, reach, _) = flow_reach(flow_example(), .{ max_states: .Some(1) })
+    assert reach.is_empty()
+}

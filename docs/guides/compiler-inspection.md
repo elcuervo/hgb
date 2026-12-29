@@ -51,7 +51,30 @@ puts price(3)
 
 Blood `verify` explores a finite control-flow model after folding. Here `6 < 7` excludes the false arm. The **separate AOT type check** still rejects `"free"` on line 6: the method promises `Integer`. The command prints both results, points at the failing value and exits nonzero. Change `"free"` to `0` and inspect again. A parse or folding failure prevents the path check.
 
-**Excluded** means the exhaustive model could not reach that outcome. It starts main and every method independently, treats reads and calls conservatively and allows both outcomes for unknown conditions. Zero is truthy. A possible outcome is not a witness that any particular input reaches it. An incomplete search proves no exclusions.
+**Excluded** means the exhaustive model could not reach that outcome. It starts main and every method independently. Zero is truthy. A possible outcome is not a witness that any particular input reaches it. An incomplete search proves no exclusions.
+
+### Follow a guard
+
+```ruby
+def price(n)
+  return 0 if n.nil?
+  return 1 if n.nil?
+  2
+end
+puts price(3)
+```
+
+`hgb --proof price.rb` puts the impossible outcome first: line 3 cannot return `1`. A nil input already returned at line 2. This holds independently of the `price(3)` call. The compiler remembers the most recent local guard or known assignment, distinguishes `false` from `nil`, and forgets a fact on reassignment. Other guards can displace it. Unknown tests allow both paths. Calls are not evaluated.
+
+```sh
+hgb --proof price.rb --dot | dot -Tsvg > price.svg
+```
+
+The compiler exports one fork per decision. A dashed coral edge marks an impossible outcome. Each fork stands alone; their order is not an execution trace. The compiler produces DOT without Ruby or Prism. Graphviz is only needed to render it.
+
+`--inspect` and the viewer’s **Proof** tab use the same analysis. The command prints plain text when redirected or when `NO_COLOR` is set. For Rails syntax outside the AOT subset, use [`hgb --proof PATH --flow`](rails.md#trace-a-local-value-without-booting-rails). That mode requires Ruby with Prism for parsing and does not claim an AOT type check.
+
+For a [linked project](ruby-projects.md#find-impossible-branches-across-files), use `hgb run DIR --proof` or `hgb run ENTRY.rb --proof --excluded`. Unlike `hgb --proof FILE.rb`, these commands follow static `require_relative` dependencies and show the original Ruby method names and locations. The tree groups sites by method, not by execution order. Its leaves are outcomes of one decision, not whole program traces: a short circuit can evaluate or skip its right side, and a loop test can enter the body or exit. An excluded loop-test exit does not rule out `break`. `--excluded` hides possible leaves, not type errors.
 
 For **trusted** code, `hgb run price.rb --runtime blood --trace` executes the interpreter and reports observed statement guards to stderr, once per outcome per loaded source line. `while skipped` can mean zero iterations or a later loop exit. Native methods and cached recurrence results do not synthesize branch events. Absence from a trace is not a proof.
 

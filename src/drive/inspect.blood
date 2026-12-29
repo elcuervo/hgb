@@ -274,7 +274,13 @@ priv fn describe(p: Program, source: str, id: u64) -> Expression {
     node
 }
 
-priv fn inspect_stages(source: str, graph: bool, proof_only: bool, opts: PassOptions, mut snapshot: Snapshot) fails { CompileError } {
+// Embedded clients consume one branch record per line. Terminal and viewer
+// diagnostics share a layout with the location above the explanation.
+@derive(Copy, Eq)
+priv enum InspectionMode { Full, Proof, Records }
+
+priv fn inspect_stages(source: str, graph: bool, mode: InspectionMode, opts: PassOptions, mut snapshot: Snapshot) fails { CompileError } {
+    let proof_only = mode != .Full
     let tokens = lex(source)?
     if !proof_only { snapshot.tokens = token_listing(source, tokens) }
     if graph {
@@ -284,11 +290,11 @@ priv fn inspect_stages(source: str, graph: bool, proof_only: bool, opts: PassOpt
     }
     let p = parse_tokens(source.clone(), move tokens)?
     if !proof_only { snapshot.tree = tree_listing(p) }
-    if graph {
+    if graph && !proof_only {
         for id in 0..p.nodes.len() { snapshot.nodes.push(describe(p, source, id)) }
     }
     fold(mut p)?
-    snapshot.proof = path_report(p)
+    snapshot.proof = path_report(p, source, mode == .Records)
     for id in 0..snapshot.nodes.len() {
         if !snapshot.nodes[id].inputs.is_empty() && p.nodes[id].expr is .Integer(n) {
             snapshot.nodes[id].folded = .Some(n)
@@ -296,7 +302,7 @@ priv fn inspect_stages(source: str, graph: bool, proof_only: bool, opts: PassOpt
         }
     }
     let types = program_types(p)?
-    snapshot.proof.push("\n\nType check passed. Excluded paths still have to type-check.\n")
+    snapshot.proof.push("\n\nType check passed. All branches were checked.\n")
     if proof_only { return }
     snapshot.types = type_listing(p, types)
     let options = opts
@@ -323,13 +329,18 @@ pub fn inspect(source: str, graph: bool) -> Snapshot {
     inspect_with(source, graph, PassOptions {})
 }
 
-priv fn inspect_with(source: str, graph: bool, opts: PassOptions) -> Snapshot {
-    inspection(source, graph, false, opts)
+/// Check reachability and types without generating code.
+pub fn check_proof(source: str, highlight: bool) -> Snapshot {
+    inspection(source, highlight, .Records, PassOptions {})
 }
 
-priv fn inspection(source: str, graph: bool, proof_only: bool, opts: PassOptions) -> Snapshot {
+priv fn inspect_with(source: str, graph: bool, opts: PassOptions) -> Snapshot {
+    inspection(source, graph, .Full, opts)
+}
+
+priv fn inspection(source: str, graph: bool, mode: InspectionMode, opts: PassOptions) -> Snapshot {
     let snapshot = Snapshot {}
-    inspect_stages(source, graph, proof_only, opts, mut snapshot) catch {
+    inspect_stages(source, graph, mode, opts, mut snapshot) catch {
         CompileError { line, column, message } => {
             snapshot.error = "$line:$column: $message"
             snapshot.error_line = line

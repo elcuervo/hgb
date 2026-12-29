@@ -72,7 +72,7 @@ module Hgb
           invocation(node, names << receiver.delete_prefix('::'))
         end
       end
-      node.each_child_node { |child| visit(child, nesting) }
+      node.compact_child_nodes.each { |child| visit(child, nesting) }
     end
 
     def job(name, node)

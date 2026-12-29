@@ -1,0 +1,153 @@
+namespace hgb
+
+priv fn flow_quote(text: str) -> str {
+    text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")
+}
+
+priv fn flow_title(file: str) -> str {
+    flow_quote(std.path.file_name_in(std.path.host_flavor(), file) ?? file.clone())
+}
+
+priv fn proof_graph_header(title: str) -> str {
+    let out = "digraph flow {\n graph [bgcolor=\"#080506\",color=\"#462821\",fontname=\"Menlo\",fontsize=12,fontcolor=\"#ffeedc\",pad=0.3,nodesep=0.4,ranksep=0.38,labelloc=t,labeljust=l];\n"
+    out.push(" label=<<FONT COLOR=\"#ff392b\"><B>hgb</B></FONT>  /  proof  /  $title<BR/> >;\n")
+    out.push(" node [shape=box,style=filled,fillcolor=\"#100a0a\",fontcolor=\"#ffeedc\",color=\"#684138\",fontname=\"Menlo\",fontsize=12,margin=\"0.18,0.12\"];\n edge [color=\"#c4aca2\",fontcolor=\"#c4aca2\",fontname=\"Menlo\",fontsize=10,arrowsize=0.65];\n")
+    out
+}
+
+priv fn flow_edge(mut out: str, prefix: str, pc: u64, dest: u64, label: str, possible: bool) {
+    let style = if possible { "" } else { ",style=dashed,color=\"#ff392b\",fontcolor=\"#ff877a\"" }
+    out.push("  ${prefix}$pc -> ${prefix}$dest [label=\"$label\"$style];\n")
+}
+
+priv fn flow_graph(mut out: str, m: FlowSlice, reach: Vec<FlowReach>, index: u64) {
+    let prefix = "s${index}_"
+    out.push(" subgraph cluster_$index {\n  label=\"${flow_title(m.file)}:${m.line}  /  ${flow_quote(m.method)}  /  ${flow_quote(m.local)}\";\n")
+    out.push("  ${prefix}0 [label=\"exit\",shape=plaintext,fontcolor=\"#c4aca2\"];\n")
+    let pc = m.nodes.len()
+    while pc > 0 {
+        let n = m.nodes[pc - 1]
+        let r = reach[pc]
+        let event = if n.op == "pass" { flow_quote("${m.local} → ${n.name}") } else { flow_quote(flow_event(n, m.local)) }
+        let excluded = flow_exclusion(n.op, r)
+        let risk = n.op == "send" && r.miss != 0
+        let note = if risk { "\\nREVIEW  /  possible miss at L${r.miss}" }
+            else if !excluded.is_empty() { "\\nPROVED  /  $excluded" } else { "" }
+        let style = if risk { "color=\"#ffba80\",fontcolor=\"#ffba80\",fillcolor=\"#291b10\"" }
+            else if !excluded.is_empty() { "color=\"#ff392b\",fontcolor=\"#ff877a\",fillcolor=\"#381510\"" }
+            else if flow_binding(n.op) { "color=\"#ff877a\"" } else { "color=\"#684138\"" }
+        out.push("  ${prefix}$pc [label=\"L${n.line}  $event$note\",$style];\n")
+        let live = r.nil_seen || r.false_seen || r.truthy
+        if n.yes == n.no { flow_edge(mut out, prefix, pc, n.yes, "", live) }
+        else {
+            let (yes, no) = match n.op {
+                "safe" => (r.false_seen || r.truthy, r.nil_seen), "nil" => (r.nil_seen, r.false_seen || r.truthy),
+                "truth" => (r.truthy, r.nil_seen || r.false_seen),
+                "set_nil" | "set_false" => (false, live), "set_truthy" => (live, false),
+                _ => (live, live),
+            }
+            flow_edge(mut out, prefix, pc, n.yes, if n.op == "safe" { "call" } else { "yes" }, yes)
+            flow_edge(mut out, prefix, pc, n.no, if n.op == "safe" { "skip" } else { "no" }, no)
+        }
+        pc -= 1
+    }
+    out.push(" }\n")
+}
+
+priv fn flow_location(file: str, base: str) -> view str from { file } {
+    if file.starts_with(base) { file[base.len()..file.len()] } else { file }
+}
+
+priv fn flow_text(r: FlowReport, base: str) -> str {
+    let out = "hgb  /  proof  /  Ruby flow\nFiles ${r.files}  /  Methods ${r.methods}  /  Local checks ${r.projections}  /  States ${r.states}\n"
+    let section: u64 = 1
+    for proved in [true, false] {
+        let entries = ""
+        for p in r.partitions {
+            if (p.verdict == "PROVED") != proved { continue }
+            entries.push("  ${p.verdict}  ${flow_location(p.file, base)}:${p.line}  /  uniq → group_by L${p.group_line}\n")
+            entries.push("          ${p.detail}\n")
+        }
+        if proved {
+            for f in r.proved {
+                entries.push("  PROVED  ${flow_location(f.file, base)}:${f.line}:${f.column}  /  ${f.method}\n")
+                entries.push("          ${f.event}  →  ${f.detail}")
+                if f.guard != 0 { entries.push(" by L${f.guard}") }
+                entries.push("\n")
+            }
+        } else {
+            for f in r.review {
+                entries.push("  REVIEW  ${flow_location(f.file, base)}:${f.line}:${f.column}  /  ${f.method}\n")
+                entries.push("          ${f.event}  →  ${f.detail}\n")
+            }
+            for q in r.lookups {
+                entries.push("  REVIEW  ${flow_location(q.file, base)}:${q.line}  /  ${q.iterator} L${q.start} → ${q.call}(${q.parameter})\n")
+                entries.push("          Check queries per iteration before batching.\n")
+            }
+        }
+        if !entries.is_empty() {
+            let title = if proved { "Impossible" } else { "Needs review" }
+            out.push("\n0$section / $title\n$entries")
+            section += 1
+        }
+    }
+    if !r.skipped.is_empty() || !r.issues.is_empty() {
+        out.push("\n0$section / Not proved\n")
+        for skip in r.skipped { out.push("  SKIPPED  ${flow_location(skip, base)}\n") }
+        for issue in r.issues { out.push("  UNKNOWN  ${flow_location(issue, base)}\n") }
+    }
+    out.push("\nModel only. Calls are opaque. Review sites are not confirmed bugs or measured costs.\n")
+    out
+}
+
+priv fn verify_flow(text: str, json: bool, dot: bool) -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.json.decode<FlowInput>(text) catch {
+        std.json.Bad { at, expected, .. } => {
+            std.sys.Stdio.eprintln("hgb verify: invalid flow data at byte $at; expected $expected")
+            return 2
+        },
+    }
+    let report = FlowReport { files: input.files, methods: input.methods, lookups: move input.lookups,
+        skipped: move input.skipped, issues: move input.issues }
+    let graph = ""
+    if dot {
+        graph = proof_graph_header("Ruby flow")
+        for i in 0..report.lookups.len() {
+            let q = report.lookups[i]
+            graph.push(" l$i [label=\"${flow_title(q.file)}:${q.start}\\n${q.iterator}\"]; q$i [label=\"L${q.line}  ${flow_quote(q.call)}\\nREVIEW  /  repeated lookup\",fontcolor=\"#ffba80\",color=\"#ffba80\"]; l$i -> q$i [label=\"${flow_quote(q.parameter)}\"];\n")
+        }
+    }
+    for partition in move input.partitions {
+        let p = partition_result(move partition)
+        if dot {
+            let id = report.partitions.len()
+            let color = if p.verdict == "PROVED" { "#ff877a" } else { "#ffba80" }
+            let detail = if p.verdict == "PROVED" { "Cross-group collision excluded" }
+                else if p.verdict == "REVIEW" { "Distinct groups can share one key" } else { "Partial group key" }
+            graph.push(" u$id [label=\"${flow_title(p.file)}:${p.line}\\nuniq\"]; g$id [label=\"L${p.group_line}  group_by slot ${p.group}\\n${p.verdict}  /  $detail\",fontcolor=\"$color\",color=\"$color\"]; u$id -> g$id;\n")
+        }
+        report.partitions.push(move p)
+    }
+    for slice in move input.slices {
+        let (m, reach, count) = flow_reach(move slice, .{ name: "local guard flow", max_states: .Some(50_000) })
+        if reach.is_empty() {
+            report.issues.push("${m.file}:${m.line} ${m.method} (${m.local}): incomplete exploration; no exclusions proved")
+            continue
+        }
+        report.projections += 1
+        report.states += count
+        if dot { flow_graph(mut graph, m, reach, report.projections) }
+        else { flow_findings(mut report, m, reach) }
+    }
+    if report.projections == 0 && report.lookups.is_empty() && report.partitions.is_empty() {
+        report.issues.push("no analyzable guard, partition or loop lookup sites")
+    }
+    if dot {
+        for skip in report.skipped { std.sys.Stdio.eprintln("SKIPPED $skip") }
+        for issue in report.issues { std.sys.Stdio.eprintln("UNKNOWN $issue") }
+        graph.push("}\n")
+        std.sys.Stdio.write_out(graph)?
+    } else if json { std.sys.Stdio.write_out("${std.json.encode(report)}\n")? }
+    else if !write_proof(flow_text(report, input.base)) { return 2 }
+    if report.issues.is_empty() { 0 } else { 2 }
+}

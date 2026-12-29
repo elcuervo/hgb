@@ -1,0 +1,53 @@
+namespace hgb
+
+priv fn proof_arm(mut graph: str, prefix: str, arm: u64, label: str, possible: bool) {
+    let status = if possible { "possible" } else { "excluded" }
+    let style = if possible { "fontcolor=\"#c4aca2\"" } else { "fontcolor=\"#ff877a\",color=\"#ff392b\",fillcolor=\"#381510\"" }
+    graph.push("  ${prefix}$arm [label=\"$label $status\",$style];\n")
+    flow_edge(mut graph, prefix, 0, arm, "", possible)
+}
+
+// Forks are separate decisions, not a trace. Invisible links control layout
+// only; in particular the next source line is not necessarily the successor.
+priv fn proof_forks(p: Program, source: str, file: str, mut paths: PathAnalysis) -> str {
+    let graph = proof_graph_header("Compiler paths")
+    let name = flow_title(file)
+    if paths.sites.is_empty() { graph.push("  empty [label=\"$name  /  No conditional sites\"];\n") }
+    paths.sites.sort_by(|a, b| std.Ord.cmp(a.at.start, b.at.start))
+    for i in 0..paths.sites.len() {
+        let site = paths.sites[i]
+        let yes = paths.reached[site.arms.yes]
+        let no = paths.reached[site.arms.no]
+        let (kind, left, right) = path_labels(site.kind)
+        let scope = if site.scope == 0 { "main" } else { flow_quote(p.functions[site.scope - 1].name) }
+        let reason = path_reason(p, source, site.condition, yes, no, path_cause(paths, site))
+        let decision = path_subject(p, source, site.condition, kind)
+        let detail = if yes && no { "both paths open" } else { flow_quote(reason) }
+        let prefix = "b${i}_"
+        graph.push("  ${prefix}0 [label=\"$name:${site.at.line}:${site.at.column}  /  $scope\\n${flow_quote(decision)}  ·  $detail\"];\n")
+        proof_arm(mut graph, prefix, 1, left, yes)
+        proof_arm(mut graph, prefix, 2, right, no)
+        if i > 0 { graph.push("  { b${i - 1}_1 b${i - 1}_2 } -> ${prefix}0 [style=invis];\n") }
+    }
+    graph.push("}\n")
+    graph
+}
+
+priv fn compiler_proof_graph(source: str, file: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        let p = parse(source.clone())?
+        fold(mut p)?
+        let paths = match analyze_paths(p, .{ name: "folded Ruby paths", max_states: .Some(50_000) }) {
+            .Incomplete(reason) => { std.sys.Stdio.eprintln(reason); return 2 },
+            .Complete(result) => result,
+        }
+        if !write_output(proof_forks(p, source, file, mut paths)) { return 1 }
+        let _ = program_types(p)?
+        0
+    } catch {
+        CompileError { line, column, message } => {
+            std.sys.Stdio.eprintln("$file:$line:$column: $message")
+            1
+        },
+    }
+}

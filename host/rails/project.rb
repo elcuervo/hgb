@@ -34,7 +34,13 @@ module Hgb
       main = @pending.map { |unit| [unit, rewrite(unit, nil)] }
       raise Unsupported, "#{entry}: expected a top-level run_benchmark block" if @once && !@benchmark
       main.each { |unit, code| append(unit, code) }
-      { entry:, source: @source, locations: @locations }
+      methods = @linked.map do |key, symbol|
+        owner, singleton, method = key
+        unit = @methods.fetch(key)
+        name = owner ? "#{owner}#{singleton ? '.' : '#'}#{method}" : method.to_s
+        { symbol:, name:, file: @loaded.fetch(unit.file), line: unit.node.location.start_line }
+      end
+      { entry:, source: @source, origins: { files: @loaded.keys, methods:, locations: @locations } }
     end
 
     private
@@ -46,7 +52,8 @@ module Hgb
     def load_file(file, entry: false)
       return if @loaded[file]
 
-      @loaded[file] = true
+      # Intern canonical paths once, including files with no linked methods.
+      @loaded[file] = @loaded.size
       result = Prism.parse_file(file)
       error = result.errors.first
       reject(file, error, error.message) if error
@@ -247,12 +254,13 @@ module Hgb
     end
 
     def append(unit, code, signature = nil)
+      file = @loaded.fetch(unit.file)
       line = unit.node.location.start_line
       if signature
-        @locations << { file: unit.file, line: line - 1 }
+        @locations << { file:, line: line - 1 }
         @source << signature << "\n"
       end
-      code.each_line.with_index { |_, offset| @locations << { file: unit.file, line: line + offset } }
+      code.each_line.with_index { |_, offset| @locations << { file:, line: line + offset } }
       @source << code
       comment = unit.comments[unit.node.location.end_line]
       @source << ' ' << comment if comment&.start_with?('#:')

@@ -1,9 +1,9 @@
 namespace hgb
 
-priv fn ruby_paths(move source: str) -> str fails { CompileError } {
-    let p = parse(move source)?
+priv fn ruby_paths(source: str) -> str fails { CompileError } {
+    let p = parse(source.clone())?
     fold(mut p)?
-    path_report(p)
+    path_report(p, source, true)
 }
 
 test "folded comparisons exclude nested tests and zero remains truthy" {
@@ -38,9 +38,24 @@ test "method exits do not cut off independent roots or assume argument types" {
     assert report.contains("main  branch: truthy possible, falsy possible (unknown test)")
 }
 
+test "a guard rules out a later nil check without assuming that false is nil" {
+    let report = ruby_paths("def pick(x)\n  return 0 if x.nil?\n  return 1 if x.nil?\n  return 2 if x\n  3\nend\nputs pick(false)")?
+    assert report.contains("truthy excluded, falsy possible (x cannot be nil after L2)")
+    assert report.contains("4:15  def pick  branch: truthy possible, falsy possible")
+    let truth = ruby_paths("x = false\nputs 1 if x.nil?\nputs 2 if x")?
+    assert truth.contains("x cannot be nil after L1") && truth.contains("x is falsy")
+}
+
+test "assignment and loop reentry cannot reuse stale guards" {
+    let changed = ruby_paths("x = ARGV[0]\nif x\n  x = ARGV[1]\n  puts 1 if x.nil?\nend")?
+    assert changed.contains("0 of 4 outcomes excluded")
+    let looped = ruby_paths("x = true\nwhile x\n  x = false\nend\nputs 1 if x")?
+    assert looped.contains("body possible, exit possible") && looped.contains("x is falsy")
+}
+
 test "a partial walk cannot certify an absent outcome" {
     let p = parse("puts ARGV[0] ? 1 : 2")?
     fold(mut p)?
-    let report = path_evidence(p, .{ max_states: .Some(1) })
+    let report = path_evidence(p, "puts ARGV[0] ? 1 : 2", .{ max_states: .Some(1) }, false)
     assert report.contains("Bounded") && !report.contains("excluded")
 }

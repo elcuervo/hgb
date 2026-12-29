@@ -1,0 +1,26 @@
+namespace hgb
+
+// Keep the compiler snapshot, pipes and redirected diagnostics plain text.
+priv fn write_proof(text: str) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(1) || std.sys.Env.var("NO_COLOR").is_some() || std.sys.Env.var("TERM") == .Some("dumb") {
+        return write_output(text)
+    }
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line = text[start..end]
+        let color = if line.starts_with("hgb  /") { "\x1b[1;38;2;255;57;43m" }
+            else if line.starts_with("0") && line.contains(" / ") { "\x1b[1;38;2;255;238;220m" }
+            else if line.starts_with("  REVIEW") || line.starts_with("  UNKNOWN") { "\x1b[38;2;255;186;128m" }
+            else if line.starts_with("Type check failed") || line.starts_with("  PROVED") || line.contains(" excluded  ·") { "\x1b[38;2;255;135;122m" }
+            else if line.starts_with("Blood checked") || line.starts_with("Model only") || line.starts_with("  SKIPPED") { "\x1b[38;2;196;172;162m" }
+            else { "" }
+        out.push(color)
+        out.push(line)
+        if !color.is_empty() { out.push("\x1b[0m") }
+        out.push("\n")
+    }
+    write_output(out)
+}

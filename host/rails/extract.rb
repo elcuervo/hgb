@@ -201,6 +201,8 @@ end
 options = {}
 parser = OptionParser.new do |p|
   p.banner = 'usage: hgb verify PATH [--terminal Model.field=label | --forbid Model.field=label] [OPTIONS] [--json]'
+  p.on('--flow', 'Explore local guards and flag loop lookups without loading the app') { options[:flow] = true }
+  p.on('--dot', 'Render --flow as a Graphviz graph') { options[:dot] = true }
   p.on('--workers', 'Check direct Active Job calls without booting the application') { options[:workers] = true }
   p.on('--worker-base NAME', 'Additional Active Job superclass (repeatable)') { |s| (options[:worker_bases] ||= []) << s }
   p.on('--iteration-module NAME', 'JobIteration mixin with fixed positional arguments') { |s| options[:iteration_module] = s }
@@ -234,12 +236,16 @@ begin
   parser.parse!
   worker_options = %i[workers worker_bases queues iteration_module]
   raise OptionParser::InvalidArgument unless ARGV.one?
-  if options[:workers]
+  if options[:flow]
+    raise OptionParser::InvalidArgument unless (options.keys - %i[flow dot]).empty?
+    require_relative 'flow'
+    puts JSON.generate(Hgb::Flow.new(ARGV.first, options).run)
+  elsif options[:workers]
     raise OptionParser::InvalidArgument unless (options.keys - worker_options).empty?
     require_relative 'workers'
     puts JSON.generate(Hgb::Workers.new(ARGV.first, options).run)
   else
-    raise OptionParser::InvalidArgument unless (options.keys & worker_options).empty? && (options.empty? || options[:subject])
+    raise OptionParser::InvalidArgument unless !options[:dot] && (options.keys & worker_options).empty? && (options.empty? || options[:subject])
     puts JSON.generate(Hgb::Extractor.new(ARGV.first, options).run)
   end
 rescue OptionParser::ParseError => e

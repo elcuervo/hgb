@@ -97,6 +97,24 @@ Use a single top-level class or module with only signed, multiline `def self.nam
 
 For a pure scalar native service, `HgbNative::Batch.total([[125, 3, false], [150, 2, true]])` calls the compiled method over rows and returns `[375, 0]`. This is opt-in; the scalar method remains available. `RAILS_ENV=test ./ledger-host runner "$PWD/bench/harnesses/rails_batch.rb"` compares Ruby, scalar native and batch calls, including conversion and SQLite request timings.
 
+## Trace a local value without booting Rails
+
+```sh
+./hgb --proof app/workers/import_job.rb --flow
+./hgb --proof app/workers/import_job.rb --flow --dot | dot -Tsvg > import.svg
+./hgb verify path/to/app --flow --json
+```
+
+`--proof PATH --flow` and `verify PATH --flow` share a Blood model. Prism reads a file, a source directory, or `app/**/*.rb` under a Rails root. No application code runs. This is not an AOT type check. **Impossible** lists excluded outcomes and cites a guard when all paths agree on its line. JSON uses `guard: 0` when there is no single source line. In Graphviz, dashed edges are excluded, coral marks proofs and gold marks review sites. A **REVIEW** is a lead, not a proven bug or speedup:
+
+- A `find_by` miss can reach a receiver in the model. Check whether the method handles `nil` and whether the lookup can actually miss.
+- A constant lookup uses an iterator parameter. Check query logs before batching; preserve ordering, missing-record behavior, callbacks and locking.
+- `uniq` before `group_by` can lose a group. For example, `rows.uniq { |r| r[1] }.group_by { |id, _| id }` drops the second row of `[[1, 7], [2, 7]]`. Include `r[0]` in a compound key if uniqueness is per ID. The tuple check assumes ordinary arrays, hashes and stable scalar keys, not custom dispatch or equality. It compares literal-index key projections to a whole positional group field (zero-based); it cannot infer business rules or whether two such rows share a batch.
+
+**PROVED** excludes an outcome in one method-local projection. Each local starts as `nil`, `false` or truthy. An assignment resets that knowledge; calls may return arbitrary values. Blood explores both sides of unknown tests, respects short circuiting and early returns, and assumes standard `!` and `nil?`, no reflective local writes and no nonlocal re-entry. `&.` skips only `nil`, not `false`. A non-nil receiver need not have the requested method. Results do not establish runtime reachability, database invariants or interprocedural behavior.
+
+Only explicit method bodies with local guards, safe navigation or `find_by` assignments are selected. Block bodies are outside the guard model. Unsupported writes and control flow are reported as skipped, not proved. Iterator lookups are separate syntactic candidates, including in skipped methods. Exit 2 indicates input errors, incomplete exploration or no analyzable sites; otherwise exit 0 covers only reported sites. Use `--json` or `--dot`, not both.
+
 ## Check worker calls before boot
 
 ```sh

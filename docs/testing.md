@@ -14,7 +14,7 @@ On macOS the viewer tests are included by the Nix check (`blood test src/ viewer
 
 ## Differential tests
 
-All 48 default Ruby tests live under `test/<group>/`. They compile fixtures with hgb and compare exit status, stdout, and stderr against CRuby (`ruby --disable-gems`).
+Default Ruby tests live under `test/<group>/`. They compare hgb with CRuby (`ruby --disable-gems`) or exercise offline verification and CLI diagnostics.
 
 ```sh
 ruby --disable-gems test/language/syntax.rb ./hgb
@@ -28,7 +28,7 @@ bash test/run.sh ./hgb
 bash test/run.sh "$(type -P hgb)"
 ```
 
-`test/run.sh` runs the same 48 Ruby tests and three shell harnesses as the Nix check. Useful modes:
+`test/run.sh` runs the same Ruby tests and three shell harnesses as the Nix check. Useful modes:
 
 - `--group language` (or `runtime`, `optimizations`, `rails`, `projects`, `targets`) runs one group.
 - `--external` runs `test/external/chatwoot.rb`, `chatwoot_imports.rb`, and `rails_boot.rb`; these require generated/pinned Rails fixtures or full engines and are intentionally outside the default gate.

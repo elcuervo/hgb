@@ -67,8 +67,18 @@ Dir.mktmpdir('hgb-inline') do |dir|
   File.write(file, "if 2 * 3 < 7\n  puts 'not executed'\nelse\n  puts 0\nend\n")
   out, err, status = Open3.capture3(hgb, '--proof', file)
   raise out + err unless status.success? && out.include?('else excluded') && !out.include?('not executed') && err.empty?
+  File.write(file, "def price(n)\n  return 0 if n.nil?\n  return 1 if n.nil?\n  2\nend\nputs price(3)\n")
+  %w[--proof --inspect].each do |mode|
+    out, err, status = Open3.capture3({ 'PATH' => '' }, hgb, mode, file)
+    raise out + err unless status.success? && out.include?('n cannot be nil after L2') &&
+                           out.index('Impossible') < out.index('Both paths open') && !out.include?("\e[")
+  end
+  graph, err, status = Open3.capture3({ 'PATH' => '' }, hgb, '--proof', file, '--dot')
+  raise graph + err unless status.success? && graph.include?('style=dashed') && graph.include?('n cannot be nil after L2')
   File.write(file, "if false\n  puts [1, 'bad']\nend\n")
   out, err, status = Open3.capture3(hgb, '--proof', file)
   raise out + err unless status.exitstatus == 1 && out.include?('then excluded') && out.include?('Type check failed') &&
                          out.include?("puts [1, 'bad']") && err.include?("#{file}:2:")
+  graph, err, status = Open3.capture3(hgb, '--proof', file, '--dot')
+  raise graph + err unless status.exitstatus == 1 && graph.include?('then excluded') && err.include?("#{file}:2:")
 end

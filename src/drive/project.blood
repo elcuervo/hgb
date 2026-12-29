@@ -1,22 +1,38 @@
 namespace hgb
 
-@derive(std.Json)
-priv struct SourceLine { file: str, line: u64 }
+@derive(Copy, std.Json)
+priv struct SourceLine { file: u64, line: u64 }
 
 @derive(std.Json)
-priv struct LinkedProject { entry: str, source: str, locations: Vec<SourceLine> }
+priv struct LinkedMethod { symbol: str, name: str, file: u64, line: u64 }
+
+@derive(std.Json)
+priv struct ProjectOrigins { files: Vec<str>, methods: Vec<LinkedMethod>, locations: Vec<SourceLine> }
+
+@derive(std.Json)
+priv struct LinkedProject { entry: str, source: str, origins: ProjectOrigins }
+
+priv fn project_diagnostic(origins: ProjectOrigins, line: u64, column: u64, message: str) -> str {
+    if line > 0 && line <= origins.locations.len() {
+        let loc = origins.locations[line - 1]
+        return "${origins.files[loc.file]}:${loc.line}:$column: $message"
+    }
+    "${origins.files[0]}: $message"
+}
 
 priv fn project_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let usage = "usage: hgb run ENTRY.rb|DIR [--check | -o EXECUTABLE | --diff] [-- ARGS...]\n       hgb run ENTRY.rb --runtime blood [--trace] [-- ARGS...]"
-    if args.len() < 2 || args[1] == "--help" {
+    let usage = "usage: hgb run ENTRY.rb|DIR [--check | -o EXECUTABLE | --diff] [-- ARGS...]\n       hgb run ENTRY.rb|DIR --proof [--excluded]\n       hgb run ENTRY.rb --runtime blood [--trace] [-- ARGS...]"
+    if args.len() < 2 || args[1].starts_with("--") {
         std.sys.Stdio.eprintln(usage)
-        return if args.len() < 2 { 2 } else { 0 }
+        return if args.len() == 2 && args[1] == "--help" { 0 } else { 2 }
     }
     let diff = args.len() > 2 && args[2] == "--diff"
     let check = args.len() > 2 && args[2] == "--check"
     let output = args.len() > 2 && args[2] == "-o"
-    let first: u64 = if check || diff { 3 } else if output { 4 } else { 2 }
-    if first > args.len() || (first < args.len() && (output || check || args[first] != "--")) {
+    let proof = args.len() > 2 && args[2] == "--proof"
+    let excluded = proof && args.len() > 3 && args[3] == "--excluded"
+    let first: u64 = if output || excluded { 4 } else if check || diff || proof { 3 } else { 2 }
+    if first > args.len() || (first < args.len() && (output || check || proof || args[first] != "--")) {
         std.sys.Stdio.eprintln(usage)
         return 2
     }
@@ -38,12 +54,10 @@ priv fn project_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Proce
             return 2
         },
     }
+    if proof { return project_proof(move project.source, project.origins, excluded) }
     let checked = compile(move project.source) catch {
         CompileError { line, column, message } => {
-            if line > 0 && line <= project.locations.len() {
-                let loc = project.locations[line - 1]
-                std.sys.Stdio.eprintln("${loc.file}:${loc.line}:$column: $message")
-            } else { std.sys.Stdio.eprintln("${project.entry}: $message") }
+            std.sys.Stdio.eprintln(project_diagnostic(project.origins, line, column, message))
             return 1
         },
     }

@@ -1,0 +1,30 @@
+namespace hgb
+
+test "focused project proof keeps both arms of an unreachable test and counts hidden sites" {
+    let source = "ready = false\nif ready\n  puts ARGV[0] ? 1 : 2\nend\nputs ARGV[1] ? 3 : 4"
+    let p = parse(source.clone())?
+    fold(mut p)?
+    let origins = ProjectOrigins { files: ["main.rb"], methods: [], locations: [
+        SourceLine { file: 0, line: 7 }, SourceLine { file: 0, line: 8 }, SourceLine { file: 0, line: 9 },
+        SourceLine { file: 0, line: 10 }, SourceLine { file: 0, line: 15 },
+    ] }
+    let out = ""
+    let search = analyze_paths(p, .{ name: "focused project" })
+    assert project_paths(mut out, p, source, origins, move search, true)
+    assert out.contains("3 of 6 outcomes excluded") && out.contains("main.rb:8") && out.contains("then excluded")
+    assert out.contains("ready is falsy after L7")
+    assert out.contains("main.rb:9") && out.contains("test unreachable by prior control flow")
+    assert out.contains("truthy excluded") && out.contains("falsy excluded")
+    assert !out.contains("main.rb:15") && !out.contains("else possible")
+}
+
+test "a project search limit is not a successful empty filter" {
+    let source = "puts ARGV[0] ? 1 : 2"
+    let p = parse(source.clone())?
+    fold(mut p)?
+    let origins = ProjectOrigins { files: ["main.rb"], methods: [], locations: [SourceLine { file: 0, line: 1 }] }
+    let out = ""
+    let search = analyze_paths(p, .{ max_states: .Some(1) })
+    assert !project_paths(mut out, p, source, origins, move search, true)
+    assert out.contains("Bounded") && !out.contains("outcomes excluded") && !out.contains("No excluded outcomes")
+}

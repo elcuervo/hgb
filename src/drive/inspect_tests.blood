@@ -22,7 +22,12 @@ test "inspect exposes completed stages and rejects invalid input after earlier s
 
 test "proof keeps excluded paths and pinpoints the rejected Ruby value" {
     let source = "#: (Integer) -> Integer\ndef price(n)\n  if 2 * 3 < 7\n    n * 7\n  else\n    'free'\n  end\nend\nputs price(3)"
-    let view = inspection(source, false, true, PassOptions {})
+    let view = check_proof(source, true)
+    let highlighted = false
+    for t in view.syntax {
+        if t.tone == .Literal && source[t.start..t.end] == "'free'" { highlighted = true }
+    }
+    assert highlighted
     assert view.proof.contains("6 < 7 is truthy") && view.proof.contains("excluded")
     assert view.error_line == 6 && view.proof.contains("Integer and String")
     assert view.proof.contains("    'free'\n    ^") && view.blood.is_empty()

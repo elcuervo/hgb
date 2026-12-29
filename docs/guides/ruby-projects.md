@@ -4,6 +4,8 @@
 nix develop
 blood build hgb.main -o hgb
 ./hgb run path/to/project --check
+./hgb run path/to/project --proof
+./hgb run path/to/project --proof --excluded
 ./hgb run path/to/project -- inbox archive
 ./hgb run path/to/project --diff -- inbox archive
 ./hgb run path/to/project -o build/my-program
@@ -13,6 +15,42 @@ blood build hgb.main -o hgb
 Pass a directory with `main.rb` or an explicit entry file. The project linker uses Ruby and Prism at compile time, never `require` or `eval` on the application. It follows literal `require_relative` directives, links reachable top-level methods, `include`d module helpers and `def self.method` calls, then compiles the linked program with Blood. The resulting executable needs neither Ruby nor the project files. `--check` stops before code generation. `--diff` **executes the original project under CRuby** and compares both streams and successful exits with the native build. Use only trusted, unchanged files.
 
 Keep directives and definitions before executable statements. Dependencies may declare methods, simple modules and classes without inheritance, but may not run top-level code. Use multiline method definitions with positional parameters. Uncalled bodies aren't compiled. Dynamic loading, gems, Rails autoloading, Active Record and booting a Rails server are not supported. Diagnostics identify the original file and line; columns refer to the linked expression.
+
+## Find impossible branches across files
+
+`hgb run DIR --proof` uses the same static linker as `--check`. It lists the entry and its dependencies, then groups decisions under `main` and the linked Ruby methods. It neither builds a native executable nor runs the application. A loaded file can have no linked methods; this is **not** a scan of every file in the directory.
+
+For example, save these two files together:
+
+```ruby
+# price.rb
+module Prices
+  def total(n)
+    if 2 * 3 < 7
+      n * 7
+    else
+      0
+    end
+  end
+end
+```
+
+```ruby
+# main.rb
+require_relative 'price'
+include Prices
+if ARGV.size > 0
+  puts total(3)
+end
+```
+
+Run `hgb run main.rb --proof` to see both outcomes of the argument check and the decision in `Prices#total` at `price.rb:4`. Run `hgb run . --proof --excluded` to keep only the impossible outcome: `6 < 7` is truthy, so the falsy result is excluded. The totals still count **all** sites and outcomes. The filter goes after `--proof`; neither form takes application arguments.
+
+Each linked method is analyzed independently, even when its caller has an unknown guard. Possible means allowed by the model, not observed in Ruby. Both arms can be excluded if earlier control flow prevents the test itself. A reason such as `ready is falsy after L7` points to line 7 in the same original file. An incomplete search reports its limit or uncertainty instead of declaring any arm impossible. See [how to read the proof](compiler-inspection.md#is-a-path-impossible-or-just-unobserved).
+
+A type error, even on an excluded arm, leaves the tree on stdout and sends a diagnostic with the original file and line to stderr. Link, parse or fold errors stop the analysis before a tree is available. A complete, well-typed report exits `0` whether or not it finds exclusions. Project or type errors exit `1`; invalid arguments and incomplete searches exit `2`.
+
+## Link a Rails helper
 
 To run real Rails code without booting the framework, put this entry next to a Chatwoot checkout named `chatwoot`:
 
