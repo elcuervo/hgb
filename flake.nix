@@ -43,11 +43,14 @@
             rm $out/ui/app/*_tests.blood
             echo "$out" > $out/.hgb-sdk
           '';
-          project = lib.fileset.toSource {
+          workspace = lib.fileset.unions [
+            ./package.blood ./workspace.blood ./src ./viewer ./tools/web
+          ];
+          project = lib.fileset.toSource { root = ./.; fileset = workspace; };
+          checkedProject = lib.fileset.toSource {
             root = ./.;
             fileset = lib.fileset.unions [
-              ./package.blood ./workspace.blood ./src ./viewer
-              ./host ./lib ./test ./bench ./examples ./tools
+              workspace ./host ./lib ./test ./bench ./examples ./tools
             ];
           };
           blood = pkgs.stdenvNoCC.mkDerivation {
@@ -175,8 +178,15 @@
               buildInputs = desktopInputs;
             };
           } ''
-            cp -R ${project}/. .
+            mkdir checkout
+            cd checkout
+            cp -R ${checkedProject}/. .
             cp -R ${sdk} pkg
+            # Share compiler objects and identical native builds within this
+            # sandbox only. Nix's default HOME is deliberately unwritable.
+            export XDG_CACHE_HOME="$TMPDIR/cache"
+            mkdir -m 700 "$XDG_CACHE_HOME"
+            export HGB_PARALLEL=1
             HGB_VIEWER=${if clangStdenv.hostPlatform.isDarwin then "1" else "0"} bash tools/check.sh
             touch $out
           '';

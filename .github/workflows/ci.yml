@@ -3,7 +3,12 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: &non_compiler
+      - 'site/**'
+      - 'docs/**'
+      - '*.md'
   pull_request:
+    paths-ignore: *non_compiler
 
 permissions:
   contents: read

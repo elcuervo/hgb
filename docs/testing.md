@@ -28,7 +28,7 @@ bash test/run.sh ./hgb
 bash test/run.sh "$(type -P hgb)"
 ```
 
-`test/run.sh` runs the same Ruby tests and three shell harnesses as the Nix check. Useful modes:
+`test/run.sh` runs the same Ruby tests and three shell harnesses as the Nix check. Set `HGB_PARALLEL=1` to run independent differential groups in three lanes, as in Nix. Single-group runs are unchanged. Useful modes:
 
 - `--group language` (or `runtime`, `optimizations`, `rails`, `projects`, `targets`) runs one group.
 - `--external` runs `test/external/chatwoot.rb`, `chatwoot_imports.rb`, and `rails_boot.rb`; these require generated/pinned Rails fixtures or full engines and are intentionally outside the default gate.

@@ -132,7 +132,20 @@ if [ -n "$GROUP" ]; then
   exit 0
 fi
 
-for group in language runtime optimizations rails projects targets; do
-  run_group "$group"
-done
+if [ "${HGB_PARALLEL:-0}" = 1 ]; then
+  # These suites build in private temporary directories. Keep timed
+  # process tests and shell harnesses out of the longest compiler lane.
+  run_group optimizations & opt=$!
+  run_group runtime & runtime=$!
+  (run_group language; run_group rails; run_group projects; run_group targets) & rest=$!
+  status=0
+  for pid in "$opt" "$runtime" "$rest"; do
+    wait "$pid" || status=$?
+  done
+  if [ "$status" -ne 0 ]; then exit "$status"; fi
+else
+  for group in language runtime optimizations rails projects targets; do
+    run_group "$group"
+  done
+fi
 run_shell_default
