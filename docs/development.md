@@ -55,7 +55,9 @@ bash tools/release/smoke.sh ./release-test
 
 Set the hgb version in `package.blood` and `hgb --version` together. The Nix package and native gems use the manifest version, **not** the Blood toolchain pin. Build and smoke-test before pushing the matching tag (`v0.0.1` for `0.0.1`). A mismatched tag or executable fails packaging.
 
-Configure the repository's `RUBYGEMS_API_KEY` Actions secret with permission to push `hgb`. GitHub drafts the release only after all three platforms pass. Review the archives and native gems before publishing the draft: publication makes the archives available to the installer and triggers the [RubyGems workflow](../.github/workflows/rubygem.yml).
+GitHub drafts the release only after all three platforms pass. Review the archives and native gems before publishing the draft: publication makes the archives available to the installer and triggers the [RubyGems workflow](../.github/workflows/rubygem.yml). A push to `main` does not publish gems.
+
+The workflow validates all three gems before requesting a short-lived token through [RubyGems Trusted Publishing](https://guides.rubygems.org/trusted-publishing/). The publisher for `hgb` must match `elcuervo/hgb` and `rubygem.yml` (no GitHub environment). The first release uses the pending publisher for RubyGems account `elcuervo` (ID `49510`). No repository API key is needed.
 
 ## Enter the development shell
 
