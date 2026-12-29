@@ -11,6 +11,26 @@ test "pass selection accepts named subsets and rejects unknown names" {
     assert pass_selection("all,reserve").is_none()
 }
 
+test "mixed residue requires a low-bit mask and an invariant limit" {
+    let cases: [(i64, i64, str, bool); 5] = [(31, 31, "n", true), (32, 13, "n", false),
+        (31, 32, "n", false), (31, 13, "x", false), (31, 13, "33", false)]
+    for (divisor, factor, bound, enabled) in cases {
+        let source = """
+n = ARGV[0].to_i
+x = 9
+i = 0
+while i < $bound
+  x = ((x * $factor) ^ i) % $divisor
+  i += 1
+end
+puts x
+"""
+        let checked = compile(source)?
+        let result = generate(checked.program, checked.types, PassOptions { explain: true })
+        assert result.passes.report.contains("bounded bitwise mix") == enabled
+    }
+}
+
 test "append planning distinguishes stable text from observable intermediate values" {
     let source = """
 def observe(buf)

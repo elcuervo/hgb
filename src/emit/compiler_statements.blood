@@ -275,6 +275,7 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                         continue
                     }
                 }
+                if !until { mixed_residue(mut e, p, types, stmts, at, condition) }
                 if e.arrays && !until && e.wide.slots.is_empty() {
                     emit_dense_sweep(mut e, p, types, stmts, at, condition)
                     if modular_fold(mut e, p, types, stmts, at, condition) is .Some(code) { emitter_line(mut e, code) }

@@ -94,6 +94,30 @@ Dir.mktmpdir('hgb-affine') do |dir|
     if mode == 5
       puts indexed(seed, first, last)
     end
+    if mode == 6
+      i = first
+      x = seed
+      while i < last
+        x = ((x * 13) ^ i) % 31
+        i += 1
+      end
+      puts x
+      puts i
+      i = first
+      x = seed
+      while i < last
+        x = (i | (31 * x)) % 31
+        i += 1
+      end
+      puts x
+      i = first
+      x = seed
+      while i < last
+        x = ((x * 17) & i) % 31
+        i += 1
+      end
+      puts x
+    end
     if mode == 0
       puts indexed(seed, first, last)
       puts predecrement(seed, last, first)
@@ -160,6 +184,9 @@ Dir.mktmpdir('hgb-affine') do |dir|
   bad = [[1, max, 0, 1], [1, min, 0, 2], [1, max / 5, 0, 5], [4, 1 << 61, 2, 0],
          [2, 1, min + 1, min], [3, 2, max - 1, max],
          [5, max, 0, 1], [5, 0, max - 2, max]]
+  good.concat([[6, 30, 0, 32], [6, 1, 31, 32], [6, 0, 31, 32], [6, 13, 0, 33],
+               [6, -2, -1, 15], [6, 31, 0, 25], [6, max, 4, 4], [6, 1, 6, 5]])
+  bad << [6, max, 0, 1]
   %w[none reduction all].each do |passes|
     out, status = Open3.capture2e(hgb, file, '--passes', passes, '-o', exe)
     raise out unless status.success?
@@ -190,6 +217,8 @@ Dir.mktmpdir('hgb-affine') do |dir|
 
   # Bisection must be able to disable every reduction, including the first.
   report, status = Open3.capture2e(hgb, '--inspect', '--optimizations', file, '--passes', 'reduction', '--limit', '0')
+  mixes = report.lines.grep(/^reduction:\d+ .*bounded bitwise mix/)
+  raise report unless mixes.size == 3 && mixes.all? { |line| line.include?('disabled #') }
   decisions = report.lines.grep(/^reduction:\d+ .*modular affine/)
   raise report unless status.success? && decisions.size == 8 && decisions.all? { |line| line.include?('disabled #') }
 end

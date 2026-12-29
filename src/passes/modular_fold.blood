@@ -32,6 +32,49 @@ priv fn residue_op(p: Program, types: Vec<Type>, id: u64, op: Operator) -> Optio
     .Some((left, right, m))
 }
 
+// Fold a product mixed with a bounded index modulo m = 2^b - 1.
+// With h < m and k <= m the product fits 62 bits and its upper b bits
+// are < m. Mixing only the low b bits preserves that bound. Since 2^b
+// is 1 modulo m, adding the halves gives a value < 2m. One subtraction
+// suffices, including the exact multiple. Otherwise run the checked loop.
+priv fn mixed_residue(mut e: Emitter, p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64, condition: u64) {
+    if at + 3 >= stmts.len() || !(stmts[at + 3] is .EndLoop) { return }
+    let .Store(h, update) = stmts[at + 1] else { return }
+    let .Binary(.Mod, mixed, divisor) = p.nodes[update].expr else { return }
+    let .Binary(op, a, b) = p.nodes[mixed].expr else { return }
+    if !(op is .BitXor | .BitOr | .BitAnd) { return }
+    let .Integer(m) = p.nodes[divisor].expr else { return }
+    if m < 3 || m > 2147483647 || (m & (m + 1)) != 0 { return }
+    let .Binary(.Lt, lhs, bound) = p.nodes[condition].expr else { return }
+    let .Read(i) = p.nodes[lhs].expr else { return }
+    if i == h || types[i] != .Int || types[h] != .Int || types[bound] != .Int || !increments(p, stmts[at + 2], i) { return }
+    let product = if reads_slot(p, a, i) { b } else if reads_slot(p, b, i) { a } else { return }
+    let .Binary(.Star, x, y) = p.nodes[product].expr else { return }
+    let .Some((prev, k)) = affine_literal(p, x, y) else { return }
+    if !reads_slot(p, prev, h) || k > m || wide_slot(e.wide, i) || wide_slot(e.wide, h) ||
+        wide_value(e.wide, product) || wide_value(e.wide, update) || wide_value(e.wide, bound) { return }
+    let limit = match p.nodes[bound].expr {
+        .Integer(n) => if n > 0 && n <= m + 1 { "${n}i64" } else { return },
+        .Read(s) => if s != h && s != i { "v$s" } else { return },
+        _ => return,
+    }
+    let enabled = e.passes.opts.reduction
+    let apply = choose_pass(mut e.passes, p, condition, "reduction", enabled, true)
+    if e.passes.opts.explain { e.passes.report.push("bounded bitwise mix, split residue modulo $m, checked fallback\n") }
+    if !apply { return }
+    let bits = m.to_u64().popcount()
+    emitter_line(mut e, """
+    if v$h.to_u64() < $m && v$i >= 0 && $limit <= ${m + 1} {
+        while v$i < $limit {
+            let mixed = v$h.wrapping_mul($k) ${infix_symbol(op)} v$i
+            let sum = (mixed & $m).wrapping_add(mixed >> $bits)
+            v$h = if sum >= $m { sum.wrapping_sub($m) } else { sum }
+            v$i = v$i.wrapping_add(1)
+        }
+    }
+    """)
+}
+
 // Group four steps of h = ((h*k) % m + a[i]) % m into one remainder.
 // On entry h and all coefficients are residues. Restrict elements to 31
 // bits too: each source multiply and add fits i64, and the expanded sum

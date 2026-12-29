@@ -50,7 +50,9 @@ ruby --disable-gems bench/harnesses/throughput.rb ./hgb "$spinel" "$out/native" 
 
 `dispatch.rb` calls one receiver per iteration, updating two dependent integer fields. `integer.rb` mixes the index into a modular recurrence. Both read the iteration count and initial state from `ARGV` and print the final checksum. Each compiler builds each source **once**. Before timing, both binaries must exit successfully and match CRuby's stdout and stderr byte for byte at every size.
 
-Each round launches both binaries at every size, measuring monotonic wall time from spawn through exit with output discarded and exit success required. The first compiler alternates across sizes. The next round reverses the entire sequence, then the size order rotates for the next pair. Use an even number of timed rounds and at least three increasing sizes. Warmup rounds are discarded.
+Add `--ruby` to time the same CRuby interpreter used for validation (`--disable-gems`, no JIT enabled by the harness). `--baseline /path/to/old/hgb` includes a previous compiler build and reports paired differences against it. Run on a quiet host with no competing builds. Clear `RUBYOPT` and `RUBY_YJIT_ENABLE` before comparing interpreter performance.
+
+Each round launches every engine at every size, measuring monotonic wall time from spawn through exit with output discarded and exit success required. Engine order alternates across sizes. The next round reverses the entire sequence, then the size and engine orders rotate for the next pair. Use an even number of timed rounds and at least three increasing sizes. Warmup rounds are discarded.
 
 `summary.json` retains compiler paths, arguments, CRuby outputs, ordered raw samples in nanoseconds, per-size launch medians and per-round slopes. Each slope fits `wall_ns = intercept + iterations × cost` separately for one binary in one round. The intercept absorbs constant startup costs; variable startup, scheduling and nonlinear scaling still affect the estimate. Check the launch medians for roughly linear growth and increase the size range if the slope is near zero or negative.
 
