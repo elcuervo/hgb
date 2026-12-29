@@ -1109,6 +1109,15 @@ modes.forEach((button) => { button.onclick = () => showProject(button); });
 showProject(modes[0]);
 
 const viewer = $("#viewer");
+const fibInput = $("#fib-input");
+fibInput.oninput = () => {
+  const n = Number(fibInput.value);
+  let a = 0, b = 1;
+  for (let i = 0; i < n; i++) [a, b] = [b, a + b];
+  const lookup = n < 2 ? "return n" : `SERIES_0[${n - 2}]`;
+  $("#fib-index").textContent = `fib(${n}) → ${lookup} → ${a}`;
+};
+fibInput.oninput();
 const panels = Array.from(viewer.querySelector(".switcher").children);
 const tour = $("#tour");
 let step = 0,
@@ -1136,6 +1145,7 @@ panels.forEach((panel, i) => {
 });
 showStage(0);
 tour.hidden = false;
+fibInput.addEventListener("input", stopTour);
 tour.onclick = () => {
   if (timer) return stopTour();
   showStage(0);

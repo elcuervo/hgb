@@ -4,8 +4,8 @@
 
 ## 01 / Install
 
-- [Releases](https://github.com/elcuervo/hgb/releases): choose a published version. `gem install hgb` installs the matching native compiler, Blood toolchain and `hirb`. Run `hgb --version` to check the compiler version. RubyGems and hgb use the same release number.
-- [Installation](https://github.com/elcuervo/hgb/blob/main/docs/development.md): standalone archives, checksums, development builds and offline installation. Hosts: Apple Silicon macOS 15+ with Xcode Command Line Tools; glibc Linux x86-64 or arm64 with Clang 16+ and LTO.
+- [Releases](https://github.com/elcuervo/hgb/releases): `curl -fsSL https://hgb.dev/install.sh | sh` installs the latest published native package, including Blood and `hirb`. Add `$HOME/.hgb/bin` to `PATH` and check `hgb --version`.
+- [Installation](https://github.com/elcuervo/hgb/blob/main/docs/development.md#precompiled-packages): standalone archives, checksums and offline installation. Hosts: Apple Silicon macOS 15+ with Xcode Command Line Tools; glibc Linux x86-64 or arm64 with Clang 16+ and LTO.
 - For project linking and Rails analysis use Ruby with bundled Prism. Check `ruby --disable-gems -rprism -e 'puts Prism::VERSION'`. Single-file compiler checks do not need Prism.
 
 ## 02 / Choose the smallest check

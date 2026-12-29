@@ -19,6 +19,21 @@ test "proof decisions preserve unreachable subtrees, joins and loop back edges" 
     assert sites[3].yes.next == 0 && sites[3].no.next == sites[2].id
 }
 
+test "witnesses across a join preserve the incoming assignment and distinguish the two arms" {
+    let view = check_proof("def serve(hit)\n  ready = false\n  if hit\n    ready = true\n  else\n    ready = false\n  end\n  if ready\n    1\n  else\n    0\n  end\nend\nputs serve(true)", true)
+    assert view.error.is_empty() && view.decisions.len() == 2
+    let outcomes: u64 = 0
+    for step in view.traces {
+        if step.decision != view.decisions[1].id { continue }
+        assert step.previous > 0
+        let parent = view.traces[step.previous - 1]
+        assert parent.previous == 0 && parent.decision == view.decisions[0].id
+        assert parent.yes == step.yes
+        outcomes = outcomes | (if step.yes { 1u64 } else { 2u64 })
+    }
+    assert outcomes == 3
+}
+
 test "a short circuit and its enclosing test have separate outcomes at one location" {
     let view = check_proof("def permit(active, admin)\n  return 0 unless active\n  if active || admin\n    return 1\n  end\n  2\nend\nputs permit(true, false)", true)
     assert view.error.is_empty()
@@ -30,6 +45,13 @@ test "a short circuit and its enclosing test have separate outcomes at one locat
     assert sites[op].yes.possible && !sites[op].no.possible
     assert sites[op].yes.next == sites[branch].id && sites[op].no.next == sites[branch].id
     assert sites[branch].yes.possible && !sites[branch].no.possible
+    for step in view.traces {
+        if step.decision == sites[branch].id {
+            assert step.yes && step.previous > 0
+            let skipped = view.traces[step.previous - 1]
+            assert skipped.decision == sites[op].id && skipped.yes
+        }
+    }
 }
 
 test "inspect exposes completed stages and rejects invalid input after earlier stages" {

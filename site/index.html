@@ -61,6 +61,7 @@
         <h2>What did the <em>test miss?</em></h2>
         <div class="line cases" role="group" aria-label="Proof example">
           <button aria-pressed="true">Release gate</button>
+          <button aria-pressed="false">Lost opt-out</button>
           <button aria-pressed="false">Retry budget</button>
           <button aria-pressed="false">Cache miss</button>
           <button aria-pressed="false">Empty stock</button>
@@ -98,23 +99,29 @@
           <code id="proof-command">hgb --proof release.rb</code>
         </div>
         <small id="edit-tip">Edit the Ruby and press Ctrl or Cmd + Enter. The checker doesn’t run it.</small>
+        <p id="lesson"></p>
+        <div id="verdict" aria-live="polite" hidden></div>
       </div>
       <div id="evidence">
         <div class="line tools">
           <strong>Scenario tree</strong>
           <span id="path-count" class="end" aria-live="polite">Checking paths</span>
         </div>
-        <div id="scenario-tree" aria-label="Ruby decisions" hidden></div>
+        <small>Click any outcome to trace how Blood reached it or where it stops.
+          Click a condition to find it in the Ruby.</small>
+        <div id="path-trace" hidden>
+          <div class="line"><strong id="trace-title"></strong><button id="clear-trace" class="end">Clear trace</button></div>
+          <div id="trace-steps" aria-live="polite"></div>
+        </div>
+        <div id="scenario-tree" role="group" aria-label="Ruby decisions" hidden></div>
         <div id="proof-state" role="status"></div>
-        <p id="lesson"></p>
-        <div id="verdict" aria-live="polite" hidden></div>
-        <small>Select a condition to highlight its source. Blood checks each method
-          separately. “Impossible” rules out an outcome. “Possible” means the model
-          allows it, not that a test covered it. At a join, the next check includes all incoming paths.</small>
-        <details id="report" hidden>
-          <summary>Full compiler output</summary>
-          <pre></pre>
-        </details>
+        <small>Each method starts independently. Possible means the model allows
+          that outcome, not that a test reached it. At a join, results cover all
+          incoming paths. A trace shows one route through the model.</small>
+      </div>
+      <div id="report" hidden>
+        <div class="line tools">Full compiler output<button class="end" data-copy="proof-output">Copy proof</button></div>
+        <pre id="proof-output"></pre>
       </div>
     </article>
     <article id="install">
@@ -128,23 +135,24 @@
           aria-label="A capsule opens to reveal tumbling red blood cells"
         ></canvas>
         <p>
-          The development build includes the compiler, the Blood toolchain
+          The native package includes the compiler, the Blood toolchain
           and <a href="#hirb">hirb</a>, an interactive Ruby console.
         </p>
         <a href="install.sh">Read the installer</a>
       </div>
       <div>
         <div class="line tools">
-          Terminal · requires Nix<button class="end" data-copy="cmd">Copy commands</button>
+          Terminal · latest published binary<button class="end" data-copy="cmd">Copy commands</button>
         </div>
         <pre id="cmd">
-curl -fsSL https://hgb.dev/install.sh | sh -s -- --source
-export PATH="$HOME/.hgb/bin:$PATH"</pre
+curl -fsSL https://hgb.dev/install.sh | sh &amp;&amp;
+export PATH="$HOME/.hgb/bin:$PATH" &amp;&amp;
+hgb --version</pre
         >
         <small
-          >Install <a href="https://nixos.org/download/">Nix</a> first. This
-          builds the latest source from GitHub. Add the export line to your
-          shell profile to keep hgb on your path.</small
+          >Requires a <a href="https://github.com/elcuervo/hgb/releases">published release</a>.
+          The installer checks the archive’s SHA-256 before switching versions.
+          Add the export line to your shell profile to keep hgb on your path.</small
         >
         <small
           ><b>Apple Silicon</b> · macOS 15+ with Xcode Command Line Tools<br /><b
@@ -236,14 +244,15 @@ hgb fib.rb -o fib
           <div class="switcher" role="group" aria-label="Compiler explorer">
             <div>
               <h3>Graph</h3>
-              <a href="viewer/graph.png"
-                ><img
-                  src="viewer/graph.png"
-                  loading="lazy"
-                  width="1120"
-                  height="740"
-                  alt="Expression graph: the condition n &lt; 2 leads to either n or fib(n - 1) + fib(n - 2)."
-              /></a>
+              <svg class="flow-chart" viewBox="0 0 460 246" role="img" aria-label="Fibonacci splits at n less than two. The base case returns n, otherwise add two calls.">
+                <path d="M230 48 V63 Q230 72 220 72 H88 Q78 72 78 82 V104 M230 48 V63 Q230 72 240 72 H302 Q312 72 312 82 V104 M312 146 V162 Q312 172 302 172 H216 Q206 172 206 182 V198 M312 146 V162 Q312 172 322 172 H382 Q392 172 392 182 V198"/>
+                <g transform="translate(230 27)"><rect x="-68" y="-20" width="136" height="41" rx="7"/><text>n &lt; 2</text></g>
+                <text class="edge" x="108" y="91">true</text><text class="edge" x="347" y="91">false</text>
+                <g transform="translate(78 125)" class="leaf"><rect x="-64" y="-21" width="128" height="42" rx="7"/><text>return n</text></g>
+                <g transform="translate(312 125)"><rect x="-64" y="-21" width="128" height="42" rx="7"/><text>+</text></g>
+                <g transform="translate(206 219)" class="leaf"><rect x="-65" y="-21" width="130" height="42" rx="7"/><text>fib(n − 1)</text></g>
+                <g transform="translate(392 219)" class="leaf"><rect x="-65" y="-21" width="130" height="42" rx="7"/><text>fib(n − 2)</text></g>
+              </svg>
               <p>
                 The guard on line 2 splits the calculation into two paths.
                 Return <code>n</code> for 0 or 1. Otherwise, add two recursive
@@ -252,14 +261,14 @@ hgb fib.rb -o fib
             </div>
             <div>
               <h3>Tokens</h3>
-              <a href="viewer/tokens.png"
-                ><img
-                  loading="lazy"
-                  src="viewer/tokens.png"
-                  width="1120"
-                  height="740"
-                  alt="The token stream starts with def, the method name fib, and the parameter list."
-              /></a>
+              <div class="token-map" aria-label="Tokens on line 2">
+                <code>return<small>Return · 2:3</small></code>
+                <code>n<small>Name · 2:10</small></code>
+                <code>if<small>If · 2:12</small></code>
+                <code>n<small>Name · 2:15</small></code>
+                <code>&lt;<small>Lt · 2:17</small></code>
+                <code>2<small>Number · 2:19</small></code>
+              </div>
               <p>
                 The lexer splits the source into tokens. Each one carries a line
                 and column so hgb can point back to the Ruby that produced it.
@@ -267,14 +276,13 @@ hgb fib.rb -o fib
             </div>
             <div>
               <h3>Syntax tree</h3>
-              <a href="viewer/tree.png"
-                ><img
-                  loading="lazy"
-                  src="viewer/tree.png"
-                  width="1120"
-                  height="740"
-                  alt="Parsed nodes for the guard, the parameter reads, the two calls and the sum."
-              /></a>
+              <pre class="stage-code"><span>Def</span> fib(<b>#0</b>)
+└─ Return <b>#14</b> · If
+   ├─ test  <b>#4</b>  n &lt; 2
+   ├─ then  <b>#1</b>  Read #0
+   └─ else  <b>#13</b> Plus
+      ├─ <b>#8</b>  fib(n - 1)
+      └─ <b>#12</b> fib(n - 2)</pre>
               <p>
                 The parser connects uses of <code>n</code> to the parameter. The
                 two calls on line 4 become the left and right sides of an
@@ -283,14 +291,12 @@ hgb fib.rb -o fib
             </div>
             <div>
               <h3>Types</h3>
-              <a href="viewer/types.png"
-                ><img
-                  loading="lazy"
-                  src="viewer/types.png"
-                  width="1120"
-                  height="740"
-                  alt="Inferred types: n is an Integer, the comparison returns bool and fib returns Integer."
-              /></a>
+              <dl class="stage-values">
+                <dt>fib(20)</dt><dd>Integer → Integer</dd>
+                <dt>n &lt; 2</dt><dd>bool</dd>
+                <dt>return n</dt><dd>Integer</dd>
+                <dt>fib(n - 1) + fib(n - 2)</dt><dd>Integer</dd>
+              </dl>
               <p>
                 The call <code>fib(20)</code> gives hgb an integer argument.
                 Both paths return integers, so hgb infers
@@ -299,14 +305,13 @@ hgb fib.rb -o fib
             </div>
             <div>
               <h3>Blood</h3>
-              <a href="viewer/blood.png"
-                ><img
-                  loading="lazy"
-                  src="viewer/blood.png"
-                  width="1120"
-                  height="740"
-                  alt="Generated Blood: rb_fib checks the range before calling bounded0, which reads a precomputed series."
-              /></a>
+              <pre class="stage-code"><span>priv fn</span> bounded0(n: <b>i64</b>) -&gt; <b>i64</b> {
+    <span>if</span> n &lt; 2 { <span>return</span> n }
+    SERIES_0[(n - 2).to_u64()]
+}</pre>
+              <label class="fib-control">Inspect the lookup · <output id="fib-index"></output>
+                <input id="fib-input" type="range" min="0" max="63" value="20" aria-label="Fibonacci input" />
+              </label>
               <p>
                 For inputs from 0 to 63, hgb proves the sum fits in 64 bits. The
                 generated Blood uses a lookup table instead of recursing.
@@ -314,14 +319,12 @@ hgb fib.rb -o fib
             </div>
             <div>
               <h3>Proof</h3>
-              <a href="viewer/proof.png"
-                ><img
-                  loading="lazy"
-                  src="viewer/proof.png"
-                  width="1120"
-                  height="740"
-                  alt="Blood verify allows both outcomes of n less than 2. The type check passes."
-              /></a>
+              <div class="stage-split">
+                <code>return n if n &lt; 2</code>
+                <div><b>n &lt; 2</b>possible · n = 1</div>
+                <div><b>n ≥ 2</b>possible · n = 2</div>
+              </div>
+              <div class="line">4 states · 4 edges · 0 excluded</div>
               <p>
                 The model starts each method independently, so both outcomes
                 are possible. Run <code>hgb --proof FILE.rb</code> to see
@@ -331,14 +334,15 @@ hgb fib.rb -o fib
             </div>
             <div>
               <h3>Passes</h3>
-              <a href="viewer/passes.png"
-                ><img
-                  loading="lazy"
-                  src="viewer/passes.png"
-                  width="1120"
-                  height="740"
-                  alt="AOT decisions for Fibonacci, including the bounded recurrence and inlined scalar arguments."
-              /></a>
+              <pre class="stage-code"><span>Ruby</span>   fib(n - 1) + fib(n - 2)
+  │
+  ├─ <b>0 ≤ n ≤ 63</b>  →  bounded0(n)
+  │
+  └─ <b>recursive case</b>
+     let t8  = rb_fib(<b>(v0 - 1i64)</b>)
+     let t12 = rb_fib(<b>(v0 - 2i64)</b>)
+     t8 + t12</pre>
+              <div class="line">11 source nodes emitted inline</div>
               <p>
                 Follow each decision back to Ruby. The compiler emits
                 <code>n - 1</code> and <code>n - 2</code> directly in the
@@ -347,14 +351,11 @@ hgb fib.rb -o fib
             </div>
             <div>
               <h3>Model lab</h3>
-              <a href="viewer/model.png"
-                ><img
-                  loading="lazy"
-                  src="viewer/model.png"
-                  width="1120"
-                  height="740"
-                  alt="Model lab: two diagrams compare Ruby precedence with a forced left-to-right evaluation."
-              /></a>
+              <div class="stage-split model-split">
+                <code>1 + 2 * 2</code>
+                <div>Ruby<b>1 + (2 * 2)</b>1 + 4 = 5</div>
+                <div>Left to right<b>(1 + 2) * 2</b>3 * 2 = 6</div>
+              </div>
               <p>
                 Ruby evaluates <code>1 + 2 * 2</code> as 5. Folding left to
                 right gives 6. This separate experiment checks 628 arithmetic
@@ -363,14 +364,9 @@ hgb fib.rb -o fib
             </div>
           </div>
           <p class="note">
-            Open any image at full size, or
-            <a
-              href="https://github.com/elcuervo/hgb/blob/main/docs/guides/compiler-inspection.md"
-              >run the viewer</a
-            >
-            from a checkout on Apple Silicon:<br /><code
-              >nix run .#viewer -- site/viewer/fib.rb</code
-            >
+            To inspect the same
+            <a href="viewer/fib.rb">fib.rb</a> with the installed compiler, run
+            <code>hgb --inspect fib.rb --optimizations</code>.
           </p>
       </div>
     </article>
@@ -455,9 +451,9 @@ hgb fib.rb -o fib
         <span class="label">Ruby console / Blood interpreter</span>
         <h2>Try <em>hirb.</em></h2>
         <p>
-          Run the example, then try <code>twice(7)</code> or <code>_ + 1</code>.
-          The Blood interpreter remembers your methods and stores the last
-          result in <code>_</code>.
+          Enter Ruby at the prompt. Try <code>n = 21</code>, then <code>n * 2</code>.
+          Use <code>_</code> for the last result and the arrow keys for history.
+          Blocks continue until you enter <code>end</code>.
         </p>
         <small>
           Only run code you trust. Files stay in memory. The console can’t read
@@ -466,20 +462,31 @@ hgb fib.rb -o fib
           <a href="#proof">proof checker</a>.
         </small>
       </div>
-      <div>
+      <div class="console">
         <div class="line tools">
-          <label for="source">Ruby input</label>
-          <button class="end" id="reset">Reset session</button>
+          <strong>hirb</strong>
+          <span id="session" role="status">Ready</span>
+          <button id="clear-console" class="end">Clear</button>
+          <button id="reset">Reset</button>
         </div>
-        <textarea id="source" rows="4" spellcheck="false" autocapitalize="off" autocomplete="off" maxlength="16384">def twice(n)
-  n * 2
-end
-twice(21)</textarea>
-        <div class="line">
-          <button id="run-hirb" class="primary">Run Ruby</button>
-          <span id="session" role="status">Ctrl / Cmd + Enter</span>
+        <div id="terminal">
+          <div id="transcript" role="log" aria-label="hirb output" aria-live="polite"></div>
+          <form id="prompt">
+            <pre id="paste-preview" hidden></pre>
+            <label for="source">hirb&gt;</label>
+            <input id="source" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send" maxlength="16384" aria-label="Ruby command" />
+            <button id="run-hirb" type="submit">Enter</button>
+          </form>
         </div>
-        <pre id="transcript" role="log" aria-label="hirb output" tabindex="0">hirb&gt; </pre>
+        <div class="line tools" id="console-examples">
+          Try
+          <button data-ruby="n = 21">n = 21</button>
+          <button data-ruby="def twice(n)&#10;  n * 2&#10;end&#10;twice(7)">Define twice</button>
+          <button data-ruby="_ + 1">_ + 1</button>
+          <button data-ruby=":help">:help</button>
+        </div>
+        <small>Time measures the interpreter call, including console I/O, not the download.
+          Clear keeps your variables. Reset stops a running command and starts a new session.</small>
       </div>
     </article>
     <footer id="docs">

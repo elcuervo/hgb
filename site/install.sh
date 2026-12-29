@@ -1,12 +1,11 @@
 #!/bin/sh
-# Install a release or explicitly build the development version with Nix.
+# Install the precompiled archive for this host from a release or local directory.
 set -eu
 
 die() { echo "hgb: $*" >&2; exit 1; }
 
 install_hgb() {
-    usage='usage: sh install.sh [RELEASE_DIRECTORY | --version vMAJOR.MINOR.PATCH | --source]'
-    source_build=no
+    usage='usage: sh install.sh [RELEASE_DIRECTORY | --version vMAJOR.MINOR.PATCH]'
     releases=https://github.com/elcuervo/hgb/releases
     base=$releases/latest/download
     directory=
@@ -14,7 +13,6 @@ install_hgb() {
         0) ;;
         1)
             case $1 in
-                --source) source_build=yes ;;
                 ''|-*) die "$usage" ;;
                 *) directory=$1 ;;
             esac
@@ -41,15 +39,6 @@ install_hgb() {
     mkdir -p "$root/versions"
     if [ -e "$root/bin" ] && [ ! -L "$root/bin" ]; then
         die "refusing to replace $root/bin"
-    fi
-    if [ "$source_build" = yes ]; then
-        command -v nix >/dev/null || die 'the source build needs Nix: https://nixos.org/download/'
-        nix --extra-experimental-features 'nix-command flakes' build --refresh \
-            --out-link "$root/versions/source" github:elcuervo/hgb#hgb
-        ln -sfn versions/source/bin "$root/bin"
-        echo "Installed the development build of hgb and hirb. Add this line to your shell profile:"
-        echo 'export PATH="$HOME/.hgb/bin:$PATH"'
-        return
     fi
     stage=$(mktemp -d "$root/.install.XXXXXXXX")
     trap 'rm -rf "$stage"' EXIT

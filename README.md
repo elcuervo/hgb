@@ -15,14 +15,14 @@ gem install hgb
 hgb --version
 ```
 
-Or build the development version with [Nix](https://nixos.org/download/):
+Or install the latest published binary directly:
 
 ```sh
-curl -fsSL https://hgb.dev/install.sh | sh -s -- --source
+curl -fsSL https://hgb.dev/install.sh | sh
 export PATH="$HOME/.hgb/bin:$PATH"
 ```
 
-Add the `export` line to your shell profile. Prefer a precompiled package? The [installer](site/install.sh) also supports [published releases and offline archives](docs/development.md#precompiled-packages) without Nix.
+Add the `export` line to your shell profile. The [installer](site/install.sh) also supports [pinned versions and offline archives](docs/development.md#precompiled-packages).
 
 **Apple Silicon** · macOS 15+ with Xcode Command Line Tools  
 **Linux** · glibc on x86-64 or arm64 with Clang 16+ and LTO support
@@ -64,7 +64,7 @@ A possible outcome is one the model allows, not one a test ran. Even an excluded
 
 ### Inside the compiler
 
-[![The Passes view highlights the Ruby comparison and shows the exact Blood emitted for it.](site/viewer/passes.png)](https://hgb.dev/#viewer)
+[Explore the eight compiler stages and step through the Fibonacci lookup.](https://hgb.dev/#viewer)
 
 `hgb --inspect fib.rb --optimizations` explains the rewrites. `hgb --proof fib.rb` reports branch exclusions and type errors without running the file. [Open the native viewer ↗](docs/guides/compiler-inspection.md)
 

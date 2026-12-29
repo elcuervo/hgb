@@ -9,14 +9,14 @@ priv layer NoEntropy: std.sys.Random {
 
 // Flat triples of UTF-8 byte offsets and token kind keep the wire format small.
 @derive(std.Json)
-priv struct ProofView { proof: str, decisions: Vec<hgb.ProofDecision>, spans: Vec<u64> = [] }
+priv struct ProofView { proof: str, decisions: Vec<hgb.ProofDecision>, traces: Vec<hgb.ProofStep>, spans: Vec<u64> = [] }
 
 priv fn proof() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let bytes = std.bytes.Bytes.new()
     while std.sys.Stdio.read_in(mut bytes)? != 0 {}
     let source = std.bytes.Bytes.into_str(move bytes) catch { std.Malformed { .. } => return 2 }
     let result = hgb.check_proof(source, true)
-    let view = ProofView { proof: move result.proof, decisions: move result.decisions }
+    let view = ProofView { proof: move result.proof, decisions: move result.decisions, traces: move result.traces }
     for t in result.syntax {
         view.spans.push(t.start)
         view.spans.push(t.end)

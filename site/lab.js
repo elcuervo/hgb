@@ -16,7 +16,7 @@ function tool(mode, receive) {
   }
   function send(source) {
     if (!worker) {
-      worker = new Worker("blood-worker.js?v=3");
+      worker = new Worker("blood-worker.js?v=4");
       worker.onmessage = ({ data }) => finish(data);
       worker.onerror = () => finish({ error: "The browser worker could not start." });
     }
@@ -27,32 +27,106 @@ function tool(mode, receive) {
 }
 
 const source = $("#source"), run = $("#run-hirb"), session = $("#session"), log = $("#transcript");
-let fresh = true;
-const hirb = tool("h", ({ text, done, error }) => {
-  run.disabled = false;
-  source.readOnly = false;
+const terminal = $("#terminal"), prompt = $("#prompt label"), preview = $("#paste-preview");
+const history = [], snippets = [...document.querySelectorAll("[data-ruby]")];
+let position = 0, draft = "", fresh = true, submitted = "";
+function setCommand(text) {
+  const split = text.lastIndexOf("\n") + 1;
+  preview.hidden = !split;
+  preview.textContent = text.slice(0, split);
+  source.value = text.slice(split);
+  source.setSelectionRange(source.value.length, source.value.length);
+  terminal.scrollTop = terminal.scrollHeight;
+}
+function busy(active) {
+  run.disabled = source.readOnly = active;
+  for (const button of snippets) button.disabled = active;
+}
+function appendOutput(text, timing) {
+  const row = document.createElement("pre");
+  row.textContent = text.trimEnd();
+  if (timing) {
+    const time = document.createElement("span");
+    time.textContent = timing;
+    row.prepend(time);
+  }
+  log.append(row);
+  while (log.childElementCount > 200) log.firstChild.remove();
+}
+const hirb = tool("h", ({ text, done, error, elapsed }) => {
+  busy(false);
   if (error) {
-    session.textContent = `${error} Session ended.`;
-    fresh = true;
+    appendOutput(`${prompt.textContent} ${submitted}\n${error}`);
+    session.textContent = "Session ended.";
+  } else {
+    // The interpreter emits the next prompt when it suspends on stdin.
+    const next = done ? "" : text.endsWith("... ") ? "... " : "hirb> ";
+    const output = text.slice(0, text.length - next.length);
+    const time = elapsed === 0 ? "below timer resolution" : `${Number(elapsed.toPrecision(3))} ms`;
+    appendOutput((fresh ? "" : `${prompt.textContent} `) + output, next === "... " ? "" : time);
+    session.textContent = done ? "Exited · Enter to restart" : next === "... " ? "Continuing" : "Ready";
+    prompt.textContent = next.trim();
+  }
+  fresh = !!error || done;
+  if (fresh) prompt.textContent = "hirb>";
+  terminal.scrollTop = terminal.scrollHeight;
+});
+function submitRuby(text) {
+  if (run.disabled || !text.trim()) return;
+  if (text.length > 16384) {
+    session.textContent = "Input exceeds 16,384 characters.";
     return;
   }
-  log.textContent = ((fresh ? "" : log.textContent) + text).slice(-65536);
-  log.scrollTop = log.scrollHeight;
-  fresh = done;
-  source.value = "";
-  source.focus({ preventScroll: true });
-  session.textContent = done ? "Session ended. Run to start again." : "Ctrl / Cmd + Enter";
-});
-run.onclick = () => {
-  run.disabled = source.readOnly = true;
+  if (history.at(-1) !== text) history.push(text);
+  if (history.length > 200) history.shift();
+  position = history.length;
+  submitted = text;
+  busy(true);
   session.textContent = "Running…";
-  hirb.send(source.value);
+  setCommand("");
+  source.focus({ preventScroll: true });
+  hirb.send(text);
+}
+$("#prompt").onsubmit = event => {
+  event.preventDefault();
+  submitRuby(preview.textContent + source.value);
+};
+for (const button of snippets) button.onclick = () => submitRuby(button.dataset.ruby);
+source.onkeydown = event => {
+  if (event.isComposing || source.readOnly) return;
+  if (event.key === "Escape") {
+    position = history.length;
+    setCommand("");
+  } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+    event.preventDefault();
+    if (position === history.length) draft = preview.textContent + source.value;
+    position = Math.max(0, Math.min(history.length, position + (event.key === "ArrowUp" ? -1 : 1)));
+    setCommand(history[position] ?? draft);
+  }
+};
+source.onpaste = event => {
+  const text = event.clipboardData.getData("text/plain").replace(/\r\n?/g, "\n");
+  if (!text.includes("\n")) return;
+  event.preventDefault();
+  const value = preview.textContent + source.value.slice(0, source.selectionStart) + text + source.value.slice(source.selectionEnd);
+  setCommand(value.replace(/\n$/, ""));
+};
+terminal.onclick = () => {
+  if (getSelection().isCollapsed) source.focus({ preventScroll: true });
+};
+$("#clear-console").onclick = () => {
+  log.replaceChildren();
+  source.focus({ preventScroll: true });
 };
 $("#reset").onclick = () => {
   hirb.stop();
-  run.disabled = source.readOnly = false;
+  busy(false);
   fresh = true;
-  log.textContent = "hirb> ";
+  prompt.textContent = "hirb>";
+  history.length = position = 0;
+  draft = submitted = "";
+  setCommand("");
+  log.replaceChildren();
   session.textContent = "Session reset.";
   source.focus({ preventScroll: true });
 };
@@ -82,6 +156,26 @@ puts release(true, false)`,
       'Line 2 filters out every unreviewed build. On line 3, reviewed is already truthy, so || never reads signed. release(true, false) returns "publish" instead of "hold".',
       'With &&, every reviewed build reaches the signature check. The impossible skip is harmless now: the first guard already guarantees review.',
       'Drop the redundant review check. release(true, false) now returns "hold". Test (false, true) for "draft" and (true, true) for "publish".',
+    ],
+  },
+  {
+    file: "alerts.rb",
+    question: "Alerts default to on. A user explicitly saved false. Why are they still receiving email?",
+    ruby: step => `def alerts(locked, setting)
+  return "off" if locked
+  if ${step ? "setting.nil? || setting" : "setting || true"}
+    "send"
+  else
+    "off"
+  end
+end
+puts alerts(false, false)`,
+    line: 3,
+    labels: { 2: ['"off"', ""], 3: ['"send"', '"off"'] },
+    operand: step => step ? "setting" : "true",
+    lessons: [
+      'Ruby’s || uses the fallback for false as well as nil. The lock still works, so a test of a locked account passes. For an unlocked account the "off" branch is impossible.',
+      'Default only when the value is nil. alerts(false, false) now returns "off". A missing setting still opts in. Test false separately from nil.',
     ],
   },
   {
@@ -252,7 +346,7 @@ function highlight(spans) {
   syncScroll();
 }
 function selectDecision(decision, button) {
-  const { line, offset, reason } = decision;
+  const { line, offset } = decision;
   tree.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", false);
   button.setAttribute("aria-pressed", true);
   overlay.querySelector(".decision")?.classList.remove("decision");
@@ -266,17 +360,62 @@ function selectDecision(decision, button) {
   if (token && (token.offsetLeft < editor.scrollLeft || token.offsetLeft + token.offsetWidth > editor.scrollLeft + editor.clientWidth)) {
     editor.scrollLeft = Math.max(0, token.offsetLeft - editor.clientWidth / 2);
   }
-  state.textContent = `L${line} · ${reason === "unknown test" ? "Both outcomes are possible." : reason}`;
+}
+function clearTrace() {
+  $("#path-trace").hidden = true;
+  $("#trace-steps").replaceChildren();
+  tree.querySelectorAll(".traced").forEach(row => row.classList.remove("traced"));
+  tree.querySelector('[aria-current="step"]')?.removeAttribute("aria-current");
+}
+$("#clear-trace").onclick = clearTrace;
+
+// Follow captured model states, not the nesting used for layout. At a join
+// the witness for a later test may arrive from either of its predecessors.
+function traceOutcome(target, byId, traces, parent, rows) {
+  clearTrace();
+  let stop = target;
+  while (!stop.possible && !stop.other.possible && parent.get(stop.from.id)) {
+    stop = parent.get(stop.from.id);
+  }
+  const route = [];
+  let cursor = stop.possible ? stop.trace : traces[stop.other.trace - 1]?.previous;
+  while (cursor) {
+    const { decision, yes, previous } = traces[cursor - 1];
+    const site = byId.get(decision);
+    route.push(yes ? site.yes : site.no);
+    cursor = previous;
+  }
+  route.reverse();
+  if (!stop.possible) route.push(stop);
+  $("#trace-title").textContent = target.possible ? "One possible path" :
+    stop !== target ? `Blocked at L${stop.from.line} before L${target.from.line}` :
+    stop.other.possible ? `Impossible at L${stop.from.line}` : "Unreachable decision";
+  const steps = $("#trace-steps");
+  for (const arm of route) {
+    arm.button.classList.add("traced");
+    const button = document.createElement("button");
+    button.textContent = `L${arm.from.line} ${arm.label} ${arm.value || ""}`.trim();
+    button.classList.toggle("blocked", !arm.possible);
+    button.onclick = () => selectDecision(arm.from, rows.get(arm.from.id));
+    steps.append(button);
+  }
+  target.button.setAttribute("aria-current", "step");
+  $("#path-trace").hidden = false;
+  selectDecision(stop.from, rows.get(stop.from.id));
 }
 
 // Choose one parent per decision, preferring a possible route. A shared
 // continuation or a loop links back to its row instead of duplicating paths.
-function drawTree(decisions) {
+function drawTree(decisions, traces) {
   const lines = editor.value.split("\n");
   const roots = decisions.filter(d => d.entry);
   const rows = new Map();
   const parent = new Map(roots.map(d => [d.id, null]));
   const byId = new Map(decisions.map(d => [d.id, d]));
+  traces.forEach(({ decision, yes }, i) => {
+    const site = byId.get(decision);
+    (yes ? site.yes : site.no).trace ??= i + 1;
+  });
   const queue = [...roots], deferred = [];
   function attach(arm) {
     if (!arm.next || parent.has(arm.next)) return;
@@ -307,6 +446,7 @@ function drawTree(decisions) {
 
   const guided = version !== null;
   const outcomes = guided ? (version === 2 && current.fixed ? current.fixed : current.labels) : {};
+  const operand = typeof current.operand === "function" ? current.operand(version) : current.operand;
   const focus = guided && queue.find(d =>
     (!current.line || current.line === d.line) && (!current.kind || current.kind === d.kind));
   const active = focus || decisions.find(d => !d.yes.possible || !d.no.possible) || roots[0];
@@ -320,7 +460,10 @@ function drawTree(decisions) {
     const button = tag("button", lines[d.line - 1].trim());
     button.prepend(tag("span", `L${d.line} · ${d.kind}`));
     button.setAttribute("aria-pressed", false);
-    button.onclick = () => selectDecision(d, button);
+    button.onclick = () => {
+      clearTrace();
+      selectDecision(d, button);
+    };
     rows.set(d.id, button);
   }
   for (const d of queue) {
@@ -328,17 +471,31 @@ function drawTree(decisions) {
     const branch = container ? container.container : fragment;
     if (!container) branch.append(tag("strong", d.entry ? d.scope : `${d.scope} · unreachable`));
     const list = document.createElement("ul");
-    branch.append(rows.get(d.id), list);
+    const why = tag("div", d.reason === "unknown test" ? "Both outcomes are possible." : d.reason);
+    why.className = "proof-reason";
+    branch.append(rows.get(d.id), why, list);
     const logical = d.kind === "&&" || d.kind === "||";
     const labels = outcomes[d.line];
     [d.yes, d.no].forEach((arm, index) => {
       const item = document.createElement("li");
       item.classList.toggle("impossible", !arm.possible);
       const row = document.createElement("div");
+      row.className = "outcome";
+      const action = document.createElement("button");
       const verb = arm.label === "rhs" ? "evaluate" : arm.label;
-      row.append(tag("span", verb));
-      const label = logical ? guided && current.operand : labels?.[index];
-      if (label) row.append(tag("code", label));
+      const label = logical ? guided && operand : labels?.[index];
+      action.append(tag("span", verb));
+      if (label) action.append(tag("code", label));
+      else if (!arm.next && verb !== "exit") action.append(tag("code", "end"));
+      const status = arm.possible ? "possible" : "impossible";
+      action.append(tag("b", status));
+      action.setAttribute("aria-label", `Trace L${d.line} ${d.kind}: ${verb} ${label || ""} · ${status}`);
+      arm.from = d;
+      arm.other = index ? d.yes : d.no;
+      arm.button = action;
+      arm.value = label;
+      action.onclick = () => traceOutcome(arm, byId, traces, parent, rows);
+      row.append(action);
       if (arm.next && parent.get(arm.next) !== arm && arm.possible) {
         const next = byId.get(arm.next);
         const link = tag("button", `→ L${next.line} ${next.kind}`);
@@ -347,10 +504,7 @@ function drawTree(decisions) {
           rows.get(next.id).click();
         };
         row.append(link);
-      } else if (!arm.next && !label && arm.label !== "exit") {
-        row.append(tag("code", "end"));
       }
-      row.append(tag("b", arm.possible ? "possible" : "impossible"));
       item.append(row);
       list.append(item);
       arm.container = item;
@@ -358,11 +512,12 @@ function drawTree(decisions) {
   }
   tree.replaceChildren(fragment);
   tree.hidden = false;
+  state.textContent = "";
   selectDecision(active, rows.get(active.id));
   $("#lesson").textContent = guided ? current.lessons[version] : "";
 }
 
-const proof = tool("p", ({ proof: text, spans, decisions, error }) => {
+const proof = tool("p", ({ proof: text, spans, decisions, traces, error }) => {
   check.disabled = false;
   $("#path-count").textContent = "Blood verify";
   if (error) {
@@ -376,7 +531,7 @@ const proof = tool("p", ({ proof: text, spans, decisions, error }) => {
   if (decisions.length) {
     const excluded = decisions.reduce((n, d) => n + !d.yes.possible + !d.no.possible, 0);
     $("#path-count").textContent = `${excluded} of ${2 * decisions.length} outcomes impossible`;
-    drawTree(decisions);
+    drawTree(decisions, traces);
   } else {
     state.textContent = paths.split("\n")[0];
   }
@@ -393,6 +548,7 @@ const proof = tool("p", ({ proof: text, spans, decisions, error }) => {
 });
 function invalidate() {
   proof.cancel();
+  clearTrace();
   check.disabled = false;
   tree.hidden = report.hidden = verdict.hidden = true;
   tree.replaceChildren();
@@ -432,14 +588,12 @@ presets.forEach((button, i) => {
   };
 });
 cases.forEach((button, i) => { button.onclick = () => selectCase(examples[i]); });
-for (const [field, action] of [[source, run], [editor, check]]) {
-  field.onkeydown = (event) => {
-    if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
-      event.preventDefault();
-      action.click();
-    }
-  };
-}
+editor.onkeydown = (event) => {
+  if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+    event.preventDefault();
+    check.click();
+  }
+};
 const lazyCheck = new IntersectionObserver(([entry]) => {
   if (!entry.isIntersecting) return;
   lazyCheck.disconnect();

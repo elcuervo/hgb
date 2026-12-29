@@ -299,6 +299,7 @@ priv fn path_reason(p: Program, source: str, id: u64, yes: bool, no: bool, cause
 priv struct PathAnalysis {
     roots: Vec<u64> = []
     steps: Vec<PathEdges> = []
+    traces: Vec<ProofStep> = []
     sites: Vec<PathSite> = []
     reached: Vec<bool> = []
     causes: Vec<u64> = []
@@ -310,6 +311,37 @@ priv struct PathAnalysis {
 priv enum PathSearch { Complete(PathAnalysis), Incomplete(str) }
 
 priv fn analyze_paths(p: Program, options: verify.ExploreOptions) -> PathSearch {
+    explore_paths(p, options, false)
+}
+
+// Space enumerates states breadth first. Propagate the first incoming trace
+// to each full cursor, not just its pc: two paths can arrive at the same
+// condition carrying different facts. Only decision outcomes need a link.
+priv struct PathTraces {
+    markers: Vec<u64> = []
+    incoming: Map<PathCursor, u64> = Map.new()
+    actions: Vec<bool> = []
+    steps: Vec<ProofStep> = []
+}
+
+priv fn record_path(mut t: PathTraces, m: PathModel, s: PathCursor) {
+    if s.pc == 0 { return }
+    let previous = match t.incoming.get_cloned(s) { .Some(id) => id, .None => 0u64 }
+    let decision = t.markers[s.pc]
+    if decision != 0 {
+        t.steps.push(ProofStep { previous, decision, yes: s.pc == decision })
+        previous = t.steps.len()
+    }
+    t.actions.clear()
+    verify.Model.actions(m, s, mut t.actions)
+    for action in t.actions {
+        if verify.Model.step(m, s, action) is .Some(next) && next.pc != 0 && t.incoming.get_cloned(next) is .None {
+            t.incoming.insert(next, previous)
+        }
+    }
+}
+
+priv fn explore_paths(p: Program, options: verify.ExploreOptions, capture: bool) -> PathSearch {
     let m = PathModel {}
     path_scope(mut m, p, p.main, 0)
     for f in p.functions {
@@ -330,9 +362,18 @@ priv fn analyze_paths(p: Program, options: verify.ExploreOptions) -> PathSearch 
     }
     let reached = Vec.filled(spec.model.states.len(), false)
     let causes = Vec.filled(spec.model.states.len(), 0u64)
+    let traces = PathTraces {}
+    if capture {
+        traces.markers = Vec.filled(spec.model.states.len(), 0u64)
+        for site in spec.model.sites {
+            traces.markers[site.arms.yes] = site.arms.yes
+            traces.markers[site.arms.no] = site.arms.yes
+        }
+    }
     for i in 0..run.space.states_len() {
         let .Some(s) = run.space.get_cloned(i) else { continue }
         reached[s.pc] = true
+        if capture { record_path(mut traces, spec.model, s) }
         let edge = spec.model.states[s.pc]
         if edge.rule is .Test(slot, mask, _) && slot == s.slot && s.line != 0 {
             let arm = if (s.values & mask) == 0 { edge.no } else { edge.yes }
@@ -347,7 +388,7 @@ priv fn analyze_paths(p: Program, options: verify.ExploreOptions) -> PathSearch 
     }
     .Complete(PathAnalysis { sites: move spec.model.sites, reached: move reached, causes: move causes, excluded,
         states: run.space.states_len(), transitions: run.space.generated_edges(),
-        roots: move spec.model.roots, steps: move spec.model.states })
+        roots: move spec.model.roots, steps: move spec.model.states, traces: move traces.steps })
 }
 
 priv fn path_cause(paths: PathAnalysis, site: PathSite) -> u64 {
@@ -398,8 +439,8 @@ priv fn decision_targets(paths: PathAnalysis) -> Vec<u64> {
     ids
 }
 
-priv fn path_evidence(p: Program, source: str, options: verify.ExploreOptions, records: bool, mut decisions: Vec<ProofDecision>) -> str {
-    let search = analyze_paths(p, options)
+priv fn path_evidence(p: Program, source: str, options: verify.ExploreOptions, records: bool, mut view: Snapshot) -> str {
+    let search = explore_paths(p, options, records)
     let paths = match move search {
         .Incomplete(reason) => return move reason,
         .Complete(result) => move result,
@@ -422,7 +463,7 @@ priv fn path_evidence(p: Program, source: str, options: verify.ExploreOptions, r
         if records {
             let row = "$loc  $scope  $kind: $a $left, $b $right ($reason)\n"
             let id = site.arms.yes
-            decisions.push(ProofDecision {
+            view.decisions.push(ProofDecision {
                 id, entry: targets[paths.roots[site.scope]] == id, scope: move scope,
                 line: site.at.line, column: site.at.column, offset: site.at.start, kind: move kind, reason: move reason,
                 yes: ProofArm { label: move a, possible: yes, next: targets[paths.steps[id].yes] },
@@ -452,9 +493,10 @@ priv fn path_evidence(p: Program, source: str, options: verify.ExploreOptions, r
     }
     out.push("\n")
     path_semantics(mut out)
+    view.traces = move paths.traces
     out
 }
 
-priv fn path_report(p: Program, source: str, records: bool, mut decisions: Vec<ProofDecision>) -> str {
-    path_evidence(p, source, .{ name: "folded Ruby paths", max_states: .Some(50_000) }, records, mut decisions)
+priv fn path_report(p: Program, source: str, records: bool, mut view: Snapshot) -> str {
+    path_evidence(p, source, .{ name: "folded Ruby paths", max_states: .Some(50_000) }, records, mut view)
 }

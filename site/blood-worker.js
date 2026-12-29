@@ -53,7 +53,7 @@ async function run(request) {
   output = "";
   if (!api || request.mode === "p") {
     // A proof needs fresh memory, not another download on every slider step.
-    compiled ??= await WebAssembly.compileStreaming(fetch("wasm/browser.wasm?v=3"));
+    compiled ??= await WebAssembly.compileStreaming(fetch("wasm/browser.wasm?v=4"));
     mode = request.mode;
     started = false;
     status = 0;
@@ -68,16 +68,18 @@ async function run(request) {
   const source = mode === "h" ? request.source.replace(/\n?$/, "\n") : request.source;
   input = encoder.encode(started ? source : mode + source);
   if (stack) api.asyncify_start_rewind(stack);
+  const start = performance.now();
   try {
     api._start();
   } catch (error) {
     if (error !== exit) throw error;
   }
+  const elapsed = performance.now() - start;
   const waiting = api.asyncify_get_state() === 1;
   if (waiting) api.asyncify_stop_unwind();
   if (status === 2) throw new Error("Blood could not read the source or write the result.");
   const text = output + decoder.decode();
-  postMessage(mode === "p" ? JSON.parse(text) : { text, done: !waiting });
+  postMessage(mode === "p" ? JSON.parse(text) : { text, done: !waiting, elapsed });
 }
 
 onmessage = ({ data }) => {

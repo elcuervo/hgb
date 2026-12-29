@@ -11,6 +11,7 @@ pub struct Snapshot {
     pub error_line: u64 = 0
     pub proof: str = ""
     pub decisions: Vec<ProofDecision> = []
+    pub traces: Vec<ProofStep> = []
     pub changes: str = ""
     pub folded: u64 = 0
     pub inlined: u64 = 0
@@ -28,6 +29,10 @@ pub struct ProofDecision {
 
 @derive(std.Json)
 pub struct ProofArm { pub label: str, pub possible: bool, pub next: u64 }
+
+/// One-based links share prefixes. Zero starts a trace at a method entry.
+@derive(Copy, std.Json)
+pub struct ProofStep { pub previous: u64, pub decision: u64, pub yes: bool }
 
 @derive(Copy, Eq)
 pub enum Tone { Keyword, Literal, Operator, Name }
@@ -307,7 +312,7 @@ priv fn inspect_stages(source: str, graph: bool, mode: InspectionMode, opts: Pas
         for id in 0..p.nodes.len() { snapshot.nodes.push(describe(p, source, id)) }
     }
     fold(mut p)?
-    snapshot.proof = path_report(p, source, mode == .Records, mut snapshot.decisions)
+    snapshot.proof = path_report(p, source, mode == .Records, mut snapshot)
     for id in 0..snapshot.nodes.len() {
         if !snapshot.nodes[id].inputs.is_empty() && p.nodes[id].expr is .Integer(n) {
             snapshot.nodes[id].folded = .Some(n)
