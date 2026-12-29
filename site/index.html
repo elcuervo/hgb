@@ -1,304 +1,414 @@
 <!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#11100e">
-  <title>hgb (hemoglobin) — a fast native Ruby compiler</title>
-  <meta name="description" content="hgb compiles a subset of Ruby to native binaries. Explore the compiler and compare speed, binary size and peak memory against Spinel across 75 programs.">
-  <link rel="icon" href="cell.svg" type="image/svg+xml">
-  <link rel="preload" href="barlow-condensed.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="style.css">
-  <script defer src="site.js"></script>
-</head>
-<body id="top">
-  <header>
-    <a class="brand" href="#top"><img src="hgb.svg" width="68" height="42" alt="hgb"><span>hemoglobin</span></a>
-    <nav aria-label="Main">
-      <a href="#benchmarks">Benchmarks</a>
-      <a href="#viewer">Compiler</a>
-      <a href="#examples">Ruby</a>
-      <a href="#install">Install</a>
-      <a href="#docs">Docs</a>
-      <a class="github" href="https://github.com/elcuervo/hgb">
-        <svg width="18" height="18" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0a8 8 0 0 0-2.53 15.59c.4.07.55-.17.55-.38v-1.49c-2.23.48-2.7-1.08-2.7-1.08-.36-.93-.89-1.17-.89-1.17-.72-.49.06-.48.06-.48.8.06 1.22.82 1.22.82.72 1.22 1.87.87 2.33.66.07-.51.28-.86.51-1.06-1.78-.2-3.65-.9-3.65-3.96 0-.88.31-1.59.82-2.15-.08-.2-.35-1.02.08-2.12 0 0 .67-.22 2.2.82a7.7 7.7 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.43 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.08-1.87 3.75-3.66 3.95.29.25.54.74.54 1.49v2.32c0 .21.15.46.55.38A8 8 0 0 0 8 0Z"/></svg>GitHub
-      </a>
-    </nav>
-    <button id="motion" hidden>
-      <span>Pause motion</span>
-    </button>
-  </header>
-  <main>
-    <section class="hero" aria-labelledby="title">
-      <div class="poster">
-        <h1 id="title"><img src="teeth.svg" width="624" height="401" alt="Ruby with teeth!"></h1>
-        <div class="print" aria-hidden="true">
-          <svg class="blast" viewBox="0 0 700 660" fill="currentColor">
-            <path d="M327 174 376 69 395 155 564 15 493 175 632 127 531 221 703 185 546 295 692 327 548 371 706 510 528 448 553 555 452 479 479 632 389 511 324 671 294 489 164 629 200 489 35 545 146 425 7 414 151 352 46 312 168 296 4 111 231 216 188 20 309 159 299 72Z"/>
-          </svg>
-          <img width="1400" height="1400" src="riot.webp" alt="" fetchpriority="high">
-          <svg class="noise" viewBox="0 0 700 660" fill="currentColor">
-            <path d="M93 42 51 73 154 142 131 102 217 159 114 57 125 88ZM613 461 711 538 666 526 720 603 672 619 624 508 667 529ZM111 440 7 485 50 486 -1 537 90 474 61 475Z"/>
-            <path fill="#fff6df" d="M527 46 501 117 560 57 533 130 512 122 465 173 504 94 513 102Z"/>
-            <path d="M237 8 249 44 244 46 216 15ZM278 1 275 30 266 4ZM83 237 19 209 17 220ZM586 413 711 441 714 472ZM592 422 675 473 667 481ZM116 534 48 638 23 632ZM112 561 95 645 79 646Z"/>
-            <g class="spark"><path fill="#fff6df" d="M344 244 347 301 404 311 347 315 334 374 336 316 277 308 336 305Z"/></g>
-          </svg>
-        </div>
-        <div class="pitch">
-          <p><strong>hgb</strong> compiles a typed subset of Ruby into fast, standalone native binaries. Written in <a href="https://blood-lang.org/">Blood</a>. No Ruby runtime required.</p>
-          <div class="actions">
-            <a href="#install" class="primary">Get hgb <span aria-hidden="true">↓</span></a>
-            <a href="#benchmarks">See benchmarks <span aria-hidden="true">↘</span></a>
-          </div>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>hgb — Write Ruby. Drip Blood.</title>
+    <link rel="icon" href="cell.svg" type="image/svg+xml" />
+    <meta name="theme-color" content="#080506" />
+    <meta
+      name="description"
+      content="Compile a subset of Ruby to native executables with hgb, an experimental ahead-of-time compiler written in Blood."
+    />
+    <link rel="stylesheet" href="style.css" />
+    <script defer src="site.js"></script>
+  </head>
+  <body>
+    <main id="top">
+      <header>
+        <img class="logo" src="hgb.svg" alt="hgb" /><span>HEMOGLOBIN</span
+        ><a class="end" href="#install">Install</a
+        ><a href="#benchmarks">Benchmarks</a
+        ><a class="extra" href="https://github.com/elcuervo/hgb/tree/main/docs"
+          >Docs</a
+        ><a href="https://github.com/elcuervo/hgb">GitHub ↗</a>
+      </header>
+      <canvas
+        width="560"
+        height="480"
+        aria-label="Red blood cells orbiting a black hole"
+      ></canvas>
+      <div class="hero">
+        <span class="label">Ahead-of-time compiler · Built in Blood</span>
+        <h1>
+          Write Ruby.<br /><em
+            >Drip Blood.<span id="baseline"></span
+            ><canvas aria-hidden="true" id="drops"></canvas
+          ></em>
+        </h1>
+        <p>
+          hgb compiles a subset of Ruby into standalone native executables. You
+          don’t need Ruby to build or run them.
+        </p>
+        <div class="actions">
+          <a class="primary" href="#install">Install hgb ↓</a
+          ><a href="#build">See an example</a>
         </div>
       </div>
-    </section>
-
-    <div class="tape" aria-hidden="true">
-      <div class="track"><div><b>Ruby in</b><b>Native out</b><b>Written in Blood</b><b>Open source</b><b>No Ruby runtime</b></div></div>
-    </div>
-
-    <section class="row" id="benchmarks">
+      <div class="line bar">
+        <span>01 / Hemoglobin</span
+        ><button class="end" id="collapse">Collapse ↯</button
+        ><button id="pause">Pause Ⅱ</button>
+      </div>
+    </main>
+    <article id="install">
       <div>
-        <p class="eyebrow">75 Ruby programs / Native builds</p>
-        <h2>hgb <span>vs.</span> Spinel</h2>
-        <p>Across <a href="https://github.com/matz/spinel/tree/955e161b4b8b7ddd0b366c81505caae6a6588631/benchmark">Spinel’s benchmark suite</a>, hgb ran <strong>2.13× as fast</strong> by geometric mean. hgb was faster on 55 programs. Spinel was faster on 20.</p>
-        <p>hgb produced smaller binaries on all 75 and used less peak memory on 69. The biggest exception was <code>bm_ao_render</code>: <strong>183.4 MiB</strong> for hgb versus <strong>2.4 MiB</strong> for Spinel.</p>
-        <p>Both compilers matched CRuby’s standard output on every program.</p>
-        <a href="https://github.com/elcuervo/hgb/blob/main/docs/performance.md">Method and caveats</a> · <a href="native.csv" download>Download CSV</a>
-      </div>
-      <div>
-        <div class="measure-head">
-          <h3>Head to head</h3>
-          <select aria-label="Benchmark program" hidden><option>All 75 programs</option></select>
-        </div>
-        <div class="chart" aria-live="polite" aria-atomic="true">
-          <figure>
-            <figcaption>Sum of median run times</figcaption>
-            <div><b>hgb</b><i style="--length:29.47%"></i><samp>710.4 ms</samp></div>
-            <div><b>Spinel</b><i style="--length:100%"></i><samp>2,410.8 ms</samp></div>
-          </figure>
-          <figure>
-            <figcaption>Median binary size</figcaption>
-            <div><b>hgb</b><i style="--length:41.03%"></i><samp>148.3 KiB</samp></div>
-            <div><b>Spinel</b><i style="--length:100%"></i><samp>361.4 KiB</samp></div>
-          </figure>
-          <figure>
-            <figcaption>Median peak memory (RSS)</figcaption>
-            <div><b>hgb</b><i style="--length:84.33%"></i><samp>1.77 MiB</samp></div>
-            <div><b>Spinel</b><i style="--length:100%"></i><samp>2.09 MiB</samp></div>
-          </figure>
-        </div>
-        <p class="note">Apple M5 Pro · Blood 0.0.25 · Spinel 2026.12.22.1 · 3 warmups and 15 timed launches per binary. Times include startup, not compilation. Six pairs were within 5%.</p>
-        <details>
-          <summary>Where did the memory go?</summary>
-          <p>A template loop builds thousands of pages but keeps only a few. hgb now reclaims temporary pages and their buffers after each iteration, unless an older array keeps a reference.</p>
-          <p>In a separate 10,000-page test, hgb’s peak RSS fell from <strong>28.72 to 1.89 MiB</strong>. On the full input, hgb used 2.36 MiB and Spinel used 22.67 MiB.</p>
-        </details>
-        <details>
-          <summary>What about Artichoke?</summary>
-          <p>In a separate three-program run, <a href="https://github.com/artichoke/artichoke">Artichoke</a> read and interpreted Ruby on each launch. hgb compiled ahead of time. Both matched CRuby’s output.</p>
-          <table>
-            <caption>Median time per launch</caption>
-            <thead><tr><th>Ruby input</th><th>hgb native</th><th>Artichoke CLI</th></tr></thead>
-            <tbody>
-              <tr><th scope="row">hello.rb</th><td>1.11 ms</td><td>5.59 ms</td></tr>
-              <tr><th scope="row">fib.rb</th><td>1.60 ms</td><td>5.84 ms</td></tr>
-              <tr><th scope="row">loop.rb</th><td>1.08 ms</td><td>81.97 ms</td></tr>
-            </tbody>
-          </table>
-          <p class="note">Apple M5 Pro · 15 runs · <a href="https://github.com/artichoke/nightly/releases/tag/nightly-2025-11-03">Artichoke nightly 2025-11-03</a>. hgb recognizes the recurrence in <code>loop.rb</code> and skips most iterations. That gap is specific to this program.</p>
-        </details>
-      </div>
-    </section>
-
-    <section id="viewer" class="explorer">
-      <div class="section-head">
-        <h2>Inside <span>hgb</span></h2>
-        <a href="https://github.com/elcuervo/hgb/blob/main/docs/guides/compiler-inspection.md">Native viewer guide</a>
-      </div>
-      <p>Follow <a href="viewer/fib.rb">fib.rb</a> from Ruby to Blood. Pick a stage or play the tour of hgb’s native viewer.</p>
-      <button id="tour" class="tour" hidden>Play tour</button>
-      <span id="tour-status" role="status"></span>
-      <div class="switcher" role="group" aria-label="Compiler explorer">
-        <div>
-          <h3>Graph</h3>
-          <p>The guard on line 2 splits the calculation into two paths. Return <code>n</code> for 0 or 1. Otherwise, add two recursive calls.</p>
-          <a href="viewer/graph.png"><img src="viewer/graph.png" width="1120" height="740" alt="Expression graph: the condition n &lt; 2 leads to either n or fib(n - 1) + fib(n - 2)."></a>
-        </div>
-        <div>
-          <h3>Tokens</h3>
-          <p>The lexer splits the source into tokens. Each one carries a line and column so hgb can point back to the Ruby that produced it.</p>
-          <a href="viewer/tokens.png"><img loading="lazy" src="viewer/tokens.png" width="1120" height="740" alt="The token stream starts with def, the method name fib, and the parameter list."></a>
-        </div>
-        <div>
-          <h3>Syntax tree</h3>
-          <p>The parser connects uses of <code>n</code> to the parameter. The two calls on line 4 become the left and right sides of an addition.</p>
-          <a href="viewer/tree.png"><img loading="lazy" src="viewer/tree.png" width="1120" height="740" alt="Parsed nodes for the guard, the parameter reads, the two calls and the sum."></a>
-        </div>
-        <div>
-          <h3>Types</h3>
-          <p>The call <code>fib(20)</code> gives hgb an integer argument. Both return paths produce an integer, so hgb infers <code>fib(Integer) → Integer</code>.</p>
-          <a href="viewer/types.png"><img loading="lazy" src="viewer/types.png" width="1120" height="740" alt="Inferred types: n is an Integer, the comparison returns bool and fib returns Integer."></a>
-        </div>
-        <div>
-          <h3>Blood</h3>
-          <p>For inputs from 0 to 63, hgb proves the sum fits in 64 bits. The generated Blood uses a lookup table instead of recursing.</p>
-          <a href="viewer/blood.png"><img loading="lazy" src="viewer/blood.png" width="1120" height="740" alt="Generated Blood: rb_fib checks the range before calling bounded0, which reads a precomputed series."></a>
-        </div>
-        <div class="lab">
-          <h3>Model lab</h3>
-          <p>A separate experiment checks precedence. Ruby evaluates <code>1 + 2 * 2</code> as 5. Folding left to right gives 6. Blood checks 628 arithmetic cases, not the whole compiler.</p>
-          <a href="viewer/model.png"><img loading="lazy" src="viewer/model.png" width="1120" height="740" alt="Model lab: two diagrams compare Ruby precedence with a forced left-to-right evaluation."></a>
-        </div>
-      </div>
-      <div class="viewer-foot">
-        <p>Click the image for full size. On Apple Silicon, run the interactive viewer from a checkout:</p>
-        <code>nix run .#viewer -- site/viewer/fib.rb</code>
-      </div>
-    </section>
-
-    <section class="row" id="examples">
-      <div>
-        <h2>Write Ruby</h2>
-        <p>hgb infers types from method calls. Add a <code>#:</code> comment to declare a signature. Ruby ignores it. hgb checks it even if nobody calls the method.</p>
-        <a href="https://github.com/elcuervo/hgb/tree/main/examples">Browse the examples</a>
-      </div>
-      <div class="switcher" role="group" aria-label="Ruby examples">
-        <div>
-          <h3>Type hints</h3>
-          <div class="example">
-            <pre><code><span>#: (Integer) -&gt; Integer</span>
-<b>def</b> twice(n) = n * <em>2</em>
-
-puts twice(<em>21</em>)</code></pre>
-            <pre><samp><span>$ ./twice</span>
-42</samp></pre>
-          </div>
-          <p class="note">hgb emits <code>priv fn rb_twice(arg0: i64) -&gt; i64</code>. Pass <code>"21"</code> instead and <code>hgb --check twice.rb</code> reports:</p>
-          <pre class="diagnostic">twice.rb:4:12: incompatible types: Integer and String</pre>
-        </div>
-        <div>
-          <h3>Recursion</h3>
-          <div class="example">
-            <pre><code><b>def</b> fib(n)
-  <b>return</b> n <b>if</b> n &lt; <em>2</em>
-
-  fib(n - <em>1</em>) + fib(n - <em>2</em>)
-<b>end</b>
-
-puts fib(<em>20</em>)</code></pre>
-            <pre><samp><span>$ ./fib</span>
-6765</samp></pre>
-          </div>
-          <p class="note">See why hgb can replace these recursive calls with a lookup: <code>hgb --inspect fib.rb --optimizations</code>.</p>
-        </div>
-        <div>
-          <h3>Collections</h3>
-          <div class="example">
-            <pre><code>orders = [<em>1</em>, <em>2</em>, <em>3</em>, <em>4</em>]
-orders &lt;&lt; <em>5</em>
-
-price = <em>2</em>
-puts orders.last * price
-puts orders.sum { |qty| qty * price }</code></pre>
-            <pre><samp><span>$ ./arrays</span>
-10
-30</samp></pre>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section id="install" class="row">
-      <div>
-        <h2>Get hgb</h2>
-        <p>Start with a checkout until the <a href="https://github.com/elcuervo/hgb/releases">first release</a>. Prebuilt packages include Blood and the <code>hirb</code> interpreter.</p>
-        <a href="https://github.com/elcuervo/hgb/blob/main/docs/development.md#precompiled-packages">Platforms and requirements</a>
-      </div>
-      <div class="switcher" role="group" aria-label="Get started">
-        <div>
-          <h3>From source</h3>
-          <div class="terminal">
-            <pre><code>git clone <span>https://github.com/elcuervo/hgb</span>
-cd hgb
-nix develop -c blood build hgb.main -o hgb
-./hgb --inspect examples/fib.rb</code></pre>
-            <button class="copy" hidden aria-label="Copy source build commands">copy</button>
-          </div>
-          <p class="note">Use Nix with flakes for the development toolchain. In a checkout, run <code>./hgb</code> instead of <code>hgb</code>.</p>
-        </div>
-        <div>
-          <h3>Package</h3>
-          <div class="terminal">
-            <pre><code>repo=<span>https://github.com/elcuervo/hgb</span>
-url=$repo/releases/latest/download
-curl -fsSL "$url/install.sh" | sh
-export PATH="$HOME/.hgb/bin:$PATH"</code></pre>
-            <button class="copy" hidden aria-label="Copy package install commands">copy</button>
-          </div>
-          <p class="note">For published releases. Native builds need Clang 16+ with LTO on glibc Linux (x86-64 or arm64), or Xcode Command Line Tools on Apple Silicon macOS 15+.</p>
-        </div>
-        <div>
-          <h3>First build</h3>
-          <div class="terminal">
-            <pre><code>echo <span>'puts "Hello from hgb!"'</span> &gt; hello.rb
-hgb hello.rb -o hello
-./hello</code></pre>
-            <button class="copy" hidden aria-label="Copy first build commands">copy</button>
-          </div>
-          <p class="note">Run in a new directory after installation. Leave off <code>-o hello</code> to read the generated Blood.</p>
-        </div>
-        <div>
-          <h3>hirb</h3>
-          <div class="terminal">
-            <pre><samp><span>$ hirb</span>
-hirb&gt; name = "Ruby"
-=&gt; "Ruby"
-hirb&gt; "Hello, #{name}!"
-=&gt; "Hello, Ruby!"</samp></pre>
-          </div>
-          <p class="note">Run <code>hgb hirb</code> to try trusted expressions in the interpreter. Use <code>:reset</code> to clear the session or <code>exit</code> to quit. Check compilation separately with <code>hgb --check</code>.</p>
-        </div>
-      </div>
-    </section>
-
-    <section class="row" id="docs">
-      <div>
-        <h2>Field notes</h2>
-        <p>Start with the supported Ruby subset. Each method has one concrete signature, and classes have fixed fields. Rails support is experimental.</p>
+        <span class="label">02 / Install</span>
+        <h2>Get <em>hgb.</em></h2>
+        <canvas
+          width="448"
+          height="262"
+          role="img"
+          aria-label="A capsule opens to reveal tumbling red blood cells"
+        ></canvas>
+        <p>
+          The package includes hgb, the matching Blood toolchain, and hirb for
+          interactive Ruby sessions.
+        </p>
+        <a href="https://github.com/elcuervo/hgb/releases"
+          >Download a release ↗</a
+        >
       </div>
       <div>
-        <div class="guides">
-          <a href="https://github.com/elcuervo/hgb/blob/main/docs/ruby-subset.md">Ruby subset</a>
-          <a href="https://github.com/elcuervo/hgb/blob/main/docs/guides/compiler-inspection.md">Compiler inspection</a>
-          <a href="https://github.com/elcuervo/hgb/blob/main/docs/plans/compiler-optimizations.md">Optimization plan</a>
-          <a href="https://github.com/elcuervo/hgb/blob/main/docs/guides/differential-testing.md">Compare with CRuby</a>
-          <a href="https://github.com/elcuervo/hgb/blob/main/docs/guides/ruby-projects.md">Ruby projects</a>
-          <a href="https://github.com/elcuervo/hgb/blob/main/docs/guides/rails.md">Rails</a>
+        <div class="line tools">
+          Terminal<button class="end" data-copy="cmd">Copy commands</button>
         </div>
-        <details id="wasm">
-          <summary>Try a WebAssembly build</summary>
-          <p>The compiled <a href="https://github.com/elcuervo/hgb/blob/main/bench/programs/loop.rb">loop.rb</a> function runs in your browser. hgb combines powers of the multiplier to skip ahead.</p>
-          <form id="run" hidden>
-            <label for="steps">Steps (0 to 4,000,000)</label>
-            <div class="controls">
-              <input id="steps" type="number" inputmode="numeric" min="0" max="4000000" value="4000000" required>
-              <button type="submit">Run Wasm</button>
+        <pre id="cmd">
+curl -fsSL https://github.com/elcuervo/hgb/releases/latest/download/install.sh | sh
+export PATH="$HOME/.hgb/bin:$PATH"</pre
+        >
+        <small
+          >Add the export line to your shell profile to keep hgb on your
+          path.</small
+        >
+        <small
+          ><b>Apple Silicon</b> · macOS 15+ with Xcode Command Line Tools<br /><b
+            >Linux</b
+          >
+          · glibc on x86-64 or arm64 with Clang 16+ and LTO</small
+        >
+        <a
+          href="https://github.com/elcuervo/hgb/blob/main/docs/development.md#precompiled-packages"
+          >Manual installation ↗</a
+        >
+      </div>
+    </article>
+    <article id="build">
+      <div>
+        <span class="label">03 / First build</span>
+        <h2>One source.<br /><em>Two architectures.</em></h2>
+        <canvas
+          width="448"
+          height="262"
+          role="img"
+          aria-label="Twisting fibers pass through a series of compression rings"
+        ></canvas>
+        <p>
+          Save the Ruby code as <code>fib.rb</code>. hgb infers the types and
+          generates Blood source. The Blood compiler builds a native executable
+          for your machine.
+        </p>
+        <p>
+          Build on ARM64 with Apple Silicon macOS or Linux, or on x86-64 with
+          Linux. Run the same commands on each platform.
+        </p>
+        <a href="#viewer">Open the compiler viewer ↓</a>
+      </div>
+      <div>
+        <div class="line tools">
+          fib.rb<button class="end" data-copy="ruby">Copy Ruby</button>
+        </div>
+        <pre id="ruby"><span class=red>def</span> fib(n)
+  <span class=red>return</span> n if n &lt; 2
+  fib(n - 1) + fib(n - 2)
+<span class=red>end</span>
+
+puts fib(20)</pre>
+        <div class="line tools">
+          Terminal<button class="end" data-copy="run">Copy commands</button>
+        </div>
+        <pre id="run">
+hgb fib.rb -o fib
+./fib</pre
+        >
+        <code>→ 6765</code
+        ><small
+          >Curious about the intermediate code? Run
+          <code>hgb fib.rb</code> without <code>-o</code> to print the generated
+          Blood.</small
+        >
+        <details id="viewer">
+          <summary>Inside the compiler</summary>
+          <p>
+            Follow <a href="viewer/fib.rb">fib.rb</a> from Ruby to Blood in the
+            native viewer.
+          </p>
+          <button id="tour" hidden>Play tour</button>
+          <div class="line tools" id="stages"></div>
+          <div class="switcher" role="group" aria-label="Compiler explorer">
+            <div>
+              <h3>Graph</h3>
+              <a href="viewer/graph.png"
+                ><img
+                  src="viewer/graph.png"
+                  loading="lazy"
+                  width="1120"
+                  height="740"
+                  alt="Expression graph: the condition n &lt; 2 leads to either n or fib(n - 1) + fib(n - 2)."
+              /></a>
+              <p>
+                The guard on line 2 splits the calculation into two paths.
+                Return <code>n</code> for 0 or 1. Otherwise, add two recursive
+                calls.
+              </p>
             </div>
-            <output for="steps" aria-live="polite"></output>
-          </form>
-          <p id="wasm-status">The reference run returned <code>111912599</code> after 4,000,000 steps.</p>
-          <p class="note">Blood 0.0.25 · <a href="wasm/loop.wasm" download>Wasm function</a>: 3,661 bytes, no imports. <a href="wasm/command.wasm" download>WASI command</a>: 15,622 bytes, two imports. <a href="wasm/loop.wasm.mjs" download>JavaScript binding</a> · <a href="https://github.com/elcuervo/hgb/blob/main/docs/guides/targets.md">Build both targets</a></p>
+            <div>
+              <h3>Tokens</h3>
+              <a href="viewer/tokens.png"
+                ><img
+                  loading="lazy"
+                  src="viewer/tokens.png"
+                  width="1120"
+                  height="740"
+                  alt="The token stream starts with def, the method name fib, and the parameter list."
+              /></a>
+              <p>
+                The lexer splits the source into tokens. Each one carries a line
+                and column so hgb can point back to the Ruby that produced it.
+              </p>
+            </div>
+            <div>
+              <h3>Syntax tree</h3>
+              <a href="viewer/tree.png"
+                ><img
+                  loading="lazy"
+                  src="viewer/tree.png"
+                  width="1120"
+                  height="740"
+                  alt="Parsed nodes for the guard, the parameter reads, the two calls and the sum."
+              /></a>
+              <p>
+                The parser connects uses of <code>n</code> to the parameter. The
+                two calls on line 4 become the left and right sides of an
+                addition.
+              </p>
+            </div>
+            <div>
+              <h3>Types</h3>
+              <a href="viewer/types.png"
+                ><img
+                  loading="lazy"
+                  src="viewer/types.png"
+                  width="1120"
+                  height="740"
+                  alt="Inferred types: n is an Integer, the comparison returns bool and fib returns Integer."
+              /></a>
+              <p>
+                The call <code>fib(20)</code> gives hgb an integer argument.
+                Both paths return integers, so hgb infers
+                <code>fib(Integer) → Integer</code>.
+              </p>
+            </div>
+            <div>
+              <h3>Blood</h3>
+              <a href="viewer/blood.png"
+                ><img
+                  loading="lazy"
+                  src="viewer/blood.png"
+                  width="1120"
+                  height="740"
+                  alt="Generated Blood: rb_fib checks the range before calling bounded0, which reads a precomputed series."
+              /></a>
+              <p>
+                For inputs from 0 to 63, hgb proves the sum fits in 64 bits. The
+                generated Blood uses a lookup table instead of recursing.
+              </p>
+            </div>
+            <div>
+              <h3>Model lab</h3>
+              <a href="viewer/model.png"
+                ><img
+                  loading="lazy"
+                  src="viewer/model.png"
+                  width="1120"
+                  height="740"
+                  alt="Model lab: two diagrams compare Ruby precedence with a forced left-to-right evaluation."
+              /></a>
+              <p>
+                Ruby evaluates <code>1 + 2 * 2</code> as 5. Folding left to
+                right gives 6. This separate experiment checks 628 arithmetic
+                cases, not the whole compiler.
+              </p>
+            </div>
+          </div>
+          <p class="note">
+            Open any image at full size, or
+            <a
+              href="https://github.com/elcuervo/hgb/blob/main/docs/guides/compiler-inspection.md"
+              >run the viewer</a
+            >
+            from a checkout on Apple Silicon:<br /><code
+              >nix run .#viewer -- site/viewer/fib.rb</code
+            >
+          </p>
         </details>
+        <div id="examples">
+          <details id="wasm">
+            <summary>Ruby in the browser</summary>
+            <p>
+              This function from
+              <a
+                href="https://github.com/elcuervo/hgb/blob/main/bench/programs/loop.rb"
+                >loop.rb</a
+              >
+              runs as WebAssembly. Each step depends on the last, but hgb
+              combines powers of the multiplier to skip ahead.
+            </p>
+            <pre><code><b>def</b> advance(n)
+  value = <em>1</em>
+  <b>while</b> n &gt; <em>0</em>
+    value = (value * <em>48271</em>) % <em>2147483647</em>
+    n -= <em>1</em>
+  <b>end</b>
+  value
+<b>end</b></code></pre>
+            <form id="demo" hidden>
+              <label for="steps">Steps (0 to 4,000,000)</label>
+              <div class="controls">
+                <input
+                  id="steps"
+                  type="number"
+                  inputmode="numeric"
+                  min="0"
+                  max="4000000"
+                  value="4000000"
+                  required
+                />
+                <button type="submit">Run Wasm</button>
+              </div>
+              <output for="steps" aria-live="polite"></output>
+            </form>
+            <p id="wasm-status" role="status">
+              The reference run returned <code>111912599</code> after 4,000,000
+              steps.
+            </p>
+            <details>
+              <summary>Builds and bindings</summary>
+              <p>
+                Blood 0.0.25.
+                <a href="wasm/loop.wasm" download>Wasm function</a>: 3,661
+                bytes, no imports.
+                <a href="wasm/command.wasm" download>WASI command</a>: 15,622
+                bytes, two imports.
+              </p>
+              <a href="wasm/loop.wasm.mjs" download>JavaScript binding</a> ·
+              <a
+                href="https://github.com/elcuervo/hgb/blob/main/docs/guides/targets.md"
+                >Build both targets</a
+              >
+            </details>
+          </details>
+        </div>
       </div>
-    </section>
-  </main>
-  <footer>
-    <a href="#top">Back to top</a>
-    <a href="https://github.com/elcuervo/hgb/blob/main/LICENSE">MIT license</a>
-    <a href="https://github.com/elcuervo/hgb/blob/main/SECURITY.md">Security</a>
-    <a href="https://github.com/elcuervo/hgb/blob/main/docs/development.md">Contribute</a>
-  </footer>
-</body>
+    </article>
+    <article id="benchmarks">
+      <div>
+        <span class="label">04 / Native benchmarks</span>
+        <h2><em>2.13×</em><br />as fast.</h2>
+        <canvas
+          width="448"
+          height="262"
+          role="img"
+          aria-label="Seventy-five ridges respond to the selected benchmark and metric"
+        ></canvas>
+        <p>
+          Across 75 programs, hgb ran faster than Spinel on 55 and produced
+          smaller executables on all 75. The headline is the geometric mean
+          speedup.
+        </p>
+        <small
+          >Apple M5 Pro · macOS arm64 · 15 timed runs per program. Timings
+          include startup and exclude compilation.</small
+        ><a href="https://github.com/elcuervo/hgb/blob/main/docs/performance.md"
+          >Read the methodology ↗</a
+        >
+        · <a href="native.csv">CSV</a>
+      </div>
+      <div id="results" hidden>
+        <div class="line tools">
+          <button aria-pressed="true">Time</button
+          ><button aria-pressed="false">Binary size</button
+          ><button aria-pressed="false">Peak memory</button>
+        </div>
+        <div id="dots"></div>
+        <small id="legend"></small>
+        <div class="line">
+          <select aria-label="Benchmark program"></select
+          ><span class="end" id="ratio"></span>
+        </div>
+        <br />
+        <div class="line">hgb<span class="end" id="va"></span></div>
+        <div class="track"><div class="red" id="ba"></div></div>
+        <div class="line">Spinel<span class="end" id="vb"></span></div>
+        <div class="track"><div id="bb"></div></div>
+      </div>
+    </article>
+    <article id="subset">
+      <div>
+        <span class="label">05 / Compatibility</span>
+        <h2>Which <em>Ruby?</em></h2>
+        <canvas
+          width="448"
+          height="262"
+          role="img"
+          aria-label="Blood vessels branch outward in a pulsing network"
+        ></canvas>
+        <p>
+          Start with a small program. Check it against the compiler before
+          building a binary.
+        </p>
+        <code>hgb --check fib.rb</code>
+      </div>
+      <div>
+        <details open>
+          <summary>Numbers, strings and collections</summary>
+          <p>
+            Use integers, floats, UTF-8 strings, arrays and string-keyed hashes.
+            Dynamic mixing of values is limited, and integer overflow behaves
+            differently from CRuby.
+          </p>
+        </details>
+        <details>
+          <summary>Methods and classes</summary>
+          <p>
+            Recursive methods and fixed-layout classes work. Initialize fields
+            up front. Inheritance, reopening classes and dynamically adding
+            fields are outside the supported subset.
+          </p>
+        </details>
+        <details>
+          <summary>Files and threads</summary>
+          <p>
+            Native programs can read UTF-8 files line by line and write text.
+            Threads support isolated work with explicit inputs. Workers cannot
+            share writes or perform I/O.
+          </p>
+        </details>
+        <a href="https://github.com/elcuervo/hgb/blob/main/docs/ruby-subset.md"
+          >Full Ruby subset ↗</a
+        >
+      </div>
+    </article>
+    <footer id="docs">
+      <button id="motion">Pause motion</button
+      ><a href="#top"><img class="logo" src="hgb.svg" alt="hgb" /></a
+      ><a href="#wasm">WebAssembly</a
+      ><a href="https://blood-lang.org/">Blood ↗</a
+      ><a href="https://github.com/elcuervo/hgb/tree/main/examples"
+        >Examples ↗</a
+      ><a href="https://github.com/elcuervo/hgb/tree/main/docs">Docs ↗</a
+      ><a class="end" href="#top">Back to top ↑</a>
+    </footer>
+    <canvas id="river" aria-hidden="true"></canvas>
+  </body>
 </html>
