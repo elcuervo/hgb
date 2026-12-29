@@ -1,6 +1,5 @@
 Package {
     name: "hgb"
-    version: "0.0.1"
     src: "src"
     entry: "hgb.main"
     caps: [.Env, .Fs, .Process, .Random, .Stdio]

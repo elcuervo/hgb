@@ -44,9 +44,16 @@
             echo "$out" > $out/.hgb-sdk
           '';
           workspace = lib.fileset.unions [
-            ./package.blood ./workspace.blood ./src ./viewer ./tools/web
+            ./VERSION ./package.blood ./workspace.blood ./src ./viewer ./tools/web
+            ./tools/release/release.rb
           ];
-          project = lib.fileset.toSource { root = ./.; fileset = workspace; };
+          sourcesForBuild = lib.fileset.toSource { root = ./.; fileset = workspace; };
+          project = pkgs.runCommand "hgb-sources" { } ''
+            cp -R ${sourcesForBuild} "$out"
+            cd "$out"
+            chmod u+w src
+            ${pkgs.ruby_4_0}/bin/ruby tools/release/release.rb prepare
+          '';
           checkedProject = lib.fileset.toSource {
             root = ./.;
             fileset = lib.fileset.unions [
@@ -80,8 +87,7 @@
           ];
           buildProgram = name: entry: clangStdenv.mkDerivation {
             pname = name;
-            version = builtins.head (builtins.match ''.*version: "([^"]+)".*''
-              (builtins.readFile ./package.blood));
+            version = lib.removeSuffix "\n" (builtins.readFile ./VERSION);
             src = project;
             nativeBuildInputs = [ blood pkgs.makeWrapper ];
             buildInputs = lib.optionals (name == "hgb-viewer") desktopInputs;
@@ -158,6 +164,7 @@
             shellHook = ''
               if [ -f workspace.blood ]; then
                 unset BLOOD_TOOLCHAIN
+                ruby tools/release/release.rb prepare || return 1
                 export HGB_RAILS_FRONTEND="$PWD/host/rails/extract.rb"
                 export HGB_RUNTIME_SRC="$PWD/src"
                 if [ ! -e pkg ]; then
@@ -181,6 +188,7 @@
             mkdir checkout
             cd checkout
             cp -R ${checkedProject}/. .
+            chmod u+w src
             cp -R ${sdk} pkg
             # Share compiler objects and identical native builds within this
             # sandbox only. Nix's default HOME is deliberately unwritable.

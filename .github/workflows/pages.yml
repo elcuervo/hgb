@@ -11,6 +11,8 @@ on:
       - 'tools/web/**'
       - 'flake.nix'
       - 'flake.lock'
+      - 'VERSION'
+      - 'tools/release/release.rb'
       - 'package.blood'
       - 'workspace.blood'
       - '.github/workflows/pages.yml'

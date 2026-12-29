@@ -65,9 +65,10 @@ gem_env=(env -i PATH="$work/gem-home/bin:${ruby%/*}:$system_path" HOME="$work/ge
 # Exercise a cold gem install from Ruby without the gem's executables on PATH.
 printf 'path: fib.rb\n' > .hgb.yml
 "${gem_env[@]}" PATH="$system_path" "$ruby" -rhgb -e '
+    abort "wrong Ruby API version" unless Hgb::VERSION == ARGV.fetch(0)
     result = Hgb.project
     abort "#{result.stdout}\n#{result.stderr}" unless result.success? && result.report.fetch("checked") == 1
-'
+' "$version"
 check_cli gem "${gem_env[@]}"
 
 # Check the two runtime dependencies that a regular native build won't touch.

@@ -53,7 +53,15 @@ gh run download RUN_ID --name hgb-linux-x86_64 --dir ./release-test
 bash tools/release/smoke.sh ./release-test
 ```
 
-Set the hgb version in `package.blood` and `hgb --version` together. The Nix package and native gems use the manifest version, **not** the Blood toolchain pin. Build and smoke-test before pushing the matching tag (`v0.0.1` for `0.0.1`). A mismatched tag or executable fails packaging.
+Change only [`VERSION`](../VERSION) for a release. The CLI, Nix packages, Ruby API (`Hgb::VERSION`) and all three native gems use it. The Blood toolchain pin is independent. Commit the version change, then build and smoke-test that commit before tagging it:
+
+```sh
+version=$(ruby tools/release/release.rb version) || exit 1
+bash tools/release/package.sh || exit 1
+git tag "v$version" && git push origin "v$version"
+```
+
+A mismatched tag or executable fails packaging. For prereleases, RubyGems normalizes the suffix (`-rc.1` becomes `.pre.rc.1`); the GitHub tag and CLI preserve the spelling in `VERSION`.
 
 GitHub drafts the release only after all three platforms pass. Review the archives and native gems before publishing the draft: publication makes the archives available to the installer and triggers the [RubyGems workflow](../.github/workflows/rubygem.yml). A push to `main` does not publish gems.
 
@@ -61,7 +69,7 @@ The workflow validates all three gems before requesting a short-lived token thro
 
 ## Enter the development shell
 
-Run `nix develop` from the repository root. It populates the ignored `pkg/` directory for `workspace.blood`; no global install or separate package fetch is needed. If the SDK changes, move `pkg/` aside and re-enter the shell.
+Run `nix develop` from the repository root. It populates the ignored `pkg/` directory for `workspace.blood` and generates `src/version.blood` from `VERSION`. After a version change, re-enter the shell or run `ruby tools/release/release.rb prepare` before a direct Blood build. If the SDK changes, move `pkg/` aside and re-enter the shell.
 
 ```sh
 nix develop

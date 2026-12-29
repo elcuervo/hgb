@@ -6,6 +6,8 @@ require 'rbconfig'
 require_relative 'hgb/config'
 
 module Hgb
+  VERSION = File.read(File.expand_path('../VERSION', __dir__)).chomp.freeze
+
   Result = Struct.new(:stdout, :stderr, :status) do
     def success?
       status.success?

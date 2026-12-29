@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT"
+ruby tools/release/release.rb prepare
 
 if [ -n "${HGB_BIN:-}" ]; then
   hgb_bin=$HGB_BIN
@@ -24,6 +25,7 @@ esac
 export HGB_RUNTIME_SRC=${HGB_RUNTIME_SRC:-"$ROOT/src"}
 export HGB_RAILS_FRONTEND=${HGB_RAILS_FRONTEND:-"$ROOT/host/rails/extract.rb"}
 
+printf 'hgb %s\n' "$(cat VERSION)" | diff -u - <("$hgb_bin" --version)
 blood check src/ viewer/ tools/web/
 blood lint --dead --entry hgb.main --entry viewer.main --entry web.main src/ viewer/ tools/web/
 

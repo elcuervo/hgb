@@ -11,6 +11,7 @@ on:
       - .github/workflows/rubygem.yml
       - flake.nix
       - flake.lock
+      - VERSION
       - package.blood
       - workspace.blood
       - src/**
@@ -55,7 +56,7 @@ jobs:
       - uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b # v1.353.0
         with:
           ruby-version: '3.4'
-      - name: Check release tag against package.blood
+      - name: Check release tag against VERSION
         run: ruby tools/release/release.rb version
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:

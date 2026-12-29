@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT"
+ruby tools/release/release.rb prepare
 
 HGB_BIN=${1:-${HGB_BIN:-}}
 if [ -z "$HGB_BIN" ]; then

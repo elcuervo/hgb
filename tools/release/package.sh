@@ -20,6 +20,7 @@ export PATH=/usr/bin:/bin
 export COPYFILE_DISABLE=1
 mkdir -p "$work"/{workspace,dist,home,hgb/bin,hgb/libexec/blood}
 cp -R package.blood workspace.blood src viewer "$work/workspace/"
+"$ruby_bin/ruby" tools/release/release.rb prepare "$work/workspace"
 mkdir "$work/workspace/tools"
 cp -R tools/web "$work/workspace/tools/"
 cp -R "$work/inputs/pkg/." "$work/workspace/pkg"

@@ -4,7 +4,7 @@ require "rubygems"
 
 module HgbRelease
   GEM_FILES = %w[
-    exe/hgb exe/hirb exe/launch.rb
+    VERSION exe/hgb exe/hirb exe/launch.rb
     lib/hgb.rb lib/hgb/config.rb lib/hgb/rake_task.rb
   ].freeze
   PLATFORMS = {
@@ -13,14 +13,13 @@ module HgbRelease
     "linux-x86_64" => "x86_64-linux"
   }.freeze
 
-  manifest = File.read(File.expand_path("../../package.blood", __dir__))
-  VERSION = manifest[/^\s*version:\s*"([^"]+)"/, 1]
-  unless VERSION&.match?(/\A\d+\.\d+\.\d+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?\z/)
-    abort "missing or invalid hgb version in package.blood"
+  VERSION = File.read(File.expand_path("../../VERSION", __dir__)).chomp.freeze
+  unless VERSION.match?(/\A(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?\z/)
+    abort "invalid hgb VERSION: expected MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-prerelease"
   end
   GEM_VERSION = Gem::Version.new(VERSION).to_s
   if ENV["GITHUB_REF_TYPE"] == "tag" && ENV["GITHUB_REF_NAME"] != "v#{VERSION}"
-    abort "release tag #{ENV['GITHUB_REF_NAME'].inspect} does not match package.blood (expected v#{VERSION})"
+    abort "release tag #{ENV['GITHUB_REF_NAME'].inspect} does not match VERSION (expected v#{VERSION})"
   end
   abort "hgb packaging requires Ruby 3.0+ on PATH" if Gem.ruby_version < Gem::Version.new("3.0")
 
@@ -60,6 +59,11 @@ if $PROGRAM_NAME == __FILE__
   case ARGV.shift
   when "version"
     puts HgbRelease::VERSION
+  when "prepare"
+    # Embed the version so a standalone compiler never reads the caller's VERSION.
+    path = File.join(ARGV.fetch(0, "."), "src/version.blood")
+    source = "namespace hgb\n\npriv const HGB_VERSION: str = \"#{HgbRelease::VERSION}\"\n"
+    File.write(path, source) unless File.exist?(path) && File.read(path) == source
   when "platform"
     platform = HgbRelease.platform(ARGV.fetch(0))
     abort "expected #{platform}, running on #{Gem::Platform.local}" unless Gem::Platform.new(platform) === Gem::Platform.local
@@ -75,6 +79,6 @@ if $PROGRAM_NAME == __FILE__
     expected = HgbRelease::PLATFORMS.keys.map { |host| HgbRelease.verify_package(directory, host) }
     abort "unexpected release gems" unless Dir.glob(File.join(directory, "*.gem")).sort == expected.sort
   else
-    abort "expected version, platform HOST, filename HOST, verify DIRECTORY HOST, installed HOST, or verify-all DIRECTORY"
+    abort "expected version, prepare [WORKSPACE], platform HOST, filename HOST, verify DIRECTORY HOST, installed HOST, or verify-all DIRECTORY"
   end
 end
