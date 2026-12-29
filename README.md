@@ -15,7 +15,7 @@ curl -fsSL https://github.com/elcuervo/hgb/releases/latest/download/install.sh |
 export PATH="$HOME/.hgb/bin:$PATH"
 ```
 
-Add the `export` line to your shell profile. The [installer](site/install.sh) checks the archive’s SHA-256 before extraction. [Manual installation ↗](docs/development.md#precompiled-packages)
+Add the `export` line to your shell profile. The [installer](site/install.sh) checks the archive’s SHA-256 before extraction. [Install a specific version or install offline ↗](docs/development.md#precompiled-packages)
 
 **Apple Silicon** · macOS 15+ with Xcode Command Line Tools  
 **Linux** · glibc on x86-64 or arm64 with Clang 16+ and LTO support

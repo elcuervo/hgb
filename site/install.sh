@@ -1,11 +1,32 @@
 #!/bin/sh
-# Run with no arguments for the latest release, or pass a local release directory.
+# Install the latest release, a tagged release, or a local release directory.
 set -eu
 
 die() { echo "hgb: $*" >&2; exit 1; }
 
 install_hgb() {
-    [ "$#" -le 1 ] || die 'usage: sh install.sh [RELEASE_DIRECTORY]'
+    usage='usage: sh install.sh [RELEASE_DIRECTORY | --version vMAJOR.MINOR.PATCH]'
+    releases=https://github.com/elcuervo/hgb/releases
+    base=$releases/latest/download
+    directory=
+    case $# in
+        0) ;;
+        1)
+            case $1 in
+                ''|-*) die "$usage" ;;
+                *) directory=$1 ;;
+            esac
+            ;;
+        2)
+            [ "$1" = --version ] || die "$usage"
+            case $2 in
+                *[!A-Za-z0-9.-]*) die "invalid release tag: $2" ;;
+                v[0-9]*) base=$releases/download/$2 ;;
+                *) die "invalid release tag: $2" ;;
+            esac
+            ;;
+        *) die "$usage" ;;
+    esac
     case $(uname -sm) in
         'Darwin arm64') host=macos-arm64 ;;
         'Linux x86_64') host=linux-x86_64 ;;
@@ -23,12 +44,12 @@ install_hgb() {
     trap 'rm -rf "$stage"' EXIT
     trap 'exit 1' HUP INT TERM
 
-    if [ "$#" -eq 1 ]; then
-        cp "$1/$file" "$1/$file.sha256" "$stage/"
+    if [ -n "$directory" ]; then
+        cp "$directory/$file" "$directory/$file.sha256" "$stage/"
     else
-        base=https://github.com/elcuervo/hgb/releases/latest/download
         for asset in "$file" "$file.sha256"; do
-            curl --proto '=https' --proto-redir '=https' -fsSL "$base/$asset" -o "$stage/$asset"
+            curl --proto '=https' --proto-redir '=https' -fsSL "$base/$asset" -o "$stage/$asset" ||
+                die "could not download $base/$asset"
         done
     fi
     cd "$stage"

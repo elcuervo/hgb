@@ -2,19 +2,47 @@ name: Release
 
 on:
   push:
-    tags: ['v*']
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-[0-9A-Za-z]*'
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - flake.nix
+      - flake.lock
+      - package.blood
+      - workspace.blood
+      - src/**
+      - viewer/**
+      - host/**
+      - examples/fib.rb
+      - tools/release/**
+      - site/install.sh
+      - LICENSE
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   package:
+    if: github.event.deleted != true
+    name: Package and test (${{ matrix.host }})
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.os }}
+        include:
+          - host: macos-arm64
+            runner: macos-15
+          - host: linux-x86_64
+            runner: ubuntu-24.04
+          - host: linux-arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -25,15 +53,22 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
       - name: Build and test the standalone distribution
+        env:
+          RELEASE_HOST: ${{ matrix.host }}
         run: bash tools/release/package.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: hgb-${{ matrix.os }}
-          path: build/release/
+          name: hgb-${{ matrix.host }}
+          path: |
+            build/release/install.sh
+            build/release/hgb-${{ matrix.host }}.tar.gz
+            build/release/hgb-${{ matrix.host }}.tar.gz.sha256
           if-no-files-found: error
+          compression-level: 0
+          overwrite: true
 
   draft:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: package
     runs-on: ubuntu-24.04
     permissions:
@@ -46,11 +81,26 @@ jobs:
         with:
           pattern: hgb-*
           path: dist
-          merge-multiple: true
       - name: Draft release for review
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          (cd dist && sha256sum -c hgb-{linux-arm64,linux-x86_64,macos-arm64}.tar.gz.sha256)
-          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes \
-            --title "hgb $GITHUB_REF_NAME" site/install.sh dist/*
+          if [[ "$GITHUB_REF_NAME" == *[!A-Za-z0-9.-]* ]]; then
+            echo "Invalid release tag: $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          assets=(site/install.sh)
+          for host in linux-arm64 linux-x86_64 macos-arm64; do
+            dir="dist/hgb-$host"
+            archive="hgb-$host.tar.gz"
+            cmp site/install.sh "$dir/install.sh"
+            (cd "$dir" && sha256sum "$archive" | cmp - "$archive.sha256")
+            assets+=("$dir/$archive" "$dir/$archive.sha256")
+          done
+          flags=(--verify-tag --draft --generate-notes)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            flags+=(--prerelease --latest=false)
+          fi
+          gh release create "$GITHUB_REF_NAME" "${flags[@]}" \
+            --title "hgb $GITHUB_REF_NAME" "${assets[@]}"

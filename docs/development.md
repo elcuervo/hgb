@@ -4,7 +4,15 @@ The Nix flake pins Blood 0.0.25, its standard library and matching package sourc
 
 ## Precompiled packages
 
-For regular use, [install hgb](../README.md#install) without Nix. The package contains the compiler, its private Blood distribution, the Rails host bridge and the sources required for profile builds. The optional viewer is separate. `--diff` and Ruby host modes still need Ruby.
+For regular use, [install hgb](../README.md#02--install) without Nix. The package contains the compiler, its private Blood distribution, the Rails host bridge and the sources required for profile builds. The optional viewer is separate. `--diff` and Ruby host modes still need Ruby.
+
+To pin a version, use a published tag (replace `v0.1.0` in both places):
+
+```sh
+curl -fsSL https://github.com/elcuervo/hgb/releases/download/v0.1.0/install.sh \
+  | sh -s -- --version v0.1.0
+export PATH="$HOME/.hgb/bin:$PATH"
+```
 
 For offline installation, download `install.sh`, the archive below and its matching `.sha256` file from the **same trusted [GitHub release](https://github.com/elcuervo/hgb/releases)** into a new directory. Run `sh install.sh .` there and add `export PATH="$HOME/.hgb/bin:$PATH"` to your shell profile. The checksum detects corruption, not a compromised release.
 
@@ -18,9 +26,18 @@ The installer switches `~/.hgb/bin` to the verified package under `~/.hgb/versio
 
 ## Building a release
 
-From the repository root **outside** `nix develop`, run `bash tools/release/package.sh`. Maintainers use Nix to fetch the pinned, unmodified Blood archive and SDK. The host Clang builds hgb without Nix runtime paths. The script installs the result into a temporary home and runs a native example before placing the archive and checksum in `build/release/`.
+From the repository root **outside** `nix develop`, run `bash tools/release/package.sh`. Nix fetches the pinned Blood archive and SDK; the host Clang builds hgb without Nix runtime paths. The script tests the release installer, runs a native example and exercises `hirb` in a temporary home before writing the package, checksum and installer to `build/release/`.
 
-Run the [release workflow](../.github/workflows/release.yml) manually to build test artifacts without publishing. Pushing a version tag such as `v0.1.0` builds all three platforms and creates a draft GitHub release. Review the files and publish it as the latest release to enable the installer URL.
+The [release workflow](../.github/workflows/release.yml) runs on packaging and compiler PRs or on demand from **Actions → Release → Run workflow**. It builds and tests natively on macOS 15 (Apple Silicon) and Ubuntu 24.04 (x86-64 and arm64). Older Linux distributions are not covered by release CI.
+
+Download the artifact for your platform from the workflow run to smoke-test it without changing your own install. For example, from a checkout on Linux x86-64:
+
+```sh
+gh run download RUN_ID --name hgb-linux-x86_64 --dir ./release-test
+bash tools/release/smoke.sh ./release-test
+```
+
+For a release, push a tag such as `v0.1.0` from the commit you want to ship. GitHub drafts the release only after all three packages pass. Review and publish the draft to make it available to the installer. Tags such as `v0.1.0-rc.1` are marked as prereleases and can be installed by tag without becoming the latest stable release.
 
 ## Enter the development shell
 
