@@ -1,0 +1,17 @@
+{
+  "name": "hgb — Write Ruby. Drip Blood.",
+  "short_name": "hgb",
+  "description": "An experimental Ruby AOT compiler that builds optimized native executables and detects unreachable branches and type errors.",
+  "start_url": "/",
+  "display": "browser",
+  "background_color": "#080506",
+  "theme_color": "#080506",
+  "icons": [
+    {
+      "src": "/cell.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
