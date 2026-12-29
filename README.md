@@ -8,7 +8,7 @@ hgb compiles a [subset of Ruby](docs/ruby-subset.md) into standalone native exec
 
 ## 02 / Install
 
-Get hgb, the matching Blood toolchain and `hirb` in [one package](https://github.com/elcuervo/hgb/releases). No Nix or source checkout required.
+Get hgb, the matching Blood toolchain and `hirb` in [one package](https://github.com/elcuervo/hgb/releases). No Nix or source checkout required. If you already use RubyGems, install the native gem for your platform with `gem install hgb`.
 
 ```sh
 curl -fsSL https://github.com/elcuervo/hgb/releases/latest/download/install.sh | sh

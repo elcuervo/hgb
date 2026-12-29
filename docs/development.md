@@ -4,7 +4,7 @@ The Nix flake pins Blood 0.0.25, its standard library and matching package sourc
 
 ## Precompiled packages
 
-For regular use, [install hgb](../README.md#02--install) without Nix. The package contains the compiler, its private Blood distribution, the Rails host bridge and the sources required for profile builds. The optional viewer is separate. `--diff` and Ruby host modes still need Ruby.
+For regular use, [install hgb](../README.md#02--install) without Nix. RubyGems users can install the matching native package with `gem install hgb`; RubyGems selects the Apple Silicon macOS or glibc Linux gem for the current architecture. The gem includes the compiler and its Blood toolchain; the standalone archive also carries the Rails host bridge and sources required for profile builds. The optional viewer is separate. `--diff` and Ruby host modes still need Ruby.
 
 To pin a version, use a published tag (replace `v0.1.0` in both places):
 
@@ -37,7 +37,7 @@ gh run download RUN_ID --name hgb-linux-x86_64 --dir ./release-test
 bash tools/release/smoke.sh ./release-test
 ```
 
-For a release, push a tag such as `v0.1.0` from the commit you want to ship. GitHub drafts the release only after all three packages pass. Review and publish the draft to make it available to the installer. Tags such as `v0.1.0-rc.1` are marked as prereleases and can be installed by tag without becoming the latest stable release.
+For a release, push a tag such as `v0.1.0` from the commit you want to ship. Configure the repository's `RUBYGEMS_API_KEY` Actions secret with a RubyGems API key that can publish `hgb`; publishing the GitHub release then publishes all three native gems. The gem version follows the tag. GitHub drafts the release only after all three packages pass. Review and publish the draft to make it available to the installer. Tags such as `v0.1.0-rc.1` are marked as prereleases and can be installed by tag without becoming the latest stable release.
 
 ## Enter the development shell
 

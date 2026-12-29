@@ -18,6 +18,8 @@ on:
       - examples/fib.rb
       - tools/release/**
       - site/install.sh
+      - hgb.gemspec
+      - exe/**
       - LICENSE
   workflow_dispatch:
 
@@ -63,6 +65,7 @@ jobs:
             build/release/install.sh
             build/release/hgb-${{ matrix.host }}.tar.gz
             build/release/hgb-${{ matrix.host }}.tar.gz.sha256
+            build/release/hgb-*.gem
           if-no-files-found: error
           compression-level: 0
           overwrite: true
@@ -97,6 +100,9 @@ jobs:
             cmp site/install.sh "$dir/install.sh"
             (cd "$dir" && sha256sum "$archive" | cmp - "$archive.sha256")
             assets+=("$dir/$archive" "$dir/$archive.sha256")
+            gem=$(find "$dir" -maxdepth 1 -name 'hgb-*.gem' -print -quit)
+            test -n "$gem"
+            assets+=("$gem")
           done
           flags=(--verify-tag --draft --generate-notes)
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
@@ -104,3 +110,5 @@ jobs:
           fi
           gh release create "$GITHUB_REF_NAME" "${flags[@]}" \
             --title "hgb $GITHUB_REF_NAME" "${assets[@]}"
+
+
