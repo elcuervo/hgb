@@ -16,7 +16,8 @@ priv fn emit_scalar(mut e: Emitter, p: Program, id: u64) {
     let start = e.out.len()
     match p.nodes[id].expr {
         .Integer(n) => e.out.push("${n}i64"),
-        .Float(n) => e.out.push(n),
+        // Inlining removes the typed temporary that gave this literal its width.
+        .Float(n) => { e.out.push(n); e.out.push("f64") },
         .Boolean(b) => e.out.push("$b"),
         .Read(slot) => e.out.push("v$slot"),
         .ArgCount => e.out.push("argv.len().to_i64()"),

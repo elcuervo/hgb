@@ -38,6 +38,12 @@ Dir.mktmpdir('hgb-inline') do |dir|
     puts ordered(4)
     puts ordered(-1)
     puts scale(-1.25)
+    total = 0.0
+    3.times do
+      total = total + 1.0
+    end
+    puts total
+    puts scale(total + 1e-2)
     puts -9223372036854775808
     puts i / -2
     puts i % -2
