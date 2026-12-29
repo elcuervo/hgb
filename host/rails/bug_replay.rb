@@ -165,7 +165,7 @@ module Hgb
 end
 
 abort 'CRuby required for witness replay' unless RUBY_ENGINE == 'ruby'
-report = JSON.parse(File.read(ARGV.fetch(0)))
+report = JSON.parse(File.read(ARGV.fetch(0), encoding: 'UTF-8'))
 %w[base before].each { |key| report[key] = File.expand_path(report[key]) }
 Dir.chdir(File.dirname(ARGV.first)) do
   puts JSON.generate(Hgb::BugReplay.new(report).run)

@@ -9,6 +9,7 @@ on:
       - '*.md'
   pull_request:
     paths-ignore: *non_compiler
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -19,20 +20,53 @@ concurrency:
 
 jobs:
   check:
-    name: check (${{ matrix.os }})
+    name: ${{ matrix.lane }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-24.04, macos-15]
+        lane: [compiler, native, integration]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 25
+    env:
+      BLOOD_CC: clang
+      HGB_PARALLEL: '1'
+      HGB_VIEWER: ${{ matrix.os == 'macos-15' && '1' || '0' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Nix
-        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-      - name: Run flake check
-        run: nix flake check --print-build-logs
+          persist-credentials: false
+      - uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b # v1.353.0
+        with:
+          ruby-version: '4.0.10'
+      - name: Cache pinned Blood distribution and SDK
+        id: blood
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/blood
+            pkg
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('workspace.blood', 'tools/ci-blood.sh') }}
+      - name: Install Blood
+        if: steps.blood.outputs.cache-hit != 'true'
+        run: bash tools/ci-blood.sh "$RUNNER_TEMP/blood"
+      - name: Select native toolchain
+        id: cc
+        run: |
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/blood/blood" --version
+          echo "clang=$(clang --version | shasum -a 256 | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Cache compiler objects
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/blood-objects
+          key: objects-${{ matrix.os }}-${{ runner.arch }}-${{ steps.cc.outputs.clang }}-${{ hashFiles('workspace.blood', 'tools/ci-blood.sh') }}-${{ matrix.lane }}-${{ hashFiles('src/**', 'viewer/**', 'tools/web/**', 'test/**', 'VERSION') }}
+          restore-keys: |
+            objects-${{ matrix.os }}-${{ runner.arch }}-${{ steps.cc.outputs.clang }}-${{ hashFiles('workspace.blood', 'tools/ci-blood.sh') }}-${{ matrix.lane }}-
+      - name: Run ${{ matrix.lane }} checks
+        env:
+          BLOOD_OBJ_CACHE: ${{ runner.temp }}/blood-objects
+        run: |
+          mkdir -p -m 700 "$BLOOD_OBJ_CACHE"
+          bash tools/check.sh "${{ matrix.lane }}"

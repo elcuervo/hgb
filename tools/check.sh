@@ -3,6 +3,11 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT"
+lane=${1:-all}
+case "$lane" in
+  all|compiler|native|integration) ;;
+  *) echo "usage: bash tools/check.sh [compiler|native|integration]" >&2; exit 2 ;;
+esac
 ruby tools/release/release.rb prepare
 
 if [ -n "${HGB_BIN:-}" ]; then
@@ -26,10 +31,13 @@ export HGB_RUNTIME_SRC=${HGB_RUNTIME_SRC:-"$ROOT/src"}
 export HGB_RAILS_FRONTEND=${HGB_RAILS_FRONTEND:-"$ROOT/host/rails/extract.rb"}
 
 printf 'hgb %s\n' "$(cat VERSION)" | diff -u - <("$hgb_bin" --version)
+if [[ $lane == native || $lane == integration ]]; then
+  exec bash "$ROOT/test/run.sh" "$hgb_bin" --lane "$lane"
+fi
 blood check src/ viewer/ tools/web/
 blood lint --dead --entry hgb.main --entry viewer.main --entry web.main src/ viewer/ tools/web/
 
-bash "$ROOT/tools/coverage.sh" "$hgb_bin"
+bash "$ROOT/tools/coverage.sh" "$hgb_bin" "$lane"
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/hgb-check.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT

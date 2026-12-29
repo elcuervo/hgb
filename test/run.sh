@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 GROUP=""
+LANE=all
 EXTERNAL=0
 TARGETS=0
 HGB_BIN=${HGB_BIN:-}
@@ -10,10 +11,11 @@ HGB_BIN=${HGB_BIN:-}
 while [ $# -gt 0 ]; do
   case "$1" in
     --group) GROUP=${2:?--group requires a name}; shift 2 ;;
+    --lane) LANE=${2:?--lane requires a name}; shift 2 ;;
     --external) EXTERNAL=1; shift ;;
     --targets) TARGETS=1; shift ;;
     -h|--help)
-      echo "usage: test/run.sh [HGB] [--group language|runtime|optimizations|rails|projects|targets] [--external] [--targets]"
+      echo "usage: test/run.sh [HGB] [--group language|runtime|optimizations|rails|projects|targets] [--lane native|integration] [--external] [--targets]"
       exit 0 ;;
     -*) echo "unknown option: $1" >&2; exit 2 ;;
     *) HGB_BIN=$1; shift ;;
@@ -133,20 +135,30 @@ if [ -n "$GROUP" ]; then
   exit 0
 fi
 
-if [ "${HGB_PARALLEL:-0}" = 1 ]; then
+case "$LANE" in
+  all|native|integration) ;;
+  *) echo "unknown test lane: $LANE" >&2; exit 2 ;;
+esac
+
+run_integration() {
+  for group in rails projects targets; do run_group "$group"; done
+}
+
+if [[ $LANE == integration ]]; then
+  run_integration
+elif [ "${HGB_PARALLEL:-0}" = 1 ]; then
   # These suites build in private temporary directories. Keep timed
   # process tests and shell harnesses out of the longest compiler lane.
   run_group optimizations & opt=$!
   run_group runtime & runtime=$!
-  (run_group language; run_group rails; run_group projects; run_group targets) & rest=$!
+  (run_group language; if [[ $LANE == all ]]; then run_integration; fi) & rest=$!
   status=0
   for pid in "$opt" "$runtime" "$rest"; do
     wait "$pid" || status=$?
   done
   if [ "$status" -ne 0 ]; then exit "$status"; fi
 else
-  for group in language runtime optimizations rails projects targets; do
-    run_group "$group"
-  done
+  for group in language runtime optimizations; do run_group "$group"; done
+  if [[ $LANE == all ]]; then run_integration; fi
 fi
-run_shell_default
+if [[ $LANE != native ]]; then run_shell_default; fi

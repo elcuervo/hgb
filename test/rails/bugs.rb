@@ -8,7 +8,8 @@ Dir.mktmpdir('hgb-bugs') do |root|
   file = File.join(root, 'math.rb')
   old = File.join(root, 'old.rb')
   run = lambda do |mode, *opts, status: 0|
-    json, err, result = Open3.capture3(ARGV.fetch(0), mode, file, '--bugs', '--json', *opts)
+    # Replay traces contain UTF-8 arrows even on hosts with the C locale.
+    json, err, result = Open3.capture3({ 'LC_ALL' => 'C' }, ARGV.fetch(0), mode, file, '--bugs', '--json', *opts)
     raise "#{err}\n#{json}" unless result.exitstatus == status
     JSON.parse(json) unless json.empty?
   end

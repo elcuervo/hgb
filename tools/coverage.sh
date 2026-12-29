@@ -44,5 +44,6 @@ else
   echo "skip sanitizer lanes: set HGB_SANITIZERS=1 with an unwrapped Clang/Blood toolchain"
 fi
 
+if [[ ${2:-all} == compiler ]]; then exit 0; fi
 echo "== Differential and shell test groups"
 bash "$ROOT/test/run.sh" "$HGB_BIN"

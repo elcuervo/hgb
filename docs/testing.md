@@ -10,7 +10,7 @@ Tests live beside their subject as `*_tests.blood` files under `src/` (for examp
 blood test src/
 ```
 
-On macOS the viewer tests are included by the Nix check (`blood test src/ viewer/`). Tests use sentence-style names. Keep each test deterministic, isolated, and focused on observable behavior or model invariants.
+On macOS the viewer tests are included by CI and the Nix check (`blood test src/ viewer/`). Tests use sentence-style names. Keep each test deterministic, isolated, and focused on observable behavior or model invariants.
 
 ## Differential tests
 
@@ -62,4 +62,5 @@ Only run `--diff`, replay tests, and external tests on trusted programs: both si
 - Every compiler source file should be reachable from at least one Blood unit test, differential test, or CLI smoke check; `tools/check.sh` covers the documented pipeline.
 - New features need a CRuby differential case (normal, boundary, and unsupported/error inputs where applicable) plus a Blood unit test when they add a model or pure helper.
 - New modules should land with a sibling `*_tests.blood` file when they introduce pure logic.
-- CI runs the full gate (debug native, release+guard, and VM lanes plus differential/shell tests) on Linux and macOS with the pinned Blood toolchain.
+- Linux and macOS CI run `tools/check.sh` in three parallel jobs: `compiler` (check, lint, unit tests and examples), `native` (language, runtime and optimizations), and `integration` (Rails, projects, render and shell tests). Run without an argument for all three. `HGB_PARALLEL=1` also runs the three native groups concurrently.
+- Test CI uses Ruby 4.0.10 and the pinned Blood distribution and SDK directly, without Nix. `tools/ci-blood.sh` verifies both downloads on a cache miss. Update its platform and SDK pins together with `workspace.blood` and `flake.nix`. The jobs share the toolchain cache per platform and restore Blood object files per toolchain, Clang and job. They rebuild hgb and run the checks on every push affecting code.
