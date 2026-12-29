@@ -1,0 +1,28 @@
+namespace hgb
+
+test "pass selection accepts named subsets and rejects unknown names" {
+    let .Some(all) = pass_selection("all") else { assert false; return }
+    assert all.reserve && all.bounds && all.arena && !all.explain
+    let .Some(none) = pass_selection("none") else { assert false; return }
+    assert !none.reserve && !none.bounds && !none.arena
+    let .Some(subset) = pass_selection("reserve,arena") else { assert false; return }
+    assert subset.reserve && subset.arena && !subset.bounds && !subset.local
+    assert pass_selection("unknown").is_none()
+    assert pass_selection("all,reserve").is_none()
+}
+
+test "choose_pass counts valid passes and honors limit and explain" {
+    let p = parse("puts 1 + 2\nputs 3")?
+    let s = Passes { opts: PassOptions { limit: 1, explain: true } }
+    let id = p.nodes.len() - 1
+    assert choose_pass(mut s, p, id, "first", true, true)
+    assert !choose_pass(mut s, p, id, "second", true, true)
+    assert s.count == 2
+    assert s.decisions.len() == 2
+    assert s.report.contains("apply #1") && s.report.contains("disabled #2")
+    assert !choose_pass(mut s, p, id, "invalid", false, false)
+    assert s.count == 2
+    assert s.decisions.len() == 2
+    assert s.report.contains("invalid:")
+    assert s.report.contains("reject")
+}

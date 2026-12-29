@@ -1,0 +1,15 @@
+namespace hgb
+
+test "lifecycle transitions select original or refreshed edges" {
+    let model = Lifecycle {
+        subject: "Order", file: "order.rb", labels: ["pending", "done"], initial: 0,
+        actions: ["finish"], rows: [[TimedTransition {
+            original: Transition { destination: 0, line: 3, refreshed: false },
+            fresh: Transition { destination: 1, line: 4, refreshed: true },
+        }]], assumptions: "", property: "terminal", target: 1,
+    }
+    let cold = transition(model, Phase { label: 0 }, 0)
+    assert cold.destination == 0 && cold.line == 3 && !cold.refreshed
+    let warm = transition(model, Phase { label: 0, fresh: true }, 0)
+    assert warm.destination == 1 && warm.line == 4 && warm.refreshed
+}

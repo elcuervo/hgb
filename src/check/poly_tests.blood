@@ -1,0 +1,13 @@
+namespace hgb
+
+test "poly helpers name types and format tagged values" {
+    assert taggable(.Text) && taggable(.Int) && taggable(.Array) && taggable(Type.Poly)
+    assert !taggable(.Bool) && !taggable(.Float) && !taggable(.Maybe)
+    assert tag_name(.Int) == "Integer"
+    assert tag_name(.Array) == "Array"
+    assert tag_name(.Text) == "Text"
+    assert tagged(.Text, "t1", false) == "Tagged.Text(move t1)"
+    assert tagged(.Text, "t1", true) == "Tagged.Text(t1.clone())"
+    assert tagged(.Int, "t1", true) == "Tagged.Integer(t1)"
+    assert tagged(Type.Poly, "t1", false) == "t1"
+}

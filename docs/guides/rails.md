@@ -1,0 +1,155 @@
+# Rails
+
+The default CRuby and optional JRuby backends build hybrid executables. Rails, Bundler, autoloading, gems and Active Record run on the selected VM. Blood can AOT-compile one typed service. Without `--native`, all application methods run on the VM.
+
+## Blood only (experimental, incomplete boot)
+
+```sh
+GEM_HOME=/absolute/path/to/gems ./hgb rails path/to/app --runtime blood --trace
+./hgb run path/to/entry.rb --runtime blood
+```
+
+This mode **interprets** a subset of Ruby in the Blood executable. It uses no Ruby, Prism, JVM or subprocess, and does not build a server or AOT-compile the app. It executes trusted source, starting at `config/environment.rb` for `rails`, and checks `Rails.application.initialized?` if the entry returns. `--trace` reports files and native libraries to stderr. Unsupported execution stops with a diagnostic and call stack; there is no VM fallback.
+
+Try `./hgb run bench/programs/loop.rb --runtime blood` or `./hgb run bench/programs/arrays.rb --runtime blood`. After the first iteration, eligible `while` and `until` loops reuse decoded operations instead of parsing each statement again. Checked sums and modular recurrences can skip iterations while preserving the final counter and profile counts. Loops with calls or branches still use the ordinary evaluator.
+
+The interpreter supports signed 64-bit integer division, remainder, bitwise operations and shifts, and mutable arrays with `Array.new`, `<<`, `push`, `pop`, `first`, `last`, indexed writes and compound updates. Integer overflow is a diagnostic, not promotion to a larger integer.
+
+Pass script arguments after `--`: `./hgb run app.rb --runtime blood -- 42 'two words'`. The script can read `ARGV` and use `to_i` for decimal input. Profile-built scripts accept the same `-- ARGS...` syntax at execution time. Outside profiling, small pure additive recurrences can use the same checked table as native builds.
+
+Point `GEM_HOME` or `GEM_PATH` at installed gems. The native `bundler/setup` reads installed `GEM` releases from `Gemfile.lock` and their RubyGems require paths. It does not run the Gemfile, install dependencies, handle git/path sources or load native extensions. `RUBYLIB` adds explicit source directories. `pathname`, `securerandom` and `thread` expose limited Blood implementations; the evaluator is single-threaded.
+
+The Rails 8.1 fixture reaches I18n but **does not initialize Rails**. For a smaller working example, put `require "bundler/setup"`, `require "rails/version"` and `puts Rails.version` on separate lines in `version.rb` and run it with `--runtime blood` and `BUNDLE_GEMFILE` set to the app's absolute Gemfile path.
+
+## Try a Rack request without starting Rails
+
+Define `APP` in a Ruby entry file. Use `RUBYLIB` to load real middleware and pass `--get` after `--runtime blood`:
+
+```ruby
+class Endpoint
+  def call(env)
+    return [404, {}, []] if env["PATH_INFO"] != "/items"
+    [200, {"content-type" => "text/plain"}, ["filter: ", env["QUERY_STRING"]]]
+  end
+end
+APP = Endpoint.new
+```
+
+```sh
+./hgb run endpoint.rb --runtime blood --trace --get '/items?featured'
+```
+
+The interpreter calls `APP.call` once with a fresh request hash and writes the status, headers and joined body as JSON. No socket, server, Rack gem, authentication or database is provided. This is a GET probe, not the entire Rack protocol: localhost, raw path and query, string headers, and an array of text chunks. App `puts` output still goes to stdout; keep it separate from parsed responses. Unsupported response shapes fail rather than returning a successful empty response.
+
+## Offline native regions
+
+```sh
+./hgb run app.rb --runtime blood --profile-out profile.json
+./hgb run app.rb --runtime blood --profile-in profile.json -o app
+./app --trace
+```
+
+Training executes the program and records body source, receiver identities, argument shapes, calls and loop back-edges. Treat the profile as private source code. Build in `nix develop` or set `HGB_RUNTIME_SRC` to the matching trusted `src` directory. The executable reloads the original absolute entry path. Repeated pure integer methods and those with observed loops can use native workers. Live method version, body, receiver and argument guards run before choosing the worker. Changed code and other shapes stay interpreted; arithmetic failures do not replay the call.
+
+## JRuby (without CRuby)
+
+Use `--runtime jruby` with a JRuby 10.1 distribution, JDK 21, `blood` and a C compiler. Set `JAVA_HOME` and put `jruby` on `PATH` or set `HGB_JRUBY` to its executable. Use a trusted JRuby-compatible bundle: for SQLite on Rails 8.1 the integration test uses `activerecord-jdbcsqlite3-adapter` 81.0.pre1, not the CRuby `sqlite3` extension.
+
+```sh
+./hgb rails path/to/app --runtime jruby --native app/services/pricing.rb -o ./ledger
+./ledger
+./ledger runner 'p [RUBY_ENGINE, Pricing.method(:total).owner]'
+./ledger server -b 127.0.0.1
+```
+
+The builder runs JRuby, not CRuby. The executable loads `libjvm` in-process and registers the compiled Blood methods via JNI. It still needs the JDK, JRuby distribution and application bundle at their build locations. There is no fallback to CRuby. This is not an all-Blood implementation of Rails.
+
+## With CRuby (default)
+
+Use a trusted application with its bundle installed. Put `blood`, a C compiler and the app's Ruby (3.4+ with development headers and shared `libruby`) on `PATH`. Set `HGB_APP_RUBY` to the absolute Ruby executable if the compiler shell has a different version. Use the same gem environment when running the saved host.
+
+```sh
+RAILS_ENV=test ./hgb rails path/to/app
+./hgb rails path/to/app -- runner 'puts Rails.version'
+./hgb rails path/to/app --native app/services/pricing.rb -o ./ledger
+./ledger server -b 127.0.0.1
+```
+
+With no Rails command the host initializes `config/environment.rb` and exits. Arguments after `--` or passed to a saved host go to the app's `bin/rails`. The executable records the absolute app path; it does not bundle the app, gems, database or Ruby library.
+
+## Compiling a service on either runtime
+
+Example `app/services/pricing.rb`:
+
+```ruby
+class Pricing
+  #: (Integer, Integer, bool) -> Integer
+  def self.total(price, quantity, waived)
+    return 0 if waived
+    price * quantity
+  end
+end
+```
+
+Use a single top-level class or module with only signed, multiline `def self.name(...)` methods. Parameters and results must be `Integer` (signed 64-bit) or `bool`; use the compiler's scalar subset. The Rails preparation hook binds the compiled methods after autoloading. Check dispatch with `./ledger runner 'p Pricing.method(:total).owner'` (`HgbNative`). Rebuild after changing the service; a source checksum mismatch stops preparation. Do not rely on native dispatch in earlier initializers.
+
+`jruby test/external/rails_boot.rb ./hgb` and `ruby test/external/rails_boot.rb ./hgb` generate isolated apps, lock installed gems locally and compare database-backed responses with the same engine's ordinary `bin/rails`. Install Rails 8.1.4.1 and Puma, plus `tzinfo-data` and the JDBC adapter on JRuby, or `sqlite3`, `image_processing` 1.x and `debug` on CRuby.
+
+For a pure scalar native service, `HgbNative::Batch.total([[125, 3, false], [150, 2, true]])` calls the compiled method over rows and returns `[375, 0]`. This is opt-in; the scalar method remains available. `RAILS_ENV=test ./ledger-host runner "$PWD/bench/harnesses/rails_batch.rb"` compares Ruby, scalar native and batch calls, including conversion and SQLite request timings.
+
+## Check worker calls before boot
+
+```sh
+./hgb verify path/to/app --workers --json
+./hgb verify path/to/app --workers --worker-base MyApp::Worker \
+  --queues config/queues/redis --iteration-module Iterable
+```
+
+The CRuby/Prism frontend reads `app/**/*.rb` (or the supplied source directory); it does not load the application, evaluate the Gemfile, or enqueue jobs. Blood checks direct constant calls to `perform_later` and `perform_now` against `perform` on direct subclasses of `ActiveJob::Base`, `ApplicationJob` and any additional `--worker-base`. Errors include the call and definition locations. `--queues` checks literal `queue_as` names against the supplied Sidekiq YAML directory, including weighted entries. Do not use it for queues served by another registry. `--iteration-module` opts in to the fixed `build_enumerator(args..., cursor:)` / `each_iteration(item, args...)` contract for the named mixin.
+
+Exit 1 means a definite mismatch under those conventions; 2 means an unknown signature, dynamic arguments, unreadable configuration or no matching jobs. Exit 0 covers only the reported checks. `outside` counts constant calls outside selected job classes. The check assumes normal Active Job forwarding and lexical constant lookup; it cannot verify runtime overrides, dynamic dispatch, autoloading, job serialization or service availability.
+
+## Verify a Rails lifecycle
+
+`hgb verify` reads a Rails root, a model directory, or one Ruby file with Prism. It does not boot Rails, run the target code or connect to a database. Unlike AOT compilation, this path requires CRuby with Prism (provided by Nix). Use a rule on the command line to leave an existing project untouched:
+
+```sh
+nix run . -- verify /path/to/chatwoot --terminal Conversation.status=resolved --actions toggle_status
+nix run . -- verify /path/to/chatwoot --forbid Conversation.status=snoozed --actions toggle_status --json
+```
+
+Alternatively, put rules directly above an `enum` and run `hgb verify app/models`:
+
+```ruby
+class Order < ApplicationRecord
+  # @terminal cancelled
+  # @actions cancel!, ship!
+  enum :status, { pending: 0, cancelled: 1, shipped: 2 }, default: :pending
+
+  def cancel!
+    update!(status: :cancelled) unless shipped?
+  end
+
+  def ship!
+    shipped! if pending?
+  end
+end
+```
+
+`terminal` checks that a reachable label cannot be left; `forbid` checks that a label is never reached, even initially. Start from `--initial label` (inline `# @initial label`), the enum default, or the conventional table's literal `db/schema.rb` default, in that order. Supply an explicit initial state for custom inflections or creation logic. Without a CLI rule only annotated enums are checked; if none are annotated, the command lists discovered enums and exits 2.
+
+**Scope:** Blood exhaustively explores sequences of the listed zero-argument instance methods on one enum, observing the in-memory label at method boundaries. The extractor understands literal mappings, enum predicates and bang writes, simple conditional branches and returns, assignments, `update`/`update!` of the enum (optionally with `*_at: Time.current` timestamps), and `save`/`save!`. It assumes standard Rails attribute methods and successful writes. Callbacks, validation failures, other methods, direct external writes and concurrency are outside this model. A counterexample disproves the stated rule in the model, not necessarily an application requirement.
+
+Exit `0` means all selected rules were proved, `1` means at least one was violated, and `2` means inconclusive or invalid input. Unsupported operations in selected actions and unreachable terminal labels do not pass. `--json` includes the action sequence and source lines for replay. See [the verification plan](../plans/rails-verification.md) for an isolated Active Record replay and model limits.
+
+For guards that read extra attributes, use `--inputs` with fixed strings or `null`. For example, check whether a legacy Chatwoot import can be abandoned just before the fifteen-minute threshold:
+
+```sh
+./hgb verify build/chatwoot --actions 'abandon!' --initial processing \
+  --forbid DataImport.status=abandoned --serialized --age 899 \
+  --inputs '{"data_type":"contacts","source_provider":null}'
+```
+
+`--age` is the initial age of `updated_at` in seconds. Time stays frozen; a persisted enum change resets the age to zero. At 900 seconds the same rule is violated, as intended by Chatwoot. Each invocation checks one input partition, not all possible values. Inputs are printed in the report; do not supply secrets.
+
+`--serialized` explicitly assumes a clean record, successful persistence and no interference. It permits a method consisting of a single `with_lock` block with an optional trailing `reload`. Simple single-expression predicate helpers, literal string membership, equality, `blank?` and comparisons with duration constants are supported. This does not prove correctness under concurrent access or failed writes.

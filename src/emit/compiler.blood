@@ -1,0 +1,519 @@
+namespace hgb
+
+priv fn type_name(ty: Type) -> str {
+    match ty {
+        .Cell => "Cell", .Parts(_) => "u64", .Part(_) => "Part",
+        Type.Poly => "Tagged",
+        .MixedDict => "u64", .Entry => "HashEntry",
+        .Int => "i64", .Maybe => "Option<i64>", .Bool => "bool", .Text => "str",
+        .Array | .Object(_) | .Buffer | .Floats | .MaybeArray | .MaybeObject(_) |
+        Type.MaybeObjects(_) |
+        .Strings | .Rows | Type.Buffers | .Objects(_) | .Dict | .TextDict => "u64",
+        .InputFile => "LineInput", .OutputFile => "std.os.Fd",
+        .Float => "f64", .Pair => "NumericPair",
+    }
+}
+
+priv fn as_int(types: Vec<Type>, id: u64) -> str {
+    if types[id] == .Maybe { "require_int(t$id)" } else { "t$id" }
+}
+
+priv fn optional(types: Vec<Type>, id: u64) -> str {
+    if types[id] == .Maybe { "t$id" } else { ".Some(t$id)" }
+}
+
+priv fn nullable_ref(ty: Type) -> bool { ty is .MaybeArray | .MaybeObject(_) | Type.MaybeObjects(_) }
+
+// An index outside the representable size of any pool encodes Ruby nil.
+// Only a proven nil-only source can cross from Integer? into this domain.
+priv fn convert_ref(target: Type, source: Type, value: u64) -> str {
+    if source is .Part(_) { return "part_object(t$value)" }
+    if source == .Maybe { return "std.u64.MAX" }
+    if !nullable_ref(target) && nullable_ref(source) { return "require_ref(t$value)" }
+    "t$value"
+}
+
+priv fn converted(types: Vec<Type>, slot: u64, value: u64) -> str {
+    match types[slot] {
+        Type.Poly => tagged(types[value], "t$value", false),
+        .Maybe => optional(types, value), .Float => as_float(types, value),
+        .Array | .MaybeArray | .Object(_) | .MaybeObject(_) | .Objects(_) | Type.MaybeObjects(_) => convert_ref(types[slot], types[value], value),
+        _ => "t$value",
+    }
+}
+
+priv fn truth(types: Vec<Type>, id: u64) -> str {
+    match types[id] {
+        .Entry => "!(t$id is .Nil)",
+        .Maybe => "t$id.is_some()", .Bool => "t$id",
+        .MaybeObject(_) | .MaybeArray | Type.MaybeObjects(_) => "(t$id != std.u64.MAX)", _ => "true",
+    }
+}
+
+priv fn aot_symbol(p: Program, f: u64) -> str {
+    if p.functions[f].owner.is_some() || p.functions[f].name.ends_with("?") { "method$f" } else { "rb_${p.functions[f].name}" }
+}
+
+priv fn method_id(p: Program, types: Vec<Type>, name: str, args: Vec<u64>) -> u64 {
+    let .Some(c) = object_class(types[args[0]]) else { assert false; return 0 }
+    let .Some(f) = p.classes[c].methods.lookup(name) else { assert false; return 0 }
+    f
+}
+
+// Ruby arrays are references. An index into a program-owned pool survives
+// vector growth and preserves identity across assignments and calls.
+priv const INDEX_SUPPORT: str = """
+priv fn array_index(len: u64, i: i64) -> u64 {
+    if i < 0 { len - i.unsigned_abs() } else { i.to_u64() }
+}
+
+"""
+
+priv struct Emitter {
+    out: str = "namespace program\n\n"
+    arrays: bool
+    floats: bool = false
+    buffers: bool = false
+    io: bool = false
+    output: OutputPlan = OutputPlan {}
+    clock: bool = false
+    raises: bool = false
+    objects: bool = false
+    references: bool = false
+    collections: bool = false
+    arena: Arena = Arena {}
+    array_effects: Vec<Option<ArrayEffect>> = []
+    refills: Vec<bool> = []
+    wide: Wide = Wide {}
+    affine_maps: Vec<AffineMap> = []
+    dense_sweeps: bool = false
+    values: Vec<bool> = []
+    unused_text: Vec<bool> = []
+    locals: Vec<bool> = []
+    heads: Vec<bool> = []
+    sizes: Set<u64> = Set.new()
+    fixed: Vec<bool> = []
+    plain: Option<bool> = .None
+    keys: Vec<bool> = []
+    dead: Vec<bool> = []
+    result: Type = .Int
+    depth: u64 = 0
+    passes: Passes = Passes {}
+}
+
+priv fn emitter_array(e: Emitter, slot: u64) -> str {
+    if e.locals[slot] { "v$slot" } else { "arrays[v$slot]" }
+}
+
+priv fn emitter_float_pool(mut e: Emitter, p: Program, types: Vec<Type>, array: u64) -> str {
+    if p.nodes[array].expr is .Read(slot) && e.locals[slot] { return "v$slot" }
+    emitter_expr(mut e, p, types, array)
+    "floats[t$array]"
+}
+
+priv fn emitter_storage(e: Emitter, ty: Type) -> str {
+    if ty is .Object(c) && e.values[c] { return "Instance$c" }
+    type_name(ty)
+}
+
+priv fn emitter_indent(mut e: Emitter) {
+    for _ in 0..e.depth { e.out.push("    ") }
+}
+
+priv fn emitter_line(mut e: Emitter, text: str) {
+    emitter_indent(mut e)
+    e.out.push(text)
+    e.out.push("\n")
+}
+
+// Inline folded integers: long literal arrays otherwise exceed Blood's
+// nesting limit with one let per item. Keep effectful operands in order.
+priv fn emitter_operands(mut e: Emitter, p: Program, types: Vec<Type>, ids: Vec<u64>) {
+    for id in ids {
+        if !(p.nodes[id].expr is .Integer(_)) { emitter_expr(mut e, p, types, id) }
+    }
+}
+
+priv fn emitter_list(mut e: Emitter, p: Program, ids: Vec<u64>) {
+    for i in 0..ids.len() {
+        if i > 0 { e.out.push(", ") }
+        let id = ids[i]
+        if p.nodes[id].expr is .Integer(n) { e.out.push("$n") }
+        else { e.out.push("t$id") }
+    }
+}
+
+priv fn emitter_call(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, f: u64, args: Vec<u64>) {
+    emitter_operands(mut e, p, types, args)
+    invalidate(mut e.passes)
+    emitter_indent(mut e)
+    // Ruby assignment evaluates to the RHS, not the writer method's return.
+    let writer = p.functions[f].name.ends_with("=")
+    let result = if writer { "_" } else { "t$id" }
+    e.out.push("let $result = ${aot_symbol(p, f)}(")
+    if e.io && !e.output.regions.is_empty() { e.out.push("mut output, ") }
+    if p.argv { e.out.push("argv, ") }
+    if !p.runtime_constants.is_empty() { e.out.push("constants, ") }
+    if e.arrays { e.out.push("mut arrays, ") }
+    if e.floats { e.out.push("mut floats, ") }
+    if e.buffers { e.out.push("mut buffers, ") }
+    if e.objects { e.out.push("mut objects, ") }
+    if e.collections { e.out.push("mut collections, ") }
+    if p.global_count > 0 { e.out.push("mut globals, ") }
+    for i in 0..args.len() {
+        if i > 0 { e.out.push(", ") }
+        let .Some(arg) = argument_at(p, f, args, i) else { assert false; return }
+        let target = types[p.functions[f].params[i]]
+        if target == Type.Poly {
+            let value = if p.nodes[arg].expr is .Integer(n) { "$n" } else { "t$arg" }
+            e.out.push(tagged(types[arg], value, false))
+            continue
+        }
+        if nullable_reference(target).is_some() {
+            e.out.push(convert_ref(target, types[arg], arg))
+            continue
+        }
+        let wrap = types[p.functions[f].params[i]] == .Maybe && types[arg] != .Maybe
+        if wrap { e.out.push(".Some(") }
+        if p.nodes[arg].expr is .Integer(n) { e.out.push("$n") }
+        else { e.out.push("t$arg") }
+        if wrap { e.out.push(")") }
+    }
+    e.out.push(if e.io { ")?\n" } else { ")\n" })
+    if writer {
+        let rhs = args[1]
+        if p.nodes[rhs].expr is .Integer(n) { emitter_line(mut e, "let t$id: i64 = $n") }
+        else { emitter_line(mut e, "let t$id = t$rhs") }
+    }
+}
+
+priv fn emitter_pool_types(mut e: Emitter, p: Program, types: Vec<Type>) {
+    for c in 0..p.classes.len() {
+        if e.values[c] { emitter_line(mut e, "@derive(Copy)") }
+        emitter_line(mut e, "priv struct Instance$c {")
+        for field in p.classes[c].fields {
+            if e.unused_text[field] { continue }
+            emitter_line(mut e, "    f$field: ${emitter_storage(e, types[field])}")
+        }
+        emitter_line(mut e, "}")
+    }
+    if !e.objects { return }
+    emitter_line(mut e, "priv struct Objects {")
+    if e.references { emitter_line(mut e, "    refs: Vec<Vec<u64>> = []") }
+    for c in 0..p.classes.len() {
+        if !e.values[c] { emitter_line(mut e, "    pool$c: Vec<Instance$c> = []") }
+    }
+    emitter_line(mut e, "}")
+}
+
+// An immediately consumed Array.new has no observable identity. Even when
+// only its length is needed, evaluate both arguments once, in Ruby order.
+priv fn emitter_fill_args(mut e: Emitter, p: Program, types: Vec<Type>, count: u64, fill: u64) {
+    emitter_expr(mut e, p, types, count)
+    emitter_expr(mut e, p, types, fill)
+    emitter_line(mut e, "let count$count = ${as_int(types, count)}")
+    emitter_line(mut e, "assert count$count >= 0 && count$count.to_u64() <= ARRAY_MAX")
+}
+
+// A local cannot be rebound by another expression. A field can, so borrow
+// it only across a pure subscript. Otherwise snapshot the receiver first.
+priv fn emitter_borrow_text(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, pure: bool) -> str {
+    if p.nodes[id].expr is .Read(slot) { return "v$slot" }
+    if pure && p.nodes[id].expr is .Field(slot, field) && types[slot] is .Object(c) {
+        return "objects.pool$c[v$slot].f$field"
+    }
+    emitter_expr(mut e, p, types, id)
+    "t$id"
+}
+
+priv fn emit_local_split(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, args: Vec<u64>) {
+    if !e.heads[id] {
+        let source = emitter_borrow_text(mut e, p, types, args[0], p.nodes[args[1]].expr is .Text(_))
+        let delim = emitter_borrow_text(mut e, p, types, args[1], true)
+        emitter_line(mut e, "let v$id = split_parts($source, $delim)")
+        return
+    }
+    let text = if p.nodes[args[0]].expr is .Builtin("strip", inner) && inner.len() == 1 && types[inner[0]] == .Text {
+        let source = emitter_borrow_text(mut e, p, types, inner[0], true)
+        "stripped($source)"
+    } else { emitter_borrow_text(mut e, p, types, args[0], true) }
+    emitter_line(mut e, "let (first$id, count$id) = split_head($text)")
+    emitter_line(mut e, "let head$id: [str; 1] = [move first$id]")
+    emitter_line(mut e, "let v$id = head$id[0..std.num.min(1u64, count$id)]")
+}
+
+// The RHS can observe or even read the old accumulator. Borrow a different
+// local or array element only after all index effects; keep self-reads owned.
+priv fn emit_text_push(mut e: Emitter, p: Program, types: Vec<Type>, slot: u64, tail: u64) {
+    if p.nodes[tail].expr is .Index(base, index) && p.nodes[base].expr is .Read(src) && src != slot {
+        if types[base] == .Text {
+            emitter_expr(mut e, p, types, index)
+            let ascii = if e.sizes.contains(src) { "size$src == v$src.len().to_i64()" } else { "false" }
+            emitter_line(mut e, "push_character(mut v$slot, v$src, ${as_int(types, index)}, $ascii)")
+            return
+        }
+        if types[base] == .Strings {
+            let items = if e.locals[src] { "v$src" } else { "collections.strings[v$src]" }
+            emitter_expr(mut e, p, types, index)
+            emitter_line(mut e, "v$slot.push(string_item($items, ${as_int(types, index)}))")
+            return
+        }
+    }
+    if p.nodes[tail].expr is .Read(src) && src != slot { emitter_line(mut e, "v$slot.push(v$src)"); return }
+    emitter_expr(mut e, p, types, tail)
+    emitter_line(mut e, "v$slot.push(t$tail)")
+}
+
+priv fn emitter_push_item(mut e: Emitter, types: Vec<Type>, array: Type, receiver: str, value: u64) {
+    match array {
+        .Floats => emitter_line(mut e, "floats[$receiver].push(t$value)"),
+        .Strings => emitter_line(mut e, "collections.strings[$receiver].push(move t$value)"),
+        .Parts(_) => {
+            let part = if types[value] == .Text { "Part.Text(move t$value)" } else { "Part.Ref(t$value)" }
+            emitter_line(mut e, "collections.parts[$receiver].push($part)")
+        },
+        Type.Buffers => emitter_line(mut e, "collections.buffers[$receiver].push(t$value)"),
+        .Objects(_) => emitter_line(mut e, "objects.refs[$receiver].push(t$value)"),
+        .Rows => emitter_line(mut e, "arrays[$receiver].push(row_handle(t$value))"),
+        _ => emitter_line(mut e, "arrays[$receiver].push(${optional(types, value)})"),
+    }
+    invalidate(mut e.passes)
+}
+
+priv fn emitter_type_test(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, arg: u64, ty: Type) {
+    let value = if p.nodes[arg].expr is .Read(slot) { "v$slot" } else { emitter_expr(mut e, p, types, arg); "t$arg" }
+    if types[arg] == Type.Poly { emitter_line(mut e, "let t$id = $value is .${tag_name(ty)}(_)") }
+    else if types[arg] is .Part(_) { emitter_line(mut e, "let t$id = $value is .Ref(_)") }
+    else { emitter_line(mut e, "let t$id = ${types[arg] == ty}") }
+}
+
+priv fn emitter_narrow(mut e: Emitter, id: u64, slot: u64, source: Type, ty: Type) {
+    if source == ty {
+        let suffix = if source == .Text { ".clone()" } else { "" }
+        emitter_line(mut e, "let t$id = v$slot$suffix")
+        return
+    }
+    let value = if source == Type.Poly { "v$slot" } else { tagged(source, "v$slot", true) }
+    emitter_line(mut e, "let t$id = tagged_${tag_name(ty)}($value)")
+}
+
+// Evaluate operands left to right into temporaries *before* borrowing the
+// array pool for a call or a write. Branch arms stay inside their blocks.
+priv fn emitter_hash_key(mut e: Emitter, p: Program, types: Vec<Type>, key: u64) {
+    if types[key] == .Text {
+        if p.nodes[key].expr is .Read(slot) { emitter_line(mut e, "let t$key: view str = v$slot") }
+        else if p.nodes[key].expr is .Index(array, index) && types[array] == .Strings && p.nodes[array].expr is .Read(src) {
+            let items = if e.locals[src] { "v$src" } else { "collections.strings[v$src]" }
+            emitter_expr(mut e, p, types, index)
+            emitter_line(mut e, "let t$key: view str = string_item($items, ${as_int(types, index)})")
+        } else { emitter_expr(mut e, p, types, key) }
+        return
+    }
+    if p.nodes[key].expr is .Read(slot) && e.keys[slot] {
+        emitter_line(mut e, "let t$key = v$slot.clone()")
+        return
+    }
+    emitter_line(mut e, "let t$key = {")
+    e.depth += 1
+    emitter_expr(mut e, p, types, key)
+    emitter_line(mut e, "buffer_key(buffers[t$key])")
+    e.depth -= 1
+    emitter_line(mut e, "}")
+}
+
+priv fn emit_service(p: Program, types: Vec<Type>) -> str {
+    emit_service_with(p, types, PassOptions {})
+}
+
+priv fn emit_service_with(p: Program, types: Vec<Type>, opts: PassOptions) -> str {
+    let e = Emitter { arrays: false, passes: Passes { opts, facts: slot_facts(p, types) } }
+    if p.shifts { e.out.push(SHIFT_SUPPORT) }
+    if types.contains(.Maybe) { e.out.push(NIL_SUPPORT) }
+    emitter_functions(mut e, p, types, true)
+    affine_tables(mut e)
+    move e.out
+}
+
+priv fn emit(p: Program, types: Vec<Type>) -> str {
+    emit_with(p, types, PassOptions {})
+}
+
+priv fn emit_with(p: Program, types: Vec<Type>, opts: PassOptions) -> str {
+    let e = generate(p, types, opts)
+    move e.out
+}
+
+priv fn generate(p: Program, types: Vec<Type>, opts: PassOptions) -> Emitter {
+    if p.visitor && !p.threaded { return visitor_code(p, opts) }
+    let e = Emitter {
+        arrays: types.contains(.Rows) || types.contains(.Array) || types.contains(.MaybeArray) || !p.array_constants.is_empty(),
+        floats: types.contains(.Floats), buffers: types.contains(.Buffer),
+        clock: has_builtin(p, "Process.clock_gettime"),
+        collections: types.contains(.Strings) || types.contains(Type.Buffers) || types.contains(.Dict) || types.contains(.TextDict) || types.contains(.MixedDict),
+        passes: Passes { opts, facts: slot_facts(p, types) },
+    }
+    for f in p.functions {
+        for stmt in f.statements {
+            if output_statement(stmt) { e.io = true }
+            if stmt is .Raise(_) { e.raises = true }
+        }
+    }
+    if has_builtin(p, "stderr_puts") {
+        e.io = true
+        e.out.push(STDERR_SUPPORT)
+    }
+    if has_builtin(p, "sort_by") { e.out.push(SORT_SUPPORT) }
+    for stmt in p.main { if stmt is .Raise(_) { e.raises = true; break } }
+    if e.raises { e.out.push("priv struct RubyException {}\n\n") }
+    e.wide = infer_wide(p, types)
+    if !p.threaded && p.dict_iterations.is_empty() && e.wide.slots.is_empty() {
+        output_regions(mut e.output, p, types, p.main, mut e.passes)
+        for f in p.functions { output_regions(mut e.output, p, types, f.statements, mut e.passes) }
+        if !e.output.leaves.is_empty() { e.io = true }
+        if !e.output.regions.is_empty() { e.out.push(OUTPUT_SUPPORT) }
+    }
+    if !e.wide.slots.is_empty() { e.out.push(WIDE_SUPPORT) }
+    let tagged_values = false
+    for id in 0..types.len() {
+        if types[id] is .Parts(_) { e.collections = true }
+        if types[id] is .Objects(_) | Type.MaybeObjects(_) { e.references = true }
+        if types[id] == Type.Poly {
+            tagged_values = true
+            // A tagged local can be the only owner of an Array initializer.
+            if !e.arrays && expression_type(p, types, id) == .Array { e.arrays = true }
+        }
+        if p.nodes[id].expr is .Narrow(slot, ty) && types[slot] != ty { tagged_values = true }
+    }
+    if tagged_values { e.out.push(POLY_SUPPORT) }
+    if !p.classes.is_empty() {
+        e.values = value_classes(p, types)
+        // Skip ownership and storage of unobservable strings, even in
+        // mutable objects. New still evaluates every initializer in order.
+        e.unused_text = Vec.filled(types.len(), false)
+        for layout in p.classes {
+            for field in layout.fields { e.unused_text[field] = types[field] == .Text }
+        }
+        for node in p.nodes {
+            if node.expr is .Field(_, field) | .SetField(_, field, _) { e.unused_text[field] = false }
+        }
+        for c in 0..p.classes.len() {
+            let .Some(constructor) = p.classes[c].constructor else { continue }
+            let id = p.functions[constructor].body
+            let valid = e.values[c]
+            e.values[c] = choose_pass(mut e.passes, p, id, "values", opts.values, valid)
+            if opts.explain {
+                let reason = if valid { "immutable, identity unobserved" } else { "requires object identity or non-Copy fields" }
+                e.passes.report.push("${p.classes[c].name}: $reason\n")
+            }
+        }
+        e.objects = e.values.contains(false)
+    }
+    if e.objects { e.arena = object_arena(p, types, e.values, mut e.passes) }
+    if e.arrays || e.floats || e.collections { e.locals = local_arrays(p, types, mut e.passes) }
+    if e.collections && has_builtin(p, "split") { e.heads = word_heads(p, e.locals) }
+    if !p.functions.is_empty() && types.contains(.Text) { e.sizes = text_sizes(p, types, mut e.passes) }
+    if e.arrays { e.fixed = fixed_prefixes(p, types, e.locals) }
+    if e.buffers && e.collections { e.keys = immutable_keys(p, types, mut e.passes) }
+    if types.contains(.Float) {
+        e.dead = dead_floats(p, types, mut e.passes)
+        e.out.push(FLOAT_SUPPORT)
+        if has_builtin(p, "round") { e.out.push(ROUND_SUPPORT) }
+    }
+    if types.contains(.Pair) { emitter_line(mut e, "@derive(Copy)\npriv struct NumericPair { first: Option<i64>, second: f64 }") }
+    if has_builtin(p, "gcd") || has_builtin(p, "lcm") { e.out.push(MULTIPLE_SUPPORT) }
+    if has_builtin(p, "reverse") && types.contains(.Text) { e.out.push(REVERSE_TEXT_SUPPORT) }
+    for node in p.nodes {
+        if node.expr is .Builtin(name, args) && args.len() == 2 && (name is "floor" | "ceil" | "truncate") {
+            e.out.push(PRECISION_SUPPORT)
+            break
+        }
+    }
+    if e.arrays {
+        for node in p.nodes {
+            if node.expr is .Builtin(name, _) && (name is "first" | "last" | "take" | "drop" | "compact" | "reverse" |
+                    "digits" | "min" | "max" | "minmax" | "rotate" | "rotate!" | "uniq" | "sort" | "sort!" | "sort_by" | "codepoints" | "index" | "include?") {
+                e.out.push(ARRAY_COPY_SUPPORT)
+                break
+            }
+        }
+    }
+    if has_builtin(p, "Integer") { e.out.push(STRICT_INT_SUPPORT) }
+    if has_builtin(p, "byteslice") || has_builtin(p, "sum") { e.out.push(CHECKSUM_SUPPORT) }
+    if has_builtin(p, "JSON.size") { e.out.push(JSON_SUPPORT) }
+    if types.contains(.Text) || e.buffers {
+        e.out.push(BUFFER_SUPPORT)
+        if has_builtin(p, "index") || (e.buffers && has_builtin(p, "include?")) { e.out.push(SEARCH_SUPPORT) }
+        if has_builtin(p, "gsub") { e.out.push(GSUB_SUPPORT) }
+        for node in p.nodes {
+            if node.expr is .Builtin(name, args) && (name is "strip" | "lstrip" | "rstrip") &&
+                (args.len() > 1 || types[args[0]] == .Buffer) {
+                e.out.push(SELECTOR_SUPPORT)
+                break
+            }
+        }
+    }
+    if needs_inspect_text(p, types) { e.out.push(INSPECT_TEXT_SUPPORT) }
+    if e.arrays && (e.buffers || types.contains(.Text)) && has_builtin(p, "bytes") { e.out.push(BYTES_SUPPORT) }
+    let files = types.contains(.InputFile) || types.contains(.OutputFile) || has_builtin(p, "file_delete")
+    if files { e.out.push(FILE_SUPPORT) }
+    if e.io || (for stmt in p.main { if stmt is .Putc(_) { break true } } else { false }) { e.out.push(PUTC_SUPPORT) }
+    if p.shifts { e.out.push(SHIFT_SUPPORT) }
+    if p.argv || has_builtin(p, "to_i") { e.out.push(ARG_INT_SUPPORT) }
+    if e.arrays || e.floats || p.argv || e.collections || e.references { e.out.push(INDEX_SUPPORT) }
+    if e.arrays || e.floats || e.collections || e.references || types.contains(.Maybe) || types.contains(.Pair) { e.out.push(NIL_SUPPORT) }
+    if e.collections { e.out.push(COLLECTION_SUPPORT) }
+    if e.objects || types.contains(.MaybeArray) { e.out.push(REF_SUPPORT) }
+    if e.references { e.out.push(OBJECT_ARRAY_SUPPORT) }
+    if has_builtin(p, "power") { e.out.push(INT_POWER_SUPPORT) }
+    if !p.classes.is_empty() { emitter_pool_types(mut e, p, types) }
+    if e.arrays || e.floats || e.references || types.contains(.Strings) || types.contains(Type.Buffers) { e.out.push(ARRAY_SUPPORT) }
+    if e.arrays { e.out.push(ARRAY_COUNT_SUPPORT) }
+    if types.contains(.Rows) { e.out.push(ROW_SUPPORT) }
+    if has_builtin(p, "inspect") && e.arrays { e.out.push(ARRAY_INSPECT_SUPPORT) }
+    if e.floats { e.out.push(FLOAT_ARRAY_SUPPORT) }
+    emit_constants(mut e, p, types)
+    emitter_functions(mut e, p, types, false)
+    e.output.guarded = false
+    let env = if p.argv { ", std.sys.Env" } else { "" }
+    let fs = if files { ", std.sys.Fs" } else { "" }
+    let malformed = if types.contains(.InputFile) { ", std.Malformed" } else { "" }
+    let exception = if e.raises { ", RubyException" } else { "" }
+    let clock = if e.clock { ", std.sys.Clock" } else { "" }
+    e.out.push("pub fn main() needs { std.sys.Stdio$env$fs$clock } fails { std.sys.IoError$malformed$exception } {\n")
+    e.depth = 1
+    if !e.output.regions.is_empty() { emitter_line(mut e, "let output = ByteOutput { terminal: std.sys.Stdio.is_tty(1) }") }
+    if p.global_count > 0 { emitter_line(mut e, "let globals: [i64; ${p.global_count}] = [0; ${p.global_count}]") }
+    if p.argv { emitter_line(mut e, "let argv = std.os.args()") }
+    if !p.runtime_constants.is_empty() { emitter_line(mut e, "let constants = Constants {}") }
+    if e.arrays { emitter_line(mut e, "let arrays: Vec<RArray> = []") }
+    for items in p.array_constants {
+        emitter_line(mut e, "arrays.push(array_dense(${std.json.encode(items)}))")
+    }
+    if e.collections { emitter_line(mut e, "let collections = Collections {}") }
+    if e.floats { emitter_line(mut e, "let floats: Vec<Vec<f64>> = []") }
+    if e.buffers { emitter_line(mut e, "let buffers: Vec<Buffer> = []") }
+    if e.objects { emitter_line(mut e, "let objects = Objects {}") }
+    if p.threaded {
+        emitter_line(mut e, "provide { std.tasks.PoolTasks } {")
+        e.depth += 1
+    }
+    invalidate(mut e.passes)
+    emitter_statements(mut e, p, types, p.main)
+    if p.threaded { e.out.push("    }\n") }
+    e.out.push("}\n")
+    affine_tables(mut e)
+    if e.dense_sweeps { e.out.push(DENSE_SWEEP_SUPPORT) }
+    e
+}
+
+priv struct Checked { program: Program, types: Vec<Type> }
+
+priv fn compile(move source: str) -> Checked fails { CompileError } {
+    check_program(parse(move source)?)?
+}
+
+priv fn check_program(move program: Program) -> Checked fails { CompileError } {
+    fold(mut program)?
+    let types = program_types(program)?
+    Checked { program: move program, types: move types }
+}

@@ -1,0 +1,10 @@
+namespace hgb
+
+test "stderr emission selects type-specific conversion" {
+    assert stderr_value(.Text, 9) == "stderr_line(t9)?"
+    assert stderr_value(.Buffer, 4) == "stderr_line(buffers[t4].data)?"
+    assert stderr_value(.Float, 3) == "stderr_line(float_text(t3))?"
+    assert stderr_value(.Maybe, 2) == "stderr_line(maybe_text(t2))?"
+    assert stderr_value(.Array, 1) == "for i in 0..arrays[t1].len() { stderr_line(maybe_text(array_at(arrays[t1], i)))? }"
+    assert stderr_value(.Bool, 0) == "stderr_line(std.text.show(t0))?"
+}

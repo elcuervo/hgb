@@ -1,0 +1,95 @@
+namespace hgb
+
+priv struct RuntimeSource { from: str, to: str }
+
+// Build a separate, self-contained interpreter + native workers. No compiler
+// runs while Ruby is executing, and a build never runs the application. Only
+// the explicitly configured runtime sources are trusted as Blood code.
+priv fn profile_build(profile: str, path: str, rails: bool, output: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let text = std.sys.Fs.read_text(profile) catch {
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("$profile: expected UTF-8 profile"); return 2 },
+        _ => ?,
+    }
+    let data = std.json.decode<RubyProfile>(text) catch {
+        std.json.Bad { at, expected, .. } => {
+            std.sys.Stdio.eprintln("$profile: invalid profile at byte $at; expected $expected")
+            return 2
+        },
+    }
+    if data.format != "hgb-profile-v1" || data.entry != path || data.rails != rails {
+        std.sys.Stdio.eprintln("$profile: incompatible profile format or entry point")
+        return 2
+    }
+    let .Some(src) = std.sys.Env.var("HGB_RUNTIME_SRC") else {
+        std.sys.Stdio.eprintln("hgb: use nix develop or set HGB_RUNTIME_SRC to the hgb src directory")
+        return 2
+    }
+    let dir = std.r#test.TempDir.with_prefix("hgb-profile")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    std.sys.write_text(dir.join("package.blood")?, "Package { name: \"hgb\", entry: \"hgb.main\" }\n")?
+    let runtime_sources = [
+        RuntimeSource { from: "syntax/lexer.blood", to: "lexer.blood" },
+        RuntimeSource { from: "syntax/parser.blood", to: "parser.blood" },
+        RuntimeSource { from: "syntax/parser_expression.blood", to: "parser_expression.blood" },
+        RuntimeSource { from: "syntax/parser_statement.blood", to: "parser_statement.blood" },
+        RuntimeSource { from: "syntax/parser_program.blood", to: "parser_program.blood" },
+        RuntimeSource { from: "emit/format.blood", to: "format.blood" },
+        RuntimeSource { from: "check/infer.blood", to: "infer.blood" },
+        RuntimeSource { from: "check/infer_builtins.blood", to: "infer_builtins.blood" },
+        RuntimeSource { from: "check/infer_statements.blood", to: "infer_statements.blood" },
+        RuntimeSource { from: "emit/round.blood", to: "round.blood" },
+        RuntimeSource { from: "check/poly.blood", to: "poly.blood" },
+        RuntimeSource { from: "passes/fold.blood", to: "fold.blood" },
+        RuntimeSource { from: "runtime/runtime.blood", to: "runtime.blood" },
+        RuntimeSource { from: "runtime/evaluate.blood", to: "evaluate.blood" },
+        RuntimeSource { from: "runtime/evaluate_expression.blood", to: "evaluate_expression.blood" },
+        RuntimeSource { from: "runtime/blocks.blood", to: "blocks.blood" },
+        RuntimeSource { from: "check/features.blood", to: "features.blood" },
+        RuntimeSource { from: "profile/profile.blood", to: "profile.blood" },
+        RuntimeSource { from: "runtime/rack.blood", to: "rack.blood" },
+        RuntimeSource { from: "runtime/runtime_loop.blood", to: "runtime_loop.blood" },
+        RuntimeSource { from: "runtime/runtime_reduce.blood", to: "runtime_reduce.blood" },
+        RuntimeSource { from: "passes/affine_math.blood", to: "affine_math.blood" },
+        RuntimeSource { from: "passes/series_math.blood", to: "series_math.blood" },
+        RuntimeSource { from: "passes/recurrence.blood", to: "recurrence.blood" },
+    ]
+    for source_file in runtime_sources {
+        let source = std.sys.Fs.read(std.path.join(src, source_file.from))?
+        std.sys.Fs.write(dir.join(source_file.to)?, source)?
+    }
+    std.sys.write_text(dir.join("main.blood")?, profile_emit(data))?
+    let cmd = std.sys.command("blood")
+    std.sys.in_dir(mut cmd, dir.path())
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, std.path.join(std.path.resolve(".")?, output))
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status is .Code(0) { return 0 }
+    std.sys.Stdio.eprintln("Blood profile build failed:\n${result.stdout}${result.stderr}")
+    1
+}
+
+priv fn blood_runtime(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Process } fails { std.sys.IoError } {
+    let rails = args[0] == "rails"
+    if args.len() >= 4 && args[2] == "--runtime" && args[3] == "blood" {
+        if args.len() == 8 && args[4] == "--profile-in" && args[6] == "-o" {
+            return profile_build(args[5], std.path.resolve(args[1])?, rails, args[7])?
+        }
+        let trace = args.len() > 4 && args[4] == "--trace"
+        let first: u64 = if trace { 5 } else { 4 }
+        if !rails && args.len() == first + 2 && args[first] == "--get" && args[first + 1].starts_with("/") {
+            return interpret_blood(std.path.resolve(args[1])?, false, trace, "", [], args[first + 1], [])?
+        }
+        let record = ""
+        if args.len() >= first + 2 && args[first] == "--profile-out" && !args[first + 1].is_empty() {
+            record = args[first + 1].clone()
+            first += 2
+        }
+        if args.len() == first || (!rails && args[first] == "--") {
+            if first < args.len() { first += 1 }
+            return interpret_blood(std.path.resolve(args[1])?, rails, trace, record, [], "", args.view_of()[first..args.len()])?
+        }
+    }
+    std.sys.Stdio.eprintln("usage: hgb ${args[0]} PATH --runtime blood [[--trace] [--profile-out FILE] | --profile-in FILE -o EXE]\n       hgb run ENTRY.rb --runtime blood [--trace] [--profile-out FILE] [-- ARGS...]\n       hgb run ENTRY.rb --runtime blood [--trace] --get /path")
+    2
+}

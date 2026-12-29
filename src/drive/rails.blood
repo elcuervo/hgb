@@ -1,0 +1,80 @@
+namespace hgb
+
+@derive(std.Json)
+priv struct RailsReport {
+    scope: str = "Enum at method boundaries; successful writes, no callbacks, interference or unlisted actions."
+    files: u64
+    inventory: Vec<str>
+    issues: Vec<str>
+    results: Vec<LifecycleReport> = []
+}
+
+priv fn rails_text(r: RailsReport) -> str {
+    let out = "${r.files} Ruby files, ${r.inventory.len()} enum declarations. ${r.scope}\n"
+    for result in r.results {
+        out.push("${result.verdict} ${result.subject} ${result.property}=${result.target}: ${result.detail}\n")
+        out.push("  initial=${result.initial} actions=${std.text.join(result.actions, ",")}\n")
+        if !result.assumptions.is_empty() { out.push("  ${result.assumptions}\n") }
+        for step in result.trace {
+            out.push("  ${result.file}:${step.line}: ${step.before} --${step.action}--> ${step.after}\n")
+        }
+    }
+    for issue in r.issues { out.push("UNKNOWN $issue\n") }
+    if r.results.is_empty() && !r.inventory.is_empty() {
+        out.push("Enums: ${std.text.join(r.inventory, ", ")}\n")
+    }
+    out
+}
+
+priv fn frontend_path(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("HGB_RAILS_FRONTEND") is .Some(path) {
+        let dir = std.path.parent(path) catch { std.NotFound { .. } => return .None }
+        return .Some(std.path.join(dir, name))
+    }
+    let .Some(arg) = std.os.argv0_bytes() else { return .None }
+    let binary = arg.to_str() catch { std.Malformed { .. } => return .None }
+    let dir = std.path.parent(binary) catch { std.NotFound { .. } => return .None }
+    if dir.is_empty() { return .None }
+    .Some(std.path.join(dir, "host/rails/$name"))
+}
+
+priv fn rails_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(frontend) = frontend_path("extract.rb") else {
+        std.sys.Stdio.eprintln("hgb verify: run in nix develop or set HGB_RAILS_FRONTEND to host/rails/extract.rb")
+        return 2
+    }
+    let cmd = std.sys.command(std.sys.Env.var("HGB_RAILS_RUBY") ?? "ruby")
+    std.sys.arg(mut cmd, "--disable-gems")
+    std.sys.arg(mut cmd, frontend)
+    let json = false
+    for i in 1..args.len() {
+        if args[i] == "--json" { json = true } else { std.sys.arg(mut cmd, args[i]) }
+    }
+    let extracted = std.sys.Process.run_status(cmd)?
+    if !extracted.stderr.is_empty() { std.sys.Stdio.eprintln(extracted.stderr) }
+    if !(extracted.status is .Code(0)) { return 2 }
+    if args.contains("--help") || args.contains("-h") {
+        std.sys.Stdio.write_out(extracted.stdout)?
+        return 0
+    }
+    if args.contains("--workers") { return verify_workers(extracted.stdout, json)? }
+    let input = std.json.decode<RailsInput>(extracted.stdout) catch {
+        std.json.Bad { at, expected, .. } => {
+            std.sys.Stdio.eprintln("hgb verify: invalid lifecycle data at byte $at; expected $expected")
+            return 2
+        },
+    }
+    let report = RailsReport { files: input.files, inventory: move input.inventory, issues: move input.issues }
+    let status: u8 = if report.issues.is_empty() && !input.models.is_empty() { 0 } else { 2 }
+    for model in move input.models {
+        let result = verify_lifecycle(move model)
+        if result.verdict == "VIOLATED" { status = 1 }
+        if result.verdict == "UNKNOWN" && status == 0 { status = 2 }
+        report.results.push(move result)
+    }
+    if json {
+        std.sys.Stdio.write_out(std.json.encode(report))?
+        std.sys.Stdio.write_out("\n")?
+    } else { std.sys.Stdio.write_out(rails_text(report))? }
+    status
+}

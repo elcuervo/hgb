@@ -3,5 +3,7 @@ Package {
     version: "0.1.0"
     src: "src"
     entry: "hgb.main"
+    caps: [.Env, .Fs, .Process, .Random, .Stdio]
+    test_caps: [.Env, .Fs, .Process, .Random, .Stdio]
     deps: [Dep { name: "verify" }]
 }

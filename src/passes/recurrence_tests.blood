@@ -1,0 +1,10 @@
+namespace hgb
+
+test "recurrence tables use constants or the adjusted parameter below the threshold" {
+    let fibonacci = Recurrence { threshold: 4, constant: .Some(1), left: 1, right: 2, upper: 20 }
+    assert recurrence_table(fibonacci, 3) == [2, 3, 5]
+    let base = Recurrence { threshold: 3, constant: .None, left: 1, right: 2, upper: 20 }
+    assert recurrence_table(base, 2) == [3, 5]
+    let end = recurrence_table(fibonacci, 0)
+    assert end.is_empty()
+}

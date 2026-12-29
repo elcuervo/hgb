@@ -1,0 +1,652 @@
+namespace hgb
+
+priv fn parser_annotation_type(mut p: Parser) -> Type fails { CompileError } {
+    if token_take(mut p, .ArrayClass) {
+        let _ = token_expect(mut p, .LeftBracket, "expected Array[Integer]")?
+        let item = token_expect(mut p, .Name, "expected Integer or Float")?
+        let ty = match p.source[item.start..item.end] {
+            "Integer" => Type.Array, "Float" => Type.Floats,
+            _ => fail diagnostic(item, "expected Integer or Float"),
+        }
+        let _ = token_expect(mut p, .RightBracket, "expected ']'")?
+        return ty
+    }
+    let t = token_expect(mut p, .Name, "expected a type")?
+    let name = p.source[t.start..t.end]
+    match name {
+        "Integer" => .Int, "Float" => .Float, "String" => .Text, "bool" => .Bool,
+        _ => fail diagnostic(t, "unsupported type '$name'"),
+    }
+}
+
+priv fn parser_signature(mut p: Parser) -> Option<Signature> fails { CompileError } {
+    let at = token_peek(p)
+    if !token_take(mut p, .Annotation) { return .None }
+    let params: Vec<Type> = []
+    let _ = token_expect(mut p, .Open, "expected '(...) -> Type' before def")?
+    if !token_take(mut p, .Close) {
+        loop {
+            params.push(parser_annotation_type(mut p)?)
+            if !token_take(mut p, .Comma) { break }
+        }
+        let _ = token_expect(mut p, .Close, "expected ')' after parameter types")?
+    }
+    let _ = token_expect(mut p, .Arrow, "expected '->' before result type")?
+    let result = parser_annotation_type(mut p)?
+    parser_newline(mut p)?
+    .Some(Signature { at, params: move params, result })
+}
+
+priv fn parser_function(mut p: Parser, service: bool) fails { CompileError } {
+    let signature = parser_signature(mut p)?
+    if service && signature is .None { fail diagnostic(token_peek(p), "expected a #: signature before def self.name") }
+    let _ = token_expect(mut p, .Def, "expected def after method signature")?
+    let original = p.owner
+    if original is .Some(c) {
+        let word = token_peek(p)
+        if word.kind == .Name && p.source[word.start..word.end] == "self" {
+            p.pos += 1
+            let _ = token_expect(mut p, .Dot, "expected '.' after self")?
+            let singleton = parser_singleton_class(mut p, c)
+            p.owner = .Some(singleton)
+        } else if p.program.classes[c].singleton { fail diagnostic(word, "expected def self.name in module") }
+    }
+    if service {
+        let owner = token_expect(mut p, .Name, "expected def self.name")?
+        if p.source[owner.start..owner.end] != "self" { fail diagnostic(owner, "expected def self.name") }
+        let _ = token_expect(mut p, .Dot, "expected def self.name")?
+    }
+    let t = token_expect(mut p, .Name, "expected method name")?
+    let name = p.source[t.start..t.end].clone()
+    if !service {
+        if p.owner.is_some() && token_peek(p).start == t.end && token_take(mut p, .Assign) { name.push("=") }
+        else { parser_method_suffix(mut p, t, mut name) }
+    }
+    let outer = std.mem.replace(mut p.locals, Map.new())
+    let params: Vec<u64> = []
+    let keywords: Vec<str> = []
+    let constructor = p.owner.is_some() && name == "initialize"
+    if constructor && p.owner is .Some(c) && p.program.classes[c].singleton { fail diagnostic(t, "unexpected singleton initializer") }
+    if p.owner is .Some(c) && !constructor {
+        let self_id = parser_object_param(mut p, t, c)
+        p.receiver_slot = .Some(self_id)
+        params.push(self_id)
+    }
+    let implicit = params.len()
+    let parens = token_take(mut p, .Open)
+    if (parens && token_peek(p).kind != .Close) || (!parens && token_peek(p).kind == .Name) {
+        loop {
+            let param = token_expect(mut p, .Name, "expected parameter name")?
+            let key = p.source[param.start..param.end].clone()
+            if p.locals.contains(key) { fail diagnostic(param, "duplicate parameter") }
+            if token_take(mut p, .Colon) {
+                if service { fail diagnostic(param, "native services require positional parameters") }
+                keywords.push(key.clone())
+            } else if !keywords.is_empty() { fail diagnostic(param, "positional argument after keyword") }
+            let id = parser_node(mut p, param, .Param)
+            params.push(id)
+            p.locals.insert(move key, id)
+            if !token_take(mut p, .Comma) { break }
+        }
+    }
+    if parens { let _ = token_expect(mut p, .Close, "expected ')' after parameters")? }
+    if name.ends_with("=") && (params.len() != implicit + 1 || !keywords.is_empty()) {
+        fail diagnostic(t, "expected one positional argument for writer")
+    }
+    let endless = (parens || params.len() == implicit) && token_take(mut p, .Assign)
+    if !endless { parser_newline(mut p)? }
+    if signature is .Some(sig) {
+        if sig.params.len() + implicit != params.len() { fail diagnostic(sig.at, "signature arity does not match method") }
+        for i in 0..sig.params.len() {
+            p.program.declarations.push(Declaration { id: params[implicit + i], ty: sig.params[i] })
+        }
+    }
+    // Register the signature before parsing recursive calls in the body.
+    let f = p.program.functions.len()
+    if p.owner is .Some(c) {
+        if constructor {
+            if p.program.classes[c].constructor.is_some() { fail diagnostic(t, "duplicate initializer") }
+            p.program.classes[c].constructor = .Some(f)
+        } else { parser_register(mut p, c, t, name, f)? }
+    } else {
+        if p.methods.contains(name) { fail diagnostic(t, "duplicate method") }
+        p.methods.insert(name.clone(), f)
+    }
+    p.program.functions.push(Function { name: move name, params: move params, statements: [], body: 0, owner: p.owner, keywords: move keywords })
+    let statements: Vec<Statement> = []
+    let begin = p.escaped.len()
+    p.in_method = !service
+    let body = if constructor { parser_initializer(mut p, t, mut statements, endless)? }
+        else if token_peek(p).kind == .Yield && p.owner.is_none() && signature.is_none() { parser_yield_body(mut p, f, endless)? }
+        else if endless { parser_operand(mut p, 1)? }
+        else { parser_method_body(mut p, mut statements)? }
+    // No fallthrough value reaches this result slot. Its type comes only
+    // from explicit returns, not an implicit Ruby nil after the raise.
+    if !constructor && ends_in_raise(statements) { p.program.nodes[body].expr = .Param }
+    p.in_method = false
+    parser_lift_locals(mut p, mut statements, begin)
+    if constructor && p.receiver_slot is .Some(slot) { parser_bind_receiver(p, slot, mut statements) }
+    p.receiver_slot = .None
+    p.owner = original
+    p.program.functions[f].statements = move statements
+    p.program.functions[f].body = body
+    if signature is .Some(sig) { p.program.declarations.push(Declaration { id: body, ty: sig.result }) }
+    if !endless { let _ = token_expect(mut p, .End, "expected end of method")? }
+    parser_newline(mut p)?
+    p.locals = move outer
+}
+
+priv fn parser_object_param(mut p: Parser, t: Token, c: u64) -> u64 {
+    let id = parser_node(mut p, t, .Param)
+    p.program.declarations.push(Declaration { id, ty: .Object(c) })
+    id
+}
+
+priv fn parser_register(mut p: Parser, c: u64, t: Token, name: str, f: u64) fails { CompileError } {
+    if p.program.classes[c].methods.contains(name) { fail diagnostic(t, "duplicate method '$name'") }
+    p.program.classes[c].methods.insert(name.clone(), f)
+}
+
+priv fn parser_field(mut p: Parser, at: Token) -> u64 fails { CompileError } {
+    let .Some(c) = p.owner else { fail diagnostic(at, "instance variable outside class") }
+    let t = token_expect(mut p, .Name, "expected instance variable name")?
+    if t.start != at.end { fail diagnostic(t, "expected name immediately after '@'") }
+    let name = p.source[t.start..t.end]
+    let .Some(field) = p.program.classes[c].by_name.lookup(name) else { fail diagnostic(at, "uninitialized field '@$name'") }
+    let .Some(slot) = p.receiver_slot else {
+        let .Some(binding) = p.locals.lookup(p.source[at.start..t.end]) else { fail diagnostic(at, "field not yet initialized") }
+        return parser_node(mut p, at, .Read(binding))
+    }
+    if token_take(mut p, .Assign) {
+        let value = parser_expression(mut p, 1)?
+        return parser_node(mut p, at, .SetField(slot, field, value))
+    }
+    let read = parser_node(mut p, at, .Field(slot, field))
+    if token_peek(p).kind is .Update(op) {
+        p.pos += 1
+        let rhs = parser_expression(mut p, 1)?
+        let value = parser_node(mut p, at, .Binary(op, read, rhs))
+        return parser_node(mut p, at, .SetField(slot, field, value))
+    }
+    read
+}
+
+priv fn parser_add_field(mut p: Parser, c: u64, t: Token) fails { CompileError } {
+    let name = p.source[t.start..t.end].clone()
+    if p.program.classes[c].by_name.contains(name) { fail diagnostic(t, "field already initialized") }
+    let slot = parser_node(mut p, t, .Param)
+    p.program.classes[c].by_name.insert(move name, slot)
+    p.program.classes[c].fields.push(slot)
+}
+
+// Insert the allocation just after the last field binding, once loop-local
+// lifting has finished using statement positions. All later effects and
+// the final return use this same receiver, even if a method mutates it.
+priv fn parser_bind_receiver(p: Parser, slot: u64, mut statements: Vec<Statement>) {
+    let .New(_, args) = p.program.nodes[slot].expr else { assert false; return }
+    let first = statements.len()
+    if args.is_empty() { first = 0 }
+    else {
+        let .Read(last) = p.program.nodes[args[args.len() - 1]].expr else { assert false; return }
+        while first > 0 {
+            if statements[first - 1] is .Bind(field) && field == last { break }
+            first -= 1
+        }
+    }
+    statements.insert(first, .Bind(slot)) catch { std.NotFound { .. } => assert false }
+}
+
+priv fn parser_initializer(mut p: Parser, at: Token, mut statements: Vec<Statement>, endless: bool) -> u64 fails { CompileError } {
+    let .Some(c) = p.owner else { fail diagnostic(at, "expected enclosing class") }
+    let args: Vec<u64> = []
+    p.initializing = true
+    let grouped = endless && token_take(mut p, .Open)
+    if grouped { parser_separators(mut p) }
+    while token_peek(p).kind != .End && !(grouped && token_peek(p).kind == .Close) {
+        if p.program.classes[c].singleton {
+            if token_peek(p).kind is .Def | .Annotation { break }
+            if token_peek(p).kind == .Constant && p.tokens[p.pos + 1].kind == .Assign {
+                parser_constant(mut p, mut statements)?
+                continue
+            }
+        }
+        if token_peek(p).kind == .Instance && parser_parallel_start(p) {
+            let (names, values) = parser_parallel_values(mut p)?
+            parser_destructure(mut p, names, mut values, mut statements)
+            for i in 0..names.len() {
+                let t = names[i]
+                if t.kind == .Instance {
+                    t.start += 1
+                    parser_add_field(mut p, c, t)?
+                    args.push(parser_node(mut p, t, .Read(values[i])))
+                }
+                p.locals.insert(p.source[names[i].start..t.end].clone(), values[i])
+                statements.push(.Bind(values[i]))
+            }
+            if endless && (!grouped || token_peek(p).kind == .Close) { break }
+            parser_newline(mut p)?
+            continue
+        }
+        // Fields are bound as locals until the completed object can escape.
+        // Interim statements may therefore read or mutate initialized handles.
+        if !endless && (token_peek(p).kind != .Instance || p.tokens[p.pos + 1].kind != .Name || p.tokens[p.pos + 2].kind != .Assign) {
+            if p.receiver_slot.is_none() && !p.program.classes[c].singleton {
+                p.receiver_slot = .Some(parser_node(mut p, at, .Param))
+            }
+            parser_statement(mut p, mut statements, false, false)?
+            continue
+        }
+        let start = token_expect(mut p, .Instance, "initializer requires unconditional field assignments")?
+        let t = token_expect(mut p, .Name, "expected instance variable name")?
+        if start.end != t.start { fail diagnostic(t, "expected name immediately after '@'") }
+        let _ = token_expect(mut p, .Assign, "expected '=' in initializer")?
+        let value = parser_expression(mut p, 1)?
+        parser_add_field(mut p, c, t)?
+        p.locals.insert(p.source[start.start..t.end].clone(), value)
+        statements.push(.Bind(value))
+        args.push(parser_node(mut p, t, .Read(value)))
+        if endless && (!grouped || token_peek(p).kind == .Close) { break }
+        parser_newline(mut p)?
+    }
+    if grouped { let _ = token_expect(mut p, .Close, "expected ')' after initializer")? }
+    p.initializing = false
+    if p.receiver_slot is .Some(slot) {
+        if !args.is_empty() {
+            // Earlier statements can read initialized field handles, but
+            // cannot hand out the still-incomplete receiver.
+            for i in slot + 1..args[args.len() - 1] {
+                if p.program.nodes[i].expr is .Field(_, field) {
+                    for j in 0..args.len() {
+                        if p.program.classes[c].fields[j] == field {
+                            p.program.nodes[i].expr = p.program.nodes[args[j]].expr.clone()
+                            break
+                        }
+                    }
+                } else if (p.program.nodes[i].expr is .Read(s) && s == slot && !p.implicit_calls.contains(i)) ||
+                          p.program.nodes[i].expr is .SetField(_, _, _) {
+                    fail diagnostic(p.program.nodes[i].at, "finish initializing fields before using self")
+                }
+            }
+        }
+        p.program.nodes[slot].expr = .New(c, move args)
+        return parser_node(mut p, at, .Read(slot))
+    }
+    parser_node(mut p, at, .New(c, move args))
+}
+
+priv fn parser_accessor(mut p: Parser, c: u64, t: Token, writer: bool) fails { CompileError } {
+    let name = p.source[t.start..t.end].clone()
+    let .Some(field) = p.program.classes[c].by_name.lookup(name) else { fail diagnostic(t, "accessor needs initialized field '@$name'") }
+    if p.program.classes[c].record { name = ":$name" }
+    let slot = parser_object_param(mut p, t, c)
+    let params: Vec<u64> = [slot]
+    let body = if writer {
+        name.push("=")
+        let arg = parser_node(mut p, t, .Param)
+        params.push(arg)
+        let read = parser_node(mut p, t, .Read(arg))
+        // The setter also has a known argument type when never called.
+        parser_node(mut p, t, .SetField(slot, field, read))
+    } else { parser_node(mut p, t, .Field(slot, field)) }
+    let f = p.program.functions.len()
+    parser_register(mut p, c, t, name, f)?
+    p.program.functions.push(Function { name: move name, params: move params, statements: [], body, owner: .Some(c) })
+}
+
+priv fn parser_default_constructor(mut p: Parser, c: u64, at: Token, move params: Vec<u64>) {
+    let args: Vec<u64> = []
+    for arg in params { args.push(parser_node(mut p, at, .Read(arg))) }
+    let body = parser_node(mut p, at, .New(c, move args))
+    p.program.classes[c].constructor = .Some(p.program.functions.len())
+    p.program.functions.push(Function { name: "initialize", params: move params, statements: [], body, owner: .Some(c) })
+}
+
+priv fn parser_begin_class(mut p: Parser, at: Token, move name: str) -> u64 fails { CompileError } {
+    if p.classes.contains(name) || p.constants.contains(name) { fail diagnostic(at, "class reopening is not supported") }
+    let c = p.program.classes.len()
+    p.classes.insert(name.clone(), c)
+    p.program.classes.push(Layout { name: move name })
+    c
+}
+
+priv fn parser_symbol(mut p: Parser) -> Token fails { CompileError } {
+    let colon = token_expect(mut p, .Colon, "expected symbol")?
+    let t = token_expect(mut p, .Name, "expected symbol name")?
+    if colon.end != t.start { fail diagnostic(t, "expected name immediately after ':'") }
+    t
+}
+
+// Only literal symbol reads can reach these private readers. Share a layout
+// by key set, without changing the evaluation order of a later literal.
+priv fn parser_record_layout(mut p: Parser, keys: Map<str, Token>) -> u64 fails { CompileError } {
+    for c in 0..p.program.classes.len() {
+        if !p.program.classes[c].record || p.program.classes[c].fields.len() != keys.len() { continue }
+        let same = for name in keys.keys_view() {
+            if !p.program.classes[c].by_name.contains(name) { break false }
+        } else { true }
+        if same { return c }
+    }
+    let c = p.program.classes.len()
+    p.program.classes.push(Layout { name: "record#$c", record: true })
+    for t in keys.values_view() {
+        parser_add_field(mut p, c, t)?
+        parser_accessor(mut p, c, t, false)?
+    }
+    c
+}
+
+priv fn parser_record(mut p: Parser, at: Token) -> u64 fails { CompileError } {
+    let keys = Map.new<str, Token>()
+    let args: Vec<u64> = []
+    while !token_take(mut p, .RightBrace) {
+        let t = if token_peek(p).kind == .Colon {
+            let key = parser_symbol(mut p)?
+            let _ = token_expect(mut p, .Rocket, "expected '=>' after symbol")?
+            key
+        } else {
+            let key = token_expect(mut p, .Name, "expected symbol key in record")?
+            let colon = token_expect(mut p, .Colon, "expected ':' after record key")?
+            if key.end != colon.start { fail diagnostic(colon, "expected ':' immediately after record key") }
+            key
+        }
+        let name = p.source[t.start..t.end].clone()
+        if keys.contains(name) { fail diagnostic(t, "duplicate record key '$name'") }
+        keys.insert(name.clone(), t)
+        let value = parser_operand(mut p, 1)?
+        p.program.labels.insert(value, move name)
+        args.push(value)
+        while token_take(mut p, .Newline) {}
+        if token_take(mut p, .RightBrace) { break }
+        let _ = token_expect(mut p, .Comma, "expected comma or '}' in record")?
+        while token_take(mut p, .Newline) {}
+    }
+    let c = parser_record_layout(mut p, keys)?
+    parser_node(mut p, at, .New(c, move args))
+}
+
+priv fn new_field(p: Program, c: u64, i: u64, arg: u64) -> u64 {
+    if !p.classes[c].record { return p.classes[c].fields[i] }
+    let .Some(name) = p.labels.get_view(arg) else { assert false; return 0 }
+    let .Some(field) = p.classes[c].by_name.lookup(name) else { assert false; return 0 }
+    field
+}
+
+priv fn parser_symbols(mut p: Parser, mut names: Vec<Token>) fails { CompileError } {
+    loop {
+        names.push(parser_symbol(mut p)?)
+        if !token_take(mut p, .Comma) { break }
+    }
+}
+
+priv fn parser_struct_definition(mut p: Parser, at: Token, move name: str) fails { CompileError } {
+    let c = parser_begin_class(mut p, at, move name)?
+    p.pos += 1
+    let _ = token_expect(mut p, .Dot, "expected Struct.new")?
+    let method = token_expect(mut p, .Name, "expected Struct.new")?
+    if p.source[method.start..method.end] != "new" { fail diagnostic(method, "expected Struct.new") }
+    let _ = token_expect(mut p, .Open, "expected '('")?
+    let fields: Vec<Token> = []
+    parser_symbols(mut p, mut fields)?
+    let _ = token_expect(mut p, .Close, "expected ')'")?
+    parser_newline(mut p)?
+    let params: Vec<u64> = []
+    for t in fields {
+        parser_add_field(mut p, c, t)?
+        params.push(parser_node(mut p, t, .Param))
+        parser_accessor(mut p, c, t, false)?
+        parser_accessor(mut p, c, t, true)?
+    }
+    parser_default_constructor(mut p, c, at, move params)
+}
+
+// A module has exactly one instance, created by the top-level definition.
+// A class's singleton methods use a distinct layout from its instances.
+priv fn parser_singleton_class(mut p: Parser, c: u64) -> u64 {
+    if p.program.classes[c].singleton { return c }
+    if p.program.classes[c].meta is .Some(sc) { return sc }
+    let id = p.program.classes.len()
+    let name = p.program.classes[c].name.clone()
+    p.program.classes[c].meta = .Some(id)
+    p.program.classes.push(Layout { name: move name, singleton: true })
+    id
+}
+
+priv fn parser_module_definition(mut p: Parser, mut stmts: Vec<Statement>) fails { CompileError } {
+    p.pos += 1
+    let at = token_expect(mut p, .Constant, "expected module name")?
+    let name = p.source[at.start..at.end].clone()
+    let c = parser_begin_class(mut p, at, move name)?
+    p.program.classes[c].singleton = true
+    parser_newline(mut p)?
+    p.owner = .Some(c)
+    let outer = std.mem.replace(mut p.locals, Map.new())
+    let instance = parser_initializer(mut p, at, mut stmts, false)?
+    stmts.push(.Evaluate(instance))
+    while token_peek(p).kind != .End {
+        if token_peek(p).kind == .Constant && p.tokens[p.pos + 1].kind == .Assign { parser_constant(mut p, mut stmts)? }
+        else { parser_function(mut p, false)? }
+    }
+    let _ = token_expect(mut p, .End, "expected end of module")?
+    p.locals = move outer
+    p.owner = .None
+    parser_newline(mut p)?
+}
+
+// A literal name and a closed expression body need no dynamic method table.
+priv fn parser_define_method(mut p: Parser) fails { CompileError } {
+    p.pos += 1
+    let _ = token_expect(mut p, .Open, "expected define_method(:name)")?
+    let _ = token_expect(mut p, .Colon, "expected literal method name")?
+    let at = token_expect(mut p, .Name, "expected method symbol")?
+    let name = p.source[at.start..at.end].clone()
+    if p.methods.contains(name) { fail diagnostic(at, "duplicate method") }
+    let _ = token_expect(mut p, .Close, "expected ')'")?
+    let close = parser_block_start(mut p)?
+    let outer = std.mem.replace(mut p.locals, Map.new())
+    let params: Vec<u64> = []
+    parser_separators(mut p)
+    if token_take(mut p, .Pipe) {
+        loop {
+            let param = token_expect(mut p, .Name, "expected block parameter")?
+            let key = p.source[param.start..param.end].clone()
+            if p.locals.contains(key) { fail diagnostic(param, "duplicate block parameter") }
+            let id = parser_node(mut p, param, .Param)
+            params.push(id)
+            p.locals.insert(move key, id)
+            if !token_take(mut p, .Comma) { break }
+        }
+        let _ = token_expect(mut p, .Pipe, "expected '|'")?
+    } else { let _ = token_take(mut p, .Or) }
+    parser_separators(mut p)
+    let body = parser_expression(mut p, 1)?
+    parser_separators(mut p)
+    let _ = token_expect(mut p, close, "expected single expression in define_method")?
+    p.locals = move outer
+    p.methods.insert(name.clone(), p.program.functions.len())
+    p.program.functions.push(Function { name: move name, params: move params, statements: [], body })
+    parser_newline(mut p)?
+}
+
+priv fn parser_class_definition(mut p: Parser, mut stmts: Vec<Statement>) fails { CompileError } {
+    p.pos += 1
+    let at = token_expect(mut p, .Constant, "expected class name")?
+    let name = p.source[at.start..at.end].clone()
+    let c = parser_begin_class(mut p, at, move name)?
+    parser_newline(mut p)?
+    p.owner = .Some(c)
+    let readers: Vec<Token> = []
+    let writers: Vec<Token> = []
+    while !token_take(mut p, .End) {
+        if token_peek(p).kind is .Def | .Annotation { parser_function(mut p, false)?; continue }
+        if token_peek(p).kind == .Constant && p.tokens[p.pos + 1].kind == .Assign { parser_constant(mut p, mut stmts)?; continue }
+        let t = token_expect(mut p, .Name, "expected constant, method or accessor declaration")?
+        let kind = p.source[t.start..t.end]
+        if !(kind is "attr_reader" | "attr_writer" | "attr_accessor") { fail diagnostic(t, "unsupported class directive") }
+        let parens = token_take(mut p, .Open)
+        let names: Vec<Token> = []
+        parser_symbols(mut p, mut names)?
+        if parens { let _ = token_expect(mut p, .Close, "expected ')'")? }
+        for field in names {
+            if kind != "attr_writer" { readers.push(field) }
+            if kind != "attr_reader" { writers.push(field) }
+        }
+        parser_newline(mut p)?
+    }
+    if p.program.classes[c].constructor.is_none() { parser_default_constructor(mut p, c, at, []) }
+    for t in readers { parser_accessor(mut p, c, t, false)? }
+    for t in writers { parser_accessor(mut p, c, t, true)? }
+    p.owner = .None
+    parser_newline(mut p)?
+}
+
+// A nested block can use _1 only if no enclosing block uses it, including
+// later in the enclosing expression. Siblings have independent parameters.
+@derive(Copy)
+priv struct Numbered {
+    slot: Option<u64> = .None
+    used: bool = false
+    outer: bool = false
+    inner: bool = false
+}
+
+priv fn parser_numbered_binding(mut p: Parser, t: Token) -> u64 fails { CompileError } {
+    let .Some(slot) = p.numbered.slot else { fail diagnostic(t, "expected an implicit block parameter") }
+    if p.numbered.outer || p.numbered.inner { fail diagnostic(t, "cannot nest numbered block parameters") }
+    p.numbered.used = true
+    slot
+}
+
+priv fn parser_value_block(mut p: Parser, t: Token, receiver: u64, move name: str) -> u64 fails { CompileError } {
+    let param = parser_node(mut p, t, .Param)
+    let body = parser_block_body(mut p, param, false)?
+    if name == "new" { return parser_node(mut p, t, .Generate(receiver, param, body)) }
+    parser_node(mut p, t, .Builtin(move name, [receiver, param, body]))
+}
+
+priv fn parser_value_parameter(mut p: Parser, slot: u64) fails { CompileError } {
+    while token_take(mut p, .Newline) {}
+    if token_take(mut p, .Or) { return }
+    if !token_take(mut p, .Pipe) { p.numbered.slot = .Some(slot); return }
+    let t = token_peek(p)
+    if token_take(mut p, .Name) {
+        let name = p.source[t.start..t.end]
+        if name is "nil" | "self" { fail diagnostic(t, "invalid block parameter") }
+        p.locals.insert(name.clone(), slot)
+    }
+    if token_take(mut p, .Semicolon) {
+        let names = Set.new<str>()
+        loop {
+            let local = token_expect(mut p, .Name, "expected block-local name")?
+            let key = p.source[local.start..local.end]
+            if key == p.source[t.start..t.end] || !names.insert(key.clone()) { fail diagnostic(local, "duplicate block local") }
+            let _ = p.locals.remove(key)
+            if !token_take(mut p, .Comma) { break }
+        }
+    }
+    let _ = token_expect(mut p, .Pipe, "expected closing '|' after block parameter")?
+}
+
+// Bind each initializer once, in order, around the expression that uses it.
+// An assignment to an existing outer slot would instead need a real store.
+priv fn parser_block_body(mut p: Parser, slot: u64, tail: bool) -> u64 fails { CompileError } {
+    let close = parser_block_start(mut p)?
+    let outer = p.locals.clone()
+    let parent = p.numbered
+    p.numbered = Numbered { outer: parent.outer || parent.used }
+    parser_value_parameter(mut p, slot)?
+    parser_separators(mut p)
+    let bindings: Vec<u64> = []
+    while token_peek(p).kind == .Name && p.tokens[p.pos + 1].kind == .Assign {
+        let t = token_peek(p)
+        let name = p.source[t.start..t.end].clone()
+        if (name is "nil" | "self") || p.locals.contains(name) { fail diagnostic(t, "expected a new block-local binding") }
+        p.pos += 2
+        let value = parser_operand(mut p, 1)?
+        parser_newline(mut p)?
+        p.locals.insert(move name, value)
+        bindings.push(value)
+    }
+    let at = token_peek(p)
+    let exiting = tail && token_take(mut p, .Return)
+    let body = if exiting {
+        if empty_argument(token_peek(p).kind) { parser_node(mut p, at, .Nil) } else { parser_expression(mut p, 1)? }
+    } else if at.kind == close && !bindings.is_empty() {
+        parser_node(mut p, at, .Read(bindings[bindings.len() - 1]))
+    } else { parser_block_expression(mut p)? }
+    // Preserve effects before the block result (e.g. log << item; key).
+    // The same nested lets as block locals evaluate each expression once.
+    while !exiting && (token_peek(p).kind is .Newline | .Semicolon) {
+        parser_separators(mut p)
+        if token_peek(p).kind == close { break }
+        bindings.push(body)
+        body = parser_block_expression(mut p)?
+    }
+    parser_separators(mut p)
+    let _ = token_expect(mut p, close, "expected end of value block")?
+    if exiting {
+        let next = p.pos
+        while p.tokens[next].kind is .Newline | .Semicolon { next += 1 }
+        if !result_end(p.tokens[next].kind) { fail diagnostic(at, "block return requires a tail call") }
+    }
+    while bindings.try_pop() is .Some(value) {
+        let t = p.program.nodes[value].at
+        body = parser_node(mut p, t, .Builtin("let", [value, body]))
+    }
+    parent.inner = parent.inner || p.numbered.inner || p.numbered.used
+    p.numbered = parent
+    p.locals = move outer
+    body
+}
+
+priv fn parser_block_expression(mut p: Parser) -> u64 fails { CompileError } {
+    if token_peek(p).kind == .Global && parser_is_assignment(p) { return parser_global_assignment(mut p, false)? }
+    parser_value_expression(mut p)?
+}
+
+priv fn parser_value_expression(mut p: Parser) -> u64 fails { CompileError } {
+    if parser_modifier(p) { return parser_value_if(mut p)? }
+    parser_expression(mut p, 1)?
+}
+
+priv fn parser_value_if(mut p: Parser) -> u64 fails { CompileError } {
+    let t = token_peek(p)
+    p.pos += 1
+    let condition = parser_condition(mut p)?
+    let yes = parser_value_expression(mut p)?
+    parser_separators(mut p)
+    let no = if t.kind != .Unless && token_peek(p).kind == .Elsif { parser_value_if(mut p)? }
+    else {
+        let other = if token_take(mut p, .Else) {
+            parser_separators(mut p)
+            let value = parser_value_expression(mut p)?
+            parser_separators(mut p)
+            value
+        } else { parser_node(mut p, t, .Nil) }
+        let _ = token_expect(mut p, .End, "expected end of conditional value")?
+        other
+    }
+    if t.kind == .Unless { return parser_node(mut p, t, .Branch(condition, no, yes)) }
+    parser_node(mut p, t, .Branch(condition, yes, no))
+}
+
+// A method consisting of a single tail yield computes the input to its
+// caller's literal block. Compile that input as an ordinary method so all
+// arguments and the yielded expression run once, in their original scope.
+priv fn parser_yield_body(mut p: Parser, f: u64, endless: bool) -> u64 fails { CompileError } {
+    let t = token_peek(p)
+    p.pos += 1
+    let parens = token_take(mut p, .Open)
+    let empty = if parens { token_take(mut p, .Close) } else { empty_argument(token_peek(p).kind) }
+    p.yields.insert(f, !empty || !p.program.functions[f].params.is_empty())
+    let value = if empty { parser_node(mut p, t, .Nil) } else { parser_expression(mut p, 1)? }
+    if parens && !empty { let _ = token_expect(mut p, .Close, "expected a single yielded value")? }
+    if !endless { parser_newline(mut p)? }
+    value
+}
+
+priv fn parser_yield_call(mut p: Parser, t: Token, f: u64, move args: Vec<u64>, producer: bool) -> u64 fails { CompileError } {
+    let tail = p.tail_start == .Some(t.start)
+    let input = if producer { parser_node(mut p, t, .Call(f, move args)) } else { parser_node(mut p, t, .Nil) }
+    let body = parser_block_body(mut p, input, tail)?
+    parser_node(mut p, t, .Builtin("let", [input, body]))
+}

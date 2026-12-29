@@ -1,0 +1,12 @@
+namespace hgb
+
+test "inspect exposes completed stages and rejects invalid input after earlier stages" {
+    let view = inspect("puts 1 + 2 * 3", true)
+    assert view.error.is_empty()
+    assert !view.tokens.is_empty() && !view.tree.is_empty() && !view.types.is_empty() && !view.blood.is_empty()
+    assert !view.nodes.is_empty()
+    let invalid = inspect("puts 1\nputs 2 +", false)
+    assert !invalid.error.is_empty()
+    assert !invalid.tokens.is_empty()
+    assert invalid.tree.is_empty() && invalid.blood.is_empty()
+}

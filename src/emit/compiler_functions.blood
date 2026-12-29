@@ -1,0 +1,259 @@
+namespace hgb
+
+priv fn emitter_print_value(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, debug: bool) {
+    if !debug && p.nodes[id].expr is .Filled(count, fill) {
+        emitter_fill_args(mut e, p, types, count, fill)
+        let text = match types[fill] {
+            .Maybe => "maybe_text(t$fill)", .Float => "float_text(t$fill)", _ => "t$fill",
+        }
+        emitter_line(mut e, "if count$count > 0 { puts_repeated(count$count.to_u64(), \"\x24{$text}\\n\")? }")
+        return
+    }
+    emitter_expr(mut e, p, types, id)
+    match types[id] {
+        .Array => {
+            if debug { emitter_line(mut e, "debug_array(arrays[t$id])?") }
+            else { emitter_line(mut e, "puts_array(arrays[t$id])?") }
+        },
+        .Floats => {
+            if debug { emitter_line(mut e, "std.sys.Stdio.write_out(\"[\")?") }
+            emitter_line(mut e, "for i in 0..floats[t$id].len() {")
+            e.depth += 1
+            if debug { emitter_line(mut e, "if i > 0 { std.sys.Stdio.write_out(\", \")? }") }
+            emitter_line(mut e, "std.sys.Stdio.write_out(float_text(floats[t$id][i]))?")
+            if !debug { emitter_line(mut e, "std.sys.Stdio.write_out(\"\\n\")?") }
+            e.depth -= 1
+            emitter_line(mut e, "}")
+            if debug { emitter_line(mut e, "std.sys.Stdio.write_out(\"]\\n\")?") }
+        },
+        .Pair => {
+            let text = if debug { "[\x24{inspect_integer(t$id.first)}, \x24{float_text(t$id.second)}]" }
+                else { "\x24{maybe_text(t$id.first)}\\n\x24{float_text(t$id.second)}" }
+            emitter_line(mut e, "std.sys.Stdio.write_out(\"$text\\n\")?")
+        },
+        .Maybe => {
+            if debug { emitter_line(mut e, "if t$id.is_none() { std.sys.Stdio.write_out(\"nil\")? }") }
+            emitter_line(mut e, "std.sys.Stdio.write_out(\"\x24{maybe_text(t$id)}\\n\")?")
+        },
+        .Text => {
+            if debug { emitter_line(mut e, "inspect_text(t$id)?") }
+            else {
+                // The temporary owns its bytes. Add the newline there so a
+                // line needs only one write without mutating a Ruby local.
+                emitter_line(mut e, "if !t$id.ends_with(\"\\n\") { t$id.push(\"\\n\") }")
+                emitter_line(mut e, "std.sys.Stdio.write_out(t$id)?")
+            }
+        },
+        .Entry => {
+            let show = if debug { "inspect_text" } else { "puts_text" }
+            let missing = if debug { "nil" } else { "" }
+            emitter_line(mut e, "match t$id {")
+            emitter_line(mut e, "    .Text(s) => $show(s)?,")
+            emitter_line(mut e, "    .Number(n) => std.sys.Stdio.write_out(\"\x24n\\n\")?,")
+            emitter_line(mut e, "    .Nil => std.sys.Stdio.write_out(\"$missing\\n\")?,")
+            emitter_line(mut e, "}")
+        },
+        .Buffer => emitter_line(mut e, "puts_buffer(buffers[t$id])?"),
+        .Float => emitter_line(mut e, "std.sys.Stdio.write_out(\"\x24{float_text(t$id)}\\n\")?"),
+        _ => emitter_line(mut e, "std.sys.Stdio.write_out(\"\x24t$id\\n\")?"),
+    }
+}
+
+priv fn emitter_functions(mut e: Emitter, p: Program, types: Vec<Type>, export: bool) {
+    for index in 0..p.functions.len() {
+        let f = p.functions[index]
+        invalidate(mut e.passes)
+        e.result = types[f.body]
+        let worker: Option<i64> = if f.params.len() == 1 && types[f.params[0]] != .Int { .None }
+            else { emit_worker(mut e, p, index) }
+        if export { e.out.push("@export(\"hgb_${f.name}\")\npub ") }
+        else { e.out.push("priv ") }
+        e.out.push("fn ${aot_symbol(p, index)}(")
+        if e.io && !e.output.regions.is_empty() { e.out.push("mut output: ByteOutput, ") }
+        if p.argv { e.out.push("argv: Vec<str>, ") }
+        if !p.runtime_constants.is_empty() { e.out.push("constants: Constants, ") }
+        if e.arrays { e.out.push("mut arrays: Vec<RArray>, ") }
+        if e.floats { e.out.push("mut floats: Vec<Vec<f64>>, ") }
+        if e.buffers { e.out.push("mut buffers: Vec<Buffer>, ") }
+        if e.objects { e.out.push("mut objects: Objects, ") }
+        if e.collections { e.out.push("mut collections: Collections, ") }
+        if p.global_count > 0 { e.out.push("mut globals: [i64; ${p.global_count}], ") }
+        for i in 0..f.params.len() {
+            if i > 0 { e.out.push(", ") }
+            let id = f.params[i]
+            // Unassigned text and tags can borrow the parameter directly.
+            let prefix = if (types[id] is .Text | Type.Poly) && !e.passes.facts[id].assigned { "v" } else { "arg" }
+            e.out.push("$prefix$id: ${emitter_storage(e, types[id])}")
+        }
+        if wide_value(e.wide, f.body) { e.out.push(") -> std.bigint.BigInt") }
+        else { e.out.push(") -> ${emitter_storage(e, types[f.body])}") }
+        let tasks = if p.threaded { ", std.tasks.Tasks" } else { "" }
+        if e.io {
+            let clock = if e.clock { ", std.sys.Clock" } else { "" }
+            e.out.push(" needs { std.sys.Stdio$clock$tasks } fails { std.sys.IoError")
+            if e.raises { e.out.push(", RubyException") }
+            e.out.push(" }")
+        } else if e.clock { e.out.push(" needs { std.sys.Clock$tasks }") }
+        else if p.threaded { e.out.push(" needs { std.tasks.Tasks }") }
+        e.out.push(" {\n")
+        e.depth = 1
+        if worker is .Some(limit) {
+            let arg = f.params[0]
+            emitter_line(mut e, "if arg$arg >= 0 && arg$arg <= $limit { return bounded$index(arg$arg) }")
+        }
+        e.output.guarded = e.output.leaves.contains(index)
+        for param in f.params { emitter_expr(mut e, p, types, param) }
+        emitter_statements(mut e, p, types, f.statements)
+        if ends_in_raise(f.statements) { e.out.push("}\n\n"); continue }
+        emitter_expr(mut e, p, types, f.body)
+        let body = f.body
+        let initial = expression_type(p, types, body)
+        if e.result == Type.Poly { emitter_line(mut e, tagged(initial, "t$body", false)) }
+        else if e.result == .Maybe && initial == .Int { emitter_line(mut e, ".Some(t$body)") }
+        else if nullable_ref(e.result) { emitter_line(mut e, convert_ref(e.result, initial, body)) }
+        else if e.result == .Float && initial == .Int { emitter_line(mut e, "t$body.to_f64()") }
+        else { emitter_line(mut e, "t$body") }
+        e.out.push("}\n\n")
+    }
+}
+
+// Arithmetic borrows its inputs. A bare local needs a copy only when the
+// result itself escapes, as in a parallel assignment or a method return.
+priv fn emitter_wide_operand(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) -> str {
+    if e.wide.values[id] && p.nodes[id].expr is .Read(slot) { return "v$slot" }
+    emitter_expr(mut e, p, types, id)
+    if types[id] == .Maybe { return "std.bigint.BigInt.from_i64(require_int(t$id))" }
+    wide_convert(e.wide, id)
+}
+
+priv fn emitter_wide_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) -> bool {
+    if e.wide.slots.is_empty() { return false }
+    match p.nodes[id].expr {
+        .Param => {
+            if !e.wide.slots[id] { return false }
+            emitter_line(mut e, "let v$id = std.bigint.BigInt.from_i64(arg$id)")
+            return true
+        },
+        .Read(slot) => {
+            if !e.wide.slots[slot] { return false }
+            if e.wide.values[id] { emitter_line(mut e, "let t$id = v$slot.clone()") }
+            else { emitter_line(mut e, "let t$id = wide_checked(v$slot)") }
+            return true
+        },
+        .Call(f, args) => {
+            if !e.wide.values[p.functions[f].body] || e.wide.values[id] { return false }
+            emitter_call(mut e, p, types, id, f, args)
+        },
+        .Binary(op, a, b) => {
+            let left = e.wide.values[a]
+            let right = e.wide.values[b]
+            if !left && !right && !e.wide.values[id] { return false }
+            if comparison(op) && left != right && types[a] == .Int && types[b] == .Int {
+                let lhs = if left { emitter_wide_operand(mut e, p, types, a) } else { emitter_expr(mut e, p, types, a); "t$a" }
+                let rhs = if right { emitter_wide_operand(mut e, p, types, b) } else { emitter_expr(mut e, p, types, b); "t$b" }
+                let cmp = if left { binary(op, "wide_compare($lhs, $rhs)", "0") } else { binary(op, "0", "wide_compare($rhs, $lhs)") }
+                emitter_line(mut e, "let t$id = $cmp")
+                return true
+            }
+            if !e.wide.values[id] && !comparison(op) && narrow_term(p, types, e.wide, id) is .Some(term) {
+                emitter_line(mut e, "let t$id = if (try { $term }) is .Ok(small$id) { small$id } else {")
+                e.depth += 1
+                let x = emitter_wide_operand(mut e, p, types, a)
+                let y = emitter_wide_operand(mut e, p, types, b)
+                emitter_line(mut e, "wide_checked(${wide_binary(op, x, y)})")
+                e.depth -= 1
+                emitter_line(mut e, "}")
+                return true
+            }
+            let lhs = emitter_wide_operand(mut e, p, types, a)
+            let rhs = if op is .Left | .Right { emitter_expr(mut e, p, types, b); as_int(types, b) } else { emitter_wide_operand(mut e, p, types, b) }
+            let result = wide_binary(op, lhs, rhs)
+            if (op is .Eq | .Ne) && (types[a] == .Maybe || types[b] == .Maybe) {
+                let nullable = if types[a] == .Maybe { a } else { b }
+                emitter_line(mut e, "let t$id = if t$nullable.is_none() { ${op == .Ne} } else { $result }")
+            } else { emitter_line(mut e, "let t$id = $result") }
+            if comparison(op) { return true }
+        },
+        .Builtin(name, args) => {
+            if name == "constant" || args.is_empty() { return false }
+            let a = args[0]
+            if (name is "gcd" | "lcm" | "allbits?" | "anybits?" | "nobits?" | "div" | "remainder") && types[a] == .Int &&
+                    (e.wide.values[a] || e.wide.values[args[1]]) {
+                let lhs = emitter_wide_operand(mut e, p, types, a)
+                let rhs = emitter_wide_operand(mut e, p, types, args[1])
+                if name is "gcd" | "lcm" { emitter_line(mut e, "let t$id = wide_multiple($lhs, $rhs, ${name == "lcm"})") }
+                else if name == "div" { emitter_line(mut e, "let t$id = wide_div($lhs, $rhs, false)") }
+                else if name == "remainder" { emitter_line(mut e, "let t$id = $lhs.rem($rhs) catch { std.DivByZero { .. } => { assert false; std.bigint.BigInt.zero() } }") }
+                else {
+                    let value = "$lhs.bit_and($rhs)"
+                    if name == "allbits?" { emitter_line(mut e, "let t$id = $value == $rhs") }
+                    else { emitter_line(mut e, "let t$id = $value.is_zero() == ${name == "nobits?"}") }
+                    return true
+                }
+            } else if !e.wide.values[a] && !(name == "power" && e.wide.values[id]) { return false }
+            else if (name is "ceil" | "floor" | "truncate") && args.len() == 2 {
+                let input = emitter_wide_operand(mut e, p, types, a)
+                emitter_expr(mut e, p, types, args[1])
+                emitter_line(mut e, "let t$id = wide_precision($input, ${as_int(types, args[1])}, ${name == "floor"}, ${name == "ceil"})")
+            }
+            else if name is "to_i" | "to_int" | "ord" | "ceil" | "floor" | "truncate" { emitter_expr(mut e, p, types, a); emitter_line(mut e, "let t$id = t$a") }
+            else {
+                let input = emitter_wide_operand(mut e, p, types, a)
+                match name {
+                    "to_s" => { emitter_line(mut e, "let t$id = $input.to_str()"); return true },
+                    "to_f" => { emitter_line(mut e, "let t$id = $input.to_f64()"); return true },
+                    "even?" | "odd?" => {
+                        let bit = if name == "even?" { "0" } else { "1" }
+                        emitter_line(mut e, "let t$id = ($input.to_i64_wrapping() & 1) == $bit")
+                        return true
+                    },
+                    "succ" | "next" => emitter_line(mut e, "let t$id = $input.add(std.bigint.BigInt.one())"),
+                    "pred" => emitter_line(mut e, "let t$id = $input.sub(std.bigint.BigInt.one())"),
+                    "abs" | "magnitude" => emitter_line(mut e, "let t$id = $input.abs()"),
+                    "integer?" => { emitter_line(mut e, "let t$id = true"); return true },
+                    "bit_length" => {
+                        emitter_line(mut e, "let t$id = if $input.is_neg() { $input.add(std.bigint.BigInt.one()).bit_len().to_i64() } else { $input.bit_len().to_i64() }")
+                        return true
+                    },
+                    "zero?" | "positive?" | "negative?" => {
+                        let value = match name { "zero?" => "$input.is_zero()", "negative?" => "$input.is_neg()", _ => "!$input.is_neg() && !$input.is_zero()" }
+                        emitter_line(mut e, "let t$id = $value")
+                        return true
+                    },
+                    "power" => {
+                        let b = args[1]
+                        emitter_expr(mut e, p, types, b)
+                        emitter_line(mut e, "let t$id = wide_power($input, ${as_int(types, b)})")
+                    },
+                    _ => { assert false },
+                }
+            }
+        },
+        .Index(array, index) => {
+            if !e.wide.values[array] { return false }
+            let input = emitter_wide_operand(mut e, p, types, array)
+            emitter_expr(mut e, p, types, index)
+            let n = as_int(types, index)
+            emitter_line(mut e, "let t$id = if $n < 0 { 0i64 } else { $input.shr($n.to_u64()).to_i64_wrapping() & 1 }")
+            return true
+        },
+        .Branch(condition, yes, no) => {
+            if !e.wide.values[yes] && !e.wide.values[no] { return false }
+            emitter_expr(mut e, p, types, condition)
+            emitter_line(mut e, "let t$id = if ${truth(types, condition)} {")
+            e.depth += 1
+            emitter_expr(mut e, p, types, yes)
+            emitter_line(mut e, wide_convert(e.wide, yes))
+            e.depth -= 1
+            emitter_line(mut e, "} else {")
+            e.depth += 1
+            emitter_expr(mut e, p, types, no)
+            emitter_line(mut e, wide_convert(e.wide, no))
+            e.depth -= 1
+            emitter_line(mut e, "}")
+        },
+        _ => return false,
+    }
+    if !e.wide.values[id] { emitter_line(mut e, "let t$id = wide_checked(t$id)") }
+    true
+}

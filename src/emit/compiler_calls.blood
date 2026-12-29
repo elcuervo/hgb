@@ -1,0 +1,315 @@
+namespace hgb
+
+priv fn emitter_builtin(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, name: str, args: Vec<u64>) {
+    if types[args[0]] is .Object(_) | .MaybeObject(_) {
+        emitter_call(mut e, p, types, id, method_id(p, types, name, args), args)
+        return
+    }
+    if name is "delete" | "key?" {
+        emitter_expr(mut e, p, types, args[0])
+        if name == "delete" && types[args[1]] == .Text { emitter_expr(mut e, p, types, args[1]) }
+        else { emitter_hash_key(mut e, p, types, args[1]) }
+        emitter_line(mut e, "let t$id = ${primitive(types, name, args)}")
+        return
+    }
+    if name == "slice" && types[args[0]] == .Text {
+        let start = args[1]
+        let count = args[2]
+        let pure = kernel_value(p, types, start) && kernel_value(p, types, count)
+        let text = emitter_borrow_text(mut e, p, types, args[0], pure)
+        emitter_expr(mut e, p, types, start)
+        emitter_expr(mut e, p, types, count)
+        emitter_line(mut e, "let t$id = text_slice($text, ${as_int(types, start)}, ${as_int(types, count)})")
+        return
+    }
+    if name == "round" {
+        emitter_expr(mut e, p, types, args[0])
+        let func = if round_type(p, args) == .Float { "round_decimal" } else { "round_whole" }
+        let digits = if args.len() == 2 && p.nodes[args[1]].expr is .Integer(n) { n } else { 0 }
+        emitter_line(mut e, "let t$id = $func(t${args[0]}, $digits)")
+        return
+    }
+    if name == "byteslice" || (name == "sum" && args.len() < 3) {
+        emit_byte_operation(mut e, p, types, id, name, args)
+        return
+    }
+    if name is "sum" | "count" | "map" | "sort_by" {
+        let array = args[0]
+        let param = args[1]
+        let body = args[2]
+        if (name is "sum" | "count") && p.nodes[array].expr is .ArrayConstant(index) &&
+           unroll_block(mut e.passes, p, id, index) {
+            // Emit once so nested pass decisions are made once.
+            invalidate(mut e.passes)
+            let outer = std.mem.take(mut e.out)
+            e.depth += 1
+            emitter_expr(mut e, p, types, body)
+            emitter_line(mut e, accumulate_block(types, id, name, body))
+            e.depth -= 1
+            let step = std.mem.replace(mut e.out, move outer)
+            emit_steps(mut e, id, param, p.array_constants[index], step)
+            invalidate(mut e.passes)
+            return
+        }
+        emitter_expr(mut e, p, types, array)
+        if types[array] == .MaybeArray { emitter_line(mut e, "let _ = require_ref(t$array)") }
+        invalidate(mut e.passes)
+
+        let refs = types[array] is .Objects(_)
+        let pool = if refs { "objects.refs" } else { "arrays" }
+        if name == "sort_by" && reads_slot(p, body, param) {
+            let enabled = e.passes.opts.local
+            let direct = choose_pass(mut e.passes, p, id, "local", enabled, true)
+            if e.passes.opts.explain { e.passes.report.push("identity key, sort a private integer copy\n") }
+            if direct {
+                emitter_line(mut e, "let sorted$id = sorted_array(arrays[t$array])")
+                emitter_line(mut e, "let t$id = arrays.len()")
+                emitter_line(mut e, "arrays.push(move sorted$id)")
+                return
+            }
+        }
+        if name == "map" {
+            emitter_line(mut e, "let t$id = arrays.len()")
+            emitter_line(mut e, "let cap$id = $pool[t$array].len()")
+            emitter_line(mut e, "arrays.push(array_dense(Vec.with_capacity(cap$id)))")
+        } else if name == "sort_by" {
+            emitter_line(mut e, "let keyed$id: Vec<KeyedInteger> = Vec.with_capacity(arrays[t$array].len())")
+        } else { emitter_line(mut e, "let t$id: i64 = 0") }
+        emitter_line(mut e, "let i$id: u64 = 0")
+        emitter_line(mut e, "while i$id < $pool[t$array].len() {")
+        e.depth += 1
+        if refs { emitter_line(mut e, "let v$param = objects.refs[t$array][i$id]") }
+        else { emitter_line(mut e, "let v$param = array_at(arrays[t$array], i$id)") }
+        emitter_expr(mut e, p, types, body)
+        if name == "sort_by" { emitter_line(mut e, "keyed$id.push(KeyedInteger { key: ${as_int(types, body)}, value: v$param })") }
+        else if name == "map" { emitter_line(mut e, "arrays[t$id].push(${optional(types, body)})") }
+        else { emitter_line(mut e, accumulate_block(types, id, name, body)) }
+        emitter_line(mut e, "i$id += 1")
+        e.depth -= 1
+        emitter_line(mut e, "}")
+        if name == "sort_by" {
+            emitter_line(mut e, "let t$id = arrays.len()")
+            emitter_line(mut e, "arrays.push(sorted_values(move keyed$id))")
+        }
+        invalidate(mut e.passes)
+        return
+    }
+    for arg in args { emitter_expr(mut e, p, types, arg) }
+    if name == "push" {
+        emitter_push_item(mut e, types, types[args[0]], "t${args[0]}", args[1])
+        emitter_line(mut e, "let t$id = t${args[0]}")
+        return
+    }
+    if core_method(name) {
+        let result = core_expression(types, name, args)
+        if core_result(name, types[args[0]], args.len()) == .Array {
+            emitter_line(mut e, "let data$id = $result")
+            if name is "rotate!" | "sort!" {
+                invalidate(mut e.passes)
+                emitter_line(mut e, "let t$id = t${args[0]}")
+                emitter_line(mut e, "arrays[t$id] = move data$id")
+            } else {
+                emitter_line(mut e, "let t$id = arrays.len()")
+                emitter_line(mut e, "arrays.push(move data$id)")
+            }
+        } else { emitter_line(mut e, "let t$id = $result") }
+        return
+    }
+    if name is "range" | "range_exclusive" {
+        emitter_line(mut e, "let t$id = arrays.len()")
+        let exclusive = name == "range_exclusive"
+        emitter_line(mut e, "arrays.push(array_range(${as_int(types, args[0])}, ${as_int(types, args[1])}, $exclusive))")
+        return
+    }
+    if name is "shift" | "pop" | "reverse!" {
+        invalidate(mut e.passes)
+        let a = args[0]
+        if name == "reverse!" {
+            emitter_line(mut e, "array_reverse(mut arrays[t$a])")
+            emitter_line(mut e, "let t$id = t$a")
+        } else { emitter_line(mut e, "let t$id = array_$name(mut arrays[t$a])") }
+        return
+    }
+    if e.output.guarded && name == "to_i" && types[args[0]] == .Float {
+        let a = args[0]
+        emitter_line(mut e, "if !(t$a >= std.i64.MIN.to_f64() && t$a < -std.i64.MIN.to_f64()) { output.flush()? }")
+    }
+    emitter_line(mut e, "let t$id = ${primitive(types, name, args)}")
+    if name == "print_chr" && types[args[0]] != .Text {
+        if e.output.guarded { emitter_line(mut e, "if t$id < 0 || t$id > 255 { output.flush()? }") }
+        emitter_line(mut e, "assert t$id >= 0 && t$id <= 255")
+    }
+}
+
+priv fn emitter_binary_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, op: Operator, a: u64, b: u64) {
+    if op == .Left && types[a] == .Buffer && p.nodes[b].expr is .Index(s, i) && types[s] == .Text {
+        emitter_expr(mut e, p, types, a)
+        let text = emitter_borrow_text(mut e, p, types, s, kernel_value(p, types, i))
+        emitter_expr(mut e, p, types, i)
+        let ascii = literal_text_size(mut e.passes, p, s, true).is_some()
+        emitter_line(mut e, "let t$id = append_character(mut buffers, t$a, $text, ${as_int(types, i)}, $ascii)")
+        return
+    }
+    if op == .Left && types[a] == .Buffer && types[b] == .Text {
+        emitter_expr(mut e, p, types, a)
+        let text = emitter_borrow_text(mut e, p, types, b, true)
+        emitter_line(mut e, "let t$id = append_text(mut buffers, t$a, $text)")
+        return
+    }
+    if types[a] == .Text && types[b] == .Text && op == .Plus {
+        let left = emitter_borrow_text(mut e, p, types, a, false)
+        let right = emitter_borrow_text(mut e, p, types, b, true)
+        emitter_line(mut e, "let t$id = std.text.concat($left, $right)")
+        return
+    }
+    // A single ASCII character compares equal exactly when its
+    // leading byte matches. Keep the same character bounds check.
+    if (op is .Eq | .Ne) && p.nodes[a].expr is .Index(s, i) && types[s] == .Text &&
+            p.nodes[b].expr is .Text(literal) && literal.len() == 1 {
+        let text = emitter_borrow_text(mut e, p, types, s, kernel_value(p, types, i))
+        emitter_expr(mut e, p, types, i)
+        let lead = "text_byte_at($text, ${as_int(types, i)})"
+        let byte = "${literal.byte(0)}"
+        emitter_line(mut e, "let t$id = ${binary(op, lead, byte)}")
+        return
+    }
+    emitter_expr(mut e, p, types, a)
+    if op == .Div && types[a] == .Int && types[b] == .Int &&
+            emit_floor_division(mut e, p, id, a, b) {
+        return
+    }
+    emitter_expr(mut e, p, types, b)
+    if types[a] == .Entry || types[b] == .Entry {
+        let eq = op is .Eq | .Ne
+        let left = if eq { entry_value(types[a], a) } else if types[a] == .Entry { "entry_number(t$a)" } else { "t$a" }
+        let right = if eq { entry_value(types[b], b) } else if types[b] == .Entry { "entry_number(t$b)" } else { "t$b" }
+        emitter_line(mut e, "let t$id = ${binary(op, left, right)}")
+        return
+    }
+    if op == .Left && (types[a] is .Objects(_) | .Rows | .Strings | Type.Buffers | .Floats | .Array | .Parts(_)) {
+        emitter_push_item(mut e, types, types[a], "t$a", b)
+        emitter_line(mut e, "let t$id = t$a")
+        return
+    }
+    if (op is .Eq | .Ne) && types[a] == .Array && types[b] == .Array {
+        let invert = if op == .Ne { "!" } else { "" }
+        emitter_line(mut e, "let t$id = ${invert}array_equal(arrays[t$a], arrays[t$b])")
+        return
+    }
+    if (op is .Eq | .Ne) && (nullable_reference(types[a]).is_some() || nullable_reference(types[b]).is_some()) {
+        let lhs = if types[a] == .Maybe { "std.u64.MAX" } else { "t$a" }
+        let rhs = if types[b] == .Maybe { "std.u64.MAX" } else { "t$b" }
+        emitter_line(mut e, "let t$id = ${binary(op, lhs, rhs)}")
+        return
+    }
+    if types[a] == .Buffer && op == .Left {
+        emitter_line(mut e, "let t$id = append_buffer(mut buffers, t$a, t$b)")
+        return
+    }
+    if types[a] is .Text | .Buffer && op == .Star {
+        emitter_line(mut e, "let t$id = ${repeat_string(types, a, as_int(types, b), false)}")
+        return
+    }
+    if types[a] == .Float || types[b] == .Float {
+        let result = if op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge && types[a] != types[b] {
+            let n = if types[a] == .Float { b } else { a }
+            let f = if n == a { b } else { a }
+            let cmp = "compare_integer(${as_int(types, n)}, t$f)"
+            let ordered = if n == a { binary(op, cmp, "0") } else { binary(op, "0", cmp) }
+            let unordered = op == .Ne
+            "if t$f != t$f { $unordered } else { $ordered }"
+        } else { float_binary(op, as_float(types, a), as_float(types, b)) }
+        if op is .Eq | .Ne && (types[a] == .Maybe || types[b] == .Maybe) {
+            let nullable = if types[a] == .Maybe { a } else { b }
+            let absent = op == .Ne
+            emitter_line(mut e, "let t$id = if t$nullable.is_none() { $absent } else { $result }")
+        } else { emitter_line(mut e, "let t$id = $result") }
+        return
+    }
+    if e.output.guarded && (emit_bounded_binary(mut e, p, op, id, a, b) || output_binary(mut e, op, id, a, b)) { return }
+    if op == .Mod {
+        let valid = e.passes.facts[a].sign != .Unknown && e.passes.facts[b].sign == .Positive
+        let enabled = e.passes.opts.remainder
+        let positive = p.nodes[b].expr is .Integer(m) && m > 0
+        let apply = choose_pass(mut e.passes, p, id, "remainder", enabled, valid || positive)
+        if e.passes.opts.explain {
+            e.passes.report.push(if valid { "lhs >= 0 and rhs > 0 on all paths\n" }
+                else if positive { "positive modulus, correct negative residues by sign mask\n" }
+                else { "unknown sign or zero divisor; retain floor semantics\n" })
+        }
+        if apply {
+            if valid { emitter_line(mut e, "let t$id = (t$a.to_u64() % t$b.to_u64()).to_i64()") }
+            else {
+                // The truncated residue lies strictly between -m and m.
+                // Only negative residues need m; the sum is in [0,m).
+                emitter_line(mut e, "let rem$id = ${as_int(types, a)} % t$b")
+                emitter_line(mut e, "let t$id = rem$id.wrapping_add((rem$id >> 63) & t$b)")
+            }
+            return
+        }
+    }
+    let nullable = (op is .Eq | .Ne) && (types[a] == .Maybe || types[b] == .Maybe)
+    let expr = if nullable && types[a] == .Maybe { binary(op, "t$a", optional(types, b)) }
+        else if nullable { binary(op, "t$b", optional(types, a)) }
+        else { binary(op, as_int(types, a), as_int(types, b)) }
+    emitter_line(mut e, "let t$id = $expr")
+}
+
+priv fn emitter_array_items(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, items: Vec<u64>) {
+    if types[id] is .Parts(_) {
+        for item in items { emitter_expr(mut e, p, types, item) }
+        emitter_line(mut e, "let t$id = collections.parts.len()")
+        emitter_line(mut e, "collections.parts.push(Vec.with_capacity(${items.len()}))")
+        for item in items { emitter_push_item(mut e, types, types[id], "t$id", item) }
+        return
+    }
+    if types[id] is .Strings | Type.Buffers | .Objects(_) | Type.MaybeObjects(_) {
+        for item in items {
+            if types[id] == .Strings && types[item] == .Buffer && p.nodes[item].expr is .Binary(.Star, text, count) {
+                emitter_expr(mut e, p, types, text)
+                emitter_expr(mut e, p, types, count)
+                emitter_line(mut e, "let t$item = repeat_text_value(t$text, ${as_int(types, count)})")
+            } else { emitter_expr(mut e, p, types, item) }
+        }
+        let pool = match types[id] {
+            .Strings => "collections.strings", Type.Buffers => "collections.buffers", _ => "objects.refs",
+        }
+        emitter_line(mut e, "let t$id = $pool.len()")
+        emitter_line(mut e, "$pool.push(Vec.with_capacity(${items.len()}))")
+        let prefix = if types[id] == .Strings { "move " } else { "" }
+        for item in items { emitter_line(mut e, "$pool[t$id].push(${prefix}t$item)") }
+        return
+    }
+    if types[id] == .Pair {
+        for item in items { emitter_expr(mut e, p, types, item) }
+        emitter_line(mut e, "let t$id = NumericPair { first: ${optional(types, items[0])}, second: t${items[1]} }")
+        return
+    }
+    if types[id] == .Floats {
+        emitter_operands(mut e, p, types, items)
+        emitter_line(mut e, "let t$id = floats.len()")
+        emitter_indent(mut e)
+        e.out.push("floats.push([")
+        emitter_list(mut e, p, items)
+        e.out.push("])\n")
+        return
+    }
+    emitter_operands(mut e, p, types, items)
+    emitter_line(mut e, "let t$id = arrays.len()")
+    emitter_indent(mut e)
+    let dense = types[id] != .Rows && for item in items { if types[item] == .Maybe { break false } } else { true }
+    if dense {
+        e.out.push("arrays.push(array_dense([")
+        emitter_list(mut e, p, items)
+    } else {
+        e.out.push("arrays.push(array_literal([")
+        for i in 0..items.len() {
+            if i > 0 { e.out.push(", ") }
+            let item = items[i]
+            if p.nodes[item].expr is .Integer(n) { e.out.push(".Some($n)") }
+            else if types[id] == .Rows { e.out.push("row_handle(t$item)") }
+            else { e.out.push(optional(types, item)) }
+        }
+    }
+    e.out.push("]))\n")
+}

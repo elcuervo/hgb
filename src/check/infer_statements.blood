@@ -1,0 +1,442 @@
+namespace hgb
+
+priv fn comparison(op: Operator) -> bool { op is .Lt | .Le | .Gt | .Ge | .Eq | .Ne }
+
+priv fn float_arithmetic(op: Operator) -> bool { op is .Plus | .Minus | .Star | .Div }
+
+priv fn binary_type(op: Operator, left: Type, right: Type) -> Type {
+    if comparison(op) { return .Bool }
+    if op == .Left && (left is .Array | .Floats | .Strings | .Rows | Type.Buffers | .Objects(_) | .Buffer | .Parts(_)) { return left }
+    if op == .Plus && left == .Text && right == .Text { return .Text }
+    if op == .Star && (left is .Text | .Buffer) { return .Buffer }
+    if float_arithmetic(op) && (left == .Float || right == .Float) { .Float } else { .Int }
+}
+
+// The slot type may include nil or a later Float store. The emitter needs
+// the value *before* that conversion, not the promoted type of the slot.
+// Branches already convert both arms to the result type during emission.
+priv fn expression_type(p: Program, types: Vec<Type>, id: u64) -> Type {
+    match p.nodes[id].expr {
+        .Integer(_) | .Length(_) | .ArgInt(_, _) | .ArgCount => .Int,
+        .Text(_) | .Template(_, _) | .Arg(_) => .Text,
+        .Index(_, _) => if types[id] == Type.Poly { .Text } else { types[id] },
+        .Nil => .Maybe,
+        .New(c, _) | .Singleton(c) => .Object(c),
+        .ArrayConstant(_) => .Array,
+        .Array(_) | .Generate(_, _, _) | .MapRange(_, _, _, _, _) | .Filled(_, _) | .Dup(_) => match types[id] {
+            .MaybeArray | Type.Poly => .Array, Type.MaybeObjects(c) => .Objects(c), _ => types[id],
+        },
+        .Builtin("constant", args) => types[args[0]],
+        .Builtin("power", args) => power_type(types[args[0]], types[args[1]]),
+        .Builtin("hash", _) | .Builtin("delete", _) => types[id],
+        .Builtin("let", args) => types[args[1]],
+        .Builtin(name, args) => {
+            if !args.is_empty() && object_class(types[args[0]]) is .Some(c) && p.classes[c].methods.lookup(name) is .Some(f) { return types[p.functions[f].body] }
+            if name == "push" { return types[args[0]] }
+            if name == "print_chr" && types[args[0]] == .Text { return .Text }
+            if name == "round" { return round_type(p, args) }
+            if core_method(name) { return core_result(name, types[args[0]], args.len()) }
+            builtin_type(name)
+        },
+        .Binary(op, a, b) => binary_type(op, types[a], types[b]),
+        .Read(slot) | .Field(_, slot) | .SetField(_, _, slot) => types[slot],
+        .Call(f, _) => types[p.functions[f].body],
+        .Send(name, args) => {
+            if name.ends_with("=") { return types[args[1]] }
+            let .Some(c) = object_class(types[args[0]]) else { assert false; return types[id] }
+            let .Some(f) = p.classes[c].methods.lookup(name) else { assert false; return types[id] }
+            types[p.functions[f].body]
+        },
+        _ => types[id],
+    }
+}
+
+priv fn dense_array(ty: Type) -> Option<Type> {
+    match ty {
+        .Object(c) | .MaybeObject(c) => .Some(.Objects(c)),
+        .Array | .MaybeArray => .Some(.Rows),
+        .Text => .Some(.Strings), .Buffer => .Some(Type.Buffers), _ => .None,
+    }
+}
+
+// Resolve known array receivers and object appends before ambiguous <<:
+// a yielded value or one of its readers can itself be a String buffer.
+priv fn inference_append_type(mut s: Inference, array: u64, value: u64, at: Token, collection: bool) fails { CompileError } {
+    if s.types[array].is_some() { return }
+    if s.types[value] is .Some(elem) {
+        if s.shaping && elem == .Float { inference_require(mut s, array, .Floats, at)? }
+        else if dense_array(elem) is .Some(ty) && (collection || s.shaping || ty is .Objects(_)) { inference_require(mut s, array, ty, at)? }
+    } else if s.shaping && s.waiting.insert(array) { s.known += 1 }
+}
+
+priv fn inference_element(mut s: Inference, array: Type, value: u64, op: Option<Operator>, at: Token) fails { CompileError } {
+    if array is .Array | .MaybeArray { inference_integer(mut s, value, at)?; return }
+    if array is .Parts(c) {
+        if s.checking && s.types[value] != .Some(.Text) && s.types[value] != .Some(.Object(c)) {
+            fail diagnostic(at, "expected String or Object#$c")
+        }
+        return
+    }
+    if array is .Strings | .Rows | Type.Buffers | .Objects(_) {
+        if array == .Rows && s.types[value] == .Some(.MaybeArray) { return }
+        if array is .Objects(c) && s.types[value] == .Some(.MaybeObject(c)) { return }
+        let elem: Type = match array { .Rows => .Array, .Objects(c) => .Object(c), Type.Buffers => .Buffer, _ => .Text }
+        inference_hint(mut s, value, elem)
+        if s.checking && s.types[value] != .Some(elem) {
+            fail diagnostic(at, "expected ${ruby_type(elem)} in ${ruby_type(array)}")
+        }
+        return
+    }
+    if array != .Floats { fail diagnostic(at, "expected Array, got ${ruby_type(array)}") }
+    if op is .Some(k) {
+        if !float_arithmetic(k) { fail diagnostic(at, "unsupported update of a Float element") }
+        inference_numeric(mut s, value, at)?
+    } else {
+        inference_hint(mut s, value, .Float)
+        if s.checking && !(s.types[value] is .Some(.Float)) {
+            fail diagnostic(at, "expected Float in Array[Float]")
+        }
+    }
+}
+
+priv fn inference_binary(mut s: Inference, p: Program, id: u64, op: Operator, a: u64, b: u64) fails { CompileError } {
+    let at = p.nodes[id].at
+    if s.types[a] == .Some(.Entry) || s.types[b] == .Some(.Entry) {
+        if op is .Eq | .Ne {
+            inference_dict_value(mut s, .MixedDict, a, at)?
+            inference_dict_value(mut s, .MixedDict, b, at)?
+        } else {
+            // Only an integer context can unbox a tagged number. Do not
+            // silently select integer arithmetic for String + String.
+            if !float_arithmetic(op) || !(s.types[a] == .Some(.Int) || s.types[b] == .Some(.Int)) {
+                if s.checking { fail diagnostic(at, "mixed Hash arithmetic requires an Integer operand") }
+                return
+            }
+        }
+        inference_require(mut s, id, if comparison(op) { .Bool } else { .Int }, at)?
+        return
+    }
+    if op == .Left && s.types[a].is_none() {
+        let root = a
+        while p.nodes[root].expr is .Read(slot) { root = slot }
+        inference_append_type(mut s, a, b, at, p.nodes[root].expr is .Array(_))?
+    }
+    if s.defaults && s.types[a].is_none() && comparison(op) && s.types[b] is .Some(rhs) &&
+       (rhs == .Text || ((op is .Eq | .Ne) && (rhs is .Array | .Bool))) {
+        inference_hint(mut s, a, rhs)
+    } else { inference_hint(mut s, a, .Int) }
+    let .Some(left) = s.types[a] else { return }
+    if op == .Left && (left is .Array | .Floats | .Strings | .Rows | Type.Buffers | .Objects(_) | .Parts(_)) {
+        inference_element(mut s, left, b, .None, p.nodes[b].at)?
+    } else if op == .Left && left == .Buffer {
+        inference_string(mut s, b, p.nodes[b].at)?
+    } else if op == .Left && left == .Text {
+        fail diagnostic(at, "String append requires a mutable String; use .dup or unary +")
+    } else if op == .Star && (left is .Text | .Buffer) {
+        inference_integer(mut s, b, p.nodes[b].at)?
+    } else if op == .Plus && left == .Text {
+        inference_require(mut s, b, .Text, p.nodes[b].at)?
+    } else if (op is .Eq | .Ne) && ((s.nil_only[b] && nullable_reference(left).is_some()) ||
+              (s.nil_only[a] && s.types[b] is .Some(right) && nullable_reference(right).is_some())) {
+        inference_require(mut s, id, .Bool, at)?
+        return
+    } else if (comparison(op) && left == .Text) || ((op is .Eq | .Ne) && (left is .Array | .Bool)) {
+        inference_exact(mut s, b, left, p.nodes[b].at)?
+    } else if comparison(op) || float_arithmetic(op) {
+        inference_numeric(mut s, a, at)?
+        inference_numeric(mut s, b, at)?
+        if (op is .Eq | .Ne) && ((left == .Float && p.nodes[b].expr is .Nil) ||
+                (s.types[b] is .Some(.Float) && p.nodes[a].expr is .Nil)) {
+            fail diagnostic(at, "comparison with nil is not supported on dense Float values")
+        }
+    } else {
+        inference_integer(mut s, a, at)?
+        inference_integer(mut s, b, at)?
+    }
+    let .Some(right) = s.types[b] else { return }
+    inference_produce(mut s, id, binary_type(op, left, right), at)?
+}
+
+priv fn inference_array(mut s: Inference, p: Program, id: u64, items: Vec<u64>) fails { CompileError } {
+    let at = p.nodes[id].at
+    if s.types[id] is .Some(.Parts(c)) {
+        for item in items { inference_element(mut s, .Parts(c), item, .None, p.nodes[item].at)? }
+        return
+    }
+    if items.is_empty() {
+        if s.types[id] is .Some(.Objects(_)) | .Some(.Rows) | .Some(.Strings) | .Some(.Floats) | .Some(Type.Buffers) { return }
+        if s.types[id].is_some() { inference_require(mut s, id, .Array, at)? }
+        return
+    }
+    if s.types[items[0]] is .Some(first) && dense_array(first) is .Some(ty) {
+        // A direct repetition of Text has no aliases yet. In a text literal
+        // keep it inline; a read of an existing Buffer must retain identity.
+        let array = ty
+        if ty == Type.Buffers && p.nodes[items[0]].expr is .Binary(.Star, base, _) && s.types[base] == .Some(.Text) {
+            for item in items {
+                if s.types[item] == .Some(.Text) { array = .Strings; break }
+                if s.types[item].is_none() && !s.defaults { return }
+            }
+        }
+        for item in items {
+            if array == .Strings && p.nodes[item].expr is .Binary(.Star, base, _) && s.types[base] == .Some(.Text) { continue }
+            inference_element(mut s, array, item, .None, p.nodes[item].at)?
+        }
+        inference_require(mut s, id, array, at)?
+        return
+    }
+    let floating: u64 = 0
+    for item in items {
+        inference_numeric(mut s, item, p.nodes[item].at)?
+        let .Some(ty) = s.types[item] else { return }
+        if ty == .Float { floating += 1 }
+    }
+    if floating == 0 { inference_produce(mut s, id, .Array, at)? }
+    else if floating == items.len() { inference_require(mut s, id, .Floats, at)? }
+    else if items.len() == 2 && s.types[items[1]] is .Some(.Float) {
+        inference_require(mut s, id, .Pair, at)?
+    } else if s.checking { fail diagnostic(at, "expected homogeneous array elements or [Integer, Float]") }
+}
+
+priv fn inference_statements(mut s: Inference, p: Program, stmts: Vec<Statement>, body: Option<u64>) fails { CompileError } {
+    for stmt in stmts {
+        match stmt {
+            .Raise(message) => inference_require(mut s, message, .Text, p.nodes[message].at)?,
+            .Store(slot, value) => {
+                if p.nodes[slot].expr is .Narrow(_, _) { fail diagnostic(p.nodes[value].at, "cannot reassign a narrowed local") }
+                if s.types[value] is .Some(.Float) && (s.types[slot] is .None | .Some(.Int)) {
+                    s.promoted.push(slot)
+                }
+                inference_assign(mut s, slot, value, p.nodes[value].at)?
+            },
+            .Push(array, value) => {
+                inference_append_type(mut s, array, value, p.nodes[value].at, true)?
+                inference_hint(mut s, array, .Array)
+                if s.types[array] is .Some(ty) { inference_element(mut s, ty, value, .None, p.nodes[value].at)? }
+            },
+            .Write(array, index, op, value) => {
+                let text_key = s.types[index] is .Some(.Text) | .Some(.Buffer)
+                if s.shaping && s.types[array].is_none() {
+                    if s.types[index].is_none() || s.types[value].is_none() {
+                        if s.waiting.insert(array) { s.known += 1 }
+                    } else if s.types[value] is .Some(.Text) {
+                        inference_require(mut s, array, if text_key { .TextDict } else { .Strings }, p.nodes[value].at)?
+                    } else if !text_key && s.types[value] is .Some(.Array) | .Some(.MaybeArray) {
+                        inference_require(mut s, array, .Rows, p.nodes[value].at)?
+                    } else if !text_key && s.types[value] == .Some(.Buffer) {
+                        inference_require(mut s, array, Type.Buffers, p.nodes[value].at)?
+                    }
+                }
+                inference_hint(mut s, array, if text_key { .Dict } else { .Array })
+                let .Some(ty) = s.types[array] else { continue }
+                if op.is_some() && (ty is .Strings | .Rows | Type.Buffers | .TextDict | .MixedDict) {
+                    fail diagnostic(p.nodes[value].at, "compound assignment is not supported on ${ruby_type(ty)}")
+                }
+                if ty is .Dict | .TextDict | .MixedDict {
+                    inference_string(mut s, index, p.nodes[index].at)?
+                    inference_dict_value(mut s, ty, value, p.nodes[value].at)?
+                } else {
+                    if ty is .Objects(_) | Type.MaybeObjects(_) { fail diagnostic(p.nodes[value].at, "indexed assignment is not supported on ${ruby_type(ty)}") }
+                    inference_integer(mut s, index, p.nodes[index].at)?
+                    inference_element(mut s, ty, value, op, p.nodes[value].at)?
+                }
+            },
+            .Print(.Some(value)) | .Debug(value) => {
+                if s.types[value] is .Some(ty) {
+                    if object_class(ty).is_some() { fail diagnostic(p.nodes[value].at, "object printing is not supported") }
+                    if ty == Type.Poly { fail diagnostic(p.nodes[value].at, "narrow with is_a? before printing") }
+                    if ty is .MaybeArray | .Objects(_) | Type.MaybeObjects(_) | .Strings | .Rows | Type.Buffers | .Dict | .TextDict | .MixedDict {
+                        fail diagnostic(p.nodes[value].at, "printing ${ruby_type(ty)} is not supported")
+                    }
+                }
+                if stmt is .Debug(_) && s.types[value] is .Some(.Buffer) {
+                    fail diagnostic(p.nodes[value].at, "String inspection is not supported")
+                }
+            },
+            .PrintRaw(value) => {
+                if s.types[value] is .Some(ty) && !(ty is .Text | .Buffer | .Bool | .Int | .Maybe | .Float) {
+                    fail diagnostic(p.nodes[value].at, "printing ${ruby_type(ty)} is not supported")
+                }
+            },
+            .Putc(value) => {
+                inference_hint(mut s, value, .Int)
+                if s.types[value] is .Some(ty) && !(ty is .Text | .Buffer | .Int | .Maybe) {
+                    fail diagnostic(p.nodes[value].at, "putc expects an Integer or String")
+                }
+            },
+            .Exit(value) => {
+                let .Some(result) = body else { fail diagnostic(p.nodes[0].at, "return outside method") }
+                if value is .Some(arg) { inference_assign(mut s, result, arg, p.nodes[arg].at)? }
+                else { inference_require_nil(mut s, result, p.nodes[result].at)? }
+            },
+            .While(_, _) | .If(_, _) | .Else | .EndIf | .Bind(_) | .Print(.None) |
+            .Evaluate(_) | .EndLoop | .Break | .Next => {},
+        }
+    }
+}
+
+priv fn inference_node(mut s: Inference, p: Program, id: u64) fails { CompileError } {
+    let at = p.nodes[id].at
+    match p.nodes[id].expr {
+        .Param => {},
+        .Nil => inference_require_nil(mut s, id, at)?,
+        .IsA(arg, .Object(c)) => {
+            if s.checking && s.types[arg] != .Some(.Part(c)) && s.types[arg] != .Some(.Object(c)) {
+                fail diagnostic(at, "incompatible object guard")
+            }
+            inference_require(mut s, id, .Bool, at)?
+        },
+        .IsA(arg, _) => {
+            if s.guards.insert(arg) { s.known += 1 }
+            if s.checking && s.types[arg] is .Some(ty) && !taggable(ty) {
+                fail diagnostic(at, "is_a? is not supported on ${ruby_type(ty)}")
+            }
+            inference_require(mut s, id, .Bool, at)?
+        },
+        .Narrow(_, ty) => inference_require(mut s, id, ty, at)?,
+        .IsNil(arg) => {
+            if s.types[arg] is .Some(.Float) { fail diagnostic(at, "nil? is not supported on dense Float values") }
+            inference_require(mut s, id, .Bool, at)?
+        },
+        .Not(_) | .Boolean(_) => inference_require(mut s, id, .Bool, at)?,
+        .Singleton(c) => inference_require(mut s, id, .Object(c), at)?,
+        .Generate(count, _, value) | .MapRange(count, _, _, _, value) | .Filled(count, value) => {
+            inference_integer(mut s, count, p.nodes[count].at)?
+            if p.nodes[id].expr is .MapRange(_, last, _, _, _) { inference_integer(mut s, last, p.nodes[last].at)? }
+            if p.nodes[id].expr is .Generate(_, index, _) | .MapRange(_, _, _, index, _) { inference_require(mut s, index, .Int, at)? }
+            if s.types[value] is .Some(elem) && dense_array(elem) is .Some(array) &&
+               (array == .Rows || !(p.nodes[id].expr is .Filled(_, _))) {
+                inference_require(mut s, id, array, at)?
+            } else {
+                inference_numeric(mut s, value, p.nodes[value].at)?
+                if s.types[value] is .Some(ty) {
+                    inference_produce(mut s, id, if ty == .Float { .Floats } else { .Array }, at)?
+                }
+            }
+        },
+        .Dup(arg) => {
+            inference_hint(mut s, arg, .Array)
+            if s.types[arg] is .Some(ty) {
+                if ty is .Array | .Floats { inference_produce(mut s, id, ty, at)? }
+                else { inference_string(mut s, arg, at)?; inference_require(mut s, id, .Buffer, at)? }
+            }
+        },
+        .New(c, args) => {
+            for i in 0..args.len() { inference_assign(mut s, new_field(p, c, i, args[i]), args[i], at)? }
+            inference_require(mut s, id, .Object(c), at)?
+        },
+        .Read(slot) | .Field(_, slot) => inference_assign(mut s, id, slot, at)?,
+        .SetField(_, slot, value) => {
+            inference_assign(mut s, slot, value, at)?
+            inference_assign(mut s, id, value, at)?
+        },
+        .Send(name, args) => {
+            // With no callers an otherwise unconstrained parameter can
+            // still have a unique receiver class in this closed program.
+            if s.defaults && s.types[args[0]].is_none() {
+                let owner: Option<u64> = .None
+                for c in 0..p.classes.len() {
+                    if p.classes[c].methods.lookup(name) is .Some(f) && p.functions[f].params.len() == args.len() {
+                        if owner.is_some() { return }
+                        owner = .Some(c)
+                    }
+                }
+                if owner is .Some(c) { inference_hint(mut s, args[0], .Object(c)) }
+            }
+            let .Some(ty) = s.types[args[0]] else { return }
+            if !s.checking && s.nil_only[args[0]] { return }
+            let .Some(c) = object_class(ty) else { fail diagnostic(at, "unknown method '$name' on ${ruby_type(ty)}") }
+            let .Some(f) = p.classes[c].methods.lookup(name) else {
+                fail diagnostic(at, "unknown method '$name' on ${p.classes[c].name}")
+            }
+            inference_invoke(mut s, p, id, f, args)?
+        },
+        .Integer(_) | .ArgCount => inference_produce(mut s, id, .Int, at)?,
+        .Float(_) => inference_require(mut s, id, .Float, at)?,
+        .Builtin(name, args) => inference_builtin(mut s, p, id, name, args)?,
+        .Text(_) => inference_produce(mut s, id, .Text, at)?,
+        .Template(_, bindings) => {
+            for binding in bindings {
+                let .Some(ty) = s.types[binding] else { continue }
+                if ty is .Array | .MaybeArray | .Floats | .Pair | .Objects(_) | Type.MaybeObjects(_) | .Strings | .Rows | Type.Buffers {
+                    fail diagnostic(at, "array interpolation is not supported")
+                }
+                if object_class(ty).is_some() { fail diagnostic(at, "object interpolation is not supported") }
+                if ty is .Dict | .TextDict | .MixedDict | .Entry { fail diagnostic(at, "Hash interpolation is not supported") }
+
+                if ty == Type.Poly { fail diagnostic(at, "narrow with is_a? before interpolation") }
+            }
+            inference_produce(mut s, id, .Text, at)?
+        },
+        .Arg(index) => {
+            inference_integer(mut s, index, at)?
+            inference_produce(mut s, id, .Text, at)?
+        },
+        .ArgInt(index, fallback) => {
+            inference_integer(mut s, index, at)?
+            inference_integer(mut s, fallback, at)?
+            inference_produce(mut s, id, .Int, at)?
+        },
+        .Binary(op, a, b) => inference_binary(mut s, p, id, op, a, b)?,
+        .ArrayConstant(_) => inference_produce(mut s, id, .Array, at)?,
+        .Array(items) => inference_array(mut s, p, id, items)?,
+        .Index(array, index) => {
+            if s.defaults && s.types[index] is .Some(.Text) {
+                inference_hint(mut s, array, if s.types[id] is .Some(.Text) { .TextDict } else { .Dict })
+            } else { inference_hint(mut s, array, .Array) }
+            let .Some(ty) = s.types[array] else { return }
+            if !s.checking && s.nil_only[array] { return }
+            if ty is .Dict | .TextDict | .MixedDict { inference_string(mut s, index, p.nodes[index].at)? }
+            else { inference_integer(mut s, index, at)? }
+            let result: Type = match ty {
+                .Int => .Int,
+                .Parts(c) => .Part(c),
+                .MixedDict => .Entry,
+                .Array | .MaybeArray | .Dict => .Maybe,
+                .Rows => .MaybeArray,
+                Type.Buffers => .Buffer,
+                .Floats => .Float, .Strings | .TextDict | .Text | .Buffer => .Text,
+                .Objects(c) | Type.MaybeObjects(c) => .MaybeObject(c),
+                _ => fail diagnostic(at, "expected Array, got ${ruby_type(ty)}"),
+            }
+            inference_produce(mut s, id, result, at)?
+        },
+        .Length(arg) => {
+            inference_hint(mut s, arg, .Array)
+            if s.checking && s.types[arg] is .Some(ty) {
+                if !(ty is .Text | .Buffer | .Array | .MaybeArray | .Floats | .Objects(_) | Type.MaybeObjects(_) | .Strings | .Rows | Type.Buffers | .Dict | .TextDict | .MixedDict | .Parts(_)) {
+                    fail diagnostic(at, "expected Array or String, got ${ruby_type(ty)}")
+                }
+                if (ty is .Text | .Buffer | .TextDict | .MixedDict) && p.iterations.contains(id) {
+                    fail diagnostic(at, "iteration is not supported on ${ruby_type(ty)}")
+                }
+            }
+            inference_produce(mut s, id, .Int, at)?
+        },
+        .Branch(_, yes, no) | .Logical(_, yes, no) => {
+            if p.nodes[id].expr is .Branch(guard, _, _) && p.nodes[guard].expr is .IsA(tested, .Object(c)) &&
+                    p.nodes[tested].expr is .Read(slot) && p.nodes[no].expr is .Read(copy) && slot == copy {
+                if s.types[tested] == .Some(.Part(c)) {
+                    if s.types[yes] is .Some(result) {
+                        if !(result is .Buffer | .Text) { fail diagnostic(at, "expected String in guarded projection") }
+                        inference_require(mut s, id, result, at)?
+                    }
+                    return
+                }
+            }
+            if p.nodes[id].expr is .Logical(false, _, _) {
+                // Only the non-nil portion of the left operand reaches ||'s
+                // result. Wait for the fallback before joining a nullable lhs.
+                if s.types[no] is .Some(fallback) && (fallback is .Array | .Object(_) | .Objects(_)) &&
+                   (s.nil_only[yes] || s.types[yes] == nullable_reference(fallback)) {
+                    inference_require(mut s, id, fallback, at)?
+                    return
+                }
+                if s.types[no].is_none() && (s.nil_only[yes] || s.types[yes] is .Some(.MaybeArray) | .Some(.MaybeObject(_)) | .Some(Type.MaybeObjects(_))) { return }
+            }
+            inference_assign(mut s, id, yes, p.nodes[yes].at)?
+            inference_assign(mut s, id, no, p.nodes[no].at)?
+        },
+        .Call(f, args) => inference_invoke(mut s, p, id, f, args)?,
+    }
+}

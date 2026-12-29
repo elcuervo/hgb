@@ -1,0 +1,369 @@
+namespace hgb
+
+// Evaluate operands in source order. Resolve only the final argument list
+// into signature order so reordered keywords cannot reorder side effects.
+priv fn argument_at(p: Program, f: u64, args: Vec<u64>, i: u64) -> Option<u64> {
+    let positional = args.len() - p.functions[f].keywords.len()
+    if i < positional {
+        if !p.labels.is_empty() && p.labels.contains(args[i]) { return .None }
+        return .Some(args[i])
+    }
+    let label = p.functions[f].keywords[i - positional]
+    for j in positional..args.len() {
+        if p.labels.lookup(args[j]) is .Some(key) && key == label { return .Some(args[j]) }
+    }
+    .None
+}
+
+priv fn inference_invoke(mut s: Inference, p: Program, id: u64, f: u64, args: Vec<u64>) fails { CompileError } {
+    let at = p.nodes[id].at
+    if args.len() != p.functions[f].params.len() { fail diagnostic(at, "wrong number of method arguments") }
+    for i in 0..args.len() {
+        let .Some(arg) = argument_at(p, f, args, i) else { fail diagnostic(at, "missing, duplicate or unexpected keyword argument") }
+        let param = p.functions[f].params[i]
+        // Dispatch unwraps a nullable receiver before entering the method.
+        if i == 0 && (p.nodes[id].expr is .Send(_, _) | .Builtin(_, _)) { continue }
+        if s.checking && s.types[param] is .Some(.Float) && s.types[arg] is .Some(.Int) {
+            fail diagnostic(p.nodes[arg].at, "incompatible types: Float and Integer")
+        }
+        inference_assign(mut s, param, arg, p.nodes[arg].at)?
+    }
+    let result = if p.functions[f].name.ends_with("=") { args[1] } else { p.functions[f].body }
+    inference_assign(mut s, id, result, at)?
+}
+
+priv fn text_edge_method(name: str) -> bool {
+    name is "strip" | "lstrip" | "rstrip" | "start_with?" | "end_with?"
+}
+
+// Only explicit receiver calls are candidates. A user-defined receiver's
+// method still wins over a built-in of the same name.
+priv fn core_method(name: str) -> bool {
+    text_edge_method(name) || name is "zero?" | "positive?" | "negative?" | "abs" | "floor" | "ceil" | "truncate" |
+        "pred" | "next" | "bit_length" | "gcd" | "lcm" | "div" | "remainder" | "digits" |
+        "allbits?" | "anybits?" | "nobits?" | "at" | "first" | "last" | "take" | "drop" |
+        "compact" | "reverse" | "delete_prefix" | "delete_suffix" | "ascii_only?" |
+        "min" | "max" | "minmax" | "uniq" | "sort" | "sort!" | "rotate" | "rotate!" | "equal?" |
+        "chr" | "ord" | "codepoints" | "chop" | "chomp" | "integer?" | "to_int" | "magnitude"
+}
+
+priv fn core_result(name: str, ty: Type, count: u64) -> Type {
+    match name {
+        "zero?" | "positive?" | "negative?" | "allbits?" | "anybits?" | "nobits?" | "end_with?" | "ascii_only?" => .Bool,
+        "integer?" | "equal?" | "start_with?" => .Bool,
+        "at" | "min" | "max" => .Maybe,
+        "first" | "last" => if count == 1 { .Maybe } else { .Array },
+        "digits" | "take" | "drop" | "compact" | "minmax" | "uniq" | "sort" | "sort!" | "rotate" | "rotate!" | "codepoints" => .Array,
+        "delete_prefix" | "delete_suffix" | "chr" | "chop" | "chomp" => .Text,
+        "reverse" | "strip" | "lstrip" | "rstrip" => ty,
+        "abs" | "magnitude" => if ty == .Float { .Float } else { .Int },
+        _ => .Int,
+    }
+}
+
+priv fn inference_core(mut s: Inference, p: Program, id: u64, name: str, args: Vec<u64>) fails { CompileError } {
+    let at = p.nodes[id].at
+    let a = args[0]
+    if text_edge_method(name) {
+        for arg in args {
+            if p.labels.contains(arg) { fail diagnostic(at, "expected positional argument") }
+            inference_string(mut s, arg, p.nodes[arg].at)?
+        }
+        if s.types[a] is .Some(ty) { inference_produce(mut s, id, core_result(name, ty, args.len()), at)? }
+        return
+    }
+    let optional = name is "first" | "last" | "digits" | "rotate" | "rotate!" | "ceil" | "floor" | "truncate" | "chomp"
+    let binary = name is "gcd" | "lcm" | "div" | "remainder" | "allbits?" | "anybits?" | "nobits?" |
+        "at" | "take" | "drop" | "delete_prefix" | "delete_suffix" | "equal?"
+    if args.len() > 2 || (!optional && binary != (args.len() == 2)) || (args.len() == 2 && p.labels.contains(args[1])) {
+        fail diagnostic(at, "wrong arguments for '$name'")
+    }
+    match name {
+        "zero?" | "positive?" | "negative?" | "abs" | "magnitude" | "to_int" => inference_numeric(mut s, a, at)?,
+        "integer?" => if s.types[a] != .Some(.Float) { inference_exact(mut s, a, .Int, at)? },
+        "ceil" | "floor" | "truncate" => {
+            if args.len() == 1 { inference_numeric(mut s, a, at)? } else { inference_integer(mut s, a, at)? }
+        },
+        "ord" => if s.types[a] != .Some(.Text) { inference_integer(mut s, a, at)? },
+        "chr" | "codepoints" | "chop" => inference_exact(mut s, a, .Text, at)?,
+        "chomp" => {
+            inference_exact(mut s, a, .Text, at)?
+            if args.len() == 2 && !(p.nodes[args[1]].expr is .Nil) { inference_exact(mut s, args[1], .Text, at)? }
+        },
+        "equal?" => { inference_exact(mut s, a, .Array, at)?; inference_exact(mut s, args[1], .Array, at)? },
+        "delete_prefix" | "delete_suffix" => {
+            inference_exact(mut s, a, .Text, at)?
+            inference_exact(mut s, args[1], .Text, at)?
+        },
+        "ascii_only?" => inference_string(mut s, a, at)?,
+        "at" | "first" | "last" | "take" | "drop" | "compact" | "min" | "max" | "minmax" |
+        "rotate" | "rotate!" | "sort" | "sort!" | "uniq" => inference_exact(mut s, a, .Array, at)?,
+        "reverse" => {
+            inference_hint(mut s, a, .Array)
+            if s.checking && !(s.types[a] is .Some(.Text) | .Some(.Array)) { fail diagnostic(at, "expected String or integer Array") }
+        },
+        _ => inference_integer(mut s, a, at)?,
+    }
+    if args.len() == 2 && !(name is "delete_prefix" | "delete_suffix" | "equal?" | "chomp") {
+        if name == "div" { inference_numeric(mut s, args[1], at)? }
+        else { inference_integer(mut s, args[1], at)? }
+    }
+    if s.types[a] is .Some(ty) { inference_produce(mut s, id, core_result(name, ty, args.len()), at)? }
+}
+
+priv fn builtin_type(name: str) -> Type {
+    match name {
+        "to_f" | "Math.sqrt" | "Math.sin" | "Math.cos" | "Process.clock_gettime" => .Float,
+        "even?" | "odd?" | "key?" | "empty?" | "file_more" => .Bool,
+        "index" => .Maybe, "include?" => .Bool, "gsub" => .Text,
+        "split" | "keys" => .Strings,
+        "bytes" | "range" | "range_exclusive" | "reverse!" | "map" | "sort_by" => .Array,
+        "key_at" | "inspect" | "to_s" | "slice" | "file_line" => .Text,
+        "thread_pass" => .Maybe,
+        "mutable" | "b" | "byteslice" => .Buffer,
+        "getbyte" | "shift" | "pop" | "file_puts" | "stderr_puts" => .Maybe,
+        "file_read" => .InputFile, "file_write" => .OutputFile,
+        _ => .Int,
+    }
+}
+
+priv fn power_type(a: Type, b: Type) -> Type {
+    if a == .Float || b == .Float { .Float } else { .Int }
+}
+
+priv fn inference_dict_value(mut s: Inference, dict: Type, value: u64, at: Token) fails { CompileError } {
+    if dict == .MixedDict {
+        if s.checking && !(s.types[value] is .Some(.Int) | .Some(.Text) | .Some(.Maybe) | .Some(.Entry)) {
+            fail diagnostic(at, "expected Integer, String or nil in mixed Hash")
+        }
+        return
+    }
+    let elem: Type = if dict == .TextDict { .Text } else { .Int }
+    inference_hint(mut s, value, elem)
+    if s.checking && s.types[value] != .Some(elem) {
+        fail diagnostic(at, "expected ${ruby_type(elem)} in ${ruby_type(dict)}")
+    }
+}
+
+priv fn inference_hash(mut s: Inference, p: Program, id: u64, args: Vec<u64>) fails { CompileError } {
+    let at = p.nodes[id].at
+    if args.is_empty() {
+        if s.types[id].is_some() && !(s.types[id] is .Some(.TextDict)) { inference_require(mut s, id, .Dict, at)? }
+        return
+    }
+    // Wait for all literal values before committing to homogeneous storage:
+    // a later method result may make this a tagged hash instead.
+    let numbers = false
+    let strings = false
+    let tagged = false
+    let pending = false
+    for k in 0..args.len() / 2 {
+        let value = args[2 * k + 1]
+        match s.types[value] {
+            .Some(.Text) => strings = true,
+            .Some(.Entry) | .Some(.Maybe) => tagged = true,
+            .None => pending = true,
+            _ => numbers = true,
+        }
+    }
+    if pending && !s.defaults && !s.checking { return }
+    if tagged || (numbers && strings) {
+        inference_require(mut s, id, .MixedDict, at)?
+        for k in 0..args.len() / 2 {
+            let key = args[2 * k]
+            inference_require(mut s, key, .Text, p.nodes[key].at)?
+            inference_dict_value(mut s, .MixedDict, args[2 * k + 1], at)?
+        }
+        return
+    }
+    // A later entry or a write can determine the values' representation
+    // before the first entry has a type. Reuse that fact on the next pass.
+    let dict: Option<Type> = if s.types[id] is .Some(.TextDict) { .Some(.TextDict) } else { .None }
+    let i: u64 = 0
+    while i < args.len() {
+        let key = args[i]
+        let value = args[i + 1]
+        inference_require(mut s, key, .Text, p.nodes[key].at)?
+        if dict.is_none() {
+            inference_hint(mut s, value, .Int)
+            if s.types[value] is .Some(elem) {
+                dict = .Some(if elem == .Text { .TextDict } else { .Dict })
+            }
+        }
+        if dict is .Some(ty) { inference_dict_value(mut s, ty, value, p.nodes[value].at)? }
+        i += 2
+    }
+    if dict is .Some(ty) { inference_require(mut s, id, ty, at)? }
+}
+
+priv fn inference_builtin(mut s: Inference, p: Program, id: u64, name: str, args: Vec<u64>) fails { CompileError } {
+    let at = p.nodes[id].at
+    if name == "hash" { inference_hash(mut s, p, id, args)?; return }
+    if name == "thread_pass" { inference_require_nil(mut s, id, at)?; return }
+    if name == "Process.clock_gettime" { inference_produce(mut s, id, .Float, at)?; return }
+    if name == "stderr_puts" {
+        for arg in args {
+            if s.types[arg] is .Some(ty) && !(ty is .Text | .Buffer | .Bool | .Int | .Maybe | .Float | .Array | .Floats | .Pair | .Entry) {
+                fail diagnostic(p.nodes[arg].at, "printing ${ruby_type(ty)} is not supported")
+            }
+        }
+        inference_require_nil(mut s, id, at)?
+        return
+    }
+    let a = args[0]
+    if name == "push" { inference_append_type(mut s, a, args[1], at, false)? }
+    // A method name alone is not a primitive. In particular an attr_reader
+    // named b must still use the class layout, not String#b.
+    if name is "delete" | "b" | "bytesize" | "getbyte" | "setbyte" | "to_i" | "to_f" | "to_s" | "succ" |
+               "even?" | "odd?" | "key?" | "keys" | "split" | "bytes" |
+               "index" | "include?" | "gsub" | "round" | "inspect" | "byteslice" | "sum" |
+               "push" | "shift" | "pop" | "reverse!" | "empty?" || core_method(name) {
+        if !s.checking && !s.defaults && (s.types[a].is_none() || (!s.shaping && s.nil_only[a])) { return }
+        if s.types[a] is .Some(ty) && object_class(ty) is .Some(c) {
+            let .Some(f) = p.classes[c].methods.lookup(name) else { fail diagnostic(at, "unknown method '$name' on ${p.classes[c].name}") }
+            inference_invoke(mut s, p, id, f, args)?
+            return
+        }
+    }
+    if core_method(name) { inference_core(mut s, p, id, name, args)?; return }
+    match name {
+        "to_i" => if !(s.types[a] is .Some(.Text)) { inference_numeric(mut s, a, at)? },
+        "round" => {
+            inference_exact(mut s, a, .Float, at)?
+            if args.len() > 2 || (args.len() == 2 && p.labels.contains(args[1])) {
+                fail diagnostic(at, "Float#round expects at most one positional argument")
+            }
+            if args.len() == 2 {
+                let .Integer(digits) = p.nodes[args[1]].expr else { fail diagnostic(at, "Float#round requires constant Integer precision") }
+                if digits < -2147483648 || digits > 2147483647 { fail diagnostic(at, "precision out of range") }
+            }
+            inference_produce(mut s, id, round_type(p, args), at)?
+            return
+        },
+        "to_f" | "Math.sqrt" | "Math.sin" | "Math.cos" => inference_numeric(mut s, a, at)?,
+        "print_chr" => {
+            if s.types[a] == .Some(.Text) { inference_produce(mut s, id, .Text, at)?; return }
+            inference_integer(mut s, a, at)?
+        },
+        "to_s" => if s.types[a] != .Some(.Text) { inference_integer(mut s, a, at)? },
+        "even?" | "odd?" | "succ" | "decimal" => inference_integer(mut s, a, at)?,
+        "constant" => { inference_assign(mut s, id, a, at)?; return },
+        "split" => {
+            inference_require(mut s, a, .Text, at)?
+            inference_require(mut s, args[1], .Text, p.nodes[args[1]].at)?
+        },
+        "delete" => {
+            inference_hint(mut s, a, .Dict)
+            inference_string(mut s, args[1], at)?
+            if s.types[a] is .Some(ty) {
+                if !(ty is .Dict | .TextDict | .MixedDict) { fail diagnostic(at, "delete expects a Hash") }
+                inference_require(mut s, id, if ty == .Dict { .Maybe } else { .Entry }, at)?
+            }
+            return
+        },
+        "key?" | "keys" => {
+            inference_hint(mut s, a, .Dict)
+            if s.checking && s.types[a] is .Some(ty) && !(ty is .Dict | .TextDict | .MixedDict) {
+                fail diagnostic(at, "expected Hash, got ${ruby_type(ty)}")
+            }
+            if name == "key?" { inference_string(mut s, args[1], p.nodes[args[1]].at)? }
+        },
+        "key_at" | "value_at" => {
+            inference_require(mut s, a, .Dict, at)?
+            inference_integer(mut s, args[1], p.nodes[args[1]].at)?
+        },
+        "b" | "mutable" | "bytesize" | "bytes" => inference_string(mut s, a, at)?,
+        "JSON.size" | "file_read" | "file_write" | "file_delete" => inference_require(mut s, a, .Text, p.nodes[a].at)?,
+        "file_puts" => {
+            inference_require(mut s, a, .OutputFile, at)?
+            inference_require(mut s, args[1], .Text, p.nodes[args[1]].at)?
+            inference_require_nil(mut s, id, at)?
+            return
+        },
+        "file_more" | "file_line" => inference_require(mut s, a, .InputFile, at)?,
+        "file_close" => {
+            if s.checking && !(s.types[a] is .Some(.InputFile) | .Some(.OutputFile)) { fail diagnostic(at, "expected File") }
+        },
+        "global_get" => {},
+        "global_set" => inference_exact(mut s, args[1], .Int, p.nodes[args[1]].at)?,
+        "range" | "range_exclusive" => {
+            inference_integer(mut s, a, p.nodes[a].at)?
+            inference_integer(mut s, args[1], p.nodes[args[1]].at)?
+        },
+        "push" => {
+            inference_hint(mut s, a, .Array)
+            if s.types[a] is .Some(ty) {
+                inference_element(mut s, ty, args[1], .None, p.nodes[args[1]].at)?
+                inference_require(mut s, id, ty, at)?
+            }
+            return
+        },
+        "shift" | "pop" | "reverse!" => inference_exact(mut s, a, .Array, at)?,
+        "empty?" => {
+            if !(s.types[a] is .Some(.Text) | .Some(.Buffer)) { inference_exact(mut s, a, .Array, at)? }
+        },
+        "inspect" => if s.types[a] != .Some(.MaybeArray) { inference_exact(mut s, a, .Array, at)? },
+        "byteslice" => {
+            inference_string(mut s, a, at)?
+            for i in 1..args.len() { inference_integer(mut s, args[i], at)? }
+        },
+        "sum" | "count" | "map" | "sort_by" => {
+            if args.len() < 3 {
+                inference_string(mut s, a, at)?
+                if args.len() == 2 { inference_integer(mut s, args[1], at)? }
+                inference_produce(mut s, id, .Int, at)?
+                return
+            }
+            inference_hint(mut s, a, .Array)
+            if name != "sort_by" && s.types[a] is .Some(.Objects(c)) {
+                inference_require(mut s, args[1], .MaybeObject(c), p.nodes[args[1]].at)?
+            } else if s.types[a].is_some() {
+                if s.types[a] != .Some(.MaybeArray) { inference_exact(mut s, a, .Array, at)? }
+                inference_require(mut s, args[1], .Maybe, p.nodes[args[1]].at)?
+            }
+            if name != "count" { inference_integer(mut s, args[2], p.nodes[args[2]].at)? }
+        },
+        "let" => {
+            inference_assign(mut s, id, args[1], p.nodes[args[1]].at)?
+            return
+        },
+        "include?" | "index" => {
+            if s.types[a] == .Some(.Array) {
+                if args.len() != 2 { fail diagnostic(at, "expected one argument to Array#$name") }
+                inference_integer(mut s, args[1], at)?
+            } else {
+                inference_string(mut s, a, at)?
+                inference_string(mut s, args[1], p.nodes[args[1]].at)?
+                if args.len() == 3 { inference_integer(mut s, args[2], p.nodes[args[2]].at)? }
+            }
+        },
+        "gsub" => {
+            for arg in args { inference_require(mut s, arg, .Text, p.nodes[arg].at)? }
+        },
+        "getbyte" | "slice" => {
+            inference_string(mut s, a, at)?
+            inference_integer(mut s, args[1], p.nodes[args[1]].at)?
+            if name == "slice" { inference_integer(mut s, args[2], p.nodes[args[2]].at)? }
+        },
+        "setbyte" => {
+            inference_hint(mut s, a, .Buffer)
+            if s.checking && !(s.types[a] is .Some(.Buffer)) { fail diagnostic(at, "setbyte requires a mutable String") }
+            inference_integer(mut s, args[1], p.nodes[args[1]].at)?
+            inference_integer(mut s, args[2], p.nodes[args[2]].at)?
+        },
+        "Integer" => {
+            inference_integer(mut s, a, at)?
+            inference_integer(mut s, args[1], p.nodes[args[1]].at)?
+        },
+        "power" => {
+            inference_numeric(mut s, a, at)?
+            inference_numeric(mut s, args[1], at)?
+            if s.types[a] is .Some(left) && s.types[args[1]] is .Some(right) {
+                inference_produce(mut s, id, power_type(left, right), at)?
+            }
+            return
+        },
+        _ => fail diagnostic(at, "unknown builtin '$name'"),
+    }
+    inference_produce(mut s, id, builtin_type(name), at)?
+}

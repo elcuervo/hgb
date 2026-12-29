@@ -45,7 +45,10 @@
           '';
           project = lib.fileset.toSource {
             root = ./.;
-            fileset = lib.fileset.unions [ ./package.blood ./workspace.blood ./src ./viewer ];
+            fileset = lib.fileset.unions [
+              ./package.blood ./workspace.blood ./src ./viewer
+              ./host ./test ./bench ./examples ./tools
+            ];
           };
           blood = pkgs.stdenvNoCC.mkDerivation {
             pname = "blood";
@@ -87,10 +90,17 @@
               wrapProgram $out/bin/hgb --prefix PATH : ${lib.makeBinPath [ blood ]} \
                 --set-default BLOOD_CC ${clangStdenv.cc}/bin/clang \
                 --set-default HGB_RUNTIME_SRC ${./src} \
-                --set HGB_RAILS_FRONTEND ${./rails}/extract.rb \
+                --set HGB_RAILS_FRONTEND ${./host/rails}/extract.rb \
                 --set HGB_RAILS_RUBY ${pkgs.ruby_4_0}/bin/ruby
             '';
-            meta.mainProgram = name;
+            meta = {
+              description = if name == "hgb"
+                then "Ahead-of-time Ruby compiler written in Blood"
+                else "Native compiler viewer for hgb";
+              homepage = "https://github.com/elcuervo/hgb";
+              license = lib.licenses.mit;
+              mainProgram = name;
+            };
           };
           hgb = buildProgram "hgb" "hgb.main";
           viewer = buildProgram "hgb-viewer" "viewer.main";
@@ -102,7 +112,7 @@
             buildInputs = desktopInputs;
             shellHook = ''
               if [ -f workspace.blood ]; then
-                export HGB_RAILS_FRONTEND="$PWD/rails/extract.rb"
+                export HGB_RAILS_FRONTEND="$PWD/host/rails/extract.rb"
                 export HGB_RUNTIME_SRC="$PWD/src"
                 if [ ! -e pkg ]; then
                   cp -R ${sdk} pkg
@@ -124,142 +134,7 @@
           } ''
             cp -R ${project}/. .
             cp -R ${sdk} pkg
-            blood test src/ ${lib.optionalString clangStdenv.hostPlatform.isDarwin "viewer/"}
-            blood check src/ viewer/
-            blood lint src/ viewer/
-            ruby --disable-gems ${./test/rails.rb} hgb ${./rails}/replay.rb
-            ruby --disable-gems ${./test/workers.rb} hgb
-            ruby --disable-gems ${./test/rack.rb} hgb
-            ruby --disable-gems ${./test/project.rb} hgb
-            ruby --disable-gems ${./test/native_cache.rb} hgb
-            ruby --disable-gems ${./test/syntax.rb} hgb
-            ruby --disable-gems ${./test/integers.rb} hgb
-            ruby --disable-gems ${./test/float_reads.rb} hgb
-            ruby --disable-gems ${./test/core.rb} hgb
-            ruby --disable-gems ${./test/unroll.rb} hgb
-            ruby --disable-gems ${./test/scans.rb} hgb
-            ruby --disable-gems ${./test/dense.rb} hgb
-            ruby --disable-gems ${./test/dense_sweep.rb} hgb
-            ruby --disable-gems ${./test/output.rb} hgb
-            ruby --disable-gems ${./test/text_fast.rb} hgb
-            ruby --disable-gems ${./test/text_selectors.rb} hgb
-            ruby --disable-gems ${./test/iteration.rb} hgb
-            ruby --disable-gems ${./test/affine.rb} hgb
-            ruby --disable-gems ${./test/rectangular.rb} hgb
-            ruby --disable-gems ${./test/scalar_updates.rb} hgb
-            ruby --disable-gems ${./test/runtime_values.rb} "$(type -P hgb)"
-            ruby --disable-gems ${./test/runtime_loops.rb} "$(type -P hgb)"
-            ruby --disable-gems ${./test/numeric.rb} hgb
-            ruby --disable-gems ${./test/buffers.rb} hgb
-            ruby --disable-gems ${./test/value_objects.rb} hgb
-            ruby --disable-gems ${./test/collections.rb} hgb
-            ruby --disable-gems ${./test/graphs.rb} hgb
-            ruby --disable-gems ${./test/arena.rb} hgb
-            ruby --disable-gems ${./test/array_pool.rb} hgb
-            ruby --disable-gems ${./test/wide.rb} hgb
-            ruby --disable-gems ${./test/lists.rb} hgb
-            ruby --disable-gems ${./test/blocks.rb} hgb
-            ruby --disable-gems ${./test/strings.rb} hgb
-            ruby --disable-gems ${./test/files.rb} hgb
-            ruby --disable-gems ${./test/kernels.rb} hgb
-            ruby --disable-gems ${./test/geometry.rb} hgb
-            ruby --disable-gems ${./test/field_steps.rb} hgb
-            ruby --disable-gems ${./test/hash_counts.rb} hgb
-            ruby --disable-gems ${./test/csv.rb} hgb
-            ruby --disable-gems ${./test/records.rb} hgb
-            ruby --disable-gems ${./test/poly.rb} hgb
-            ruby --disable-gems ${./test/visitors.rb} hgb
-            ruby --disable-gems ${./test/threads.rb} hgb
-            ruby --disable-gems ${./test/modules.rb} hgb
-            ruby --disable-gems ${./test/sort.rb} hgb ${./bench/spinel.rb}
-            ruby --disable-gems ${./test/render.rb} hgb
-            ruby --disable-gems ${./test/objects.rb} hgb
-            ruby --disable-gems ${./test/sparse.rb} hgb
-            bash ${./test/profile.sh} "$(type -P hgb)"
-            bash ${./test/blood_boot.sh} "$(type -P hgb)"
-            bash ${./test/optimizations.sh} "$(type -P hgb)"
-            hgb ${./examples/hello.rb} -o hello
-            ./hello > actual
-            printf 'Hello from hgb!\n42\n' | diff -u - actual
-
-            hgb --diff
-            hgb --diff ${./examples/fib.rb}
-            hgb --diff ${./examples/arrays.rb}
-            hgb --diff ${./examples/typed.rb}
-            hgb --diff ${./bench/puts.rb}
-
-            cat > loops.rb <<'RUBY'
-            def record(values, n)
-              values << n
-              unless n == 0
-                2
-              else
-                0
-              end
-            end
-            seen = []
-            record(seen,
-                   9)
-            puts Array.new(record(seen, 1), record(seen, 0)).size
-            puts Array.new(record(seen, 0), record(seen, 3))
-            puts Array.new(record(seen, 4), record(seen, 5))[record(seen, 0)]
-            puts seen
-            a = Array.new(3, 1)
-            b = a
-            i = 0
-            while i < a.length do
-              j = 0
-              until j == i
-                a[i] += 2
-                j += 1
-              end
-              i += 1
-            end
-            b[b.size] = a[-1] + 1
-            puts a
-            puts -5 % 3
-            divisor = -3
-            puts 5 % divisor
-            puts -5 % divisor
-            puts []
-            puts [-9223372036854775808, 0, 9223372036854775807]
-            puts Array.new(4096, 0)
-            puts Array.new(0, 7)
-            puts Array.new(4097, 8)
-            puts Array.new(2, -9223372036854775808)
-            puts Array.new(3, 12)[-3]
-            puts Array.new(3, 12)[2]
-            puts Array.new(0, 12).length
-            puts true
-            puts false
-            RUBY
-            hgb --diff loops.rb
-
-            cat > strings.rb <<'RUBY'
-            # heading
-            puts 'café # "hi"' # comment
-            puts
-            puts '$name'
-            RUBY
-            hgb --diff strings.rb
-
-            hgb --check ${./examples/typed.rb}
-            printf 'x = 1 #: String\n' > annotated.rb
-            if hgb --check annotated.rb > unexpected 2> diagnostic; then exit 1; fi
-            test ! -s unexpected
-            grep -q '^annotated.rb:1:5: .*String.*Integer' diagnostic
-
-            printf 'puts 1\nputs 2 +\n' > invalid.rb
-            if hgb invalid.rb > invalid.blood 2> diagnostic; then exit 1; fi
-            test ! -s invalid.blood
-            grep -q '^invalid.rb:2:9:' diagnostic
-            if hgb --inspect invalid.rb > stages 2> diagnostic; then exit 1; fi
-            grep -q '^invalid.rb:2:9:' diagnostic
-            grep -q '^2:8 .*+' stages
-            hgb --inspect ${./examples/fib.rb} > stages
-            grep -q '^fib(Integer) -> Integer' stages
-            grep -q '^priv fn rb_fib(' stages
-            grep -q '^Proved:' stages
+            HGB_VIEWER=${if clangStdenv.hostPlatform.isDarwin then "1" else "0"} bash tools/check.sh
             touch $out
           '';
         });

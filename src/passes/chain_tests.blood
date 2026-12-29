@@ -1,0 +1,10 @@
+namespace hgb
+
+test "chain code emits root fast path and nonnegative cache guards" {
+    let code = chain_code(7, Chain { cursor: 1, total: 2, class_id: 3, item: 4, link: 5 })
+    assert code.contains("if v1 == root7")
+    assert code.contains("v2 += delta7")
+    assert code.contains("objects.pool3[") && code.contains("].f4")
+    assert code.contains("].f5") && code.contains("let start7 = ")
+    assert code.contains("if positive7")
+}

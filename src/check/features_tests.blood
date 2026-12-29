@@ -1,0 +1,11 @@
+namespace hgb
+
+test "feature paths normalize parents and reject unsafe gem components" {
+    assert parent_dir("app/models/user.rb") == "app/models"
+    assert parent_dir("file.rb") == ""
+    assert gem_component("rails-8.1_0.pre")
+    assert !gem_component("")
+    assert !gem_component(".")
+    assert !gem_component("..")
+    assert !gem_component("gem/name")
+}

@@ -1,8 +1,9 @@
 Package {
     name: "viewer"
     entry: "viewer.main"
+    caps: [.Env, .Fs, .Process, .Random, .Stdio]
     deps: [
-        Dep { name: "hgb" }
+        Dep { name: "hgb", caps: [.Env, .Fs, .Process, .Random, .Stdio] }
         Dep { name: "ui", allow_ffi: true }
         Dep { name: "ui.app", allow_ffi: true }
     ]

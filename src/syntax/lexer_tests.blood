@@ -1,0 +1,16 @@
+namespace hgb
+
+test "lexer keywords and integer literals handle bases and separators" {
+    assert keyword("def") is .Def
+    assert keyword("puts") is .Puts
+    assert keyword("other") is .Name
+    assert parse_integer_literal("1_000")? == 1000
+    assert parse_integer_literal("-0x10")? == -16
+    assert parse_integer_literal("0b1010")? == 10
+    let invalid: Option<i64> = try parse_integer_literal("999999999999999999999999")
+    assert invalid.is_none()
+    let bad = try lex("puts 0b102")
+    assert bad.is_err()
+    let tokens = lex("puts 1\n")?
+    assert !tokens.is_empty() && tokens[0].kind is .Puts
+}

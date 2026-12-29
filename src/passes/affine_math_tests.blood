@@ -1,0 +1,13 @@
+namespace hgb
+
+test "affine maps compose and advance residues with small and wide moduli" {
+    let f = affine_map(3, 4, 11)
+    assert f.factor == 3 && f.offset == 4 && f.modulus == 11
+    let square = affine_square(f)
+    assert square.factor == 9 && square.offset == 5 && square.modulus == 11
+    assert affine_advance(3, 4, 11, 1, 0) == 1
+    assert affine_advance(3, 4, 11, 1, 4) == 10
+    let normalized = affine_map(14, 15, 11)
+    assert normalized.factor == 3 && normalized.offset == 4
+    assert affine_residue(4294967296, 4294967296, 0, 4294967297) == 1
+}

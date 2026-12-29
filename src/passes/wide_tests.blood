@@ -1,0 +1,9 @@
+namespace hgb
+
+test "carry joins growing dominance and once propagation" {
+    assert join_carry(.None, .None) == .None
+    assert join_carry(.None, .Once) == .Once
+    assert join_carry(.Once, .Once) == .Once
+    assert join_carry(.Once, .Growing) == .Growing
+    assert join_carry(.None, .Growing) == .Growing
+}
