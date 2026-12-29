@@ -8,7 +8,7 @@ priv fn edge_match(types: Vec<Type>, args: Vec<u64>, prefix: bool) -> str {
     for i in 1..args.len() {
         let b = args[i]
         if i > 1 { result.push(" || ") }
-        if types[a] == .Text && types[b] == .Text {
+        if types[a] != .Buffer && types[b] != .Buffer {
             result.push("t$a.${if prefix { "starts_with" } else { "ends_with" }}(t$b)")
         } else {
             result.push("string_edge(${search_operand(types, a)}, ${search_operand(types, b)}, $prefix)")
@@ -20,12 +20,12 @@ priv fn edge_match(types: Vec<Type>, args: Vec<u64>, prefix: bool) -> str {
 priv fn strip_expression(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
     let a = args[0]
     let sides = "${name != "rstrip"}, ${name != "lstrip"}"
-    if args.len() == 1 && types[a] == .Text { return "trimmed(t$a, $sides).to_owned()" }
+    if args.len() == 1 && types[a] != .Buffer { return "trimmed(t$a, $sides).to_owned()" }
     let result = "{ let selectors = Selectors {}; "
     for i in 1..args.len() {
         result.push("selectors.add(${search_operand(types, a)}, ${search_operand(types, args[i])}); ")
     }
-    if types[a] == .Text { result.push("selected_text(move t$a, selectors, $sides) }") }
+    if types[a] != .Buffer { result.push("selected_text(move t$a, selectors, $sides) }") }
     else { result.push("selected_buffer(mut buffers, t$a, selectors, $sides) }") }
     move result
 }
@@ -59,7 +59,7 @@ priv fn core_expression(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
             if args.len() == 1 { return "array_read(arrays[t$a], ${if name == "last" { -1i64 } else { 0i64 }})" }
             "array_part(arrays[t$a], $y, ${name == "last"}, ${name == "drop"})"
         },
-        "reverse" => if types[a] == .Text { "reverse_text(t$a)" } else { "reversed_array(arrays[t$a])" },
+        "reverse" => if types[a] is .Text | .MaybeText { "reverse_text(t$a)" } else { "reversed_array(arrays[t$a])" },
         "compact" => "compacted_array(arrays[t$a])",
         "equal?" => "t$a == $y",
         "rotate" | "rotate!" => "rotated_array(arrays[t$a], ${if args.len() == 1 { "1" } else { y.clone() }})",
@@ -67,11 +67,11 @@ priv fn core_expression(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
         "minmax" => "array_extremes(arrays[t$a])",
         "sort" | "sort!" => "sorted_array(arrays[t$a])",
         "uniq" => "unique_array(arrays[t$a])",
-        "ord" => if types[a] == .Text { "text_ord(t$a)" } else { x.clone() },
+        "ord" => if types[a] is .Text | .MaybeText { "text_ord(t$a)" } else { x.clone() },
         "chr" => "text_slice(t$a, 0, 1)",
         "codepoints" => "text_codepoints(t$a)",
         "chop" => "text_chop(t$a, false)",
-        "chomp" => if args.len() == 1 { "text_chop(t$a, true)" } else if types[args[1]] == .Text { "text_chomp(t$a, $y)" } else { "move t$a" },
+        "chomp" => if args.len() == 1 { "text_chop(t$a, true)" } else if types[args[1]] is .Text | .MaybeText { "text_chomp(t$a, $y)" } else { "move t$a" },
         "strip" | "lstrip" | "rstrip" => strip_expression(types, name, args),
         "ascii_only?" => if types[a] == .Buffer { "std.bytes.is_ascii(buffers[t$a].data)" } else { "std.bytes.is_ascii(t$a)" },
         "start_with?" | "end_with?" => edge_match(types, args, name == "start_with?"),

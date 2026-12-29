@@ -5,6 +5,13 @@ priv fn emitter_builtin(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, n
         emitter_call(mut e, p, types, id, method_id(p, types, name, args), args)
         return
     }
+    if (name is "to_s" | "to_i") && types[args[0]] == .MaybeText {
+        let a = args[0]
+        emitter_value(mut e, p, types, a)
+        if name == "to_i" { emitter_line(mut e, "let t$id = if t$a is .Some(s) { argv_integer(s) } else { 0i64 }") }
+        else { emitter_line(mut e, "let t$id = text_or_empty(move t$a)") }
+        return
+    }
     if name is "delete" | "key?" {
         emitter_expr(mut e, p, types, args[0])
         if name == "delete" && types[args[1]] == .Text { emitter_expr(mut e, p, types, args[1]) }
@@ -141,7 +148,7 @@ priv fn emitter_builtin(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, n
         emitter_line(mut e, "if !(t$a >= std.i64.MIN.to_f64() && t$a < -std.i64.MIN.to_f64()) { output.flush()? }")
     }
     emitter_line(mut e, "let t$id = ${primitive(types, name, args)}")
-    if name == "print_chr" && types[args[0]] != .Text {
+    if name == "print_chr" && !(types[args[0]] is .Text | .MaybeText) {
         if e.output.guarded { emitter_line(mut e, "if t$id < 0 || t$id > 255 { output.flush()? }") }
         emitter_line(mut e, "assert t$id >= 0 && t$id <= 255")
     }
@@ -255,7 +262,7 @@ priv fn emitter_binary_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u6
         emitter_line(mut e, "let t$id = append_character(mut buffers, t$a, $text, ${as_int(types, i)}, $ascii)")
         return
     }
-    if op == .Left && types[a] == .Buffer && types[b] == .Text {
+    if op == .Left && types[a] == .Buffer && (types[b] is .Text | .MaybeText) {
         if p.nodes[a].expr is .Binary(.Left, _, _) && emit_append_chain(mut e, p, types, id) { return }
         emitter_expr(mut e, p, types, a)
         if emit_direct_append(mut e, p, types, id, a, b) { return }
@@ -263,10 +270,20 @@ priv fn emitter_binary_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u6
         emitter_line(mut e, "let t$id = append_text(mut buffers, t$a, $text)")
         return
     }
-    if types[a] == .Text && types[b] == .Text && op == .Plus {
+    if (types[a] is .Text | .MaybeText) && (types[b] is .Text | .MaybeText) && op == .Plus {
         let left = emitter_borrow_text(mut e, p, types, a, false)
         let right = emitter_borrow_text(mut e, p, types, b, true)
         emitter_line(mut e, "let t$id = std.text.concat($left, $right)")
+        return
+    }
+    if (op is .Eq | .Ne) && (types[a] is .Text | .MaybeText || types[b] is .Text | .MaybeText) &&
+            (types[a] is .Maybe | .MaybeText || types[b] is .Maybe | .MaybeText) && types[a] != .Entry && types[b] != .Entry {
+        emitter_value(mut e, p, types, a)
+        emitter_value(mut e, p, types, b)
+        let left = optional_text(types[a], a)
+        let right = optional_text(types[b], b)
+        emitter_line(mut e, "let left$id: Option<str> = $left")
+        emitter_line(mut e, "let t$id = ${binary(op, "left$id", right)}")
         return
     }
     // A single ASCII character compares equal exactly when its
@@ -313,7 +330,7 @@ priv fn emitter_binary_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u6
         emitter_line(mut e, "let t$id = append_buffer(mut buffers, t$a, t$b)")
         return
     }
-    if types[a] is .Text | .Buffer && op == .Star {
+    if types[a] is .Text | .MaybeText | .Buffer && op == .Star {
         emitter_line(mut e, "let t$id = ${repeat_string(types, a, as_int(types, b), false)}")
         return
     }

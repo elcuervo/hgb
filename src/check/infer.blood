@@ -5,7 +5,7 @@ priv enum Type {
     Cell, Parts(u64), Part(u64),
     Poly,
     MixedDict, Entry,
-    Int, Maybe, Float, Bool, Text, Buffer, Array, MaybeArray, Floats, Pair,
+    Int, Maybe, Float, Bool, Text, MaybeText, Buffer, Array, MaybeArray, Floats, Pair,
     Buffers, Rows,
     Object(u64), MaybeObject(u64), Objects(u64), Strings, Dict, TextDict, InputFile, OutputFile,
     MaybeObjects(u64),
@@ -17,6 +17,7 @@ priv fn object_class(ty: Type) -> Option<u64> {
 
 priv fn nullable_reference(ty: Type) -> Option<Type> {
     match ty {
+        .Text | .MaybeText => .Some(.MaybeText),
         .Array | .MaybeArray => .Some(.MaybeArray),
         .Objects(c) | Type.MaybeObjects(c) => .Some(Type.MaybeObjects(c)),
         .Object(c) | .MaybeObject(c) => .Some(.MaybeObject(c)),
@@ -30,7 +31,7 @@ priv fn ruby_type(ty: Type) -> str {
         Type.Poly => "String | Integer | Array[Integer]",
         .MixedDict => "Hash[String, Integer | String]", .Entry => "Integer | String | nil",
         .Int => "Integer", .Maybe => "Integer?", .Float => "Float", .Bool => "bool",
-        .Text => "String", .Buffer => "mutable String", .Array => "Array[Integer]",
+        .Text => "String", .MaybeText => "String?", .Buffer => "mutable String", .Array => "Array[Integer]",
         Type.Buffers => "Array[mutable String]", .Rows => "Array[Array[Integer]]",
         .Floats => "Array[Float]", .Pair => "[Integer, Float]", .Object(c) => "Object#$c",
         .MaybeObject(c) => "Object#$c?", .MaybeArray => "Array[Integer]?",
@@ -138,7 +139,7 @@ priv fn inference_numeric(mut s: Inference, id: u64, at: Token) fails { CompileE
 
 priv fn inference_string(mut s: Inference, id: u64, at: Token) fails { CompileError } {
     inference_hint(mut s, id, .Text)
-    if s.checking && s.types[id] is .Some(ty) && !(ty is .Text | .Buffer) {
+    if s.checking && s.types[id] is .Some(ty) && !(ty is .Text | .MaybeText | .Buffer) {
         fail diagnostic(at, "expected String, got ${ruby_type(ty)}")
     }
 }
@@ -148,6 +149,7 @@ priv fn inference_string(mut s: Inference, id: u64, at: Token) fails { CompileEr
 priv fn inference_exact(mut s: Inference, id: u64, expected: Type, at: Token) fails { CompileError } {
     inference_hint(mut s, id, expected)
     if s.checking && s.types[id] is .Some(found) && found != expected {
+        if expected == .Text && found == .MaybeText { return }
         fail diagnostic(at, "incompatible types: expected ${ruby_type(expected)}, got ${ruby_type(found)}")
     }
 }

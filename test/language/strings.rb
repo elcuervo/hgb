@@ -111,6 +111,47 @@ Dir.mktmpdir('hgb-strings') do |dir|
     sizes['x'] += 9
     puts sizes['x']
     p sizes['missing']
+    def lookup(words, index)
+      words[index]
+    end
+    def display(value)
+      return "missing" if value.nil?
+      value
+    end
+    items = ["tea", "coffee"]
+    p items[3]
+    p items[-2]
+    p items[-3]
+    p items[-9223372036854775808]
+    p items[9223372036854775807]
+    missing_word = lookup(items, 2)
+    p missing_word
+    p missing_word == nil
+    p nil != items[0]
+    p missing_word == ""
+    p items[1] == "coffee"
+    p items[1] != items[-1]
+    p !missing_word
+    p missing_word || "fallback"
+    p display(missing_word)
+    p display("present")
+    print missing_word
+    puts "result:#{missing_word}:#{items[0]}"
+    p missing_word.to_s
+    p missing_word.to_i
+    missing_word = ""
+    p missing_word || "fallback"
+    p missing_word.nil?
+    p "a,b".split(",")[2]
+    vars = {"a" => ""}
+    p vars["missing"]
+    p vars["a"]
+    vars["b"] = "two"
+    vars["c"] = "three"
+    vars["d"] = "four"
+    vars["e"] = "five"
+    p vars["missing"].nil?
+    puts vars["e"]
     seq = ['abc', 'abc']
     alias_seq = seq
     seq[-1] = 'é'
@@ -151,18 +192,15 @@ Dir.mktmpdir('hgb-strings') do |dir|
       puts text[0, -1]
     elsif mode == 3
       puts text[3, 0]
-    elsif mode == 4
-      puts text.b[0]
     else
-      vars = {"a" => "b"}
-      puts vars["missing"]
+      puts text.b[0]
     end
   RUBY
   exe = File.join(dir, 'trap')
   out, status = Open3.capture2e(hgb, file, '-o', exe)
   raise out unless status.success?
 
-  6.times do |mode|
+  5.times do |mode|
     out, err, status = Open3.capture3(exe, mode.to_s)
     raise "#{mode}: #{out}#{err}" if status.success? || !out.empty?
   end

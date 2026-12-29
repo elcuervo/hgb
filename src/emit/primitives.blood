@@ -39,7 +39,7 @@ priv fn primitive(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
                 let suffix = if name == "include?" { ".is_some()" } else { "" }
                 return "integer_index(arrays[t$a], ${optional(types, b)})$suffix"
             }
-            if name == "include?" && types[a] == .Text && types[b] == .Text { return "t$a.contains(t$b)" }
+            if name == "include?" && types[a] != .Buffer && types[b] != .Buffer { return "t$a.contains(t$b)" }
             let offset = if args.len() == 3 { as_int(types, args[2]) } else { "0" }
             let suffix = if name == "include?" { ".is_some()" } else { "" }
             "string_index(${search_operand(types, a)}, ${search_operand(types, b)}, $offset)$suffix"
@@ -53,7 +53,7 @@ priv fn primitive(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
         "even?" => "(${as_int(types, a)} & 1) == 0",
         "odd?" => "(${as_int(types, a)} & 1) != 0",
         "succ" => "${as_int(types, a)} + 1",
-        "print_chr" => if types[a] == .Text { "text_slice(t$a, 0, 1)" } else { as_int(types, a) },
+        "print_chr" => if types[a] is .Text | .MaybeText { "text_slice(t$a, 0, 1)" } else { as_int(types, a) },
         "decimal" => as_int(types, a),
         "Math.sqrt" => "float_sqrt(${as_float(types, a)})",
         "Math.sin" => "float_sin(${as_float(types, a)})",
@@ -71,7 +71,7 @@ priv fn primitive(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
             else { "${prefix}dict_has(collections, t$a, t${args[1]})" }
         },
         "empty?" => match types[a] {
-            .Text => "t$a.is_empty()", .Buffer => "buffers[t$a].data.len() == 0", _ => "arrays[t$a].len() == 0",
+            .Text | .MaybeText => "t$a.is_empty()", .Buffer => "buffers[t$a].data.len() == 0", _ => "arrays[t$a].len() == 0",
         },
         "inspect" => if types[a] == .MaybeArray { "inspect_row(arrays, t$a)" } else { "inspect_array(arrays[t$a])" },
         "slice" => "${string_kind(types[a])}_slice(${string_ref(types, a)}, ${as_int(types, args[1])}, ${as_int(types, args[2])})",

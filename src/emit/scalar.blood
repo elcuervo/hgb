@@ -107,7 +107,7 @@ priv fn scalar_tail(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) -> bo
 
 priv fn emit_condition(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, prefix: str, suffix: str) {
     if types[id] == .Bool && scalar_line(mut e, p, id, prefix, suffix) { return }
-    emitter_expr(mut e, p, types, id)
+    emitter_value(mut e, p, types, id)
     emitter_line(mut e, "$prefix${truth(types, id)}$suffix")
 }
 

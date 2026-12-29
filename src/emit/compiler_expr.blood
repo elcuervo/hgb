@@ -7,6 +7,18 @@ priv fn quoted_text(text: str) -> str {
 }
 
 priv fn emitter_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
+    if types[id] != .MaybeText { emitter_value(mut e, p, types, id); return }
+    // Only operations requiring an actual String unwrap the result. Bindings,
+    // branches, calls and nil-aware operations use emitter_value directly.
+    emitter_line(mut e, "let t$id = {")
+    e.depth += 1
+    emitter_value(mut e, p, types, id)
+    emitter_line(mut e, "require_text(move t$id)")
+    e.depth -= 1
+    emitter_line(mut e, "}")
+}
+
+priv fn emitter_value(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
     if !e.wide.slots.is_empty() && emitter_wide_expr(mut e, p, types, id) { return }
     match p.nodes[id].expr {
         .ArrayConstant(index) => emitter_line(mut e, "let t$id: u64 = $index"),
@@ -41,9 +53,9 @@ priv fn emitter_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
         },
         .Builtin("let", args) => {
             let slot = args[0]
-            emitter_expr(mut e, p, types, slot)
+            emitter_value(mut e, p, types, slot)
             emitter_line(mut e, "let v$slot = t$slot")
-            emitter_expr(mut e, p, types, args[1])
+            emitter_value(mut e, p, types, args[1])
             emitter_line(mut e, "let t$id = t${args[1]}")
         },
         .Builtin("global_get", args) | .Builtin("global_set", args) => {
@@ -56,7 +68,7 @@ priv fn emitter_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
         },
         .Builtin("Process.clock_gettime", _) => emitter_line(mut e, "let t$id = std.sys.Clock.now().to_f64() / 1000000000.0"),
         .Builtin("stderr_puts", args) => {
-            for arg in args { emitter_expr(mut e, p, types, arg) }
+            for arg in args { emitter_value(mut e, p, types, arg) }
             if args.is_empty() { emitter_line(mut e, "std.sys.Stdio.write_err_bytes(\"\\n\")?") }
             for arg in args { emitter_line(mut e, stderr_value(types[arg], arg)) }
             emitter_line(mut e, "let t$id: Option<i64> = .None")
@@ -79,7 +91,7 @@ priv fn emitter_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
         .Builtin(name, args) => emitter_builtin(mut e, p, types, id, name, args),
         .Nil => emitter_line(mut e, "let t$id: Option<i64> = .None"),
         .Not(arg) => {
-            emitter_expr(mut e, p, types, arg)
+            emitter_value(mut e, p, types, arg)
             emitter_line(mut e, "let t$id = !${truth(types, arg)}")
         },
         .Singleton(_) => emitter_line(mut e, "let t$id: u64 = 0"),
@@ -90,11 +102,11 @@ priv fn emitter_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
                 emit_float_window(mut e, id, and_op, pool, tests)
                 return
             }
-            emitter_expr(mut e, p, types, lhs)
+            emitter_value(mut e, p, types, lhs)
             let invert = if and_op { "" } else { "!" }
             emitter_line(mut e, "let t$id: ${emitter_storage(e, types[id])} = if $invert${truth(types, lhs)} {")
             e.depth += 1
-            emitter_expr(mut e, p, types, rhs)
+            emitter_value(mut e, p, types, rhs)
             emitter_line(mut e, converted(types, id, rhs))
             e.depth -= 1
             emitter_line(mut e, "} else { ${converted(types, id, lhs)} }")
@@ -164,8 +176,8 @@ priv fn emitter_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
         .IsA(arg, ty) => emitter_type_test(mut e, p, types, id, arg, ty),
         .Narrow(slot, ty) => emitter_narrow(mut e, id, slot, types[slot], ty),
         .IsNil(arg) => {
-            emitter_expr(mut e, p, types, arg)
-            if types[arg] == .Maybe { emitter_line(mut e, "let t$id = t$arg.is_none()") }
+            emitter_value(mut e, p, types, arg)
+            if types[arg] is .Maybe | .MaybeText { emitter_line(mut e, "let t$id = t$arg.is_none()") }
             else if types[arg] == .Entry { emitter_line(mut e, "let t$id = t$arg is .Nil") }
             else if nullable_ref(types[arg]) { emitter_line(mut e, "let t$id = t$arg == std.u64.MAX") }
             else { emitter_line(mut e, "let t$id = false") }
@@ -191,7 +203,7 @@ priv fn emitter_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
                 if terminal && types[arg] == .Text && p.nodes[arg].expr is .Read(slot) &&
                         !(p.nodes[slot].expr is .Param) && text_decision(mut e.passes, p, arg, true, "move final text field into object") {
                     emitter_line(mut e, "let t$arg = move v$slot")
-                } else { emitter_expr(mut e, p, types, arg) }
+                } else { emitter_value(mut e, p, types, arg) }
             }
             if e.values[c] { emitter_line(mut e, "let t$id = Instance$c {") }
             else {
@@ -209,19 +221,21 @@ priv fn emitter_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
         },
         .Field(slot, field) => {
             let .Object(c) = types[slot] else { assert false; return }
-            let suffix = if types[field] is .Text | .Entry | Type.Poly { ".clone()" } else { "" }
+            let suffix = if types[field] is .Text | .MaybeText | .Entry | Type.Poly { ".clone()" } else { "" }
             let receiver = if e.values[c] { "v$slot" } else { "objects.pool$c[v$slot]" }
             emitter_line(mut e, "let t$id = $receiver.f$field$suffix")
         },
         .SetField(slot, field, value) => {
             let .Object(c) = types[slot] else { assert false; return }
-            emitter_expr(mut e, p, types, value)
+            emitter_value(mut e, p, types, value)
             if types[field] == Type.Poly {
                 let stored = tagged(types[value], "t$value", true)
                 emitter_line(mut e, "objects.pool$c[v$slot].f$field = $stored")
             } else {
-                let suffix = if types[field] is .Text | .Entry { ".clone()" } else { "" }
-                emitter_line(mut e, "objects.pool$c[v$slot].f$field = ${converted(types, field, value)}$suffix")
+                let suffix = if types[field] is .Text | .MaybeText | .Entry { ".clone()" } else { "" }
+                let stored = if types[field] == .MaybeText && types[value] == .Text { ".Some(t$value.clone())" }
+                    else { "${converted(types, field, value)}$suffix" }
+                emitter_line(mut e, "objects.pool$c[v$slot].f$field = $stored")
             }
             emitter_line(mut e, "let t$id = t$value")
         },
@@ -257,8 +271,12 @@ priv fn emitter_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
                             literal.push("\x24{text$value}")
                         }
                     } else {
-                        emitter_expr(mut e, p, types, value)
-                        if types[value] == .Maybe { literal.push("\x24{maybe_text(t$value)}") }
+                        emitter_value(mut e, p, types, value)
+                        if types[value] == .MaybeText {
+                            emitter_line(mut e, "let text$value = text_or_empty(move t$value)")
+                            literal.push("\x24{text$value}")
+                        }
+                        else if types[value] == .Maybe { literal.push("\x24{maybe_text(t$value)}") }
                         else if types[value] == .Float { literal.push("\x24{float_text(t$value)}") }
                         else { literal.push("\x24{t$value}") }
                     }
@@ -275,7 +293,7 @@ priv fn emitter_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
             emitter_line(mut e, "let t$id = argv[array_index(argv.len(), ${as_int(types, index)})].clone()")
         },
         .Read(binding) => {
-            let suffix = if types[binding] is .Text | .Entry | Type.Poly | .Part(_) { ".clone()" } else { "" }
+            let suffix = if types[binding] is .Text | .MaybeText | .Entry | Type.Poly | .Part(_) { ".clone()" } else { "" }
             emitter_line(mut e, "let t$id = v$binding$suffix")
         },
         .Binary(op, a, b) => emitter_binary_expr(mut e, p, types, id, op, a, b),
@@ -304,8 +322,8 @@ priv fn emitter_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
                 emitter_line(mut e, "let t$id = strings_at(v$slot, ${as_int(types, index)})")
                 return
             }
-            if types[array] is .Text | .Buffer {
-                let text = if types[array] == .Text { emitter_borrow_text(mut e, p, types, array, kernel_value(p, types, index)) }
+            if types[array] is .Text | .MaybeText | .Buffer {
+                let text = if types[array] != .Buffer { emitter_borrow_text(mut e, p, types, array, kernel_value(p, types, index)) }
                     else { emitter_expr(mut e, p, types, array); string_ref(types, array) }
                 emitter_expr(mut e, p, types, index)
                 emitter_line(mut e, "let t$id = ${string_kind(types[array])}_read($text, ${as_int(types, index)})")
@@ -324,7 +342,7 @@ priv fn emitter_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
                 match types[array] {
                     .Rows => emitter_line(mut e, "let t$id = row_at(arrays[t$array], $sub)"),
                     Type.Buffers => emitter_line(mut e, "let t$id = buffers_read(collections.buffers[t$array], $sub)"),
-                    .Strings => emitter_line(mut e, "let t$id = strings_read(collections, t$array, $sub)"),
+                    .Strings => emitter_line(mut e, "let t$id = strings_at(collections.strings[t$array], $sub)"),
                     .MixedDict => emitter_line(mut e, "let t$id = collections.mixed[t$array].lookup(t$index) ?? HashEntry.Nil"),
                     .Dict => emitter_line(mut e, "let t$id = dict_read(collections, t$array, t$index)"),
                     .TextDict => emitter_line(mut e, "let t$id = text_dict_read(collections, t$array, t$index)"),
@@ -381,7 +399,7 @@ priv fn emitter_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
                 emitter_line(mut e, "let t$id = text_length($pool[array_index($pool.len(), ${as_int(types, index)})])")
                 return
             }
-            if types[array] == .Text {
+            if types[array] is .Text | .MaybeText {
                 if literal_text_size(mut e.passes, p, array, false) is .Some(n) {
                     emitter_line(mut e, "let t$id: i64 = $n")
                     return
@@ -429,7 +447,7 @@ priv fn emitter_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
         .Param => {
             if e.sizes.contains(id) { emitter_line(mut e, "let size$id = -1i64") }
             if direct_param(e, types, id) { return }
-            let suffix = if types[id] is .Text | .Entry | Type.Poly { ".clone()" } else { "" }
+            let suffix = if types[id] is .Text | .MaybeText | .Entry | Type.Poly { ".clone()" } else { "" }
             emitter_line(mut e, "let v$id = arg$id$suffix")
         },
     }
@@ -439,14 +457,14 @@ priv fn emitter_branch(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, co
     emit_condition(mut e, p, types, condition, prefix, " {")
     e.depth += 1
     if types[yes] != types[id] || !scalar_tail(mut e, p, types, yes) {
-        emitter_expr(mut e, p, types, yes)
+        emitter_value(mut e, p, types, yes)
         emitter_line(mut e, converted(types, id, yes))
     }
     e.depth -= 1
     emitter_line(mut e, "} else {")
     e.depth += 1
     if types[no] != types[id] || !scalar_tail(mut e, p, types, no) {
-        emitter_expr(mut e, p, types, no)
+        emitter_value(mut e, p, types, no)
         if types[no] is .Part(_) && types[id] == .Buffer { emitter_line(mut e, "text_repeat(mut buffers, part_text(t$no), 1, false)") }
         else if types[no] is .Part(_) && types[id] == .Text { emitter_line(mut e, "part_text(t$no)") }
         else { emitter_line(mut e, converted(types, id, no)) }

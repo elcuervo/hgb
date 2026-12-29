@@ -55,7 +55,7 @@ priv fn core_result(name: str, ty: Type, count: u64) -> Type {
         "first" | "last" => if count == 1 { .Maybe } else { .Array },
         "digits" | "take" | "drop" | "compact" | "minmax" | "uniq" | "sort" | "sort!" | "rotate" | "rotate!" | "codepoints" => .Array,
         "delete_prefix" | "delete_suffix" | "chr" | "chop" | "chomp" => .Text,
-        "reverse" | "strip" | "lstrip" | "rstrip" => ty,
+        "reverse" | "strip" | "lstrip" | "rstrip" => if ty == .MaybeText { .Text } else { ty },
         "abs" | "magnitude" => if ty == .Float { .Float } else { .Int },
         _ => .Int,
     }
@@ -84,7 +84,7 @@ priv fn inference_core(mut s: Inference, p: Program, id: u64, name: str, args: V
         "ceil" | "floor" | "truncate" => {
             if args.len() == 1 { inference_numeric(mut s, a, at)? } else { inference_integer(mut s, a, at)? }
         },
-        "ord" => if s.types[a] != .Some(.Text) { inference_integer(mut s, a, at)? },
+        "ord" => if !(s.types[a] is .Some(.Text) | .Some(.MaybeText)) { inference_integer(mut s, a, at)? },
         "chr" | "codepoints" | "chop" => inference_exact(mut s, a, .Text, at)?,
         "chomp" => {
             inference_exact(mut s, a, .Text, at)?
@@ -100,7 +100,7 @@ priv fn inference_core(mut s: Inference, p: Program, id: u64, name: str, args: V
         "rotate" | "rotate!" | "sort" | "sort!" | "uniq" => inference_exact(mut s, a, .Array, at)?,
         "reverse" => {
             inference_hint(mut s, a, .Array)
-            if s.checking && !(s.types[a] is .Some(.Text) | .Some(.Array)) { fail diagnostic(at, "expected String or integer Array") }
+            if s.checking && !(s.types[a] is .Some(.Text) | .Some(.MaybeText) | .Some(.Array)) { fail diagnostic(at, "expected String or integer Array") }
         },
         _ => inference_integer(mut s, a, at)?,
     }
@@ -139,6 +139,7 @@ priv fn inference_dict_value(mut s: Inference, dict: Type, value: u64, at: Token
         return
     }
     let elem: Type = if dict == .TextDict { .Text } else { .Int }
+    if elem == .Text && s.types[value] == .Some(.MaybeText) { return }
     inference_hint(mut s, value, elem)
     if s.checking && s.types[value] != .Some(elem) {
         fail diagnostic(at, "expected ${ruby_type(elem)} in ${ruby_type(dict)}")
@@ -160,7 +161,7 @@ priv fn inference_hash(mut s: Inference, p: Program, id: u64, args: Vec<u64>) fa
     for k in 0..args.len() / 2 {
         let value = args[2 * k + 1]
         match s.types[value] {
-            .Some(.Text) => strings = true,
+            .Some(.Text) | .Some(.MaybeText) => strings = true,
             .Some(.Entry) | .Some(.Maybe) => tagged = true,
             .None => pending = true,
             _ => numbers = true,
@@ -187,7 +188,7 @@ priv fn inference_hash(mut s: Inference, p: Program, id: u64, args: Vec<u64>) fa
         if dict.is_none() {
             inference_hint(mut s, value, .Int)
             if s.types[value] is .Some(elem) {
-                dict = .Some(if elem == .Text { .TextDict } else { .Dict })
+                dict = .Some(if elem is .Text | .MaybeText { .TextDict } else { .Dict })
             }
         }
         if dict is .Some(ty) { inference_dict_value(mut s, ty, value, p.nodes[value].at)? }
@@ -203,7 +204,7 @@ priv fn inference_builtin(mut s: Inference, p: Program, id: u64, name: str, args
     if name == "Process.clock_gettime" { inference_produce(mut s, id, .Float, at)?; return }
     if name == "stderr_puts" {
         for arg in args {
-            if s.types[arg] is .Some(ty) && !(ty is .Text | .Buffer | .Bool | .Int | .Maybe | .Float | .Array | .Floats | .Pair | .Entry) {
+            if s.types[arg] is .Some(ty) && !(ty is .Text | .MaybeText | .Buffer | .Bool | .Int | .Maybe | .Float | .Array | .Floats | .Pair | .Entry) {
                 fail diagnostic(p.nodes[arg].at, "printing ${ruby_type(ty)} is not supported")
             }
         }
@@ -227,7 +228,7 @@ priv fn inference_builtin(mut s: Inference, p: Program, id: u64, name: str, args
     }
     if core_method(name) { inference_core(mut s, p, id, name, args)?; return }
     match name {
-        "to_i" => if !(s.types[a] is .Some(.Text)) { inference_numeric(mut s, a, at)? },
+        "to_i" => if !(s.types[a] is .Some(.Text) | .Some(.MaybeText)) { inference_numeric(mut s, a, at)? },
         "round" => {
             inference_exact(mut s, a, .Float, at)?
             if args.len() > 2 || (args.len() == 2 && p.labels.contains(args[1])) {
@@ -242,10 +243,10 @@ priv fn inference_builtin(mut s: Inference, p: Program, id: u64, name: str, args
         },
         "to_f" | "Math.sqrt" | "Math.sin" | "Math.cos" => inference_numeric(mut s, a, at)?,
         "print_chr" => {
-            if s.types[a] == .Some(.Text) { inference_produce(mut s, id, .Text, at)?; return }
+            if s.types[a] is .Some(.Text) | .Some(.MaybeText) { inference_produce(mut s, id, .Text, at)?; return }
             inference_integer(mut s, a, at)?
         },
-        "to_s" => if s.types[a] != .Some(.Text) { inference_integer(mut s, a, at)? },
+        "to_s" => if !(s.types[a] is .Some(.Text) | .Some(.MaybeText)) { inference_integer(mut s, a, at)? },
         "even?" | "odd?" | "succ" | "decimal" => inference_integer(mut s, a, at)?,
         "constant" => { inference_assign(mut s, id, a, at)?; return },
         "split" => {
@@ -300,7 +301,7 @@ priv fn inference_builtin(mut s: Inference, p: Program, id: u64, name: str, args
         },
         "shift" | "pop" | "reverse!" => inference_exact(mut s, a, .Array, at)?,
         "empty?" => {
-            if !(s.types[a] is .Some(.Text) | .Some(.Buffer)) { inference_exact(mut s, a, .Array, at)? }
+            if !(s.types[a] is .Some(.Text) | .Some(.MaybeText) | .Some(.Buffer)) { inference_exact(mut s, a, .Array, at)? }
         },
         "inspect" => if s.types[a] != .Some(.MaybeArray) { inference_exact(mut s, a, .Array, at)? },
         "byteslice" => {

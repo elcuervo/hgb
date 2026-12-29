@@ -51,7 +51,7 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                     emitter_line(mut e, "}")
                     continue
                 }
-                emitter_expr(mut e, p, types, id)
+                emitter_value(mut e, p, types, id)
                 if p.runtime_constants.contains(id) { emitter_line(mut e, "constants.c$id = .Some(move t$id)") }
                 else { emitter_line(mut e, "let _ = t$id") }
             },
@@ -70,7 +70,7 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                     }
                     continue
                 }
-                if types[id] == .Text && e.wide.slots.is_empty() && !e.passes.facts[id].assigned &&
+                if types[id] == .MaybeText && e.wide.slots.is_empty() && !e.passes.facts[id].assigned &&
                         e.passes.opts.forward && e.passes.count < e.passes.opts.limit &&
                         p.nodes[id].expr is .Index(array, _) && types[array] == .Strings && p.nodes[array].expr is .Read(_) &&
                         emit_guarded_count(mut e, p, types, stmts, at + 1, .Some(id)) {
@@ -112,7 +112,7 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                     continue
                 }
                 if scalar_line(mut e, p, id, "let v$id = ", "") { continue }
-                emitter_expr(mut e, p, types, id)
+                emitter_value(mut e, p, types, id)
                 // A loop-carried binding can be wider than its initializer.
                 let initial = expression_type(p, types, id)
                 if wide_slot(e.wide, id) { emitter_line(mut e, "let v$id = ${wide_convert(e.wide, id)}"); continue }
@@ -120,6 +120,7 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                     let value = tagged(initial, "t$id", false)
                     emitter_line(mut e, "let v$id = $value")
                 }
+                else if types[id] == .MaybeText { emitter_line(mut e, "let v$id: Option<str> = ${optional_text(initial, id)}") }
                 else if nullable_ref(types[id]) && initial == .Maybe { emitter_line(mut e, "let v$id = std.u64.MAX") }
                 else if types[id] == .Maybe && initial == .Int {
                     emitter_line(mut e, "let v$id: Option<i64> = .Some(t$id)")
@@ -183,7 +184,7 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                     }
                 }
                 if types[slot] != types[value] || !scalar_line(mut e, p, value, "v$slot = ", "") {
-                    emitter_expr(mut e, p, types, value)
+                    emitter_value(mut e, p, types, value)
                     if wide_slot(e.wide, slot) { emitter_line(mut e, "v$slot = ${wide_convert(e.wide, value)}") }
                     else { emitter_line(mut e, "v$slot = ${converted(types, slot, value)}") }
                 }
@@ -596,20 +597,22 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
             .Exit(.None) => emitter_line(mut e, if nullable_ref(e.result) { "return std.u64.MAX" } else { "return .None" }),
             .Exit(.Some(id)) => {
                 if e.result == types[id] && scalar_line(mut e, p, id, "return ", "") { continue }
-                emitter_expr(mut e, p, types, id)
+                emitter_value(mut e, p, types, id)
                 if e.result == Type.Poly {
                     let value = tagged(types[id], "t$id", false)
                     emitter_line(mut e, "return $value")
                 }
                 else if e.result == .Maybe && types[id] == .Int { emitter_line(mut e, "return .Some(t$id)") }
+                else if e.result == .MaybeText { emitter_line(mut e, "return ${optional_text(types[id], id)}") }
                 else if nullable_ref(e.result) { emitter_line(mut e, "return ${convert_ref(e.result, types[id], id)}") }
                 else if e.result == .Float { emitter_line(mut e, "return ${as_float(types, id)}") }
                 else { emitter_line(mut e, "return t$id") }
             },
             .PrintRaw(id) => {
                 if (types[id] is .Int | .Bool) && scalar_line(mut e, p, id, "std.sys.Stdio.write_out(std.text.show(", "))?") { continue }
-                emitter_expr(mut e, p, types, id)
+                emitter_value(mut e, p, types, id)
                 let text = match types[id] {
+                    .MaybeText => "text_or_empty(move t$id)",
                     .Buffer => "buffers[t$id].data", .Text => "t$id", .Float => "float_text(t$id)",
                     .Maybe => "maybe_text(t$id)", _ => "std.text.show(t$id)",
                 }
@@ -622,7 +625,7 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                 }
                 emitter_expr(mut e, p, types, id)
                 if e.output.guarded { emitter_line(mut e, "output.byte(t$id)?") }
-                else if types[id] == .Text { emitter_line(mut e, "putc_text(t$id)?") }
+                else if types[id] is .Text | .MaybeText { emitter_line(mut e, "putc_text(t$id)?") }
                 else if types[id] == .Buffer { emitter_line(mut e, "putc_buffer(buffers[t$id])?") }
                 else { emitter_line(mut e, "putc_byte(${as_int(types, id)})?") }
             },

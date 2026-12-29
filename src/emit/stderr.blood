@@ -11,6 +11,7 @@ priv fn stderr_line(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError
 priv fn stderr_value(ty: Type, id: u64) -> str {
     match ty {
         .Text => "stderr_line(t$id)?",
+        .MaybeText => "stderr_line(text_or_empty(move t$id))?",
         .Buffer => "stderr_line(buffers[t$id].data)?",
         .Float => "stderr_line(float_text(t$id))?",
         .Maybe => "stderr_line(maybe_text(t$id))?",

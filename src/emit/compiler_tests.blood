@@ -22,6 +22,14 @@ test "inference propagates from the caller through an identity method" {
     assert types[p.functions[0].body] == .Text
 }
 
+test "a missing text lookup stays nullable across a method and a fallback discharges it" {
+    let view = inspect("def pick(i)\n  ['tea', 'coffee'][i]\nend\ndef label(i)\n  pick(i) || 'none'\nend\np label(3)", false)
+    assert view.error.is_empty() && view.types.contains("pick(Integer) -> String?")
+    assert view.types.contains("label(Integer) -> String\n")
+    let result = try compile("#: (Integer) -> String\ndef pick(i)\n  ['tea'][i]\nend")
+    assert result is .Err(error) && error.line == 3 && error.message.contains("String?")
+}
+
 test "declared identities are checked even without callers" {
     let names = ["Integer", "String", "bool", "Array[Integer]"]
     for input in names {

@@ -18,8 +18,13 @@ priv fn emitter_print_value(mut e: Emitter, p: Program, types: Vec<Type>, id: u6
     }
     if types[id] == .Bool && scalar_line(mut e, p, id, "std.sys.Stdio.write_out(\"\x24{", "}\\n\")?") { return }
     if types[id] == .Float && scalar_line(mut e, p, id, "std.sys.Stdio.write_out(\"\x24{float_text(", ")}\\n\")?") { return }
-    emitter_expr(mut e, p, types, id)
+    emitter_value(mut e, p, types, id)
     match types[id] {
+        .MaybeText => {
+            let show = if debug { "inspect_text" } else { "puts_text" }
+            let missing = if debug { "nil" } else { "" }
+            emitter_line(mut e, "if t$id is .Some(s) { $show(s)? } else { std.sys.Stdio.write_out(\"$missing\\n\")? }")
+        },
         .Array => {
             if debug { emitter_line(mut e, "debug_array(arrays[t$id])?") }
             else { emitter_line(mut e, "puts_array(arrays[t$id])?") }
@@ -115,14 +120,15 @@ priv fn emitter_functions(mut e: Emitter, p: Program, types: Vec<Type>, export: 
             emitter_line(mut e, "if $arg >= 0 && $arg <= $limit { return bounded$index($arg) }")
         }
         e.output.guarded = e.output.leaves.contains(index)
-        for param in f.params { emitter_expr(mut e, p, types, param) }
+        for param in f.params { emitter_value(mut e, p, types, param) }
         emitter_statements(mut e, p, types, f.statements)
         if ends_in_raise(f.statements) { e.out.push("}\n\n"); continue }
         let body = f.body
         if scalar_tail(mut e, p, types, body) { e.out.push("}\n\n"); continue }
-        emitter_expr(mut e, p, types, body)
+        emitter_value(mut e, p, types, body)
         let initial = expression_type(p, types, body)
         if e.result == Type.Poly { emitter_line(mut e, tagged(initial, "t$body", false)) }
+        else if e.result == .MaybeText { emitter_line(mut e, optional_text(initial, body)) }
         else if e.result == .Maybe && initial == .Int { emitter_line(mut e, ".Some(t$body)") }
         else if nullable_ref(e.result) { emitter_line(mut e, convert_ref(e.result, initial, body)) }
         else if e.result == .Float && initial == .Int { emitter_line(mut e, "t$body.to_f64()") }

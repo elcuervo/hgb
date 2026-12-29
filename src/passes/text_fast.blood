@@ -58,7 +58,9 @@ priv fn rendered_chain(p: Program, types: Vec<Type>, id: u64, buffer: u64) -> Op
     let cursor = id
     let bytes: u64 = 0
     while p.nodes[cursor].expr is .Binary(.Left, lhs, rhs) {
-        if types[lhs] != .Buffer || types[rhs] != .Text { return .None }
+        // A nullable item contributes zero literal bytes. This pass only
+        // reserves space; the actual append still requires a present string.
+        if types[lhs] != .Buffer || !(types[rhs] is .Text | .MaybeText) { return .None }
         let .Some(n) = render_bytes(p, types, rhs) else { return .None }
         bytes += n
         cursor = lhs

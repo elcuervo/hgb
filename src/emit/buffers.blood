@@ -335,6 +335,16 @@ priv fn puts_bytes(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError 
 
 priv fn puts_text(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { puts_bytes(s)? }
 
+@inline
+priv fn require_text(move value: Option<str>) -> str {
+    match move value { .Some(text) => move text, .None => { assert false; "" } }
+}
+
+@inline
+priv fn text_or_empty(move value: Option<str>) -> str {
+    match move value { .Some(text) => move text, .None => "" }
+}
+
 priv fn puts_buffer(b: Buffer) needs { std.sys.Stdio } fails { std.sys.IoError } { puts_bytes(b.data)? }
 
 priv fn putc_bytes(bytes: [u8], binary: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {

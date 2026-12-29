@@ -37,8 +37,7 @@ priv fn strings_new(mut c: Collections, move items: Vec<str>) -> u64 {
 @inline
 priv fn strings_length(c: Collections, id: u64) -> i64 { c.strings[id].len().to_i64() }
 
-// Dense text arrays cannot represent nil. Trap on a missing read rather
-// than manufacturing an empty string.
+// Borrow only for consumers that require a string (e.g. concatenation).
 @inline
 priv fn string_item(items: [str], i: i64) -> view str {
     assert i >= -items.len().to_i64() && i < items.len().to_i64()
@@ -46,10 +45,11 @@ priv fn string_item(items: [str], i: i64) -> view str {
 }
 
 @inline
-priv fn strings_at(items: [str], i: i64) -> str { string_item(items, i).clone() }
-
-@inline
-priv fn strings_read(c: Collections, id: u64, i: i64) -> str { strings_at(c.strings[id], i) }
+priv fn strings_at(items: [str], i: i64) -> Option<str> {
+    let size = items.len().to_i64()
+    if i < -size || i >= size { return .None }
+    .Some(items[array_index(items.len(), i)].clone())
+}
 
 // Dense mutable-string arrays store only handles. Do not copy the bytes
 // when a method returns a buffer, a block yields it or an index aliases it.
@@ -277,13 +277,13 @@ priv fn text_dict_has(c: Collections, id: u64, key: str) -> bool {
 }
 
 @inline
-priv fn text_dict_read(c: Collections, id: u64, key: str) -> str {
+priv fn text_dict_read(c: Collections, id: u64, key: str) -> Option<str> {
     let map = c.text_dicts[id].map
     if map == std.u64.MAX {
-        let .Some(i) = pair_index(c.text_dicts[id].pairs, key) else { assert false; return "" }
-        return c.text_dicts[id].pairs[i].value.clone()
+        let .Some(i) = pair_index(c.text_dicts[id].pairs, key) else { return .None }
+        return .Some(c.text_dicts[id].pairs[i].value.clone())
     }
-    c.text_maps[map].get(key) catch { std.NotFound { .. } => { assert false; "" } }
+    c.text_maps[map].lookup(key)
 }
 
 @inline

@@ -5,7 +5,7 @@ priv fn type_name(ty: Type) -> str {
         .Cell => "Cell", .Parts(_) => "u64", .Part(_) => "Part",
         Type.Poly => "Tagged",
         .MixedDict => "u64", .Entry => "HashEntry",
-        .Int => "i64", .Maybe => "Option<i64>", .Bool => "bool", .Text => "str",
+        .Int => "i64", .Maybe => "Option<i64>", .Bool => "bool", .Text => "str", .MaybeText => "Option<str>",
         .Array | .Object(_) | .Buffer | .Floats | .MaybeArray | .MaybeObject(_) |
         Type.MaybeObjects(_) |
         .Strings | .Rows | Type.Buffers | .Objects(_) | .Dict | .TextDict => "u64",
@@ -33,10 +33,19 @@ priv fn convert_ref(target: Type, source: Type, value: u64) -> str {
     "t$value"
 }
 
+priv fn optional_text(source: Type, id: u64) -> str {
+    if source == .Maybe { return ".None" }
+    if source == .Text { return ".Some(move t$id)" }
+    "t$id"
+}
+
 priv fn converted(types: Vec<Type>, slot: u64, value: u64) -> str {
     match types[slot] {
         Type.Poly => tagged(types[value], "t$value", false),
         .Maybe => optional(types, value), .Float => as_float(types, value),
+        .MaybeText => optional_text(types[value], value),
+        .Text => if types[value] == .MaybeText { "require_text(move t$value)" }
+            else if types[value] == .Maybe { "require_text(.None)" } else { "t$value" },
         .Array | .MaybeArray | .Object(_) | .MaybeObject(_) | .Objects(_) | Type.MaybeObjects(_) => convert_ref(types[slot], types[value], value),
         _ => "t$value",
     }
@@ -45,7 +54,7 @@ priv fn converted(types: Vec<Type>, slot: u64, value: u64) -> str {
 priv fn truth(types: Vec<Type>, id: u64) -> str {
     match types[id] {
         .Entry => "!(t$id is .Nil)",
-        .Maybe => "t$id.is_some()", .Bool => "t$id",
+        .Maybe | .MaybeText => "t$id.is_some()", .Bool => "t$id",
         .MaybeObject(_) | .MaybeArray | Type.MaybeObjects(_) => "(t$id != std.u64.MAX)", _ => "true",
     }
 }
@@ -151,7 +160,7 @@ priv fn emitter_call(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, f: u
     let borrow = false
     for arg in args {
         if !writer && types[arg] == .Text && p.nodes[arg].expr is .Read(_) {
-            let plain = for param in p.functions[f].params { if types[param] == Type.Poly { break false } } else { true }
+            let plain = for param in p.functions[f].params { if types[param] is Type.Poly | .MaybeText { break false } } else { true }
             borrow = text_decision(mut e.passes, p, id, plain, "borrow immutable text arguments")
             break
         }
@@ -160,7 +169,7 @@ priv fn emitter_call(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, f: u
     if !direct {
         for arg in args {
             if p.nodes[arg].expr is .Integer(_) || (borrow && types[arg] == .Text && p.nodes[arg].expr is .Read(_)) { continue }
-            emitter_expr(mut e, p, types, arg)
+            emitter_value(mut e, p, types, arg)
         }
     }
     invalidate(mut e.passes)
@@ -194,6 +203,10 @@ priv fn emitter_call(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, f: u
         if target == Type.Poly {
             let value = if p.nodes[arg].expr is .Integer(n) { "$n" } else { "t$arg" }
             e.out.push(tagged(types[arg], value, false))
+            continue
+        }
+        if target == .MaybeText {
+            e.out.push(optional_text(types[arg], arg))
             continue
         }
         if nullable_reference(target).is_some() {
@@ -250,6 +263,10 @@ priv fn emitter_fill_args(mut e: Emitter, p: Program, types: Vec<Type>, count: u
 // A local cannot be rebound by another expression. A field can, so borrow
 // it only across a pure subscript. Otherwise snapshot the receiver first.
 priv fn emitter_borrow_text(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, pure: bool) -> str {
+    if types[id] == .MaybeText {
+        emitter_expr(mut e, p, types, id)
+        return "t$id"
+    }
     if p.nodes[id].expr is .Read(slot) { return "v$slot" }
     if pure && p.nodes[id].expr is .Field(slot, field) && types[slot] is .Object(c) {
         return "objects.pool$c[v$slot].f$field"
@@ -340,8 +357,8 @@ priv fn emitter_narrow(mut e: Emitter, id: u64, slot: u64, source: Type, ty: Typ
 // Evaluate operands left to right into temporaries *before* borrowing the
 // array pool for a call or a write. Branch arms stay inside their blocks.
 priv fn emitter_hash_key(mut e: Emitter, p: Program, types: Vec<Type>, key: u64) {
-    if types[key] == .Text {
-        if p.nodes[key].expr is .Read(slot) { emitter_line(mut e, "let t$key: view str = v$slot") }
+    if types[key] is .Text | .MaybeText {
+        if types[key] == .Text && p.nodes[key].expr is .Read(slot) { emitter_line(mut e, "let t$key: view str = v$slot") }
         else if p.nodes[key].expr is .Index(array, index) && types[array] == .Strings && p.nodes[array].expr is .Read(src) {
             let items = if e.locals[src] { "v$src" } else { "collections.strings[v$src]" }
             emitter_expr(mut e, p, types, index)
@@ -462,7 +479,8 @@ priv fn generate(p: Program, types: Vec<Type>, opts: PassOptions) -> Emitter {
     }
     if types.contains(.Pair) { emitter_line(mut e, "@derive(Copy)\npriv struct NumericPair { first: Option<i64>, second: f64 }") }
     if has_builtin(p, "gcd") || has_builtin(p, "lcm") { e.out.push(MULTIPLE_SUPPORT) }
-    if has_builtin(p, "reverse") && types.contains(.Text) { e.out.push(REVERSE_TEXT_SUPPORT) }
+    let text = types.contains(.Text) || types.contains(.MaybeText)
+    if has_builtin(p, "reverse") && text { e.out.push(REVERSE_TEXT_SUPPORT) }
     for node in p.nodes {
         if node.expr is .Builtin(name, args) && args.len() == 2 && (name is "floor" | "ceil" | "truncate") {
             e.out.push(PRECISION_SUPPORT)
@@ -481,7 +499,7 @@ priv fn generate(p: Program, types: Vec<Type>, opts: PassOptions) -> Emitter {
     if has_builtin(p, "Integer") { e.out.push(STRICT_INT_SUPPORT) }
     if has_builtin(p, "byteslice") || has_builtin(p, "sum") { e.out.push(CHECKSUM_SUPPORT) }
     if has_builtin(p, "JSON.size") { e.out.push(JSON_SUPPORT) }
-    if types.contains(.Text) || e.buffers {
+    if text || e.buffers {
         e.out.push(BUFFER_SUPPORT)
         if has_builtin(p, "index") || (e.buffers && has_builtin(p, "include?")) { e.out.push(SEARCH_SUPPORT) }
         if has_builtin(p, "gsub") { e.out.push(GSUB_SUPPORT) }
@@ -494,7 +512,7 @@ priv fn generate(p: Program, types: Vec<Type>, opts: PassOptions) -> Emitter {
         }
     }
     if needs_inspect_text(p, types) { e.out.push(INSPECT_TEXT_SUPPORT) }
-    if e.arrays && (e.buffers || types.contains(.Text)) && has_builtin(p, "bytes") { e.out.push(BYTES_SUPPORT) }
+    if e.arrays && (e.buffers || text) && has_builtin(p, "bytes") { e.out.push(BYTES_SUPPORT) }
     let files = types.contains(.InputFile) || types.contains(.OutputFile) || has_builtin(p, "file_delete")
     if files { e.out.push(FILE_SUPPORT) }
     if e.io || (for stmt in p.main { if stmt is .Putc(_) { break true } } else { false }) { e.out.push(PUTC_SUPPORT) }
