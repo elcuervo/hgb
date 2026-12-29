@@ -398,11 +398,15 @@ priv fn path_evidence(p: Program, source: str, options: verify.ExploreOptions, r
         }
         let subject = path_subject(p, source, site.condition, kind)
         let heading = "  $loc  /  $scope  /  $subject\n"
+        let start = site.at.start + 1 - site.at.column
+        let end = std.bytes.find_byte(source, start, source.len(), 10)
         if yes && no {
             open_paths.push(heading)
+            proof_snippet(mut open_paths, source[start..end], site.at.column)
             open_paths.push("    └─ $a or $b\n")
         } else {
             out.push(heading)
+            proof_snippet(mut out, source[start..end], site.at.column)
             let ruled_out = if yes { b } else if no { a } else { "$a and $b" }
             out.push("    └─ $ruled_out excluded  ·  $reason\n")
         }

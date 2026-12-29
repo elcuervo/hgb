@@ -12,7 +12,9 @@ module Hgb
 
     Unit = Data.define(:file, :node, :comments)
 
-    def initialize
+    def initialize(snippets: false)
+      @snippets = snippets
+      @edits = []
       harness = ENV['HGB_HARNESS']
       raise Unsupported, 'HGB_HARNESS must be once or unset' if harness && harness != 'once'
       @once = harness == 'once'
@@ -31,16 +33,16 @@ module Hgb
     def link(path)
       entry = File.realpath(File.directory?(path) ? File.join(path, 'main.rb') : path)
       load_file(entry, entry: true)
-      main = @pending.map { |unit| [unit, rewrite(unit, nil)] }
+      main = @pending.map { |unit| rewrite(unit, nil) }
       raise Unsupported, "#{entry}: expected a top-level run_benchmark block" if @once && !@benchmark
-      main.each { |unit, code| append(unit, code) }
+      main.each { |unit| append(*unit) }
       methods = @linked.map do |key, symbol|
         owner, singleton, method = key
         unit = @methods.fetch(key)
         name = owner ? "#{owner}#{singleton ? '.' : '#'}#{method}" : method.to_s
         { symbol:, name:, file: @loaded.fetch(unit.file), line: unit.node.location.start_line }
       end
-      { entry:, source: @source, origins: { files: @loaded.keys, methods:, locations: @locations } }
+      { entry:, source: @source, origins: { files: @loaded.keys, methods:, locations: @locations, edits: @edits } }
     end
 
     private
@@ -183,9 +185,8 @@ module Hgb
       params = node.parameters&.slice || ''
       reject(unit.file, node, 'expected a multiline method') if !node.body || node.body.location.start_line == node.location.start_line
       header = "def #{name}(#{params})"
-      code = rewrite(unit, key[1] ? key[0] : nil, header)
       signature = unit.comments[node.location.start_line - 1]
-      append(unit, code, signature&.start_with?('#:') ? signature : nil)
+      append(*rewrite(unit, key[1] ? key[0] : nil, header), signature&.start_with?('#:') ? signature : nil)
       name
     end
 
@@ -245,20 +246,42 @@ module Hgb
           (child.arguments && !child.opening_loc)
         name = link_method(key)
         name += '()' unless child.opening_loc
-        edits << [child.location.start_offset - base, child.message_loc.end_offset - base, name]
+        start = child.location.start_offset - base
+        # A qualified call can break across lines after the dot. Preserve
+        # those lines even though the linked call has no receiver.
+        if child.location.start_line != child.message_loc.start_line
+          prefix = child.location.slice.b.byteslice(0, child.message_loc.start_offset - child.location.start_offset)
+          prefix.each_line do |part|
+            break unless part.end_with?("\n")
+            edits << [start, start + part.bytesize - 1, '\\']
+            start += part.bytesize
+          end
+        end
+        edits << [start, child.message_loc.end_offset - base, name]
       end
       @ivars[node.name] = true if @once && node.is_a?(Prism::InstanceVariableWriteNode)
       code = node.slice.b
-      edits.sort_by(&:first).reverse_each { |start, finish, text| code[start...finish] = text }
-      code.force_encoding(Encoding::UTF_8)
+      edits.sort_by!(&:first)
+      edits.reverse_each { |start, finish, text| code[start...finish] = text }
+      [unit, code.force_encoding(Encoding::UTF_8), @snippets ? edits : nil]
     end
 
-    def append(unit, code, signature = nil)
+    def append(unit, code, edits = nil, signature = nil)
       file = @loaded.fetch(unit.file)
       line = unit.node.location.start_line
       if signature
         @locations << { file:, line: line - 1 }
         @source << signature << "\n"
+      end
+      # Record only changed bytes, from the same parse as the linked text.
+      # A dependency may be emitted before its caller, so rebase at append.
+      if edits && !edits.empty?
+        original = unit.node.slice
+        base = @source.bytesize
+        edits.each do |start, finish, text|
+          @edits << { start: base + start, end: base + start + text.bytesize, original: original.byteslice(start...finish) }
+          base += text.bytesize - (finish - start)
+        end
       end
       code.each_line.with_index { |_, offset| @locations << { file:, line: line + offset } }
       @source << code
@@ -270,7 +293,7 @@ module Hgb
 end
 
 begin
-  puts JSON.generate(Hgb::Project.new.link(ARGV.fetch(0)))
+  puts JSON.generate(Hgb::Project.new(snippets: ARGV[1] == '--snippets').link(ARGV.fetch(0)))
 rescue Hgb::Project::Unsupported, SystemCallError => e
   warn e.message
   exit 1

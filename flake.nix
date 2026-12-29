@@ -118,10 +118,11 @@
               mkdir "$out"
               hgb ${./bench/programs/loop.rb} --target wasm -o "$out/loop.wasm"
               hgb ${./bench/programs/loop.rb} --target wasi -o "$out/command.wasm"
-              # Render both terminal views with the same compiler as the lab.
+              # Render the terminal views with the same compiler as the lab.
               hgb run ${./site/proofs} --proof > all.txt
               hgb run ${./site/proofs} --proof --excluded > excluded.txt
-              for mode in all excluded; do
+              hgb run ${./site/proofs} --proof --summary > summary.txt
+              for mode in all excluded summary; do
                 sed 's|${./site/proofs}/||g' "$mode.txt" > "$out/stock-$mode.txt"
               done
               mkdir web

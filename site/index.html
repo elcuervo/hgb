@@ -179,8 +179,8 @@ export PATH="$HOME/.hgb/bin:$PATH"</pre
         <small>This checks the linked code, not every file in the directory.
           Project linking needs Ruby with Prism. It doesn’t run the app.</small>
         <a href="https://github.com/elcuervo/hgb/blob/main/docs/guides/ruby-projects.md">Project guide</a>
-        <p>Try the stock example in a fresh directory. Add
-          <code>--excluded</code> to see only impossible outcomes.</p>
+        <p>Use <code>--summary</code> to count impossible outcomes by file.
+          Switch to <code>--excluded</code> to see the lines behind the count.</p>
         <div class="line tools">Two-file example<button class="end" data-copy="sample-cmd">Copy commands</button></div>
         <pre id="sample-cmd">mkdir hgb-stock &amp;&amp; cd hgb-stock &amp;&amp;
 curl -fsSLO https://hgb.dev/proofs/main.rb &amp;&amp;
@@ -194,6 +194,7 @@ hgb run . --proof --excluded</pre>
         <div class="line tools" id="modes">
           <button aria-pressed="true" data-report="all">All branches</button>
           <button aria-pressed="false" data-report="excluded">Excluded only</button>
+          <button aria-pressed="false" data-report="summary">Summary</button>
           <button class="end" data-copy="project-cmd">Copy command</button>
         </div>
         <pre id="project-cmd">hgb run . --proof</pre>

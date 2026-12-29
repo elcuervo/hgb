@@ -1092,7 +1092,7 @@ async function showProject(mode) {
   modes.forEach((button) => button.setAttribute("aria-pressed", button === mode));
   const output = $("#project-result");
   $("#project-cmd").textContent = "hgb run . --proof" +
-    (mode.dataset.report === "excluded" ? " --excluded" : "");
+    (mode.dataset.report === "all" ? "" : ` --${mode.dataset.report}`);
   output.textContent = "Loading the stock report…";
   try {
     const response = await fetch(`wasm/stock-${mode.dataset.report}.txt`);

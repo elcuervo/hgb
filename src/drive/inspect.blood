@@ -356,6 +356,10 @@ priv fn inspection(source: str, graph: bool, mode: InspectionMode, opts: PassOpt
                 let start = at
                 let end = std.bytes.next_line(source, mut at)
                 if n != line { continue }
+                if mode != .Records {
+                    proof_snippet(mut snapshot.proof, source[start..end], column)
+                    break
+                }
                 snapshot.proof.push(source[start..end])
                 snapshot.proof.push("\n")
                 // Lexer columns count UTF-8 bytes, not display cells.

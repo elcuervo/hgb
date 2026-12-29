@@ -10,12 +10,30 @@ test "focused project proof keeps both arms of an unreachable test and counts hi
     ] }
     let out = ""
     let search = analyze_paths(p, .{ name: "focused project" })
-    assert project_paths(mut out, p, source, origins, move search, true)
+    assert project_paths(mut out, p, source, origins, move search, .Excluded)
     assert out.contains("3 of 6 outcomes excluded") && out.contains("main.rb:8") && out.contains("then excluded")
     assert out.contains("ready is falsy after L7")
     assert out.contains("main.rb:9") && out.contains("test unreachable by prior control flow")
     assert out.contains("truthy excluded") && out.contains("falsy excluded")
     assert !out.contains("main.rb:15") && !out.contains("else possible")
+    assert out.contains("if ready") && !out.contains("ARGV[1]")
+}
+
+test "project summary counts both unseen outcomes once per decision even on a shared line" {
+    let source = "puts false ? (ARGV[0] ? 1 : 2) : 3\nputs ARGV[1] ? 4 : 5"
+    let p = parse(source.clone())?
+    fold(mut p)?
+    let origins = ProjectOrigins { files: ["main.rb", "lib.rb", "empty.rb"], methods: [], locations: [
+        SourceLine { file: 1, line: 6 }, SourceLine { file: 0, line: 6 },
+    ] }
+    let out = ""
+    let search = analyze_paths(p, .{ name: "project tally" })
+    assert project_paths(mut out, p, source, origins, move search, .Summary)
+    assert out.contains("Project: 3 of 6 outcomes excluded  /  2 of 3 sites affected")
+    assert out.contains("lib.rb: 3 of 4 outcomes excluded  /  2 of 2 sites affected")
+    assert out.contains("main.rb: 0 of 2 outcomes excluded  /  0 of 1 site affected")
+    assert out.contains("empty.rb: 0 of 0 outcomes excluded  /  0 of 0 sites affected")
+    assert !out.contains("ARGV[") && !out.contains("unknown test")
 }
 
 test "a project search limit is not a successful empty filter" {
@@ -23,8 +41,11 @@ test "a project search limit is not a successful empty filter" {
     let p = parse(source.clone())?
     fold(mut p)?
     let origins = ProjectOrigins { files: ["main.rb"], methods: [], locations: [SourceLine { file: 0, line: 1 }] }
-    let out = ""
-    let search = analyze_paths(p, .{ max_states: .Some(1) })
-    assert !project_paths(mut out, p, source, origins, move search, true)
-    assert out.contains("Bounded") && !out.contains("outcomes excluded") && !out.contains("No excluded outcomes")
+    for view in [ProjectView.Excluded, ProjectView.Summary] {
+        let out = ""
+        let search = analyze_paths(p, .{ max_states: .Some(1) })
+        assert !project_paths(mut out, p, source, origins, move search, view)
+        assert out.contains("Bounded") && !out.contains("outcomes excluded") && !out.contains("No excluded outcomes")
+        assert !out.contains("sites affected")
+    }
 }

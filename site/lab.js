@@ -165,6 +165,7 @@ function highlight(spans) {
     const start = spans[i], end = spans[i + 1];
     if (start > at) fragment.append(decode.decode(bytes.subarray(at, start)));
     const token = document.createElement("span");
+    token.dataset.start = start;
     token.className = tones[spans[i + 2]];
     token.textContent = decode.decode(bytes.subarray(start, end));
     fragment.append(token);
@@ -176,8 +177,19 @@ function highlight(spans) {
   syncScroll();
 }
 function displayBranch(branch) {
-  const [, line, , , left, yes, right, no, reason] = branch;
-  $("#condition").textContent = `L${line}  ${editor.value.split("\n")[line - 1].trim()}`;
+  const [, line, column, , left, yes, right, no, reason] = branch;
+  const lines = editor.value.split("\n");
+  const code = lines[line - 1];
+  const before = lines.slice(0, line - 1).join("\n");
+  const start = line === "1" ? 0 : new TextEncoder().encode(before).length + 1;
+  overlay.querySelector(".decision")?.classList.remove("decision");
+  overlay.querySelector(`[data-start="${start + Number(column) - 1}"]`)?.classList.add("decision");
+  editor.parentElement.style.setProperty("--decision-line", Number(line) - 1);
+  const height = parseFloat(getComputedStyle(editor).lineHeight);
+  if ((line - 1) * height < editor.scrollTop || line * height > editor.scrollTop + editor.clientHeight) {
+    editor.scrollTop = Math.max(0, (line - 2) * height);
+  }
+  $("#condition").textContent = `L${line}  ${code.trim()}`;
   state.textContent = reason === "unknown test" ? "The condition depends on the input." : reason;
   const guided = version !== null && (!current.line || current.line === +line) &&
     (!current.kind || current.kind === branch[3]);
@@ -236,6 +248,7 @@ function invalidate() {
   check.disabled = false;
   site.hidden = fork.hidden = report.hidden = verdict.hidden = true;
   editor.parentElement.style.removeProperty("--error-line");
+  editor.parentElement.style.removeProperty("--decision-line");
   editor.classList.remove("highlighted");
   overlay.replaceChildren();
   $("#path-count").textContent = "Blood verify";

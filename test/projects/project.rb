@@ -57,16 +57,53 @@ def proof_projects(dir, entry, helper)
   raise report unless report.match?(/def Rate\.apply .*label\.rb:4\n .*label\.rb:5 .*6 < 7 is truthy/) &&
                       report.match?(/def Label#total .*label\.rb:13 .*no conditional sites/) &&
                       report.match?(/main\.rb:4 .*unknown test/) && report.include?('1 of 4 outcomes excluded')
+  raise report unless report.include?('if 2 * 3 < 7') && report.include?('if ARGV.size > 0') &&
+                      report.include?('^') && !report.include?("\e")
   focused = project(entry, '--proof', '--excluded')
   raise focused unless focused.include?('1 of 4 outcomes excluded') && focused.include?('6 < 7 is truthy') &&
                        focused.include?('falsy excluded') && !focused.include?('unknown test') &&
                        !focused.include?('truthy possible') && !focused.include?('def Label#total')
+  raise focused unless focused.include?('if 2 * 3 < 7') && !focused.include?('ARGV.size')
+
+  # The linked dependency has two sites, including a test that is never reached.
+  File.write(helper, source.sub('0', 'ARGV[0] ? 1 : 0'))
+  summary = project(dir, '--proof', '--summary')
+  raise summary unless summary.include?('Project: 3 of 6 outcomes excluded  /  2 of 3 sites affected') &&
+                       summary.include?('main.rb: 0 of 2 outcomes excluded') &&
+                       summary.include?('lib/label.rb: 3 of 4 outcomes excluded  /  2 of 2 sites affected') &&
+                       summary.include?('lib/unused.rb: 0 of 0 outcomes excluded') &&
+                       summary.include?('Type check passed') && !summary.include?('def Rate.apply') &&
+                       !summary.include?('ARGV') && !summary.include?('must never execute')
 
   # The impossible result still violates the signature in the dependency.
   File.write(helper, source.sub('0', "'free'"))
-  out, err, status = Open3.capture3({ 'HGB_HARNESS' => nil }, HGB, 'run', dir, '--proof', '--excluded')
-  raise out + err unless status.exitstatus == 1 && out.include?('falsy excluded') && out.include?('Type check failed') &&
-                         out.include?('label.rb:8:') && err.include?('label.rb:8:') && err.include?('incompatible types')
+  %w[--excluded --summary].each do |view|
+    out, err, status = Open3.capture3({ 'HGB_HARNESS' => nil }, HGB, 'run', dir, '--proof', view)
+    raise out + err unless status.exitstatus == 1 && out.include?('1 of 4 outcomes excluded') &&
+                           out.include?('Type check failed') && out.include?('label.rb:8:') &&
+                           err.include?('label.rb:8:') && err.include?('incompatible types')
+    raise out if view == '--excluded' && !(out.include?('falsy excluded') && out.include?("'free'"))
+  end
+
+  # A linked name can be longer or shorter than its Ruby spelling. Both
+  # calls before the comparison shift its linked byte column.
+  File.write(helper, source)
+  File.write(entry, <<~'RUBY')
+    require_relative 'lib/label'
+    include Label
+    if total(1) + total(2) > Rate.apply(3)
+      puts 1
+    end
+    if Rate.
+         apply(1) > 0
+      puts 2
+    end
+  RUBY
+  report = project(entry, '--proof')
+  lines = report.lines
+  row = lines.index { |line| line.include?('if total(1) + total(2) > Rate.apply(3)') }
+  raise report unless row && lines[row + 1].index('^') == lines[row].rindex('>') &&
+                      report.include?('main.rb:7') && report.include?('apply(1) > 0') && !report.include?('hgb_link_')
 
   File.write(entry, "puts ARGV[0] ? 1 : 2\n")
   focused = project(dir, '--proof', '--excluded')
@@ -74,9 +111,12 @@ def proof_projects(dir, entry, helper)
   File.write(entry, "puts 7\n")
   empty = project(entry, '--proof')
   raise empty unless empty.include?('No conditional sites') && empty.include?('Type check passed')
-  [%w[--excluded], %w[--proof --], %w[--proof --excluded --excluded], %w[--proof --diff],
-   %w[--proof --runtime blood]].each do |args|
-    raise unless project(entry, *args, exit_code: 2).include?('--proof [--excluded]')
+  summary = project(entry, '--proof', '--summary')
+  raise summary unless summary.include?('Project: 0 of 0 outcomes excluded') && summary.include?('main.rb: 0 of 0')
+  [%w[--excluded], %w[--summary], %w[--proof --], %w[--proof --excluded --excluded], %w[--proof --diff],
+   %w[--proof --summary --summary], %w[--proof --summary --excluded], %w[--proof --excluded --summary],
+   %w[--proof --summary -- foo], %w[--proof --runtime blood]].each do |args|
+    raise unless project(entry, *args, exit_code: 2).include?('--proof [--excluded|--summary]')
   end
   raise unless project('--proof', exit_code: 2).include?('usage:')
   raise unless project('--proof', '--runtime', 'blood', exit_code: 2).include?('usage:')

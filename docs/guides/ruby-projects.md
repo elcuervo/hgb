@@ -6,6 +6,7 @@ blood build hgb.main -o hgb
 ./hgb run path/to/project --check
 ./hgb run path/to/project --proof
 ./hgb run path/to/project --proof --excluded
+./hgb run path/to/project --proof --summary
 ./hgb run path/to/project -- inbox archive
 ./hgb run path/to/project --diff -- inbox archive
 ./hgb run path/to/project -o build/my-program
@@ -44,11 +45,17 @@ if ARGV.size > 0
 end
 ```
 
-Run `hgb run main.rb --proof` to see both outcomes of the argument check and the decision in `Prices#total` at `price.rb:4`. Run `hgb run . --proof --excluded` to keep only the impossible outcome: `6 < 7` is truthy, so the falsy result is excluded. The totals still count **all** sites and outcomes. The filter goes after `--proof`; neither form takes application arguments.
+Run `hgb run main.rb --proof` to see both outcomes of the argument check and the decision in `Prices#total` at `price.rb:4`. The caret points to the decision in the original Ruby line, before folding or renaming linked calls. A color terminal highlights the source; pipes, redirected output, `NO_COLOR` and `TERM=dumb` keep the text and caret without color.
+
+Run `hgb run . --proof --excluded` to keep only the impossible outcome: `6 < 7` is truthy, so the falsy result is excluded. The totals still count **all** sites and outcomes.
+
+Use `hgb run . --proof --summary` for counts instead of the branch tree. Here the project has **1 of 4 outcomes excluded** and **1 of 2 sites affected**. `price.rb` accounts for the exclusion; both outcomes in `main.rb` remain possible. Every loaded file gets a row, even if it has no linked decisions. A site is a decision, not a line: two decisions on one line count separately. A test inside an unreachable arm contributes two excluded outcomes but only one affected site.
+
+Choose at most one of `--excluded` and `--summary`, after `--proof`. Proof commands take no application arguments.
 
 Each linked method is analyzed independently, even when its caller has an unknown guard. Possible means allowed by the model, not observed in Ruby. Both arms can be excluded if earlier control flow prevents the test itself. A reason such as `ready is falsy after L7` points to line 7 in the same original file. An incomplete search reports its limit or uncertainty instead of declaring any arm impossible. See [how to read the proof](compiler-inspection.md#is-a-path-impossible-or-just-unobserved).
 
-A type error, even on an excluded arm, leaves the tree on stdout and sends a diagnostic with the original file and line to stderr. Link, parse or fold errors stop the analysis before a tree is available. A complete, well-typed report exits `0` whether or not it finds exclusions. Project or type errors exit `1`; invalid arguments and incomplete searches exit `2`.
+A type error, even on an excluded arm, leaves the tree or summary on stdout and sends a diagnostic with the original file and line to stderr. Link, parse or fold errors stop the analysis before a report is available. An incomplete search gives no exclusion counts, but type checking still runs. A complete, well-typed report exits `0` whether or not it finds exclusions. Project or type errors exit `1`; invalid arguments and incomplete searches exit `2`.
 
 ## Link a Rails helper
 

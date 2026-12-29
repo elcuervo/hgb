@@ -664,7 +664,14 @@ textarea {
   pointer-events: none;
   overflow: hidden;
   tab-size: 2;
-  background: linear-gradient(#591e18, #591e18) 0 calc(var(--error-line, -1) * 1.6em) / 100% 1.6em no-repeat local;
+  background:
+    linear-gradient(#591e18, #591e18) 0 calc(var(--error-line, -1) * 1.6em) / 100% 1.6em no-repeat local,
+    linear-gradient(90deg, #473223, #241712) 0 calc(var(--decision-line, -1) * 1.6em) / 100% 1.6em no-repeat local;
+}
+#highlight span.decision {
+  background: #ffd099;
+  color: #190c09;
+  box-shadow: 0 0 0 2px #ffd099;
 }
 #highlight .keyword {
   color: #ff7668;

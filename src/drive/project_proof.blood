@@ -15,6 +15,38 @@ priv fn project_arm(mut out: str, label: str, possible: bool, last: bool) {
     out.push("    $edge $label $status\n")
 }
 
+// Sites are grouped by scope, not necessarily by linked byte position.
+// Restore only this line and adjust the byte column for preceding rewrites.
+priv fn project_snippet(mut out: str, source: str, edits: Vec<ProjectEdit>, start: u64, column: u64) {
+    let cursor = start
+    let end = std.bytes.next_line(source, mut cursor)
+    let i: u64 = 0
+    let high = edits.len()
+    while i < high {
+        let mid = i + (high - i) / 2
+        if edits[mid].start < start { i = mid + 1 } else { high = mid }
+    }
+    if i == edits.len() || edits[i].start >= end {
+        proof_snippet(mut out, source[start..end], column)
+        return
+    }
+    let line = ""
+    let pos = start
+    let at = start + column - 1
+    let mapped = column
+    while i < edits.len() && edits[i].start < end {
+        let edit = edits[i]
+        line.push(source[pos..edit.start])
+        if at >= edit.end { mapped = mapped - (edit.end - edit.start) + edit.original.len() }
+        else if at >= edit.start { mapped = line.len() + 1 }
+        line.push(edit.original)
+        pos = edit.end
+        i += 1
+    }
+    line.push(source[pos..end])
+    proof_snippet(mut out, line, mapped)
+}
+
 priv fn project_tree(mut out: str, p: Program, source: str, origins: ProjectOrigins, paths: PathAnalysis, excluded_only: bool) {
     // Dependencies can be emitted before their callers. Match linker symbols,
     // not discovery order, and keep synthetic compiler functions separate.
@@ -39,6 +71,7 @@ priv fn project_tree(mut out: str, p: Program, source: str, origins: ProjectOrig
             let cause = path_cause(paths, site)
             let line = if cause != 0 && origins.locations[cause - 1].file == loc.file { origins.locations[cause - 1].line } else { 0 }
             out.push("  ${origins.files[loc.file]}:${loc.line}  $kind  (${path_reason(p, source, site.condition, yes, no, line)})\n")
+            project_snippet(mut out, source, origins.edits, site.at.start + 1 - site.at.column, site.at.column)
             let show_b = !excluded_only || !no
             if !excluded_only || !yes { project_arm(mut out, a, yes, !show_b) }
             if show_b { project_arm(mut out, b, no, true) }
@@ -50,9 +83,41 @@ priv fn project_tree(mut out: str, p: Program, source: str, origins: ProjectOrig
     }
 }
 
-priv fn project_paths(mut out: str, p: Program, source: str, origins: ProjectOrigins, move search: PathSearch, excluded_only: bool) -> bool {
+@derive(Copy)
+priv struct ProjectTally { sites: u64 = 0, affected: u64 = 0, excluded: u64 = 0 }
+
+priv fn project_counts(mut out: str, tally: ProjectTally) {
+    let noun = if tally.sites == 1 { "site" } else { "sites" }
+    out.push("${tally.excluded} of ${2 * tally.sites} outcomes excluded  /  ${tally.affected} of ${tally.sites} $noun affected\n")
+}
+
+priv fn project_summary(mut out: str, origins: ProjectOrigins, paths: PathAnalysis) {
+    let files = Vec.filled(origins.files.len(), ProjectTally {})
+    let total = ProjectTally { sites: paths.sites.len(), excluded: paths.excluded }
+    for site in paths.sites {
+        let file = origins.locations[site.at.line - 1].file
+        files[file].sites += 1
+        let yes = paths.reached[site.arms.yes]
+        let no = paths.reached[site.arms.no]
+        if yes && no { continue }
+        // A test under an impossible arm loses both outcomes but is one site.
+        if !yes { files[file].excluded += 1 }
+        if !no { files[file].excluded += 1 }
+        files[file].affected += 1
+        total.affected += 1
+    }
+    out.push("Project: ")
+    project_counts(mut out, total)
+    out.push("\nBy file:\n")
+    for i in 0..files.len() {
+        out.push("  ${origins.files[i]}: ")
+        project_counts(mut out, files[i])
+    }
+}
+
+priv fn project_paths(mut out: str, p: Program, source: str, origins: ProjectOrigins, move search: PathSearch, view: ProjectView) -> bool {
     out.push("Project proof: ${origins.files[0]}\nFiles: ${origins.files.len()}   /   Linked methods: ${origins.methods.len()}\n")
-    if !excluded_only {
+    if view == .Tree {
         for i in 1..origins.files.len() { out.push("  ${origins.files[i]}\n") }
     }
     let paths = match move search {
@@ -64,12 +129,15 @@ priv fn project_paths(mut out: str, p: Program, source: str, origins: ProjectOri
     else {
         out.push("Blood verify   /   exhaustive finite reachability\nStates: ${paths.states}   /   Transitions: ${paths.transitions}\n")
     }
-    out.push("Sites: ${paths.sites.len()}   /   ${paths.excluded} of ${2 * paths.sites.len()} outcomes excluded.\n")
-    if excluded_only && paths.excluded == 0 { out.push("No excluded outcomes to show.\n") }
+    if view == .Summary { project_summary(mut out, origins, paths) }
     else {
-        if excluded_only { out.push("Showing excluded outcomes only.\n") }
-        paths.sites.sort_by(|a, b| if a.scope == b.scope { std.Ord.cmp(a.at.start, b.at.start) } else { std.Ord.cmp(a.scope, b.scope) })
-        project_tree(mut out, p, source, origins, paths, excluded_only)
+        out.push("Sites: ${paths.sites.len()}   /   ${paths.excluded} of ${2 * paths.sites.len()} outcomes excluded.\n")
+        if view == .Excluded && paths.excluded == 0 { out.push("No excluded outcomes to show.\n") }
+        else {
+            if view == .Excluded { out.push("Showing excluded outcomes only.\n") }
+            paths.sites.sort_by(|a, b| if a.scope == b.scope { std.Ord.cmp(a.at.start, b.at.start) } else { std.Ord.cmp(a.scope, b.scope) })
+            project_tree(mut out, p, source, origins, paths, view == .Excluded)
+        }
     }
     if !paths.sites.is_empty() {
         out.push("\nExcluded means unreachable in the folded model. Possible does not mean observed.\n")
@@ -80,13 +148,13 @@ priv fn project_paths(mut out: str, p: Program, source: str, origins: ProjectOri
 
 // The report survives a failed type check, even when the bad expression is
 // in an excluded arm. No emission, native toolchain or application execution.
-priv fn project_proof(move source: str, origins: ProjectOrigins, excluded_only: bool) -> u8 needs { std.sys.Stdio } {
+priv fn project_proof(move source: str, origins: ProjectOrigins, view: ProjectView) -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let out = ""
     let complete = try {
         let p = parse(source.clone())?
         fold(mut p)?
         let search = analyze_paths(p, .{ name: "folded Ruby paths", max_states: .Some(50_000) })
-        let finished = project_paths(mut out, p, source, origins, move search, excluded_only)
+        let finished = project_paths(mut out, p, source, origins, move search, view)
         let _ = program_types(p)?
         finished
     } catch {
@@ -95,12 +163,17 @@ priv fn project_proof(move source: str, origins: ProjectOrigins, excluded_only: 
             if out.is_empty() { out.push("Path analysis and type checking unavailable: compilation stopped before inference.\n") }
             else { out.push("\nType check failed. Excluded paths still have to type-check.\n") }
             out.push("$error\n")
-            let _ = write_output(out)
+            if view != .Summary && line > 0 && line <= origins.locations.len() {
+                let start: u64 = 0
+                for _ in 1..line { let _ = std.bytes.next_line(source, mut start) }
+                project_snippet(mut out, source, origins.edits, start, column)
+            }
+            let _ = write_proof(out)
             std.sys.Stdio.eprintln(error)
             return 1
         },
     }
     out.push("\nType check passed. Excluded paths still have to type-check.\n")
-    if !write_output(out) { return 1 }
+    if !write_proof(out) { return 1 }
     if complete { 0 } else { 2 }
 }

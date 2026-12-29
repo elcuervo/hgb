@@ -1,5 +1,39 @@
 namespace hgb
 
+// Token columns are 1-based byte positions. Preserve tabs and count each
+// UTF-8 code point once when positioning the plain-text caret.
+priv fn proof_snippet(mut out: str, line: str, column: u64) {
+    out.push("    │ ")
+    out.push(line)
+    out.push("\n    │ ")
+    for i in 0..std.num.min(line.len(), column - 1) {
+        let b = line.byte(i)
+        if b == '\t' { out.push("\t") }
+        else if (b & 192) != 128 { out.push(" ") }
+    }
+    out.push("^\n")
+}
+
+priv fn proof_ruby(mut out: str, line: str) {
+    let tokens = lex(line) catch { CompileError { .. } => { out.push(line); return } }
+    let at: u64 = 0
+    for token in tokens {
+        if token.kind is .Newline | .Eof { continue }
+        let color = match source_token(token).tone {
+            .Keyword => "\x1b[38;2;255;118;104m",
+            .Literal => "\x1b[38;2;255;208;153m",
+            .Operator => "\x1b[38;2;230;172;161m",
+            .Name => continue,
+        }
+        out.push(line[at..token.start])
+        out.push(color)
+        out.push(line[token.start..token.end])
+        out.push("\x1b[0m")
+        at = token.end
+    }
+    out.push(line[at..])
+}
+
 // Keep the compiler snapshot, pipes and redirected diagnostics plain text.
 priv fn write_proof(text: str) -> bool needs { std.sys.Env, std.sys.Stdio } {
     if !std.sys.Stdio.is_tty(1) || std.sys.Env.var("NO_COLOR").is_some() || std.sys.Env.var("TERM") == .Some("dumb") {
@@ -11,10 +45,21 @@ priv fn write_proof(text: str) -> bool needs { std.sys.Env, std.sys.Stdio } {
         let start = at
         let end = std.bytes.next_line(text, mut at)
         let line = text[start..end]
-        let color = if line.starts_with("hgb  /") { "\x1b[1;38;2;255;57;43m" }
+        let prefix = "    │ "
+        if line.starts_with(prefix) {
+            out.push(prefix)
+            let code = line[prefix.len()..]
+            if code.trim() == "^" { out.push("\x1b[1;38;2;255;87;71m$code\x1b[0m") }
+            else { proof_ruby(mut out, code) }
+            out.push("\n")
+            continue
+        }
+        let color = if line.starts_with("hgb  /") || line.starts_with("Project proof:") { "\x1b[1;38;2;255;57;43m" }
             else if line.starts_with("0") && line.contains(" / ") { "\x1b[1;38;2;255;238;220m" }
             else if line.starts_with("  REVIEW") || line.starts_with("  UNKNOWN") { "\x1b[38;2;255;186;128m" }
-            else if line.starts_with("Type check failed") || line.starts_with("  PROVED") || line.contains(" excluded  ·") { "\x1b[38;2;255;135;122m" }
+            else if line.starts_with("Type check failed") || line.starts_with("  PROVED") || line.contains(" excluded  ·") ||
+                    line.ends_with(" excluded") || line.starts_with("Project: ") { "\x1b[38;2;255;135;122m" }
+            else if line.ends_with(" possible") { "\x1b[38;2;255;238;220m" }
             else if line.starts_with("Blood checked") || line.starts_with("Model only") || line.starts_with("  SKIPPED") { "\x1b[38;2;196;172;162m" }
             else { "" }
         out.push(color)
