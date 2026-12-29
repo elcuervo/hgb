@@ -11,7 +11,7 @@ Small Ruby inputs for hgb:
 
 - `hello.rb` — basic output and arithmetic.
 - `fib.rb` — recursive Fibonacci.
-- `arrays.rb` — array growth and loop updates.
+- `arrays.rb` — append an order and total the quantities with a `sum` block.
 - `typed.rb` — `#:` type annotations.
 
 `tools/check.sh` smoke-tests these examples (build/run or `--diff`/`--check`).

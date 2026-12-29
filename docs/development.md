@@ -2,6 +2,26 @@
 
 The Nix flake pins Blood 0.0.25, its standard library and matching package sources for Apple Silicon macOS and x86-64 or arm64 Linux.
 
+## Precompiled packages
+
+For regular use, [install hgb](../README.md#install) without Nix. The package contains the compiler, its private Blood distribution, the Rails host bridge and the sources required for profile builds. The optional viewer is separate. `--diff` and Ruby host modes still need Ruby.
+
+For offline installation, download `install.sh`, the archive below and its matching `.sha256` file from the **same trusted [GitHub release](https://github.com/elcuervo/hgb/releases)** into a new directory. Run `sh install.sh .` there and add `export PATH="$HOME/.hgb/bin:$PATH"` to your shell profile. The checksum detects corruption, not a compromised release.
+
+| Host | Archive | Native build tools |
+| --- | --- | --- |
+| Apple Silicon, macOS 15+ | `hgb-macos-arm64.tar.gz` | `xcode-select --install` |
+| Linux x86-64, glibc | `hgb-linux-x86_64.tar.gz` | Clang 16+ with LTO support |
+| Linux arm64, glibc | `hgb-linux-arm64.tar.gz` | Clang 16+ with LTO support |
+
+The installer switches `~/.hgb/bin` to the verified package under `~/.hgb/versions/`. Run it again to update. It does not edit shell profiles or replace an existing system Blood installation. For a custom location, verify the archive, unpack it into a private directory and put the extracted `hgb/bin` on `PATH`. Keep the rest of the directory intact.
+
+## Building a release
+
+From the repository root **outside** `nix develop`, run `bash tools/release/package.sh`. Maintainers use Nix to fetch the pinned, unmodified Blood archive and SDK. The host Clang builds hgb without Nix runtime paths. The script installs the result into a temporary home and runs a native example before placing the archive and checksum in `build/release/`.
+
+Run the [release workflow](../.github/workflows/release.yml) manually to build test artifacts without publishing. Pushing a version tag such as `v0.1.0` builds all three platforms and creates a draft GitHub release. Review the files and publish it as the latest release to enable the installer URL.
+
 ## Enter the development shell
 
 Run `nix develop` from the repository root. It populates the ignored `pkg/` directory for `workspace.blood`; no global install or separate package fetch is needed. If the SDK changes, move `pkg/` aside and re-enter the shell.
@@ -35,6 +55,33 @@ When building `hgb` for tests, compile to a local executable or use the Nix-buil
 ```sh
 blood build hgb.main -o hgb
 ```
+
+## Native build cache
+
+`hgb FILE.rb -o PATH` builds in a temporary Blood package outside the project. The first build uses full release optimization and LTO. Subsequent builds, including `run` and `--diff`, reuse the executable when the generated Blood, flags and toolchain match. Project linking, type checks and comparisons still run.
+
+Set `HGB_CACHE=0` to force a fresh build. To clear the cache, remove `${XDG_CACHE_HOME:-$HOME/.cache}/hgb`. Keep this directory private: it contains compiled program data.
+
+## Website
+
+The [hgb website](https://elcuervo.github.io/hgb/) uses plain HTML, CSS and JavaScript in [`site/`](../site/). Its compiler tour uses native viewer captures. The benchmark chart reads [recorded pairs](../site/native.csv); see [performance](performance.md) for the timing and size methodology. Serve `site/` over HTTP. The first command below is only required for the optional WebAssembly demo:
+
+```sh
+nix build .#web-demo --out-link site/wasm
+python3 -m http.server 8000 --directory site
+```
+
+Visit `http://localhost:8000/`. The ignored `site/wasm` link points to the compiled [loop example](../bench/programs/loop.rb), its JavaScript binding and the WASI command. Rebuild it after changing the compiler or the example. The rest of the page works without the modules.
+
+To refresh the compiler tour on Apple Silicon macOS, export all six views of the same sample:
+
+```sh
+for stage in graph tokens tree types blood model; do
+  nix run .#viewer -- site/viewer/fib.rb --stage "$stage" --png "site/viewer/$stage.png"
+done
+```
+
+For GitHub Pages, choose **Settings → Pages → Build and deployment → Source → GitHub Actions** and restrict the `github-pages` environment to `main`. The [Pages workflow](../.github/workflows/pages.yml) builds the demo and publishes only `site/` on changes to the site, compiler, demo input or build configuration on `main`. For the first deployment, you can also run **Actions → Pages → Run workflow** on `main`.
 
 ## Environment variables
 

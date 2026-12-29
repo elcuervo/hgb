@@ -1,21 +1,16 @@
 #: (Array[Integer], Integer) -> Array[Integer]
-def append(values, n)
-  values << n
-  values
+def append(numbers, value)
+  numbers << value
 end
 
 #: (bool, String, String) -> String
 def choose(condition, yes, no)
-  if condition
-    yes
-  else
-    no
-  end
+  condition ? yes : no
 end
 
 numbers = [1, 2] #: Array[Integer]
-result = append(numbers, 3)
-complete = result.length == 3 #: bool
-puts choose(complete, 'ready', 'waiting')
-puts choose(false, 'yes', 'no')
+complete = append(numbers, 3).size == 3
+
+puts choose(complete, "ready", "waiting")
+puts choose(numbers.empty?, "yes", "no")
 puts numbers

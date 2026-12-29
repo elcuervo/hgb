@@ -1,80 +1,79 @@
-# hgb
+<img src="site/hgb.svg" alt="hgb" width="176">
 
-[Repository](https://github.com/elcuervo/hgb) · [Documentation](docs/README.md) · [MIT License](LICENSE)
+**An ahead-of-time Ruby compiler written in [Blood](https://blood-lang.org/).**
 
-hgb is a small ahead-of-time Ruby compiler written in [Blood](https://github.com/anomalyco/blood). It parses Ruby, infers one concrete signature per method, emits Blood source, and uses `blood build` to produce a standalone native executable. Normal compilation and native execution do not require Ruby.
+[Website](https://elcuervo.github.io/hgb/) · [Install](#install) · [Releases](https://github.com/elcuervo/hgb/releases) · [Examples](examples/) · [Documentation](docs/README.md)
 
-Status: active development. The AOT subset is tested against CRuby with differential tests; Rails support ranges from hybrid CRuby/JRuby hosts to an experimental, incomplete Blood-only interpreter. See [docs/README.md](docs/README.md) for the full documentation index and limits.
+hgb (short for **hemoglobin**) compiles a [subset of Ruby](docs/ruby-subset.md) into standalone native executables. It infers types, generates Blood source and calls `blood build`. **You don't need Ruby to compile or run the result.**
 
-## Try it
+On [75 Spinel benchmarks](docs/performance.md), hgb and Spinel both matched CRuby's stdout. hgb's executables ran **2.42× as fast** by geometric mean. Median executable size was **148.3 KiB** for hgb and **361.4 KiB** for Spinel on Apple Silicon. [Explore the compiler](https://elcuervo.github.io/hgb/#viewer) or [compare individual programs](https://elcuervo.github.io/hgb/#benchmarks).
 
-```sh
-nix run . -- examples/fib.rb -o fib
-./fib
-```
+## Install
 
-This prints `0`, `1`, `55` and `6765` on separate lines. To inspect the generated Blood instead of building an executable, omit `-o`:
+The [precompiled packages](https://github.com/elcuervo/hgb/releases) include hgb and its matching Blood toolchain. **No Nix, Ruby or source checkout required.** For native builds, use Xcode Command Line Tools on Apple Silicon macOS 15+ or Clang 16+ with LTO support on Linux (glibc, x86-64 or arm64).
 
 ```sh
-nix run . -- examples/fib.rb
+curl -fsSL https://github.com/elcuervo/hgb/releases/latest/download/install.sh | sh
+export PATH="$HOME/.hgb/bin:$PATH"
 ```
 
-`hgb FILE.rb -o PATH` builds in a temporary Blood package, separate from the project. Without `-o`, stdout contains only the generated source. Syntax and type errors go to stderr with the Ruby line and byte column.
+The [installer](site/install.sh) verifies the archive's SHA-256 before extracting it. Add the `export` line to your shell profile to keep `hgb` and `hirb` on your path. See [manual installation](docs/development.md#precompiled-packages) for offline setup.
 
-Native builds reuse a finished executable when the generated Blood, build flags, and toolchain match. This also applies to `run` and `--diff`; project linking, type checks, and comparisons still run. First builds use full release optimization and LTO. Set `HGB_CACHE=0` to force a fresh build, or delete `${XDG_CACHE_HOME:-$HOME/.cache}/hgb` to clear the cache. Use a private cache directory: entries contain compiled program data.
-
-## What it supports
-
-- Signed 64-bit integer and Float arithmetic, nullable values, fixed-layout classes, structs, tagged unions/visitors, arrays, hashes, strings, files, threads, interpolation, CLI arguments, and more. See [Ruby subset](docs/ruby-subset.md).
-- Optimization passes with inspection, pass isolation, and CRuby diffing. See [Optimization workflow](docs/guides/optimizations.md).
-- WASI, WebAssembly modules, `cdylib` libraries, and C/JavaScript bindings. See [Targets](docs/guides/targets.md).
-- `hgb run` for linking Ruby projects and `hgb rails` for hybrid CRuby/JRuby hosts, a Blood-only interpreter, Rack probes, worker checks, lifecycle verification, and profile-built native workers. See [Ruby projects](docs/guides/ruby-projects.md) and [Rails](docs/guides/rails.md).
-- Type comments (`#:`) and `--check` / `--inspect`. See [Compiler inspection](docs/guides/compiler-inspection.md).
-- Differential testing against CRuby and RubySpec, plus benchmarks. See [Testing](docs/testing.md), [Differential testing](docs/guides/differential-testing.md), and [Benchmarks](docs/guides/benchmarks.md).
-
-## Repository tour
-
-```text
-src/        Blood compiler stages (one hgb package, namespace hgb)
-viewer/     Native compiler viewer (separate Blood package)
-host/       Ruby/JRuby/C host bridge (host/rails/)
-test/       Grouped CRuby differential tests and shell harnesses
-bench/      Benchmark programs and harnesses
-examples/   Small Ruby compiler inputs
-tools/      Shared check gate and demo video renderer
-docs/       Architecture, development, testing, guides, plans, and history
-flake.nix   Pinned Blood toolchain and reproducible builds
-```
-
-See [Architecture](docs/architecture.md) and [Development](docs/development.md) for details. `nix develop` populates the ignored `pkg/` directory from the pinned Blood SDK; no global install or separate package fetch is needed.
-
-## Develop and verify
+## Quick start
 
 ```sh
+echo 'puts "Hello from hgb!"' > hello.rb
+hgb hello.rb -o hello
+./hello
+```
+
+The executable prints `Hello from hgb!`. Run `hgb hello.rb` without `-o` to read the generated Blood, or try the [Fibonacci example](examples/fib.rb).
+
+<details>
+<summary>Build hgb from source</summary>
+
+For development, [Nix](https://nixos.org/download/) with flakes provides the pinned Blood toolchain and SDK.
+
+```sh
+git clone https://github.com/elcuervo/hgb
+cd hgb
 nix develop
-blood test src/
-blood check src/ viewer/
-blood lint src/ viewer/
 blood build hgb.main -o hgb
-bash tools/check.sh
+./hgb --inspect examples/fib.rb
 ```
 
-`nix flake check` runs the same shared check gate through `tools/check.sh`: Blood unit tests, type checking, linting, grouped Ruby differential tests, shell harnesses, examples smoke checks, and compiler inspection checks. CI runs it on Linux and macOS.
+</details>
 
-## Docs
+## Try Ruby interactively
 
-- [Architecture](docs/architecture.md) — compiler pipeline, module folders, runtime modes, invariants
-- [Development](docs/development.md) — Nix shell, builds, environment variables, ignored paths
-- [Testing](docs/testing.md) — unit, differential, external tests and coverage expectations
-- [Performance](docs/performance.md) — benchmark method and current results
-- [Ruby subset](docs/ruby-subset.md) — supported Ruby constructs
-- [Guides](docs/README.md) — optimization, targets, projects, Rails, inspection, diffing, benchmarks, demo video
-- [Rails verification plan](docs/plans/rails-verification.md) — verification roadmap and limits
-- [Organization plan](docs/plans/organization.md) — repository layout plan
-- [Optimization history](docs/history/optimizations.md) — historical experiments and measurements
+Run `hirb` from the precompiled package, `nix run .#hirb` from a checkout, or `./hgb hirb` after building locally.
 
-See the [Blood guide](https://github.com/anomalyco/blood/blob/v0.0.25/skills/blood/SKILL.md) or `blood guide` for language help.
+```console
+hirb> n = 21
+=> 21
+hirb> n * 2
+=> 42
+```
 
-## License and security
+`hirb` keeps variables and methods between inputs. `_` holds the last result. Use `:reset` to start over, `:help` for commands or `exit` to quit.
 
-hgb is distributed under the [MIT License](LICENSE). See [SECURITY.md](SECURITY.md) for the trust model and vulnerability reporting.
+Only enter trusted code. `hirb` uses hgb's Blood interpreter, not CRuby or the ahead-of-time compiler. To test whether code compiles, save it to a file and run `hgb --check FILE.rb`.
+
+## What you can do
+
+- **[Inspect a program](docs/guides/compiler-inspection.md).** Follow an expression from Ruby syntax to inferred types and generated Blood with `--inspect` or the native viewer.
+- **[Compare with CRuby](docs/guides/differential-testing.md).** `--diff` runs both versions and compares stdout and stderr byte for byte. Only use it with trusted code.
+- **[Build for other targets](docs/guides/targets.md).** Run programs under WASI or export methods to WebAssembly and shared libraries with JavaScript or C bindings.
+- **[Run a project](docs/guides/ruby-projects.md).** Link multiple Ruby files with `hgb run`.
+
+## Where it differs from Ruby
+
+hgb is in active development. It infers one concrete signature per method. Classes have fixed fields; inheritance and reopening classes aren't supported. See the [Ruby subset](docs/ruby-subset.md) for exact limits.
+
+[Rails support](docs/guides/rails.md) is separate from native compilation. Hybrid hosts use CRuby or JRuby. The Blood-only interpreter is experimental and incomplete.
+
+## Contributing
+
+Start with the [compiler map](src/README.md), [development setup](docs/development.md) and [testing guide](docs/testing.md). See [performance](docs/performance.md) for benchmark results and methodology.
+
+[MIT license](LICENSE) · [Security and trust model](SECURITY.md)

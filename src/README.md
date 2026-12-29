@@ -1,17 +1,18 @@
 # Compiler source map
 
-All files declare `namespace hgb` and belong to the root `hgb` package (`package.blood`). Folders organize pipeline stages; they are not separate packages. Blood unit tests live beside their subject as `*_tests.blood`.
+Start at [`main.blood`](main.blood) for CLI dispatch or [`emit/compiler.blood`](emit/compiler.blood) for compilation. See [Architecture](../docs/architecture.md) for the pipeline and runtime modes.
+
+All stages share the root `hgb` package and `namespace hgb`. Use snake_case filenames and place [Blood unit tests](../docs/testing.md#blood-unit-tests) beside their subject as `*_tests.blood`.
 
 | Folder | Role |
 | --- | --- |
-| `syntax/` | `lexer.blood`, `parser.blood`, `parser_expression.blood`, `parser_statement.blood`, `parser_program.blood` — tokens, AST, Ruby parser |
-| `check/` | `infer.blood`, `infer_builtins.blood`, `infer_statements.blood`, `features.blood`, `poly.blood`, `visitor.blood`, `threads.blood` — type inference and analyses |
-| `passes/` | `optimize.blood` and loop/array/value/text optimization passes |
-| `runtime/` | `runtime.blood`, `evaluate.blood`, `evaluate_expression.blood`, `blocks.blood`, loop/reduction support, `visitor_runtime.blood`, `rack.blood` |
-| `emit/` | `compiler.blood` facade, `compiler_analysis.blood`, `compiler_expr.blood`, `compiler_calls.blood`, `compiler_statements.blood`, `compiler_functions.blood`, primitive/collection/string/numeric support, `batch.blood`, `host.blood`, `compiler_tests.blood` |
-| `verify/` | folding/array verification models (`model.blood`, `array_model.blood`), Rails lifecycle and worker checks |
-| `profile/` | profile model, emission, and self-contained runtime builds |
-| `drive/` | CLI modes: `inspect`, `compat`, `project`, `rails`, `targets`, `native_cache` |
-| root | `main.blood` CLI entry |
+| [`syntax/`](syntax/) | Tokens in `lexer.blood`; AST and parser in `parser.blood`, `parser_expression.blood`, `parser_statement.blood`, `parser_program.blood` |
+| [`check/`](check/) | Type inference in `infer.blood`, `infer_builtins.blood`, `infer_statements.blood`; analyses in `features.blood`, `poly.blood`, `visitor.blood`, `threads.blood` |
+| [`passes/`](passes/) | `optimize.blood` and loop, array, value and text optimization passes |
+| [`emit/`](emit/) | `compiler.blood` and its analysis, expression, call, statement and function emitters; built-in support, `batch.blood`, `host.blood` |
+| [`runtime/`](runtime/) | Interpreter in `evaluate.blood`, `evaluate_expression.blood`, `blocks.blood`; runtime values, loops, reductions, visitors and Rack |
+| [`verify/`](verify/) | Folding and array models (`model.blood`, `array_model.blood`), Rails lifecycle and worker checks |
+| [`profile/`](profile/) | Profile model, emission and self-contained runtime builds |
+| [`drive/`](drive/) | CLI drivers: `hirb`, `inspect`, `compat`, `project`, `rails`, `targets`, `native_cache` |
 
-`profile/profile_build.blood` contains the explicit list of runtime source paths copied into temporary profile builds. Keep it synchronized with moves in `syntax/`, `check/`, `passes/`, `runtime/`, `emit/`, and `profile/`.
+[`profile/profile_build.blood`](profile/profile_build.blood) lists the sources copied into temporary profile builds. Keep this allowlist synchronized with moves in `syntax/`, `check/`, `passes/`, `runtime/`, `emit/`, and `profile/`.

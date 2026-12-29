@@ -1,9 +1,13 @@
 # hgb documentation
 
+Try the [Ruby examples](../examples/README.md) or check the [supported Ruby subset](ruby-subset.md).
+
+**Contributing?** [Set up a build](development.md), [find the compiler stage](../src/README.md), then [run a test group](../test/README.md) or the [full check](../tools/README.md). See the [contributor guide](../AGENTS.md) for repository conventions.
+
 | Page | Covers | Status |
 | --- | --- | --- |
 | [README](../README.md) | Project overview and quickstart | Current |
-| [Architecture](architecture.md) | Compiler pipeline, source layout, runtime modes, host boundary | Current |
+| [Architecture](architecture.md) | Compiler pipeline, workspace, runtime modes, [host bridge](../host/README.md) | Current |
 | [Development](development.md) | Nix shell, builds, `pkg/` SDK copy, environment variables | Current |
 | [Testing](testing.md) | Blood unit tests, differential tests, external tests, check gate | Current |
 | [Performance](performance.md) | Current benchmark methodology and recorded results | Current |
@@ -14,8 +18,9 @@
 | [Rails](guides/rails.md) | Hybrid boot, Blood-only interpreter, Rack, workers, lifecycle verification | Guide |
 | [Compiler inspection](guides/compiler-inspection.md) | `--inspect`, viewer stages, model lab | Guide |
 | [Differential testing](guides/differential-testing.md) | `--diff`, RubySpec checks, comparison policy | Guide |
-| [Benchmarks](guides/benchmarks.md) | Loop, array, output and Spinel benchmarks | Guide |
+| [Benchmarks](guides/benchmarks.md) | Loop, array, output and Spinel [programs and harnesses](../bench/README.md) | Guide |
 | [Demo video](guides/demo-video.md) | Bloodshot short renderer | Guide |
+| [Native compiler optimizations](plans/compiler-optimizations.md) | String construction, binary size and measured tradeoffs | Current |
 | [Rails verification plan](plans/rails-verification.md) | Roadmap and limits for verification and Rails boot | Planning |
 | [Organization plan](plans/organization.md) | Repository layout implementation plan | Completed |
 | [Optimization history](history/optimizations.md) | Historical optimization logs and measurements | Historical |

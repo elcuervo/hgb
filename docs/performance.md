@@ -10,7 +10,33 @@ Status: current methodology and recorded results. For the complete historical lo
 - Report raw medians and ratios; small differences are sensitive to startup and noise. Observed wins are not a guarantee for every machine or run.
 - Never pass untrusted programs to hgb, `--diff`, or the benchmark harnesses. Use fresh output directories and isolated environments for corpus harnesses.
 
-## Current native comparison (2026-12-28)
+## Scaled compiler comparison (2026-12-29)
+
+On the same Apple M5 Pro, the new hgb build cut template time by **24.1%** and CSV time by **10.7%** versus the previous build. Both improved in both launch orders. Threaded rendering and JSON were within 1% of the previous hgb build. These are four scaled inputs from [Spinel 2026.12.22.1](https://github.com/matz/spinel/tree/955e161b4b8b7ddd0b366c81505caae6a6588631/benchmark), not a rerun of the release suite.
+
+| Input and scale | Previous hgb (ms) | New hgb without `local,reserve` (ms) | New hgb (ms) | Spinel (ms) | Spinel time / new hgb |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `bm_template_render`, 10,000 pages | 12.586 | 12.707 | 9.550 | 24.272 | 2.54× |
+| `bm_csv_build`, 60,000 rows | 10.351 | 10.520 | 9.244 | 19.399 | 2.10× |
+| `bm_threaded_render`, 4 threads × 2 requests | 10.454 | 10.429 | 10.382 | 11.291 | 1.09× |
+| `bm_json_lib_parse`, 20,000 iterations | 3.952 | 3.941 | 3.954 | 4.729 | 1.20× |
+
+| Executable | Previous hgb (B) | New hgb (B) | Spinel (B) | hgb `__text` change (B) |
+| --- | ---: | ---: | ---: | ---: |
+| Template | 168,419 | 168,435 | 456,664 | +5,696 |
+| CSV | 201,571 | 168,435 | 387,768 | −34,560 |
+| Threaded | 418,147 | 418,115 | 804,680 | −4,160 |
+| JSON | 333,747 | 333,747 | 754,520 | −1,856 |
+| Median file | 267,659 | 251,091 | 605,592 | — |
+| Total | 1,121,884 | 1,088,732 | 2,403,632 | −34,880 |
+
+Executable size is not memory use. The template run's median peak RSS was **30.1 MB for hgb vs 5.2 MB for Spinel**, despite hgb's smaller executable. For threaded rendering it was 66.8 vs 115.9 MB. No hgb peak changed by more than 2% from the previous build. See [allocation and copy counts](plans/compiler-optimizations.md#allocation-evidence) for the tradeoffs.
+
+The separate arithmetic control (`x = 42`, then `x = (x * 31 + i) % 65521` for `i` from 1 through 999, then `puts x`) shrank from 135,235 to 118,691 B; Spinel produced 153,848 B. All printed `9351`. Timing was startup-dominated and changed direction between orders. Linker maps showed why section sizes matter: the JSON code shrank without changing the aligned file size.
+
+**Method.** Change only the counts above in trusted copies of the four inputs. Build each in a private directory with the toolchain above. The pass-off column uses `--passes bounds,forward,remainder,recursion,values,reduction,arena`; it still includes unconditional code generation changes. All five inputs passed `--diff` and all four binaries per input matched CRuby 4.0.10 on exit status and both streams, including all four thread digests. No skips. Run `hyperfine -N --warmup 3 --runs 15 ./before ./isolated ./after ./spinel`, then reverse the order. Each time is the median of all 30 launches, including startup but not compilation. File lengths and Mach-O `__text` sizes come from the timed binaries, not instrumented builds.
+
+## Full native comparison (2026-12-28)
 
 Both compilers passed CRuby 4.0.10 preflight on all 75 unmodified [Spinel 2026.12.22.1 programs](https://github.com/matz/spinel/tree/955e161b4b8b7ddd0b366c81505caae6a6588631/benchmark) and the local `arrays`, `loop` and `puts` workloads. All stdout matched byte for byte; only `bm_sort_by` needed the runner's variable timing check on stderr.
 
@@ -21,6 +47,48 @@ Both compilers passed CRuby 4.0.10 preflight on all 75 unmodified [Spinel 2026.1
 | Combined | 78/78 | 2.48× | 1.74× | 813.308 | 2466.445 |
 
 One loss in the complete run, `bm_setivar_object` (6.118 vs 6.012 ms), was rebuilt and remeasured after the XOR optimization at 1.224 vs 5.765 ms; the table uses that pair and retains the other 77 measurements whose generated Blood was byte-identical. Nine wins were under 5%; the narrowest was `bm_setivar` at 6.370 vs 6.392 ms.
+
+### Native binary sizes
+
+The [per-program data](../site/native.csv) pairs each release benchmark's median launch times with the file lengths of the two executables that were timed, including the remeasured `bm_setivar_object` pair. These are uncompressed macOS arm64 files as produced by each compiler, not package downloads or memory use. No additional stripping was applied.
+
+| 75 Spinel programs | hgb | Spinel |
+| --- | ---: | ---: |
+| Median executable | 151,891 B (148.3 KiB) | 370,072 B (361.4 KiB) |
+| Combined size | 12,565,905 B (11.98 MiB) | 26,027,640 B (24.82 MiB) |
+
+All 75 hgb executables were smaller than their Spinel counterparts. To measure a new pair, use `wc -c` on the `hgb` and `spinel` files in the same benchmark directory as `hyperfine.json`. The ratio of summed run times is not the geometric mean of individual speedups. See the [optimization notes](plans/compiler-optimizations.md) for the subsequent compiler changes.
+
+## Artichoke and hgb
+
+[Artichoke](https://github.com/artichoke/artichoke/blob/trunk/ARCHITECTURE.md) runs Ruby through an interpreter with an mruby backend. It can evaluate new source at runtime and includes the `airb` REPL. hgb's native compiler needs the program up front and accepts a [smaller, statically typed subset](ruby-subset.md). The cost of compiling with hgb is paid before these timings start.
+
+| Ruby input | hgb executable | Artichoke CLI |
+| --- | ---: | ---: |
+| [Hello and arithmetic](../examples/hello.rb) | 1.11 ms | 5.59 ms |
+| [Fibonacci](../examples/fib.rb) | 1.60 ms | 5.84 ms |
+| [4,000,000 recurrence steps](../bench/programs/loop.rb) | 1.08 ms | 81.97 ms |
+
+Apple M5 Pro, macOS arm64, Blood 0.0.25 and [Artichoke nightly 2025-11-03](https://github.com/artichoke/nightly/releases/tag/nightly-2025-11-03) (`0.1.0-pre.0`). Both matched CRuby 3.4.13 stdout and exited successfully before timing. Each cell is the median of 15 fresh processes after three warmups, hgb first, Hyperfine 2.0.0 without a shell. Artichoke reads and interprets the Ruby file on each launch. Startup matters on these short examples.
+
+The compiler replaces calls to `fib` in the proven range with table lookups. It recognizes the modular recurrence in `advance` and uses precomputed powers instead of stepping through the entire loop. These are examples of specific optimizations, not a general Ruby speed ratio.
+
+To reproduce the timings, put the pinned `artichoke` on `PATH` and run from the repository root with trusted inputs:
+
+```sh
+out=$(mktemp -d)
+for file in examples/hello.rb examples/fib.rb bench/programs/loop.rb; do
+  ./hgb "$file" -o "$out/program" || exit 1
+  ruby --disable-gems "$file" > "$out/ref" || exit 1
+  "$out/program" > "$out/native" && cmp "$out/ref" "$out/native" || exit 1
+  artichoke "$file" > "$out/interpreted" && cmp "$out/ref" "$out/interpreted" || exit 1
+  hyperfine -N --warmup 3 --runs 15 "$out/program" "artichoke $file"
+done
+```
+
+## WebAssembly output
+
+With Blood 0.0.25 and unwrapped Clang and wasm-ld 21.1.8 on the same Mac, `bench/programs/loop.rb` produced a 3,661-byte freestanding module with zero imports. The 15,622-byte WASI command imports `fd_write` and `proc_exit`. Sizes are uncompressed and exclude the JavaScript binding and manifests. The function returns `111912599` for `4000000`; the command prints the same value. Build both with `nix build .#web-demo` or follow the [target guide](guides/targets.md).
 
 ## RubySpec coverage (historical checkpoint)
 

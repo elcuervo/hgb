@@ -1,12 +1,7 @@
 def fib(n)
-  if n < 2
-    n
-  else
-    fib(n - 1) + fib(n - 2)
-  end
+  return n if n < 2
+
+  fib(n - 1) + fib(n - 2)
 end
 
-puts fib(0)
-puts fib(1)
-puts fib(10)
-puts fib(20)
+p fib(0), fib(1), fib(10), fib(20)

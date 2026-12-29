@@ -4,36 +4,32 @@ hgb is an ahead-of-time Ruby compiler written in Blood. It parses Ruby, infers o
 
 ## Compiler pipeline
 
-| Stage | Folder | Contents |
-| --- | --- | --- |
-| Lexer/parser | `src/syntax/` | `lexer.blood` (tokens, diagnostics); `parser.blood` (AST, errors, entry points), `parser_expression.blood`, `parser_statement.blood`, `parser_program.blood`. |
-| Type inference and analyses | `src/check/` | `infer.blood` (types, state, sign facts), `infer_builtins.blood`, `infer_statements.blood`, `features.blood`, `poly.blood`, `visitor.blood`, `threads.blood`. |
-| Optimization passes | `src/passes/` | `optimize.blood` and loop, array, value and text passes (`affine`, `dense_sweep`, `rectangular`, `sparse`, `wide`, `xor_stride`, `modular_fold`, `arena`, `array_pool`, `scan`, `unroll`, etc.). |
-| Runtime and interpreter | `src/runtime/` | `runtime.blood`, `evaluate.blood` (evaluation/definition flow), `evaluate_expression.blood`, `blocks.blood`, loop/reduction support, `visitor_runtime.blood`, `rack.blood`. |
-| Code generation | `src/emit/` | `compiler.blood` facade, `compiler_analysis.blood`, `compiler_expr.blood`, `compiler_calls.blood`, `compiler_statements.blood`, `compiler_functions.blood`, `constants.blood`, primitive/collection/string/numeric emitters, `batch.blood`, `host.blood`. |
-| Verification | `src/verify/` | Formal folding/array models (`model.blood`, `array_model.blood`), Rails lifecycle checks and worker checks. |
-| Profiling | `src/profile/` | Profile model, emission, and self-contained runtime worker builds. |
-| CLI and drivers | `src/drive/` | `inspect.blood`, `compat.blood`, `project.blood`, `rails.blood`, `targets.blood`, `native_cache.blood`. |
-| Entry point | `src/main.blood` | CLI argument handling and command dispatch (`hgb.main`). |
+For a single Ruby file, start at the [CLI entry point](../src/main.blood):
 
-Every source file declares `namespace hgb`. Stage folders are directory organization only; there is no nested `package.blood`, so cross-module private declarations stay in one package namespace. New files follow snake_case naming without file-scope prefixes. Blood unit tests live beside their subject as sibling `*_tests.blood` files. Because Blood method definitions are file-local, large compiler modules use package-visible private free functions (`parser_*`, `emitter_*`, `inference_*`) across their split files; keep call sites explicit with `mut` where required.
+1. The [lexer and parser](../src/syntax/) turn Ruby source into a `Program`.
+2. The [compiler](../src/emit/compiler.blood) folds constants and [infers types](../src/check/). It keeps the program and its types together in `Checked`.
+3. The [emitter](../src/emit/) uses those types and [optimization passes](../src/passes/) to generate Blood source for `blood build`.
 
-`package.blood` declares one package (`hgb`, `src: "src"`, `entry: "hgb.main"`). `workspace.blood` declares the workspace members: the root package, `viewer`, and the SDK packages copied into the ignored `pkg/` directory by the Nix shell (`pkg/verify`, `pkg/abi`, `pkg/color`, `pkg/gpu`, `pkg/motion`, `pkg/ui*`). `viewer/` is an independent Blood package (`viewer.main`) and may depend on `hgb`; core never depends on the viewer.
+[Inspect the stages](guides/compiler-inspection.md) without running the Ruby program, or use the [source map](../src/README.md) to locate individual modules.
+
+## Workspace
+
+The [root package](../package.blood) owns `src/` and the `hgb.main` entry point. Stage folders share `namespace hgb`; they do not contain nested manifests. Blood methods are file-local, so split modules share private free functions (`parser_*`, `emitter_*`, `inference_*`) across files. Keep `mut` explicit where required.
+
+The [workspace](../workspace.blood) also includes the [viewer](../viewer/package.blood) and SDK packages. The viewer depends on `hgb`, never the reverse. The [development shell](development.md) copies the pinned SDK into the ignored `pkg/` directory; do not edit or commit it.
 
 ## Runtime modes
 
 - **AOT native executables**: the default compilation path. Generated Blood uses the fixed native runtime and selected optimization passes.
 - **Libraries and WASM**: `--target wasi`, `wasm`, or `cdylib` emit freestanding modules, libraries, ABI JSON and headers. See [Targets](guides/targets.md).
 - **Blood-only interpreter**: `hgb run FILE.rb --runtime blood` and `hgb rails APP --runtime blood` interpret a Ruby subset in the Blood executable without Ruby, Prism, or a JVM. It executes trusted source and stops on unsupported operations. See [Rails](guides/rails.md).
+- **[Interactive Ruby](../README.md#try-ruby-interactively)**: `hirb` (`hgb hirb`) keeps a Blood interpreter and top-level scope alive across inputs. It evaluates each submission once, without replaying prior side effects. This tests runtime behavior, not AOT compatibility.
 - **Profile-built native workers**: a trained profile plus the explicitly allowed runtime sources builds a separate self-contained interpreter + native workers. `src/profile/profile_build.blood` reads source paths from `HGB_RUNTIME_SRC` using an explicit allowlist; keep that list synchronized when moving runtime, parser, inference or pass sources.
 - **Hybrid Rails hosts**: `hgb rails APP` embeds CRuby (default) or JRuby (`--runtime jruby`) to run Rails and gems while optionally linking AOT-compiled scalar services. See [Rails](guides/rails.md).
 
 ## Host and external boundary
 
-- `host/rails/` contains the Ruby/JRuby/C host bridge: Prism extraction (`extract.rb`), project linking (`project.rb`), lifecycle extraction (`lifecycle.rb`), worker checks (`workers.rb`), replay helpers, and the JRuby/C JNI host (`jvm_host.rb`, `jvm.c`, `batch.h`).
-- The compiler locates these files through `HGB_RAILS_FRONTEND` (set by the Nix wrapper/shell) or the executable's `host/rails/` fallback.
-- Benchmarks are Ruby/JS harnesses in `bench/`; examples in `examples/` are Ruby compiler inputs.
-- `pkg/` is generated by the Nix flake from the pinned Blood source; never edit or commit it. Local builds can also copy it in manually.
+The [Rails host bridge](../host/rails/README.md) keeps Prism extraction, project linking, lifecycle and worker checks, and the CRuby/JRuby hosts outside the Blood package. The compiler locates the bridge through `HGB_RAILS_FRONTEND` (set by the Nix wrapper or shell) or `host/rails/` relative to the executable.
 
 ## Invariants
 
