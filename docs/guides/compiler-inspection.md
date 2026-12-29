@@ -27,7 +27,9 @@ puts price(items[0])
 
 Select line 10 to see the call. Its argument `#18` reads `items[0]` through the binding `#15`. The inferred `Integer?` allows a missing entry, so the generated `rb_price` checks the argument before comparing it. Follow the call to result `#12`, then the multiplication `#8` to see `#7` fold from `6 + 1` to `7`. **Graph** shows static dependencies, not the executed branch. The native program prints `21`.
 
-Press **5** for the **Model lab**. Change any number or operator and step through both reductions. One uses Ruby precedence; the other forces the left pair to fold first. This experiment uses the compiler on the displayed expressions, independently of the open file.
+Press **5** for the **Model lab**. The highlight marks the pair that folds first. Change any number or operator and step through both reductions. One uses Ruby precedence; the other forces the left pair to fold first. This experiment uses the compiler on the displayed expressions, independently of the open file.
+
+Press **8** for **Passes**. Select a numbered tile to locate its token in Ruby and see the folded value or emitted Blood. Gold marks folded nodes, coral marks other inline nodes. Select the left side of the arrow to open that node in **Graph**.
 
 Keys **1–8** select `--stage tokens`, `tree`, `types`, `blood`, `model`, `graph`, `proof` or `passes`. `--png` renders the selected view offscreen into an existing directory. The terminal command works without a display. Neither inspection mode executes Ruby. A failed stage leaves earlier stages visible.
 

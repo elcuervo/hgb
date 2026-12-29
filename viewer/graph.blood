@@ -6,6 +6,7 @@ priv struct Graph {
     lines: Map<u64, u64> = Map.new()
     home: u64 = 0
     focus: u64 = 0
+    rewrite: u64 = 0
     start: u64 = 0
     history: Vec<(u64, u64)> = []
 }
@@ -15,6 +16,12 @@ priv fn graph_for(nodes: Vec<hgb.Expression>) -> Graph {
     for i in 0..nodes.len() {
         // Children precede parents, so the last entry is the outer expression on a line.
         g.lines.insert(nodes[i].line, i)
+        let node = nodes[i]
+        let best = nodes[g.rewrite]
+        if (node.direct.is_some() || node.folded.is_some()) &&
+            ((best.direct.is_none() && best.folded.is_none()) || node.inputs.len() > best.inputs.len()) {
+            g.rewrite = i
+        }
         if nodes[i].inputs.len() > nodes[g.home].inputs.len() ||
             (nodes[i].inputs.len() == nodes[g.home].inputs.len() && nodes[i].line == nodes[g.home].line) {
             g.home = i
@@ -120,6 +127,49 @@ priv fn children(s: State, mut v: ui.View<Msg>, node: hgb.Expression, width: f32
                     }
                 }
             }
+        }
+    }
+}
+
+priv fn pass_map(s: State, mut v: ui.View<Msg>) {
+    let nodes = s.snapshot.nodes
+    if nodes.is_empty() { return }
+    let id = s.graph.rewrite
+    let node = nodes[id]
+    let per_row = if v.width() >= 1000.0 { 10u64 } else { 6u64 }
+    let start = id / per_row * per_row
+    let end = std.num.min(start + per_row, nodes.len())
+    let meta = type_style(mut v, 13.0, ui.FACE_MONO, MUTED)
+    v.row("map-key", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+        v.text("nodes", "SOURCE NODES", meta)
+        v.text("inline", "Inline", type_style(mut v, 13.0, ui.FACE_MONO, CORAL))
+        v.text("fold", "Folded", type_style(mut v, 13.0, ui.FACE_MONO, GOLD))
+        v.text("other", "Other", meta)
+    }
+    v.row("map", ui.Box { gap: 4.0 }) { mut v =>
+        if start > 0 { choice(mut v, "‹", .Hug, false, .Focus(start - 1)) }
+        for i in start..end {
+            let color = if nodes[i].folded.is_some() { GOLD } else if nodes[i].direct.is_some() { CORAL } else { MUTED }
+            let box = v.style(ui.Style {
+                font: ui.Font.aligned(13.0, ui.FACE_MONO, .Center),
+                bg: .Some(ui.Color.from_rgb(color, if i == id { 1.0 } else { 0.14 })),
+                color: .Some(rgb(if i == id { CANVAS } else { color })),
+                hover_bg: .Some(rgb(EDGE)), hover_color: .Some(rgb(INK))
+            })
+            v.button_box("node$i", "#$i", .Fill, .Fixed(32.0), box, .Focus(i))
+        }
+        if end < nodes.len() { choice(mut v, "›", .Hug, false, .Focus(end)) }
+    }
+    v.row("rewrite", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
+        v.button_box("source", "#$id  ${node.label}  ·  ${node.line}:${node.column}", .Fill, .Hug, tile(mut v, INK, 14.0), .Show(.Graph))
+        v.text("arrow", "→", type_style(mut v, 21.0, ui.FACE_MONO, CORAL))
+        if node.direct is .Some(span) {
+            let (first, last) = span
+            v.text_box("result", s.snapshot.blood[first..last], .Fill, .Hug, tile(mut v, if node.folded.is_some() { GOLD } else { CORAL }, 14.0))
+        } else if node.folded is .Some(value) {
+            v.text_box("result", "$value", .Fill, .Hug, tile(mut v, GOLD, 14.0))
+        } else {
+            v.text_box("result", "No scalar rewrite", .Fill, .Hug, tile(mut v, MUTED, 14.0))
         }
     }
 }

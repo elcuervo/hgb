@@ -3,6 +3,7 @@ namespace hgb
 /// Completed stages remain visible when the next stage rejects the input.
 pub struct Snapshot {
     pub tokens: str = ""
+    pub syntax: Vec<SourceToken> = []
     pub tree: str = ""
     pub types: str = ""
     pub blood: str = ""
@@ -13,6 +14,23 @@ pub struct Snapshot {
     pub folded: u64 = 0
     pub inlined: u64 = 0
     pub nodes: Vec<Expression> = []
+}
+
+@derive(Copy, Eq)
+pub enum Tone { Keyword, Literal, Operator, Name }
+
+@derive(Copy)
+pub struct SourceToken { pub start: u64, pub end: u64, pub tone: Tone }
+
+priv fn source_token(t: Token) -> SourceToken {
+    let tone = match t.kind {
+        .Def | .If | .Else | .End | .Return | .Puts | .While | .Until | .Do | .Unless |
+        .Then | .Elsif | .Raise | .Break | .Next | .Yield | .Not | .WordLogical(_) => Tone.Keyword,
+        .Number | .Float | .String | .StringPart | .Words | .True | .False => Tone.Literal,
+        .Op(_) | .Update(_) | .And | .Or | .Assign | .Append | .OrAssign | .Power | .Range(_) => Tone.Operator,
+        _ => Tone.Name,
+    }
+    SourceToken { start: t.start, end: t.end, tone }
 }
 
 priv fn operator_label(op: Operator) -> str {
@@ -259,6 +277,11 @@ priv fn describe(p: Program, source: str, id: u64) -> Expression {
 priv fn inspect_stages(source: str, graph: bool, proof_only: bool, opts: PassOptions, mut snapshot: Snapshot) fails { CompileError } {
     let tokens = lex(source)?
     if !proof_only { snapshot.tokens = token_listing(source, tokens) }
+    if graph {
+        for t in tokens {
+            if !(t.kind is .Newline | .Eof) { snapshot.syntax.push(source_token(t)) }
+        }
+    }
     let p = parse_tokens(source.clone(), move tokens)?
     if !proof_only { snapshot.tree = tree_listing(p) }
     if graph {

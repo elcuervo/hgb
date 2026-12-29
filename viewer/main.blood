@@ -114,21 +114,24 @@ priv fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.graph = graph_for(s.snapshot.nodes)
             if !s.snapshot.error.is_empty() { s.stage = .Proof }
         },
-        .Show(stage) => s.stage = stage,
+        .Show(stage) => {
+            if stage == .Graph && s.stage == .Passes { focus(mut s.graph, s.graph.rewrite) }
+            s.stage = stage
+        },
         .Focus(id) => {
-            if id == s.graph.focus { return }
-            s.graph.history.push((s.graph.focus, s.graph.start))
-            s.graph.focus = id
-            s.graph.start = 0
+            s.graph.rewrite = id
+            if s.stage == .Graph { focus(mut s.graph, id) }
         },
         .Page(start) => s.graph.start = start,
         .Back => {
             let (id, start) = s.graph.history.pop() catch { std.NotFound {} => return }
             s.graph.focus = id
+            s.graph.rewrite = id
             s.graph.start = start
         },
         .Home => {
             s.graph.focus = s.graph.home
+            s.graph.rewrite = s.graph.home
             s.graph.start = 0
             s.graph.history.clear()
         },
@@ -136,6 +139,13 @@ priv fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
         .Reset => s.lab = new_lab(),
         .FoldStep(i) => s.lab.step = i,
     }
+}
+
+priv fn focus(mut graph: Graph, id: u64) {
+    if id == graph.focus { return }
+    graph.history.push((graph.focus, graph.start))
+    graph.focus = id
+    graph.start = 0
 }
 
 priv const CANVAS: u32 = 0x080506
@@ -205,7 +215,13 @@ priv fn toolbar(s: State, mut v: ui.View<Msg>, width: f32) {
 
 // Keep the gutter beside its logical line even when the code wraps. Borrow each
 // line from the current snapshot rather than splitting it into owned strings.
-priv fn listing(s: State, mut v: ui.View<Msg>, text: str, numbered: bool) {
+priv fn listing(s: State, mut v: ui.View<Msg>, text: str, numbered: bool, source: bool) {
+    let token = 0u64
+    let width = v.width()
+    let room = if width < 800.0 { width - 120.0 } else { width * 0.39 - 88.0 }
+    let linked = source && (s.stage is .Graph | .Passes)
+    let focus = if s.stage == .Passes { s.graph.rewrite } else { s.graph.focus }
+    let highlight_bg = v.style(ui.Style { bg: .Some(rgb(GOLD)) })
     let code = type_style(mut v, 14.0, ui.FACE_MONO, INK)
     let signature = type_style(mut v, 14.0, ui.FACE_MONO, CORAL)
     let gutter = v.style(ui.Style {
@@ -219,21 +235,42 @@ priv fn listing(s: State, mut v: ui.View<Msg>, text: str, numbered: bool) {
         let line = text[start..end]
         n += 1
         if numbered {
-            let highlight = line.starts_with("def ") || line.starts_with("priv fn ") || line.starts_with("pub fn ")
+            let first = token
+            if source {
+                while token < s.snapshot.syntax.len() && s.snapshot.syntax[token].start < end { token += 1 }
+            }
+            let selected = !s.snapshot.nodes.is_empty() && s.snapshot.nodes[focus].line == n
+            let failed = source && s.snapshot.error_line == n
+            let active = failed || (linked && selected)
+            let bg = v.style(ui.Style { bg: .Some(rgb(if active { 0x381510 } else { PANEL })) })
             v.row_ix(n, ui.Box { gap: 16.0, align: .Center }) { mut v =>
                 v.text_box("number", "$n", .Fixed(36.0), .Hug, gutter)
-                if s.stage == .Graph && s.graph.lines.lookup(n) is .Some(id) {
-                    let active = s.snapshot.nodes[s.graph.focus].line == n
-                    let style = v.style(ui.Style {
-                        font: ui.Font.aligned(14.0, ui.FACE_MONO, .Left)
-                        color: .Some(rgb(if active { CORAL } else { INK }))
-                        bg: .Some(rgb(if active { 0x381510 } else { PANEL }))
-                        hover_bg: .Some(rgb(EDGE)), pad: ui.Insets.xy(0.0, 1.0)
-                    })
-                    v.button_box("code", line, .Fill, .Hug, style, .Focus(id))
+                if source && first < token && line.len().to_f32() * 9.0 <= room && !line.contains("\t") {
+                    v.row("code", ui.Box { style: bg }) { mut v =>
+                        if linked && s.graph.lines.lookup(n) is .Some(id) { v.on_click(.Focus(id)) }
+                        let cursor = start
+                        for i in first..token {
+                            let t = s.snapshot.syntax[i]
+                            if cursor < t.start { v.label_styled(text[cursor..t.start], code) }
+                            let color = match t.tone {
+                                .Literal => GOLD, .Keyword => CORAL, .Operator => 0xFFA99Au32, .Name => INK,
+                            }
+                            let hit = linked && selected && t.start - start + 1 == s.snapshot.nodes[focus].column
+                            if hit {
+                                v.row("hit", ui.Box { w: .Hug, style: highlight_bg }) { mut v =>
+                                    v.text("lexeme", text[t.start..t.end], type_style(mut v, 14.0, ui.FACE_MONO, CANVAS))
+                                }
+                            } else {
+                                v.label_styled(text[t.start..t.end], type_style(mut v, 14.0, ui.FACE_MONO, color))
+                            }
+                            cursor = t.end
+                        }
+                        if cursor < end { v.label_styled(text[cursor..end], type_style(mut v, 14.0, ui.FACE_MONO, MUTED)) }
+                    }
                 } else {
-                    let failed = s.snapshot.error_line == n && s.stage != .Blood
-                    v.text_box("code", line, .Fill, .Hug, if highlight || failed { signature } else { code })
+                    let highlight = active || line.starts_with("priv fn ") || line.starts_with("pub fn ")
+                    v.text_box("code", line, .Fill, .Hug, if highlight { signature } else { code })
+                    if linked && s.graph.lines.lookup(n) is .Some(id) { v.on_click(.Focus(id)) }
                 }
             }
         } else {
@@ -265,7 +302,8 @@ priv fn pane(s: State, mut v: ui.View<Msg>, key: str, width: ui.Sizing, name: st
             if text.is_empty() {
                 v.text("empty", if key == "source" { "Empty source file" } else { "No output for this view" }, meta)
             } else {
-                listing(s, mut v, text, numbered)
+                if key == "result" && s.stage == .Passes { pass_map(s, mut v) }
+                listing(s, mut v, text, numbered, key == "source")
             }
         }
     }
@@ -324,7 +362,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
             .Model => "The proof covers the finite arithmetic grammar, not your Ruby file.",
             .Graph => "Select a Ruby line or a node to inspect its inputs and generated code.",
             .Proof => "Static analysis only. Observe trusted code with hgb run FILE.rb --runtime blood --trace.",
-            .Passes => "Compare with --passes none. Inline counts are source nodes, not heap allocations.",
+            .Passes => "Select a node to see its Ruby location and rewrite. Counts refer to source nodes, not allocations.",
         }
         let hint = type_style(mut v, 13.0, ui.FACE_REGULAR, MUTED)
         v.row("footer", ui.Box.row(12.0)) { mut v =>

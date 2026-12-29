@@ -53,6 +53,36 @@ priv fn equation(mut v: ui.View<Msg>, key: str, label: str, color: u32, size: f3
     }
 }
 
+// The parser decides which pair folds first, even after changing an operator.
+priv fn fold_code(mut v: ui.View<Msg>, lab: Lab, r: Reduction, grouped: bool) {
+    let p = lab.pieces
+    let pair = if r.right { "${p[2]} ${p[3]} ${p[4]}" }
+        else if grouped { "(${p[0]} ${p[1]} ${p[2]})" } else { "${p[0]} ${p[1]} ${p[2]}" }
+    let active = v.style(ui.Style { bg: .Some(rgb(0x74251C)), pad: ui.Insets.xy(4.0, 3.0) })
+    let ink = type_style(mut v, 16.0, ui.FACE_MONO, INK)
+    let rest = type_style(mut v, 16.0, ui.FACE_MONO, MUTED)
+    v.row("code", ui.Box { gap: 7.0, align: .Center }) { mut v =>
+        v.space()
+        v.text("puts", "puts", type_style(mut v, 16.0, ui.FACE_MONO, CORAL))
+        if r.right { v.text("before", "${p[0]} ${p[1]}", rest) }
+        v.row("group", ui.Box { w: .Hug, style: active }) { mut v =>
+            v.text("first", pair, ink)
+        }
+        if !r.right { v.text("after", "${p[3]} ${p[4]}", rest) }
+        if lab.step >= 1 {
+            let reduced = if r.right { "${p[0]} ${p[1]} ${r.intermediate}" }
+                else { "${r.intermediate} ${p[3]} ${p[4]}" }
+            v.text("arrow", "→", rest)
+            v.text("reduced", reduced, if lab.step == 1 { ink } else { rest })
+        }
+        if lab.step == 2 {
+            v.text("end", "→", rest)
+            v.text("value", "${r.result}", type_style(mut v, 17.0, ui.FACE_MONO, GOLD))
+        }
+        v.space()
+    }
+}
+
 priv fn diagram(mut v: ui.View<Msg>, key: str, title: str, lab: Lab, r: Reduction, width: f32, color: u32) {
     let first = if r.right { 3u64 } else { 1u64 }
     let second = 4 - first
@@ -67,7 +97,9 @@ priv fn diagram(mut v: ui.View<Msg>, key: str, title: str, lab: Lab, r: Reductio
             v.space()
             v.text("order", if r.right { "right pair first" } else { "left pair first" }, type_style(mut v, 13.0, ui.FACE_MONO, color))
         }
-        v.spacer("gap", .Fill, .Fixed(18.0))
+        v.spacer("gap", .Fill, .Fixed(14.0))
+        fold_code(mut v, lab, r, key == "left")
+        v.spacer("code-gap", .Fill, .Fixed(12.0))
         v.row("values", ui.Box {}) { mut v =>
             equation(mut v, "a", p[0], if r.right { MUTED } else { color }, 18.0)
             equation(mut v, "b", p[2], color, 18.0)

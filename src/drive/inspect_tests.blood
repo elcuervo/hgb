@@ -1,5 +1,13 @@
 namespace hgb
 
+test "Ruby highlight spans preserve quoted operators, comments and multibyte offsets" {
+    let src = "puts 'é + 2' # if\nputs 1 + 2"
+    let syntax = inspect(src, true).syntax
+    assert syntax.len() == 6 && syntax[0].tone == .Keyword
+    assert syntax[1].tone == .Literal && src[syntax[1].start..syntax[1].end] == "'é + 2'"
+    assert syntax[4].tone == .Operator && src[syntax[4].start..syntax[4].end] == "+"
+}
+
 test "inspect exposes completed stages and rejects invalid input after earlier stages" {
     let view = inspect("puts 1 + 2 * 3", true)
     assert view.error.is_empty()

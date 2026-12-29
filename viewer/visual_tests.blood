@@ -59,6 +59,22 @@ test "proof distinguishes failed source from later successful pass decisions" {
     assert s.stage == .Passes && output(s).contains("inline scalar expression") && s.snapshot.folded == 6
 }
 
+test "pass selection links a folded node back to the right occurrence in Ruby" {
+    let s = initial("pair.rb", "puts 2 * 2\nputs 2 + 2")
+    let w = ui.Scene.open<Msg>(512, 1120.0, 740.0)
+    defer w.close()
+    let shell = ui.FakeShell {}
+    s.stage = .Passes
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let result = ui.key("root").child("panes").child("result").child("AOT decisions")
+    w.input_with(mut s, .Activate(result.child("map").child("node5")), draw, scene_on)
+    let id = s.graph.rewrite
+    assert s.snapshot.nodes[id].line == 2 && s.snapshot.nodes[id].column == 8
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate(result.child("rewrite").child("source")), draw, scene_on)
+    assert s.stage == .Graph && s.graph.focus == id && s.snapshot.nodes[id].label == "Plus"
+}
+
 test "wide arrays page through siblings and Back restores the selected page" {
     let s = initial("a.rb", "puts [1, 2, 3, 4]")
     let w = ui.Scene.open<Msg>(512, 1120.0, 740.0)
