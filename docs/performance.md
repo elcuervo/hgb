@@ -10,9 +10,44 @@ Status: current methodology and recorded results. For the complete historical lo
 - Report raw medians and ratios; small differences are sensitive to startup and noise. Observed wins are not a guarantee for every machine or run.
 - Never pass untrusted programs to hgb, `--diff`, or the benchmark harnesses. Use fresh output directories and isolated environments for corpus harnesses.
 
+## Full native comparison (2026-12-29)
+
+[All 75 native pairs](../site/native.csv) come from a single run of [Spinel 2026.12.22.1](https://github.com/matz/spinel/tree/955e161b4b8b7ddd0b366c81505caae6a6588631/benchmark) against hgb `4f796b5f` on macOS arm64. No local programs, scaled inputs, skips or replacement timings. Both compilers matched CRuby 4.0.10 stdout byte for byte and exited successfully. Stderr also matched except for `bm_sort_by`, whose variable timings were checked for the expected format and input sizes.
+
+| 75 unmodified programs | hgb | Spinel | Lower for hgb |
+| --- | ---: | ---: | ---: |
+| Sum of median launch times | 710.363 ms | 2,410.763 ms | 55/75 |
+| Median executable | 148.3 KiB | 361.4 KiB | 75/75 |
+| Combined executable size | 11.70 MiB | 24.82 MiB | — |
+| Median peak RSS | 1.77 MiB | 2.09 MiB | 69/75 |
+
+The geometric mean of **Spinel time / hgb time** was **2.13×**, the median ratio **1.39×**. These ratios weight each program equally, unlike the sums. The runner timed hgb first. Six pairs were within 5% of parity. All 20 Spinel wins were on programs where both medians were below 2.1 ms, so startup matters.
+
+File lengths are for the executables as built, with no additional stripping. For each executable, peak RSS is the median of the 15 process peaks from those same launches. The table takes the median across programs, not the sum of their peaks. The largest memory loss was `bm_ao_render`: 183.4 MiB for hgb and 2.4 MiB for Spinel. On `bm_template_render` the peaks were 2.36 vs 22.67 MiB, and on `bm_threaded_render` 159.61 vs 570.02 MiB.
+
+To reproduce with the pinned, trusted Spinel checkout in `$SPINEL_ROOT` and Hyperfine 2, run from the hgb root in Bash:
+
+```bash
+out=$(mktemp -d)
+files=("$SPINEL_ROOT"/benchmark/bm_*.rb)
+names=("${files[@]##*/}")
+ruby --disable-gems bench/harnesses/spinel.rb ./hgb "$SPINEL_ROOT" "$out/pairs" "${names[@]%.rb}"
+```
+
+## Memory before and after
+
+These **scaled** tests isolate the change in how hgb reclaims temporary objects and buffers. The template loop keeps occasional pages. hgb now discards the others at the end of each iteration, without invalidating the retained pages or their mutable strings.
+
+| Input | Peak RSS before → after | Launch time before → after | Executable (unchanged) |
+| --- | ---: | ---: | ---: |
+| 10,000 template pages | 28.72 → 1.89 MiB | 9.429 → 6.637 ms | 168,435 B |
+| 4 threads × 2 requests | 63.41 → 38.05 MiB | 10.423 → 9.592 ms | 418,115 B |
+
+Both builds matched CRuby on both streams. Each value is the median of 30 launches, 15 in each order after three warmups. Peak RSS fell by **93.4%** and **40.0%** respectively. The full comparison above uses the original input sizes, not these reduced counts.
+
 ## Scaled compiler comparison (2026-12-29)
 
-On the same Apple M5 Pro, the new hgb build cut template time by **24.1%** and CSV time by **10.7%** versus the previous build. Both improved in both launch orders. Threaded rendering and JSON were within 1% of the previous hgb build. These are four scaled inputs from [Spinel 2026.12.22.1](https://github.com/matz/spinel/tree/955e161b4b8b7ddd0b366c81505caae6a6588631/benchmark), not a rerun of the release suite.
+Before the memory change, optimizing string construction and collection layout cut template time by **24.1%** and CSV time by **10.7%** versus the previous build. Both improved in both launch orders. Threaded rendering and JSON were within 1% of the previous hgb build. These are four scaled inputs, not the release suite.
 
 | Input and scale | Previous hgb (ms) | New hgb without `local,reserve` (ms) | New hgb (ms) | Spinel (ms) | Spinel time / new hgb |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -35,29 +70,6 @@ Executable size is not memory use. The template run's median peak RSS was **30.1
 The separate arithmetic control (`x = 42`, then `x = (x * 31 + i) % 65521` for `i` from 1 through 999, then `puts x`) shrank from 135,235 to 118,691 B; Spinel produced 153,848 B. All printed `9351`. Timing was startup-dominated and changed direction between orders. Linker maps showed why section sizes matter: the JSON code shrank without changing the aligned file size.
 
 **Method.** Change only the counts above in trusted copies of the four inputs. Build each in a private directory with the toolchain above. The pass-off column uses `--passes bounds,forward,remainder,recursion,values,reduction,arena`; it still includes unconditional code generation changes. All five inputs passed `--diff` and all four binaries per input matched CRuby 4.0.10 on exit status and both streams, including all four thread digests. No skips. Run `hyperfine -N --warmup 3 --runs 15 ./before ./isolated ./after ./spinel`, then reverse the order. Each time is the median of all 30 launches, including startup but not compilation. File lengths and Mach-O `__text` sizes come from the timed binaries, not instrumented builds.
-
-## Full native comparison (2026-12-28)
-
-Both compilers passed CRuby 4.0.10 preflight on all 75 unmodified [Spinel 2026.12.22.1 programs](https://github.com/matz/spinel/tree/955e161b4b8b7ddd0b366c81505caae6a6588631/benchmark) and the local `arrays`, `loop` and `puts` workloads. All stdout matched byte for byte; only `bm_sort_by` needed the runner's variable timing check on stderr.
-
-| Paired set | hgb wins | Geometric mean | Median speedup | Sum of hgb medians (ms) | Sum of Spinel medians (ms) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Spinel release | 75/75 | 2.42× | 1.67× | 809.399 | 2446.003 |
-| Local | 3/3 | 4.37× | 3.09× | 3.910 | 20.442 |
-| Combined | 78/78 | 2.48× | 1.74× | 813.308 | 2466.445 |
-
-One loss in the complete run, `bm_setivar_object` (6.118 vs 6.012 ms), was rebuilt and remeasured after the XOR optimization at 1.224 vs 5.765 ms; the table uses that pair and retains the other 77 measurements whose generated Blood was byte-identical. Nine wins were under 5%; the narrowest was `bm_setivar` at 6.370 vs 6.392 ms.
-
-### Native binary sizes
-
-The [per-program data](../site/native.csv) pairs each release benchmark's median launch times with the file lengths of the two executables that were timed, including the remeasured `bm_setivar_object` pair. These are uncompressed macOS arm64 files as produced by each compiler, not package downloads or memory use. No additional stripping was applied.
-
-| 75 Spinel programs | hgb | Spinel |
-| --- | ---: | ---: |
-| Median executable | 151,891 B (148.3 KiB) | 370,072 B (361.4 KiB) |
-| Combined size | 12,565,905 B (11.98 MiB) | 26,027,640 B (24.82 MiB) |
-
-All 75 hgb executables were smaller than their Spinel counterparts. To measure a new pair, use `wc -c` on the `hgb` and `spinel` files in the same benchmark directory as `hyperfine.json`. The ratio of summed run times is not the geometric mean of individual speedups. See the [optimization notes](plans/compiler-optimizations.md) for the subsequent compiler changes.
 
 ## Artichoke and hgb
 

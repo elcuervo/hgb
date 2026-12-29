@@ -4,6 +4,9 @@ const tour = document.querySelector('#tour');
 const tourStatus = document.querySelector('#tour-status');
 let timer;
 
+const track = document.querySelector('.track');
+track.append(track.firstElementChild.cloneNode(true));
+
 function stopTour() {
   clearInterval(timer);
   timer = undefined;
@@ -14,7 +17,8 @@ function stopTour() {
 function setMotion(running) {
   document.documentElement.toggleAttribute('data-running', running);
   if (!running) stopTour();
-  motion.querySelector('span').textContent = running ? 'pause motion' : 'play motion';
+  motion.title = running ? 'Pause motion' : 'Play motion';
+  motion.querySelector('span').textContent = motion.title;
 }
 
 setMotion(!reduced.matches);
@@ -97,36 +101,42 @@ if ('IntersectionObserver' in window) {
   observer.observe(chart);
 }
 
-// The CSV contains benchmark identifiers and four numeric columns, no quoted fields.
+// The harness emits simple identifiers followed by three pairs of numbers.
+// Leave the printed aggregate intact when offline or when the CSV is stale.
 async function loadPrograms() {
   const response = await fetch('./native.csv');
   if (!response.ok) throw new Error(`native.csv: HTTP ${response.status}`);
   const rows = (await response.text()).trim().split('\n').slice(1);
-  const totals = [0, 0, 0, 0];
   const samples = rows.map(row => {
     const [name, ...fields] = row.split(',');
-    programs.add(new Option(`${name}.rb`));
     const values = fields.map(Number);
-    values.forEach((value, i) => { totals[i] += value; });
+    if (values.length !== 6 || !values.every(n => Number.isFinite(n) && n > 0)) {
+      throw new Error(`Invalid benchmark data for ${name}`);
+    }
+    programs.add(new Option(`${name}.rb`));
     return values;
   });
-  samples.unshift(totals);
+
+  const aggregate = chart.cloneNode(true);
+  const metrics = [
+    ['Median run time', 1, 'ms', 3],
+    ['Binary size', 1024, 'KiB', 1],
+    ['Median peak memory (RSS)', 1024 ** 2, 'MiB', 2],
+  ];
   programs.addEventListener('change', () => {
-    const index = programs.selectedIndex;
-    const values = samples[index];
+    if (!programs.selectedIndex) {
+      chart.replaceChildren(...aggregate.cloneNode(true).children);
+      return;
+    }
+    const values = samples[programs.selectedIndex - 1];
     chart.querySelectorAll('figure').forEach((figure, metric) => {
+      const [label, scale, unit, digits] = metrics[metric];
       const pair = values.slice(metric * 2, metric * 2 + 2);
       const max = Math.max(...pair);
-      const scale = metric === 0 ? 1 : index ? 1024 : 1024 ** 2;
-      const unit = metric === 0 ? 'ms' : index ? 'KiB' : 'MiB';
-      const digits = metric === 0 ? (index ? 3 : 1) : 2;
-      const format = new Intl.NumberFormat('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
-      figure.querySelector('figcaption').textContent = metric === 0
-        ? (index ? 'Median run time' : 'Sum of median run times')
-        : (index ? 'Binary size' : 'Combined binary size');
+      figure.querySelector('figcaption').textContent = label;
       figure.querySelectorAll('div').forEach((line, i) => {
         line.querySelector('i').style.setProperty('--length', `${100 * pair[i] / max}%`);
-        line.querySelector('samp').textContent = `${format.format(pair[i] / scale)} ${unit}`;
+        line.querySelector('samp').textContent = `${(pair[i] / scale).toFixed(digits)} ${unit}`;
       });
     });
   });

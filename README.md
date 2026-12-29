@@ -6,7 +6,7 @@
 
 hgb (short for **hemoglobin**) compiles a [subset of Ruby](docs/ruby-subset.md) into standalone native executables. It infers types, generates Blood source and calls `blood build`. **You don't need Ruby to compile or run the result.**
 
-On [75 Spinel benchmarks](docs/performance.md), hgb and Spinel both matched CRuby's stdout. hgb's executables ran **2.42× as fast** by geometric mean. Median executable size was **148.3 KiB** for hgb and **361.4 KiB** for Spinel on Apple Silicon. [Explore the compiler](https://elcuervo.github.io/hgb/#viewer) or [compare individual programs](https://elcuervo.github.io/hgb/#benchmarks).
+On [75 Spinel benchmarks](docs/performance.md), both compilers matched CRuby's stdout. hgb ran **2.13× as fast** by geometric mean, with faster runs on 55 programs, smaller binaries on all 75 and lower peak memory on 69. [Explore the compiler](https://elcuervo.github.io/hgb/#viewer) or [compare individual programs](https://elcuervo.github.io/hgb/#benchmarks).
 
 ## Install
 

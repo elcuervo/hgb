@@ -1,10 +1,10 @@
 # Native compiler optimizations
 
-Status: implemented and measured on scaled inputs, 2026-12-29. See the [paired results](../performance.md#scaled-compiler-comparison-2026-12-29) for timings and executable sizes. The 75-program release comparison below predates these changes.
+Status: implemented and measured, 2026-12-29. See the [full 75-program comparison](../performance.md#full-native-comparison-2026-12-29) and [scaled memory tests](../performance.md#memory-before-and-after).
 
 ## Baseline
 
-Start with the [75 recorded native pairs](../../site/native.csv) and the [measurement method](../performance.md). The three slowest hgb programs account for 307.2 ms of the 809.4 ms sum of medians. All three build strings. That makes string construction worth profiling first; the timings alone don't identify the bottleneck.
+In the [December 28 baseline](https://github.com/elcuervo/hgb/blob/1d2fbea3c0b42b7984f5c67c4ac0ad8fe36d34a5/site/native.csv), the three slowest hgb programs accounted for 307.2 ms of the 809.4 ms sum of medians. All three build strings. That made string construction worth profiling first.
 
 | Spinel input | hgb median | hgb executable | First question |
 | --- | ---: | ---: | --- |
@@ -18,11 +18,13 @@ Start with the [75 recorded native pairs](../../site/native.csv) and the [measur
 - **Temporary strings (`local`).** Format machine integers directly into a buffer. Stage interpolation arguments in Ruby order before writing. Keep normal conversions for buffers, wide integers and other non-scalar values. Single-byte searches can borrow immutable text. Literal ASCII replacements can stream into the destination; backreferences still use Ruby replacement semantics. Borrow text arguments only during a call and move final field bindings into their objects, so a span survives `Thread.pass`.
 - **Native code.** Emit complete string and reference array literals after evaluating their elements. Omit unused dictionary pools and their clone/drop code. Share decimal line output through a 21-byte stack buffer, including the sign and newline. Sharing *every* append saved code but slowed the template trial by 21–24%; only multi-piece writes use the shared path.
 
+- **Loop memory (`arena`).** Reclaim temporary objects, reference arrays and mutable strings at the end of eligible inner loops in the main program and independent workers. Appending a handle to an older array keeps that iteration alive, including through helper calls. Carried references, mutable reference fields and indexed buffer arrays block this optimization.
+
 Inspect individual decisions with the [pass controls](../guides/optimizations.md).
 
 ## Allocation evidence
 
-Separate, untimed macOS arm64 runs intercepted allocation, reallocation and explicit copy calls from the executable. Values are medians of three launches. These counters exclude inlined stores and allocator-internal moves. Peak is the largest worker's live requested bytes, not RSS.
+Before the loop memory change, separate, untimed macOS arm64 runs intercepted allocation, reallocation and explicit copy calls from the executable. Values are medians of three launches. These counters exclude inlined stores and allocator-internal moves. Peak is the largest worker's live requested bytes, not RSS.
 
 | Input | Fresh allocations, before → after | Reallocations | Explicit bytes copied | Peak bytes |
 | --- | ---: | ---: | ---: | ---: |

@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#0a0a0a">
+  <meta name="theme-color" content="#11100e">
   <title>hgb (hemoglobin) — a fast native Ruby compiler</title>
-  <meta name="description" content="hgb compiles a subset of Ruby to small, fast native executables. Explore the compiler and compare its runtime and binary sizes with Spinel on 75 Ruby programs.">
+  <meta name="description" content="hgb compiles a subset of Ruby to native binaries. Explore the compiler and compare speed, binary size and peak memory against Spinel across 75 programs.">
   <link rel="icon" href="cell.svg" type="image/svg+xml">
   <link rel="preload" href="barlow-condensed.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="style.css">
@@ -13,10 +13,11 @@
 </head>
 <body id="top">
   <header>
-    <a class="brand" href="#top"><img src="cell.svg" width="32" height="32" alt="">hemoglobin</a>
+    <a class="brand" href="#top"><img src="hgb.svg" width="68" height="42" alt="hgb"><span>hemoglobin</span></a>
     <nav aria-label="Main">
-      <a href="#viewer">Explorer</a>
       <a href="#benchmarks">Benchmarks</a>
+      <a href="#viewer">Compiler</a>
+      <a href="#examples">Ruby</a>
       <a href="#install">Install</a>
       <a href="#docs">Docs</a>
       <a class="github" href="https://github.com/elcuervo/hgb">
@@ -24,40 +25,96 @@
       </a>
     </nav>
     <button id="motion" hidden>
-      <svg viewBox="0 0 92 32" width="64" height="28" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-        <path id="trace" pathLength="100" d="M0 17H19L24 13L28 17H35L39 24L45 2L51 30L55 17H61L67 11L73 17H92"/>
-        <use href="#trace"/>
-      </svg>
-      <span>pause motion</span>
+      <span>Pause motion</span>
     </button>
   </header>
   <main>
     <section class="hero" aria-labelledby="title">
-      <div class="anatomy" aria-hidden="true">
-        <img class="burst" src="burst.webp" width="1060" height="1060" alt="">
-        <img class="wing left" src="wing.webp" width="840" height="640" alt="">
-        <img class="wing right" src="wing.webp" width="840" height="640" alt="">
-        <!-- Engraving: Faideau & Robin, Sciences naturelles, c. 1902 (public domain).
-             https://commons.wikimedia.org/wiki/File:C%C5%93ur_anatomique.jpg -->
-        <img class="heart" src="heart.webp" width="650" height="900" alt="" fetchpriority="high">
-        <img class="cell" src="cell.webp" width="289" height="289" alt="">
-        <img class="cell" src="cell.webp" width="289" height="289" alt="">
-        <img class="cell" src="cell.webp" width="289" height="289" alt="">
-        <img class="cell" src="cell.webp" width="289" height="289" alt="">
+      <div class="poster">
+        <h1 id="title"><img src="teeth.svg" width="624" height="401" alt="Ruby with teeth!"></h1>
+        <div class="print" aria-hidden="true">
+          <svg class="blast" viewBox="0 0 700 660" fill="currentColor">
+            <path d="M327 174 376 69 395 155 564 15 493 175 632 127 531 221 703 185 546 295 692 327 548 371 706 510 528 448 553 555 452 479 479 632 389 511 324 671 294 489 164 629 200 489 35 545 146 425 7 414 151 352 46 312 168 296 4 111 231 216 188 20 309 159 299 72Z"/>
+          </svg>
+          <img width="1400" height="1400" src="riot.webp" alt="" fetchpriority="high">
+          <svg class="noise" viewBox="0 0 700 660" fill="currentColor">
+            <path d="M93 42 51 73 154 142 131 102 217 159 114 57 125 88ZM613 461 711 538 666 526 720 603 672 619 624 508 667 529ZM111 440 7 485 50 486 -1 537 90 474 61 475Z"/>
+            <path fill="#fff6df" d="M527 46 501 117 560 57 533 130 512 122 465 173 504 94 513 102Z"/>
+            <path d="M237 8 249 44 244 46 216 15ZM278 1 275 30 266 4ZM83 237 19 209 17 220ZM586 413 711 441 714 472ZM592 422 675 473 667 481ZM116 534 48 638 23 632ZM112 561 95 645 79 646Z"/>
+            <g class="spark"><path fill="#fff6df" d="M344 244 347 301 404 311 347 315 334 374 336 316 277 308 336 305Z"/></g>
+          </svg>
+        </div>
+        <div class="pitch">
+          <p><strong>hgb</strong> compiles a typed subset of Ruby into fast, standalone native binaries. Written in <a href="https://blood-lang.org/">Blood</a>. No Ruby runtime required.</p>
+          <div class="actions">
+            <a href="#install" class="primary">Get hgb <span aria-hidden="true">↓</span></a>
+            <a href="#benchmarks">See benchmarks <span aria-hidden="true">↘</span></a>
+          </div>
+        </div>
       </div>
-      <h1 id="title"><img src="hgb.svg" width="235" height="146" alt="hgb"></h1>
-      <p class="tagline">A <a class="stamp" href="#benchmarks">fast Ruby compiler</a> written in <a href="https://blood-lang.org/">Blood</a>.</p>
-      <p class="intro">Compile a <a href="https://github.com/elcuervo/hgb/blob/main/docs/ruby-subset.md">subset of Ruby</a> into a standalone native binary.<br> No Ruby installation needed to run it.</p>
-      <div class="actions">
-        <a class="primary" href="#install">Get hgb</a>
-        <a href="#viewer">See it compile <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M10 2v15M3 10l7 7 7-7"/></svg></a>
+    </section>
+
+    <div class="tape" aria-hidden="true">
+      <div class="track"><div><b>Ruby in</b><b>Native out</b><b>Written in Blood</b><b>Open source</b><b>No Ruby runtime</b></div></div>
+    </div>
+
+    <section class="row" id="benchmarks">
+      <div>
+        <p class="eyebrow">75 Ruby programs / Native builds</p>
+        <h2>hgb <span>vs.</span> Spinel</h2>
+        <p>Across <a href="https://github.com/matz/spinel/tree/955e161b4b8b7ddd0b366c81505caae6a6588631/benchmark">Spinel’s benchmark suite</a>, hgb ran <strong>2.13× as fast</strong> by geometric mean. hgb was faster on 55 programs. Spinel was faster on 20.</p>
+        <p>hgb produced smaller binaries on all 75 and used less peak memory on 69. The biggest exception was <code>bm_ao_render</code>: <strong>183.4 MiB</strong> for hgb versus <strong>2.4 MiB</strong> for Spinel.</p>
+        <p>Both compilers matched CRuby’s standard output on every program.</p>
+        <a href="https://github.com/elcuervo/hgb/blob/main/docs/performance.md">Method and caveats</a> · <a href="native.csv" download>Download CSV</a>
       </div>
-      <a class="result" href="#benchmarks"><strong>2.42×</strong> as fast as Spinel <span>on 75 programs · geometric mean</span></a>
+      <div>
+        <div class="measure-head">
+          <h3>Head to head</h3>
+          <select aria-label="Benchmark program" hidden><option>All 75 programs</option></select>
+        </div>
+        <div class="chart" aria-live="polite" aria-atomic="true">
+          <figure>
+            <figcaption>Sum of median run times</figcaption>
+            <div><b>hgb</b><i style="--length:29.47%"></i><samp>710.4 ms</samp></div>
+            <div><b>Spinel</b><i style="--length:100%"></i><samp>2,410.8 ms</samp></div>
+          </figure>
+          <figure>
+            <figcaption>Median binary size</figcaption>
+            <div><b>hgb</b><i style="--length:41.03%"></i><samp>148.3 KiB</samp></div>
+            <div><b>Spinel</b><i style="--length:100%"></i><samp>361.4 KiB</samp></div>
+          </figure>
+          <figure>
+            <figcaption>Median peak memory (RSS)</figcaption>
+            <div><b>hgb</b><i style="--length:84.33%"></i><samp>1.77 MiB</samp></div>
+            <div><b>Spinel</b><i style="--length:100%"></i><samp>2.09 MiB</samp></div>
+          </figure>
+        </div>
+        <p class="note">Apple M5 Pro · Blood 0.0.25 · Spinel 2026.12.22.1 · 3 warmups and 15 timed launches per binary. Times include startup, not compilation. Six pairs were within 5%.</p>
+        <details>
+          <summary>Where did the memory go?</summary>
+          <p>A template loop builds thousands of pages but keeps only a few. hgb now reclaims temporary pages and their buffers after each iteration, unless an older array keeps a reference.</p>
+          <p>In a separate 10,000-page test, hgb’s peak RSS fell from <strong>28.72 to 1.89 MiB</strong>. On the full input, hgb used 2.36 MiB and Spinel used 22.67 MiB.</p>
+        </details>
+        <details>
+          <summary>What about Artichoke?</summary>
+          <p>In a separate three-program run, <a href="https://github.com/artichoke/artichoke">Artichoke</a> read and interpreted Ruby on each launch. hgb compiled ahead of time. Both matched CRuby’s output.</p>
+          <table>
+            <caption>Median time per launch</caption>
+            <thead><tr><th>Ruby input</th><th>hgb native</th><th>Artichoke CLI</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">hello.rb</th><td>1.11 ms</td><td>5.59 ms</td></tr>
+              <tr><th scope="row">fib.rb</th><td>1.60 ms</td><td>5.84 ms</td></tr>
+              <tr><th scope="row">loop.rb</th><td>1.08 ms</td><td>81.97 ms</td></tr>
+            </tbody>
+          </table>
+          <p class="note">Apple M5 Pro · 15 runs · <a href="https://github.com/artichoke/nightly/releases/tag/nightly-2025-11-03">Artichoke nightly 2025-11-03</a>. hgb recognizes the recurrence in <code>loop.rb</code> and skips most iterations. That gap is specific to this program.</p>
+        </details>
+      </div>
     </section>
 
     <section id="viewer" class="explorer">
       <div class="section-head">
-        <h2>Inside the compiler<span>.</span></h2>
+        <h2>Inside <span>hgb</span></h2>
         <a href="https://github.com/elcuervo/hgb/blob/main/docs/guides/compiler-inspection.md">Native viewer guide</a>
       </div>
       <p>Follow <a href="viewer/fib.rb">fib.rb</a> from Ruby to Blood. Pick a stage or play the tour of hgb’s native viewer.</p>
@@ -101,51 +158,61 @@
       </div>
     </section>
 
-    <section class="row" id="benchmarks">
+    <section class="row" id="examples">
       <div>
-        <h2>Fast and small<span>.</span></h2>
-        <p>hgb and <a href="https://github.com/matz/spinel">Spinel</a> compiled the same 75 Ruby programs. Both matched CRuby’s standard output byte for byte on every one.</p>
-        <p>hgb’s executables ran <strong>2.42× as fast</strong> by geometric mean. Median binary size was <strong>148.3 KiB</strong> for hgb and <strong>361.4 KiB</strong> for Spinel.</p>
-        <a href="https://github.com/elcuervo/hgb/blob/main/docs/performance.md">Method and caveats</a>
+        <h2>Write Ruby</h2>
+        <p>hgb infers types from method calls. Add a <code>#:</code> comment to declare a signature. Ruby ignores it. hgb checks it even if nobody calls the method.</p>
+        <a href="https://github.com/elcuervo/hgb/tree/main/examples">Browse the examples</a>
       </div>
-      <div>
-        <div class="measure-head">
-          <h3>Native executables</h3>
-          <select aria-label="Benchmark program" hidden><option>All 75 programs</option></select>
+      <div class="switcher" role="group" aria-label="Ruby examples">
+        <div>
+          <h3>Type hints</h3>
+          <div class="example">
+            <pre><code><span>#: (Integer) -&gt; Integer</span>
+<b>def</b> twice(n) = n * <em>2</em>
+
+puts twice(<em>21</em>)</code></pre>
+            <pre><samp><span>$ ./twice</span>
+42</samp></pre>
+          </div>
+          <p class="note">hgb emits <code>priv fn rb_twice(arg0: i64) -&gt; i64</code>. Pass <code>"21"</code> instead and <code>hgb --check twice.rb</code> reports:</p>
+          <pre class="diagnostic">twice.rb:4:12: incompatible types: Integer and String</pre>
         </div>
-        <div class="chart" aria-live="polite" aria-atomic="true">
-          <figure>
-            <figcaption>Sum of median run times</figcaption>
-            <div><b>hgb</b><i style="--length:33.09%"></i><samp>809.4 ms</samp></div>
-            <div><b>Spinel</b><i style="--length:100%"></i><samp>2,446.0 ms</samp></div>
-          </figure>
-          <figure>
-            <figcaption>Combined binary size</figcaption>
-            <div><b>hgb</b><i style="--length:48.28%"></i><samp>11.98 MiB</samp></div>
-            <div><b>Spinel</b><i style="--length:100%"></i><samp>24.82 MiB</samp></div>
-          </figure>
+        <div>
+          <h3>Recursion</h3>
+          <div class="example">
+            <pre><code><b>def</b> fib(n)
+  <b>return</b> n <b>if</b> n &lt; <em>2</em>
+
+  fib(n - <em>1</em>) + fib(n - <em>2</em>)
+<b>end</b>
+
+puts fib(<em>20</em>)</code></pre>
+            <pre><samp><span>$ ./fib</span>
+6765</samp></pre>
+          </div>
+          <p class="note">See why hgb can replace these recursive calls with a lookup: <code>hgb --inspect fib.rb --optimizations</code>.</p>
         </div>
-        <p class="note">Apple M5 Pro · Blood 0.0.25 · Spinel 2026.12.22.1. Three warmups and 15 runs per binary, including startup but excluding compilation. Nine results were within 5%. <a href="native.csv" download>Download all 75 pairs</a></p>
-        <details>
-          <summary>What about Artichoke?</summary>
-          <p><a href="https://github.com/artichoke/artichoke">Artichoke</a> reads and interprets Ruby on each launch. hgb compiled these programs ahead of time. Both matched CRuby’s output.</p>
-          <table>
-            <caption>Median time per launch</caption>
-            <thead><tr><th>Ruby input</th><th>hgb native</th><th>Artichoke CLI</th></tr></thead>
-            <tbody>
-              <tr><th scope="row">hello.rb</th><td>1.11 ms</td><td>5.59 ms</td></tr>
-              <tr><th scope="row">fib.rb</th><td>1.60 ms</td><td>5.84 ms</td></tr>
-              <tr><th scope="row">loop.rb</th><td>1.08 ms</td><td>81.97 ms</td></tr>
-            </tbody>
-          </table>
-          <p class="note">Apple M5 Pro · 15 runs · <a href="https://github.com/artichoke/nightly/releases/tag/nightly-2025-11-03">Artichoke nightly 2025-11-03</a>. hgb recognizes the recurrence in <code>loop.rb</code> and skips most iterations. That gap is specific to this program.</p>
-        </details>
+        <div>
+          <h3>Collections</h3>
+          <div class="example">
+            <pre><code>orders = [<em>1</em>, <em>2</em>, <em>3</em>, <em>4</em>]
+orders &lt;&lt; <em>5</em>
+
+price = <em>2</em>
+puts orders.last * price
+puts orders.sum { |qty| qty * price }</code></pre>
+            <pre><samp><span>$ ./arrays</span>
+10
+30</samp></pre>
+          </div>
+        </div>
       </div>
     </section>
 
     <section id="install" class="row">
       <div>
-        <h2>Get hgb<span>.</span></h2>
+        <h2>Get hgb</h2>
         <p>Start with a checkout until the <a href="https://github.com/elcuervo/hgb/releases">first release</a>. Prebuilt packages include Blood and the <code>hirb</code> interpreter.</p>
         <a href="https://github.com/elcuervo/hgb/blob/main/docs/development.md#precompiled-packages">Platforms and requirements</a>
       </div>
@@ -196,61 +263,9 @@ hirb&gt; "Hello, #{name}!"
       </div>
     </section>
 
-    <section class="row" id="examples">
-      <div>
-        <h2>Write Ruby<span>.</span></h2>
-        <p>hgb infers types from method calls. Add a <code>#:</code> comment to declare a signature. Ruby ignores it. hgb checks it even if nobody calls the method.</p>
-        <a href="https://github.com/elcuervo/hgb/tree/main/examples">Browse the examples</a>
-      </div>
-      <div class="switcher" role="group" aria-label="Ruby examples">
-        <div>
-          <h3>Type hints</h3>
-          <div class="example">
-            <pre><code><span>#: (Integer) -&gt; Integer</span>
-<b>def</b> twice(n) = n * <em>2</em>
-
-puts twice(<em>21</em>)</code></pre>
-            <pre><samp><span>$ ./twice</span>
-42</samp></pre>
-          </div>
-          <p class="note">hgb emits <code>priv fn rb_twice(arg0: i64) -&gt; i64</code>. Pass <code>"21"</code> instead and <code>hgb --check twice.rb</code> reports:</p>
-          <pre class="diagnostic">twice.rb:4:12: incompatible types: Integer and String</pre>
-        </div>
-        <div>
-          <h3>Recursion</h3>
-          <div class="example">
-            <pre><code><b>def</b> fib(n)
-  <b>return</b> n <b>if</b> n &lt; <em>2</em>
-
-  fib(n - <em>1</em>) + fib(n - <em>2</em>)
-<b>end</b>
-
-puts fib(<em>20</em>)</code></pre>
-            <pre><samp><span>$ ./fib</span>
-6765</samp></pre>
-          </div>
-          <p class="note">See why hgb can replace these recursive calls with a lookup: <code>hgb --inspect fib.rb --optimizations</code>.</p>
-        </div>
-        <div>
-          <h3>Collections</h3>
-          <div class="example">
-            <pre><code>orders = [<em>1</em>, <em>2</em>, <em>3</em>, <em>4</em>]
-orders &lt;&lt; <em>5</em>
-
-price = <em>2</em>
-puts orders.last * price
-puts orders.sum { |qty| qty * price }</code></pre>
-            <pre><samp><span>$ ./arrays</span>
-10
-30</samp></pre>
-          </div>
-        </div>
-      </div>
-    </section>
-
     <section class="row" id="docs">
       <div>
-        <h2>Go deeper<span>.</span></h2>
+        <h2>Field notes</h2>
         <p>Start with the supported Ruby subset. Each method has one concrete signature, and classes have fixed fields. Rails support is experimental.</p>
       </div>
       <div>
