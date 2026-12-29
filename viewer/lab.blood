@@ -57,7 +57,7 @@ priv fn diagram(mut v: ui.View<Msg>, key: str, title: str, lab: Lab, r: Reductio
     let first = if r.right { 3u64 } else { 1u64 }
     let second = 4 - first
     let w = width - 36.0
-    let dim = 0x717787u32
+    let dim = 0x997D74u32
     let ink = if lab.step >= 1 { color } else { dim }
     let finish = if lab.step == 2 { color } else { dim }
     let p = lab.pieces
@@ -103,7 +103,7 @@ priv fn draw_lab(s: State, mut v: ui.View<Msg>) {
     let .Some(normal) = lab.normal else { v.text("missing", "The original expression did not fold.", ui.StyleId.none()); return }
     let .Some(left) = lab.left else { v.text("missing", "The grouped expression did not fold.", ui.StyleId.none()); return }
     let match_result = normal.result == left.result
-    let color = if match_result { ACCENT } else { ROSE }
+    let color = if match_result { GOLD } else { CORAL }
     let title = type_style(mut v, 15.0, ui.FACE_SEMIBOLD, INK)
     let hint = type_style(mut v, 13.0, ui.FACE_REGULAR, MUTED)
     v.scroll("lab", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
@@ -123,11 +123,11 @@ priv fn draw_lab(s: State, mut v: ui.View<Msg>) {
         }
         if wide {
             v.row("compare", ui.Box { gap: 12.0 }) { mut v =>
-                diagram(mut v, "ruby", "Ruby precedence", lab, normal, width, MINT)
+                diagram(mut v, "ruby", "Ruby precedence", lab, normal, width, INK)
                 diagram(mut v, "left", "Forced left to right", lab, left, width, color)
             }
         } else {
-            diagram(mut v, "ruby", "Ruby precedence", lab, normal, width, MINT)
+            diagram(mut v, "ruby", "Ruby precedence", lab, normal, width, INK)
             diagram(mut v, "left", "Forced left to right", lab, left, width, color)
         }
         v.row("steps", ui.Box { gap: 5.0, align: .Center }) { mut v =>

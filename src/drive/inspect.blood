@@ -7,6 +7,11 @@ pub struct Snapshot {
     pub types: str = ""
     pub blood: str = ""
     pub error: str = ""
+    pub error_line: u64 = 0
+    pub proof: str = ""
+    pub changes: str = ""
+    pub folded: u64 = 0
+    pub inlined: u64 = 0
     pub nodes: Vec<Expression> = []
 }
 
@@ -171,6 +176,8 @@ pub struct Expression {
     pub target: Option<u64> = .None
     pub inferred: str = ""
     pub folded: Option<i64> = .None
+    // Byte range of the actual expression in Snapshot.blood.
+    pub direct: Option<(u64, u64)> = .None
 }
 
 priv fn describe(p: Program, source: str, id: u64) -> Expression {
@@ -249,26 +256,39 @@ priv fn describe(p: Program, source: str, id: u64) -> Expression {
     node
 }
 
-priv fn inspect_stages(source: str, graph: bool, opts: PassOptions, mut snapshot: Snapshot) fails { CompileError } {
+priv fn inspect_stages(source: str, graph: bool, proof_only: bool, opts: PassOptions, mut snapshot: Snapshot) fails { CompileError } {
     let tokens = lex(source)?
-    snapshot.tokens = token_listing(source, tokens)
+    if !proof_only { snapshot.tokens = token_listing(source, tokens) }
     let p = parse_tokens(source.clone(), move tokens)?
-    snapshot.tree = tree_listing(p)
+    if !proof_only { snapshot.tree = tree_listing(p) }
     if graph {
         for id in 0..p.nodes.len() { snapshot.nodes.push(describe(p, source, id)) }
     }
     fold(mut p)?
+    snapshot.proof = path_report(p)
     for id in 0..snapshot.nodes.len() {
         if !snapshot.nodes[id].inputs.is_empty() && p.nodes[id].expr is .Integer(n) {
             snapshot.nodes[id].folded = .Some(n)
+            snapshot.folded += 1
         }
     }
     let types = program_types(p)?
-    for id in 0..snapshot.nodes.len() { snapshot.nodes[id].inferred = ruby_type(types[id]) }
+    snapshot.proof.push("\n\nType check passed. Excluded paths still have to type-check.\n")
+    if proof_only { return }
     snapshot.types = type_listing(p, types)
-    let generated = generate(p, types, opts)
-    if opts.explain {
-        snapshot.types.push("\nOPTIMIZATIONS\n")
+    let options = opts
+    if graph { options.explain = true; options.visual = true }
+    let generated = generate(p, types, options)
+    for id in 0..snapshot.nodes.len() {
+        snapshot.nodes[id].inferred = ruby_type(types[id])
+        snapshot.nodes[id].direct = generated.direct.lookup(id)
+    }
+    snapshot.inlined = generated.direct.len()
+    if graph {
+        snapshot.changes = "${snapshot.folded} folded  /  ${snapshot.inlined} inline  /  ${p.nodes.len()} source nodes\n\n"
+        snapshot.changes.push(generated.passes.report)
+    } else if opts.explain {
+        snapshot.types.push("\nOPTIMIZATIONS\n${snapshot.inlined} source nodes emitted inline\n")
         snapshot.types.push(generated.passes.report)
         snapshot.types.push("\nARRAY MODEL\n${array_model_report()}\n")
     }
@@ -281,9 +301,38 @@ pub fn inspect(source: str, graph: bool) -> Snapshot {
 }
 
 priv fn inspect_with(source: str, graph: bool, opts: PassOptions) -> Snapshot {
+    inspection(source, graph, false, opts)
+}
+
+priv fn inspection(source: str, graph: bool, proof_only: bool, opts: PassOptions) -> Snapshot {
     let snapshot = Snapshot {}
-    inspect_stages(source, graph, opts, mut snapshot) catch {
-        CompileError { line, column, message } => snapshot.error = "$line:$column: $message",
+    inspect_stages(source, graph, proof_only, opts, mut snapshot) catch {
+        CompileError { line, column, message } => {
+            snapshot.error = "$line:$column: $message"
+            snapshot.error_line = line
+            if snapshot.proof.is_empty() {
+                snapshot.proof = "Path analysis and type checking unavailable: compilation stopped before inference."
+            } else {
+                snapshot.proof.push("\n\nType check failed. Excluded paths still have to type-check.")
+            }
+            snapshot.proof.push("\n$line:$column: $message\n")
+            let at: u64 = 0
+            for n in 1..line + 1 {
+                if at >= source.len() { break }
+                let start = at
+                let end = std.bytes.next_line(source, mut at)
+                if n != line { continue }
+                snapshot.proof.push(source[start..end])
+                snapshot.proof.push("\n")
+                // Lexer columns count UTF-8 bytes, not display cells.
+                for i in start..std.num.min(end, start + column - 1) {
+                    let b = source.byte(i)
+                    if b == '\t' { snapshot.proof.push("\t") }
+                    else if (b & 192) != 128 { snapshot.proof.push(" ") }
+                }
+                snapshot.proof.push("^\n")
+            }
+        },
     }
     snapshot
 }

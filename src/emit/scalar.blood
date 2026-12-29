@@ -1,0 +1,128 @@
+namespace hgb
+
+// Only consume a complete, single-use scalar tree at its evaluation point.
+// Never hoist a checked operation across a call, pool borrow or output flush.
+priv fn direct_scalar(mut e: Emitter, p: Program, id: u64) -> bool {
+    if e.output.guarded || !e.wide.slots.is_empty() || e.passes.facts[id].scalar_depth == 0 { return false }
+    let enabled = e.passes.opts.local
+    let apply = choose_pass(mut e.passes, p, id, "local", enabled, true)
+    if e.passes.opts.explain { e.passes.report.push("inline scalar expression at its use\n") }
+    apply
+}
+
+// Write into the final output buffer, not a new string per subtree. Keep the
+// source grouping even for associative operators: overflow is observable.
+priv fn emit_scalar(mut e: Emitter, p: Program, id: u64) {
+    let start = e.out.len()
+    match p.nodes[id].expr {
+        .Integer(n) => e.out.push("${n}i64"),
+        .Float(n) => e.out.push(n),
+        .Boolean(b) => e.out.push("$b"),
+        .Read(slot) => e.out.push("v$slot"),
+        .ArgCount => e.out.push("argv.len().to_i64()"),
+        .Not(arg) => {
+            e.out.push("(!")
+            emit_scalar(mut e, p, arg)
+            e.out.push(")")
+        },
+        .Binary(op, a, b) => {
+            e.out.push("(")
+            emit_scalar(mut e, p, a)
+            e.out.push(" ${infix_symbol(op)} ")
+            emit_scalar(mut e, p, b)
+            e.out.push(")")
+        },
+        .Branch(c, yes, no) => {
+            e.out.push("(if ")
+            emit_scalar(mut e, p, c)
+            e.out.push(" { ")
+            emit_scalar(mut e, p, yes)
+            e.out.push(" } else { ")
+            emit_scalar(mut e, p, no)
+            e.out.push(" })")
+        },
+        _ => assert false,
+    }
+    record_scalar(mut e, id, start)
+}
+
+priv fn record_scalar(mut e: Emitter, id: u64, start: u64) {
+    if e.passes.opts.explain { e.direct.insert(id, (start, e.out.len())) }
+}
+
+priv fn scalar_preview(mut e: Emitter, id: u64, start: u64) {
+    if !e.passes.opts.visual { return }
+    e.passes.report.push("    #$id → ")
+    e.passes.report.push(e.out[start..])
+    e.passes.report.push("\n")
+}
+
+priv fn scalar_line(mut e: Emitter, p: Program, id: u64, prefix: str, suffix: str) -> bool {
+    if !direct_scalar(mut e, p, id) { return false }
+    emitter_indent(mut e)
+    e.out.push(prefix)
+    let start = e.out.len()
+    emit_scalar(mut e, p, id)
+    scalar_preview(mut e, id, start)
+    e.out.push(suffix)
+    e.out.push("\n")
+    true
+}
+
+// A tail expression needs no result slot, even when its children have
+// effects. Keep calls and potentially trapping left operands in Ruby order.
+priv fn scalar_tail(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) -> bool {
+    if !(types[id] is .Int | .Float | .Bool) || e.output.guarded || !e.wide.slots.is_empty() { return false }
+    if e.passes.facts[id].scalar_depth != 0 { return scalar_line(mut e, p, id, "", "") }
+    if p.nodes[id].expr is .Branch(c, yes, no) {
+        let enabled = e.passes.opts.local
+        let apply = choose_pass(mut e.passes, p, id, "local", enabled, true)
+        if e.passes.opts.explain { e.passes.report.push("return branch arms directly\n") }
+        if !apply { return false }
+        emitter_branch(mut e, p, types, id, c, yes, no, "if ")
+        return true
+    }
+    let .Binary(op, a, b) = p.nodes[id].expr else { return false }
+    if op is .Div | .Mod | .Left | .Right || !(types[a] is .Int | .Float | .Bool) ||
+            types[a] != types[b] || binary_type(op, types[a], types[b]) != types[id] { return false }
+    let enabled = e.passes.opts.local
+    let apply = choose_pass(mut e.passes, p, id, "local", enabled, true)
+    if e.passes.opts.explain { e.passes.report.push("return scalar result after ordered operands\n") }
+    if !apply { return false }
+    let left = e.passes.facts[a].scalar_depth == 1
+    let right = e.passes.facts[b].scalar_depth != 0
+    if !left { emitter_expr(mut e, p, types, a) }
+    if !right { emitter_expr(mut e, p, types, b) }
+    emitter_indent(mut e)
+    let start = e.out.len()
+    if left { emit_scalar(mut e, p, a) } else { e.out.push("t$a") }
+    e.out.push(" ${infix_symbol(op)} ")
+    if right { emit_scalar(mut e, p, b) } else { e.out.push("t$b") }
+    record_scalar(mut e, id, start)
+    scalar_preview(mut e, id, start)
+    e.out.push("\n")
+    true
+}
+
+priv fn emit_condition(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, prefix: str, suffix: str) {
+    if types[id] == .Bool && scalar_line(mut e, p, id, prefix, suffix) { return }
+    emitter_expr(mut e, p, types, id)
+    emitter_line(mut e, "$prefix${truth(types, id)}$suffix")
+}
+
+// Positional arguments can stay in place only if the entire list is direct.
+// Otherwise materialize them in Ruby order before reordering keywords.
+priv fn scalar_arguments(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, f: u64, args: Vec<u64>) -> bool {
+    if args.is_empty() || !p.functions[f].keywords.is_empty() || e.output.guarded || !e.wide.slots.is_empty() { return false }
+    let useful = false
+    for i in 0..args.len() {
+        let arg = args[i]
+        if e.passes.facts[arg].scalar_depth == 0 || types[arg] != types[p.functions[f].params[i]] { return false }
+        if !(p.nodes[arg].expr is .Integer(_)) { useful = true }
+    }
+    if !useful { return false }
+    let enabled = e.passes.opts.local
+    let apply = choose_pass(mut e.passes, p, id, "local", enabled, true)
+    if e.passes.opts.explain { e.passes.report.push("inline scalar arguments in source order\n") }
+    apply
+}

@@ -3,6 +3,23 @@ namespace hgb
 @derive(Copy)
 priv struct RubyBlock { alternate: u64, last: u64 }
 
+// The interpreter accepts one statement guard per line. Report each outcome
+// once per loaded file, in first-observed order, without logging Ruby values.
+priv fn observe_branch(mut file: RubyFile, at: Token, taken: bool, alternate: bool) needs { std.sys.Stdio } {
+    if file.observed.is_empty() { file.observed = Vec.filled(file.lines.len(), 0u8) }
+    let line = at.line - 1
+    let bit: u8 = if taken { 1 } else { 2 }
+    if (file.observed[line] & bit) != 0 { return }
+    file.observed[line] |= bit
+    let keyword = match at.kind {
+        .If => "if", .While => "while", .Until => "until",
+        _ => "unless", // The runtime lexer leaves unless as a name.
+    }
+    let outcome = if taken { "taken" } else { "skipped" }
+    let other = if !alternate { "" } else if taken { " else skipped" } else { " else taken" }
+    std.sys.Stdio.eprintln("observed branch ${file.path}:${at.line}:${at.column} $keyword $outcome$other")
+}
+
 // Locate matching ends before running the selected body. Match keywords on
 // statement boundaries, not substring occurrences such as `return x if y`.
 priv fn opens_block(line: str) -> bool {
@@ -65,20 +82,22 @@ priv fn method_symbol(mut p: Parser) -> str fails { CompileError } {
     ruby_message(mut p)?
 }
 
-priv fn defined_guard(vm: RubyVm, mut p: Parser, owner: u64) -> bool fails { CompileError } {
+priv fn defined_guard(mut vm: RubyVm, mut p: Parser, owner: u64) -> bool needs { std.sys.Stdio } fails { CompileError } {
     let at = token_peek(p)
     if ruby_message(mut p)? != "unless" || ruby_message(mut p)? != "method_defined?" { fail diagnostic(at, "unsupported method guard") }
     let _ = token_expect(mut p, .Open, "expected '('")?
     let name = method_symbol(mut p)?
     let _ = token_expect(mut p, .Close, "expected ')'")?
-    ruby_lookup(vm, owner, "#", name) is .Some(_)
+    let skip = ruby_lookup(vm, owner, "#", name) is .Some(_)
+    if vm.features.trace { observe_branch(mut vm.files[vm.file], at, !skip, false) }
+    skip
 }
 
-priv fn ruby_alias(mut vm: RubyVm, mut p: Parser, owner: u64, at: Token) fails { CompileError } {
+priv fn ruby_alias(mut vm: RubyVm, mut p: Parser, owner: u64, at: Token) needs { std.sys.Stdio } fails { CompileError } {
     let target = method_symbol(mut p)?
     if ruby_word(p, at) == "alias_method" { let _ = token_expect(mut p, .Comma, "expected ','")? }
     let source = method_symbol(mut p)?
-    if token_peek(p).kind != .Eof && defined_guard(vm, mut p, owner)? { return }
+    if token_peek(p).kind != .Eof && defined_guard(mut vm, mut p, owner)? { return }
     let .Some(id) = ruby_lookup(vm, owner, "#", source) else { fail diagnostic(at, "cannot alias undefined method '$source'") }
     ruby_install_method(mut vm, "$owner#$target", id)
 }

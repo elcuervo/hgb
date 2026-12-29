@@ -1,0 +1,22 @@
+namespace hgb
+
+test "checked scalar trees preserve grouping and expose their actual Blood span" {
+    let source = "def price(n)\n  n - (n - 3)\nend\nputs price(4)"
+    let view = inspect(source, true)
+    assert view.error.is_empty()
+    let call = view.nodes[view.nodes.len() - 1]
+    let .Some(body) = call.target else { assert false; return }
+    let .Some(span) = view.nodes[body].direct else { assert false; return }
+    let (first, last) = span
+    assert view.blood[first..last] == "(v0 - (v0 - 3i64))"
+    assert view.inlined == 5 && view.changes.contains("inline scalar expression")
+    let baseline = inspect_with(source, true, PassOptions { local: false })
+    assert baseline.inlined == 0 && baseline.blood.len() > view.blood.len()
+}
+
+test "promoted locals and observable calls keep conversion and evaluation boundaries" {
+    let view = inspect("def log(n)\n puts n\n n\nend\nx = 1\nx = 1.5\nputs x\nputs log(1) + log(2)", true)
+    assert view.error.is_empty() && view.blood.contains(".to_f64()")
+    let sum = view.nodes[view.nodes.len() - 1]
+    assert sum.direct.is_none() && view.nodes[sum.inputs[0]].direct.is_none() && view.nodes[sum.inputs[1]].direct.is_none()
+}

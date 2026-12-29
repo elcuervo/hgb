@@ -1,10 +1,10 @@
 namespace viewer
 
 @derive(Copy, Eq)
-priv enum Input { File, Fib, Arrays, Loop, Math }
+priv enum Input { File, Fib, Arrays, Loop, Math, Failure }
 
 @derive(Copy, Eq)
-priv enum Stage { Tokens, Tree, Types, Blood, Model, Graph }
+priv enum Stage { Tokens, Tree, Types, Blood, Model, Graph, Proof, Passes }
 
 @derive(Copy, Eq)
 priv enum Msg {
@@ -26,6 +26,18 @@ priv struct State {
 priv fn source_text(input: Input, file: str) -> view str from { file } {
     match input {
         .File => file,
+        .Failure => """
+#: (Integer) -> Integer
+def price(n)
+  if 2 * 3 < 7
+    n * 7
+  else
+    "free"
+  end
+end
+
+puts price(3)
+""",
         .Math => "puts 1 + 2 * 2\nputs (1 + 2) * 2\nputs 7 % 3 + 4\n",
         .Fib => """
 def fib(n)
@@ -75,6 +87,7 @@ priv fn initial(path: str, move source: str) -> State {
     let graph = graph_for(snapshot.nodes)
     State {
         filename: move filename, file: move source, input, graph: move graph,
+        stage: if snapshot.error.is_empty() { .Graph } else { .Proof },
         snapshot: move snapshot, proof: hgb.model_report(), lab: new_lab(),
     }
 }
@@ -86,6 +99,8 @@ priv fn output(s: State) -> view str {
         .Types => s.snapshot.types,
         .Blood => s.snapshot.blood,
         .Model => s.proof,
+        .Proof => s.snapshot.proof,
+        .Passes => s.snapshot.changes,
         .Graph => s.snapshot.tree,
     }
 }
@@ -97,6 +112,7 @@ priv fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.input = input
             s.snapshot = hgb.inspect(source_text(input, s.file), true)
             s.graph = graph_for(s.snapshot.nodes)
+            if !s.snapshot.error.is_empty() { s.stage = .Proof }
         },
         .Show(stage) => s.stage = stage,
         .Focus(id) => {
@@ -122,12 +138,13 @@ priv fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
     }
 }
 
-priv const CANVAS: u32 = 0x0D0E11
-priv const PANEL: u32 = 0x17191E
-priv const EDGE: u32 = 0x30333B
-priv const INK: u32 = 0xF2F3F6
-priv const MUTED: u32 = 0xADB3C1
-priv const ACCENT: u32 = 0xA2BCFF
+priv const CANVAS: u32 = 0x080506
+priv const PANEL: u32 = 0x100A0A
+priv const EDGE: u32 = 0x462821
+priv const INK: u32 = 0xFFEEDC
+priv const MUTED: u32 = 0xC4ACA2
+priv const ACCENT: u32 = 0xFF392B
+priv const CORAL: u32 = 0xFF877A
 
 priv fn rgb(color: u32) -> ui.Color { ui.Color.from_rgb(color, 1.0) }
 
@@ -137,62 +154,62 @@ priv fn type_style(mut v: ui.View<Msg>, size: f32, face: u8, color: u32) -> ui.S
 
 priv fn choice(mut v: ui.View<Msg>, label: str, width: ui.Sizing, chosen: bool, msg: Msg) {
     let style = v.style(ui.Style {
-        font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center)
-        pad: ui.Insets.xy(10.0, 5.0)
-        radius: 7.0
-        color: .Some(rgb(if chosen { ACCENT } else { MUTED }))
-        bg: .Some(if chosen { rgb(EDGE) } else { ui.Color.clear() })
-        border: .Some(rgb(0x454955))
-        border_w: if chosen { 1.0 } else { 0.0 }
-        hover_color: .Some(rgb(INK))
-        hover_bg: .Some(rgb(0x292C34))
-        pressed_bg: .Some(rgb(0x383D49))
+        font: ui.Font.aligned(13.0, ui.FACE_MONO, .Center)
+        pad: ui.Insets.xy(8.0, 5.0)
+        color: .Some(rgb(if chosen { CANVAS } else { MUTED }))
+        bg: .Some(if chosen { rgb(ACCENT) } else { ui.Color.clear() })
+        hover_color: .Some(rgb(if chosen { CANVAS } else { INK }))
+        hover_bg: .Some(rgb(if chosen { INK } else { EDGE }))
+        pressed_bg: .Some(rgb(CORAL))
     })
     v.button_box(label, label, width, .Fixed(32.0), style, msg)
 }
 
 priv fn toolbar(s: State, mut v: ui.View<Msg>, width: f32) {
-    let well = v.style(ui.Style { radius: 10.0, bg: .Some(rgb(PANEL)), pad: ui.Insets.all(3.0) })
-    let caption = type_style(mut v, 14.0, ui.FACE_MEDIUM, MUTED)
+    let well = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.all(3.0) })
+    let caption = type_style(mut v, 12.0, ui.FACE_MONO, MUTED)
     v.row("toolbar", ui.Box.row(12.0)) { mut v =>
-        if width >= 520.0 {
-            let brand = type_style(mut v, 24.0, ui.FACE_BOLD, INK)
+        if width >= 570.0 {
+            let brand = type_style(mut v, 32.0, ui.FACE_BOLD, ACCENT)
             v.text("brand", "hgb", brand)
-            if width >= 680.0 { v.text("name", "Compiler explorer", caption) }
+            if width >= 780.0 { v.text("name", "COMPILER EXPLORER", caption) }
             v.space()
         }
         if s.stage == .Model {
             v.text("scope", "Independent of the source file", caption)
         } else {
-            if width >= 760.0 { v.text("input", "Source", caption) }
+            if width >= 860.0 { v.text("input", "SOURCE", caption) }
             v.row("samples", ui.Box { w: .Hug, gap: 2.0, style: well }) { mut v =>
                 if !s.filename.is_empty() { choice(mut v, "File", .Hug, s.input == .File, .Select(.File)) }
                 choice(mut v, "Fibonacci", .Hug, s.input == .Fib, .Select(.Fib))
                 choice(mut v, "Arrays", .Hug, s.input == .Arrays, .Select(.Arrays))
                 choice(mut v, "Loop", .Hug, s.input == .Loop, .Select(.Loop))
                 choice(mut v, "Math", .Hug, s.input == .Math, .Select(.Math))
+                choice(mut v, "Failure", .Hug, s.input == .Failure, .Select(.Failure))
             }
         }
     }
     v.row("stages", ui.Box { style: well, gap: 3.0 }) { mut v =>
-        let wide = width >= 720.0
+        let wide = width >= 960.0
         choice(mut v, if wide { "1   Tokens" } else { "Tokens" }, .Fill, s.stage == .Tokens, .Show(.Tokens))
-        choice(mut v, if wide { "2   Syntax tree" } else { "Tree" }, .Fill, s.stage == .Tree, .Show(.Tree))
+        choice(mut v, if wide { "2   Tree" } else { "Tree" }, .Fill, s.stage == .Tree, .Show(.Tree))
         choice(mut v, if wide { "3   Types" } else { "Types" }, .Fill, s.stage == .Types, .Show(.Types))
         choice(mut v, if wide { "4   Blood" } else { "Blood" }, .Fill, s.stage == .Blood, .Show(.Blood))
         v.rect("split", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(EDGE)) }) })
         choice(mut v, if wide { "5   Model lab" } else { "Model" }, .Fill, s.stage == .Model, .Show(.Model))
         choice(mut v, if wide { "6   Graph" } else { "Graph" }, .Fill, s.stage == .Graph, .Show(.Graph))
+        choice(mut v, if wide { "7   Proof" } else { "Proof" }, .Fill, s.stage == .Proof, .Show(.Proof))
+        choice(mut v, if wide { "8   Passes" } else { "Passes" }, .Fill, s.stage == .Passes, .Show(.Passes))
     }
 }
 
 // Keep the gutter beside its logical line even when the code wraps. Borrow each
 // line from the current snapshot rather than splitting it into owned strings.
 priv fn listing(s: State, mut v: ui.View<Msg>, text: str, numbered: bool) {
-    let code = type_style(mut v, 14.0, ui.FACE_MONO, 0xE3E6ED)
-    let signature = type_style(mut v, 14.0, ui.FACE_MONO, ACCENT)
+    let code = type_style(mut v, 14.0, ui.FACE_MONO, INK)
+    let signature = type_style(mut v, 14.0, ui.FACE_MONO, CORAL)
     let gutter = v.style(ui.Style {
-        font: ui.Font.aligned(14.0, ui.FACE_MONO, .Right), color: .Some(rgb(0x858D9F))
+        font: ui.Font.aligned(14.0, ui.FACE_MONO, .Right), color: .Some(rgb(0xA98D82))
     })
     let at: u64 = 0
     let n: u64 = 0
@@ -209,24 +226,26 @@ priv fn listing(s: State, mut v: ui.View<Msg>, text: str, numbered: bool) {
                     let active = s.snapshot.nodes[s.graph.focus].line == n
                     let style = v.style(ui.Style {
                         font: ui.Font.aligned(14.0, ui.FACE_MONO, .Left)
-                        color: .Some(rgb(if active { MINT } else { 0xE3E6ED }))
-                        bg: .Some(rgb(if active { 0x183630 } else { PANEL }))
-                        hover_bg: .Some(rgb(EDGE)), radius: 4.0, pad: ui.Insets.xy(0.0, 1.0)
+                        color: .Some(rgb(if active { CORAL } else { INK }))
+                        bg: .Some(rgb(if active { 0x381510 } else { PANEL }))
+                        hover_bg: .Some(rgb(EDGE)), pad: ui.Insets.xy(0.0, 1.0)
                     })
                     v.button_box("code", line, .Fill, .Hug, style, .Focus(id))
                 } else {
-                    v.text_box("code", line, .Fill, .Hug, if highlight { signature } else { code })
+                    let failed = s.snapshot.error_line == n && s.stage != .Blood
+                    v.text_box("code", line, .Fill, .Hug, if highlight || failed { signature } else { code })
                 }
             }
         } else {
-            v.item_styled(n, line, code)
+            let emphasis = line.starts_with("Type check") || line.contains("excluded") || line.contains("apply #")
+            v.item_styled(n, line, if emphasis { signature } else { code })
         }
     }
 }
 
 priv fn panel_style(mut v: ui.View<Msg>) -> ui.StyleId {
     v.style(ui.Style {
-        bg: .Some(rgb(PANEL)), radius: 12.0, clip_children: true
+        bg: .Some(rgb(PANEL)), clip_children: true
         border: .Some(rgb(EDGE)), border_w: 1.0
     })
 }
@@ -255,7 +274,7 @@ priv fn pane(s: State, mut v: ui.View<Msg>, key: str, width: ui.Sizing, name: st
 priv fn filename(s: State) -> view str {
     match s.input {
         .File => s.filename, .Fib => "fib.rb", .Arrays => "arrays.rb", .Loop => "loop.rb",
-        .Math => "math.rb",
+        .Math => "math.rb", .Failure => "price.rb",
     }
 }
 
@@ -264,6 +283,7 @@ priv fn panels(s: State, mut v: ui.View<Msg>, left: ui.Sizing) {
     let title = match s.stage {
         .Tokens => "Token stream", .Tree => "Parsed nodes", .Types => "Inferred types",
         .Blood => "Generated Blood", .Model => "Finite model results",
+        .Proof => "Paths & types", .Passes => "AOT decisions",
         .Graph => { draw_graph(s, mut v); return },
     }
     pane(s, mut v, "result", .Fill, title, "", output(s), s.stage == .Blood)
@@ -279,13 +299,15 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(.Char('4'), ui.Mods {}, .Show(.Blood))
         v.key(.Char('5'), ui.Mods {}, .Show(.Model))
         v.key(.Char('6'), ui.Mods {}, .Show(.Graph))
+        v.key(.Char('7'), ui.Mods {}, .Show(.Proof))
+        v.key(.Char('8'), ui.Mods {}, .Show(.Passes))
         toolbar(s, mut v, width)
         if s.stage != .Model && !s.snapshot.error.is_empty() {
             let error = v.style(ui.Style {
-                font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(rgb(0xFFB6B2))
-                bg: .Some(rgb(0x382024)), pad: ui.Insets.xy(16.0, 10.0), radius: 8.0
+                font: ui.Font.sized(14.0, ui.FACE_MONO), color: .Some(rgb(CORAL))
+                bg: .Some(rgb(0x381510)), pad: ui.Insets.xy(16.0, 10.0)
             })
-            v.text_box("error", "Compiler error   ${s.snapshot.error}", .Fill, .Hug, error)
+            v.text_box("error", "${filename(s)}:${s.snapshot.error}", .Fill, .Hug, error)
         }
         if s.stage == .Model {
             draw_lab(s, mut v)
@@ -300,18 +322,20 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
             .Types => "Each method has one concrete signature across all calls.",
             .Blood => "This view shows the generated source without running the program.",
             .Model => "The proof covers the finite arithmetic grammar, not your Ruby file.",
-            .Graph => "Select a source line or a connected node to follow the expression.",
+            .Graph => "Select a Ruby line or a node to inspect its inputs and generated code.",
+            .Proof => "Static analysis only. Observe trusted code with hgb run FILE.rb --runtime blood --trace.",
+            .Passes => "Compare with --passes none. Inline counts are source nodes, not heap allocations.",
         }
         let hint = type_style(mut v, 13.0, ui.FACE_REGULAR, MUTED)
         v.row("footer", ui.Box.row(12.0)) { mut v =>
             v.text_box("note", note, .Fill, .Hug, hint)
-            if width >= 800.0 { v.text("keys", "Press 1–6 to switch views", hint) }
+            if width >= 800.0 { v.text("keys", "1–8   /   Switch views", hint) }
         }
     }
 }
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: hgb-viewer [FILE.rb] [--stage tokens|tree|types|blood|model|graph] [--png PATH]")
+    std.sys.Stdio.eprintln("usage: hgb-viewer [FILE.rb] [--stage tokens|tree|types|blood|model|graph|proof|passes] [--png PATH]")
     2
 }
 
@@ -332,7 +356,8 @@ pub fn main() -> u8 {
                     i += 1
                     stage = .Some(match args[i] {
                         "tokens" => Stage.Tokens, "tree" => Stage.Tree, "types" => Stage.Types,
-                        "blood" => Stage.Blood, "model" => Stage.Model, "graph" => Stage.Graph, _ => return usage(),
+                        "blood" => Stage.Blood, "model" => Stage.Model, "graph" => Stage.Graph,
+                        "proof" => Stage.Proof, "passes" => Stage.Passes, _ => return usage(),
                     })
                 },
                 "--png" if png.is_none() && i + 1 < args.len() => {

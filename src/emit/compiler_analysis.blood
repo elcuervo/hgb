@@ -381,9 +381,7 @@ priv fn emitter_loop_test(mut e: Emitter, p: Program, types: Vec<Type>, conditio
     emitter_line(mut e, "while true {")
     e.depth += 1
     if reclaim { emitter_line(mut e, "collections.strings.truncate(strings$condition)") }
-    emitter_expr(mut e, p, types, condition)
-    let stop = if until { "" } else { "!" }
-    emitter_line(mut e, "if $stop${truth(types, condition)} { break }")
+    emit_condition(mut e, p, types, condition, if until { "if " } else { "if !" }, " { break }")
 }
 
 // Run the first cycle in order, so even a short final cycle sees exactly

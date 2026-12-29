@@ -9,4 +9,13 @@ test "inspect exposes completed stages and rejects invalid input after earlier s
     assert !invalid.error.is_empty()
     assert !invalid.tokens.is_empty()
     assert invalid.tree.is_empty() && invalid.blood.is_empty()
+    assert invalid.proof.contains("unavailable") && !invalid.proof.contains("Type check failed")
+}
+
+test "proof keeps excluded paths and pinpoints the rejected Ruby value" {
+    let source = "#: (Integer) -> Integer\ndef price(n)\n  if 2 * 3 < 7\n    n * 7\n  else\n    'free'\n  end\nend\nputs price(3)"
+    let view = inspection(source, false, true, PassOptions {})
+    assert view.proof.contains("6 < 7 is truthy") && view.proof.contains("excluded")
+    assert view.error_line == 6 && view.proof.contains("Integer and String")
+    assert view.proof.contains("    'free'\n    ^") && view.blood.is_empty()
 }

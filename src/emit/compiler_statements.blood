@@ -111,6 +111,7 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                     else { emitter_line(mut e, "let v$id = array_filled(count$count.to_u64(), ${optional(types, fill)})") }
                     continue
                 }
+                if scalar_line(mut e, p, id, "let v$id = ", "") { continue }
                 emitter_expr(mut e, p, types, id)
                 // A loop-carried binding can be wider than its initializer.
                 let initial = expression_type(p, types, id)
@@ -181,9 +182,11 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                         continue
                     }
                 }
-                emitter_expr(mut e, p, types, value)
-                if wide_slot(e.wide, slot) { emitter_line(mut e, "v$slot = ${wide_convert(e.wide, value)}") }
-                else { emitter_line(mut e, "v$slot = ${converted(types, slot, value)}") }
+                if types[slot] != types[value] || !scalar_line(mut e, p, value, "v$slot = ", "") {
+                    emitter_expr(mut e, p, types, value)
+                    if wide_slot(e.wide, slot) { emitter_line(mut e, "v$slot = ${wide_convert(e.wide, value)}") }
+                    else { emitter_line(mut e, "v$slot = ${converted(types, slot, value)}") }
+                }
                 rebind(mut e.passes, slot, types[slot])
             },
             .If(condition, inverted) => {
@@ -191,10 +194,8 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                     skip = at + 5
                     continue
                 }
-                emitter_expr(mut e, p, types, condition)
+                emit_condition(mut e, p, types, condition, if inverted { "if !" } else { "if " }, " {")
                 invalidate(mut e.passes)
-                let neg = if inverted { "!" } else { "" }
-                emitter_line(mut e, "if $neg${truth(types, condition)} {")
                 e.depth += 1
             },
             .Else => {
@@ -594,6 +595,7 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
             },
             .Exit(.None) => emitter_line(mut e, if nullable_ref(e.result) { "return std.u64.MAX" } else { "return .None" }),
             .Exit(.Some(id)) => {
+                if e.result == types[id] && scalar_line(mut e, p, id, "return ", "") { continue }
                 emitter_expr(mut e, p, types, id)
                 if e.result == Type.Poly {
                     let value = tagged(types[id], "t$id", false)
@@ -605,6 +607,7 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                 else { emitter_line(mut e, "return t$id") }
             },
             .PrintRaw(id) => {
+                if (types[id] is .Int | .Bool) && scalar_line(mut e, p, id, "std.sys.Stdio.write_out(std.text.show(", "))?") { continue }
                 emitter_expr(mut e, p, types, id)
                 let text = match types[id] {
                     .Buffer => "buffers[t$id].data", .Text => "t$id", .Float => "float_text(t$id)",

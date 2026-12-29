@@ -124,7 +124,7 @@ priv fn ruby_default(mut p: Parser) -> str fails { CompileError } {
     ruby_word(p, literal)
 }
 
-priv fn ruby_define(mut vm: RubyVm, mut p: Parser, scope: RubyScope, limit: u64) -> u64 fails { CompileError } {
+priv fn ruby_define(mut vm: RubyVm, mut p: Parser, scope: RubyScope, limit: u64) -> u64 needs { std.sys.Stdio } fails { CompileError } {
     let owner = scope.owner
     let singleton = token_peek(p).kind == .Name && ruby_word(p, token_peek(p)) == "self"
     if singleton { p.pos += 1; let _ = token_expect(mut p, .Dot, "expected self.method")? }
@@ -183,7 +183,7 @@ priv fn ruby_define(mut vm: RubyVm, mut p: Parser, scope: RubyScope, limit: u64)
     if close.starts_with("end unless ") {
         let guard = ruby_line(vm.files[vm.file].lines[end].clone(), end + 1)?
         guard.pos = 1
-        let skip = defined_guard(vm, mut guard, owner)?
+        let skip = defined_guard(mut vm, mut guard, owner)?
         let _ = token_expect(mut guard, .Eof, "unexpected definition guard")?
         if skip { return end + 1 }
     }
@@ -287,8 +287,9 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
                 let condition = ruby_expr(mut vm, mut p, scope, 1)?
                 let _ = token_take(mut p, .Do)
                 if token_peek(p).kind != .Eof { fail diagnostic(token_peek(p), "unexpected loop syntax") }
-                let truth = !(condition is .Nil | .Bool(false))
-                if truth != (at.kind == .While) { break }
+                let taken = !(condition is .Nil | .Bool(false)) == (at.kind == .While)
+                if vm.features.trace && (first || !taken) { observe_branch(mut vm.files[file], at, taken, false) }
+                if !taken { break }
                 let value = ruby_execute(mut vm, file, i, block.last, mut scope)?
                 if scope.returned { result = value; break }
                 record_iterations(mut vm, scope, 1)
@@ -303,8 +304,9 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
             p.pos += 1
             let condition = ruby_expr(mut vm, mut p, scope, 1)?
             let branch = ruby_block(vm.files[file], i, end, at)?
-            let truth = !(condition is .Nil | .Bool(false))
-            if truth == (at.kind == .If) {
+            let taken = !(condition is .Nil | .Bool(false)) == (at.kind == .If)
+            if vm.features.trace { observe_branch(mut vm.files[file], at, taken, branch.alternate < branch.last) }
+            if taken {
                 result = ruby_execute(mut vm, file, i, branch.alternate, mut scope)?
             } else if branch.alternate < branch.last {
                 result = ruby_execute(mut vm, file, branch.alternate + 1, branch.last, mut scope)?
@@ -373,7 +375,9 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
                 let guard = p.pos - 1
                 let condition = ruby_expr(mut vm, mut p, scope, 1)?
                 let _ = token_expect(mut p, .Eof, "unsupported guard")?
-                if condition is .Bool(false) | .Nil { continue }
+                let taken = !(condition is .Nil | .Bool(false))
+                if vm.features.trace { observe_branch(mut vm.files[file], p.tokens[guard], taken, false) }
+                if !taken { continue }
                 p.pos = saved
                 p.tokens[guard].kind = .Eof
             }
@@ -387,9 +391,11 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
                 p.pos = j + 1
                 let condition = ruby_expr(mut vm, mut p, scope, 1)?
                 let _ = token_expect(mut p, .Eof, "unsupported guard")?
+                let taken = !(condition is .Nil | .Bool(false))
+                if vm.features.trace { observe_branch(mut vm.files[file], p.tokens[j], taken, false) }
                 p.pos = 0
                 p.tokens[j].kind = .Eof
-                if condition is .Nil | .Bool(false) { p.tokens[0].kind = .Eof }
+                if !taken { p.tokens[0].kind = .Eof }
                 break
             }
             if token_peek(p).kind == .Eof { result = .Nil; continue }

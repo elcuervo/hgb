@@ -42,6 +42,23 @@ test "graph follows branch operands and recursive calls without expanding foreve
     assert s.snapshot.nodes[s.graph.focus].folded == .Some(6)
 }
 
+test "proof distinguishes failed source from later successful pass decisions" {
+    let s = initial("", "")
+    let w = ui.Scene.open<Msg>(512, 1120.0, 740.0)
+    defer w.close()
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let samples = ui.key("root").child("toolbar").child("samples")
+    w.input_with(mut s, .Activate(samples.child("Failure")), draw, scene_on)
+    assert s.stage == .Proof && output(s).contains("excluded") && output(s).contains("Integer and String")
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate(samples.child("Math")), draw, scene_on)
+    assert output(s).contains("Type check passed") && s.snapshot.error.is_empty()
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .Char('8') }, draw, scene_on)
+    assert s.stage == .Passes && output(s).contains("inline scalar expression") && s.snapshot.folded == 6
+}
+
 test "wide arrays page through siblings and Back restores the selected page" {
     let s = initial("a.rb", "puts [1, 2, 3, 4]")
     let w = ui.Scene.open<Msg>(512, 1120.0, 740.0)

@@ -7,7 +7,7 @@ priv enum Value { Nil, Bool(bool), Int(i64), Text(u64), Path(u64), Version(u64),
 priv struct RubySet { entries: Map<str, bool> = Map.new(), frozen: bool = false }
 priv struct Keyword { name: str, value: Value }
 priv struct NamedParam { name: str, default_expr: str }
-priv struct RubyFile { path: str, lines: Vec<str> }
+priv struct RubyFile { path: str, lines: Vec<str>, observed: Vec<u8> = [] }
 priv struct RubySpace { name: str, is_class: bool, outer: u64, base: u64 = 0, extensions: Vec<u64> = [], includes: Vec<u64> = [] }
 priv struct RubyObject { klass: u64, fields: Map<str, Value> = Map.new(), frozen: bool = false, locked: bool = false }
 priv struct RubyScope {

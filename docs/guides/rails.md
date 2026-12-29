@@ -9,7 +9,7 @@ GEM_HOME=/absolute/path/to/gems ./hgb rails path/to/app --runtime blood --trace
 ./hgb run path/to/entry.rb --runtime blood
 ```
 
-This mode **interprets** a subset of Ruby in the Blood executable. It uses no Ruby, Prism, JVM or subprocess, and does not build a server or AOT-compile the app. It executes trusted source, starting at `config/environment.rb` for `rails`, and checks `Rails.application.initialized?` if the entry returns. `--trace` reports files and native libraries to stderr. Unsupported execution stops with a diagnostic and call stack; there is no VM fallback.
+This mode **interprets** a subset of Ruby in the Blood executable. It uses no Ruby, Prism, JVM or subprocess, and does not build a server or AOT-compile the app. It executes trusted source, starting at `config/environment.rb` for `rails`, and checks `Rails.application.initialized?` if the entry returns. `--trace` reports files, native libraries and [observed branch outcomes](compiler-inspection.md#is-a-path-impossible-or-just-unobserved) to stderr. Unsupported execution stops with a diagnostic and call stack; there is no VM fallback.
 
 Try `./hgb run bench/programs/loop.rb --runtime blood` or `./hgb run bench/programs/arrays.rb --runtime blood`. After the first iteration, eligible `while` and `until` loops reuse decoded operations instead of parsing each statement again. Checked sums and modular recurrences can skip iterations while preserving the final counter and profile counts. Loops with calls or branches still use the ordinary evaluator.
 

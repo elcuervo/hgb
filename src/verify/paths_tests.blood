@@ -1,0 +1,46 @@
+namespace hgb
+
+priv fn ruby_paths(move source: str) -> str fails { CompileError } {
+    let p = parse(move source)?
+    fold(mut p)?
+    path_report(p)
+}
+
+test "folded comparisons exclude nested tests and zero remains truthy" {
+    let report = ruby_paths("if 1 + 2 * 3 <= 6\n  puts ARGV[0] ? 1 : 2\nelse\n  puts 0 ? 3 : 4\nend\nunless nil\n  puts 5\nend")?
+    assert report.contains("1:14  main  if: then excluded, else possible (7 <= 6 is falsy)")
+    assert report.contains("branch: truthy excluded, falsy excluded (test unreachable")
+    assert report.contains("branch: truthy possible, falsy excluded (integer 0 is truthy)")
+    assert report.contains("unless: else excluded, then possible (nil is falsy)")
+    assert report.contains("5 of 8 outcomes excluded")
+}
+
+test "a short circuit can determine its enclosing test without knowing the left operand" {
+    let report = ruby_paths("x = ARGV[0]\nif x && false\n  puts 1\nend\nputs true || (x ? 2 : 3)")?
+    assert report.contains("&&: rhs possible, skip possible (unknown test)")
+    assert report.contains("if: then excluded, else possible (short-circuit result is falsy)")
+    assert report.contains("||: skip possible, rhs excluded")
+    assert report.contains("branch: truthy excluded, falsy excluded")
+}
+
+test "break can bypass an excluded loop exit but next cannot" {
+    let report = ruby_paths("until false\n  break\nend\nwhile true\n  next\n  puts 0 ? 1 : 2\nend\nputs 3 if true")?
+    assert report.contains("until: exit excluded, body possible")
+    assert report.contains("while: body possible, exit excluded")
+    assert report.contains("branch: truthy excluded, falsy excluded")
+    assert report.contains("if: then excluded, else excluded")
+}
+
+test "method exits do not cut off independent roots or assume argument types" {
+    let report = ruby_paths("def pick(x)\n  return 1 if 0\n  puts x ? 2 : 3\n  x\nend\nputs ARGV[0] ? 4 : 5")?
+    assert report.contains("def pick  if: then possible, else excluded")
+    assert report.contains("def pick  branch: truthy excluded, falsy excluded")
+    assert report.contains("main  branch: truthy possible, falsy possible (unknown test)")
+}
+
+test "a partial walk cannot certify an absent outcome" {
+    let p = parse("puts ARGV[0] ? 1 : 2")?
+    fold(mut p)?
+    let report = path_evidence(p, .{ max_states: .Some(1) })
+    assert report.contains("Bounded") && !report.contains("excluded")
+}

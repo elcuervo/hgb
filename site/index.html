@@ -225,6 +225,38 @@ hgb fib.rb -o fib
               </p>
             </div>
             <div>
+              <h3>Proof</h3>
+              <a href="viewer/proof.png"
+                ><img
+                  loading="lazy"
+                  src="viewer/proof.png"
+                  width="1120"
+                  height="740"
+                  alt="Blood verify allows both outcomes of n less than 2. The type check passes."
+              /></a>
+              <p>
+                The model starts each method independently, so both outcomes
+                are possible. Run <code>hgb --proof FILE.rb</code> to see
+                excluded paths and type errors without running Ruby.
+              </p>
+            </div>
+            <div>
+              <h3>Passes</h3>
+              <a href="viewer/passes.png"
+                ><img
+                  loading="lazy"
+                  src="viewer/passes.png"
+                  width="1120"
+                  height="740"
+                  alt="AOT decisions for Fibonacci, including the bounded recurrence and inlined scalar arguments."
+              /></a>
+              <p>
+                Follow each decision back to Ruby. The compiler emits
+                <code>n - 1</code> and <code>n - 2</code> directly in the
+                recursive calls instead of naming every intermediate result.
+              </p>
+            </div>
+            <div>
               <h3>Model lab</h3>
               <a href="viewer/model.png"
                 ><img

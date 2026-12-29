@@ -1,18 +1,24 @@
 namespace hgb
 
-priv fn binary(op: Operator, a: str, b: str) -> str {
-    let symbol = match op {
+priv fn infix_symbol(op: Operator) -> str {
+    match op {
         .Plus => "+", .Minus => "-", .Star => "*",
         .BitAnd => "&", .BitOr => "|", .BitXor => "^",
-        .Left => return "integer_shift($a, $b, true)",
-        .Right => return "integer_shift($a, $b, false)",
         .Lt => "<", .Le => "<=", .Gt => ">", .Ge => ">=", .Eq => "==", .Ne => "!=",
+        _ => { assert false; "" },
+    }
+}
+
+priv fn binary(op: Operator, a: str, b: str) -> str {
+    match op {
+        .Left => "integer_shift($a, $b, true)",
+        .Right => "integer_shift($a, $b, false)",
         // Blood's div_floor checks zero and MIN / -1. Unlike division,
         // Ruby's remainder for MIN % -1 fits i64 and must not trap.
-        .Div => return "$a.div_floor($b)",
-        .Mod => return "if $b == -1 { 0i64 } else { $a.rem_floor($b) }",
+        .Div => "$a.div_floor($b)",
+        .Mod => "if $b == -1 { 0i64 } else { $a.rem_floor($b) }",
+        _ => "$a ${infix_symbol(op)} $b",
     }
-    "$a $symbol $b"
 }
 
 priv const QUOTIENT_LIMIT: i64 = 1073741824

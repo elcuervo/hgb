@@ -1,8 +1,6 @@
 namespace viewer
 
-priv const MINT: u32 = 0x72E5BB
-priv const GOLD: u32 = 0xF5C67D
-priv const ROSE: u32 = 0xFF9DAB
+priv const GOLD: u32 = 0xFFBA80
 
 priv struct Graph {
     lines: Map<u64, u64> = Map.new()
@@ -32,7 +30,7 @@ priv fn centered(mut v: ui.View<Msg>, size: f32, color: u32) -> ui.StyleId {
 
 priv fn tile(mut v: ui.View<Msg>, color: u32, size: f32) -> ui.StyleId {
     v.style(ui.Style {
-        radius: 9.0, border: .Some(ui.Color.from_rgb(color, 0.52)), border_w: 1.0
+        border: .Some(ui.Color.from_rgb(color, 0.62)), border_w: 1.0
         font: ui.Font.aligned(size, ui.FACE_MONO, .Center)
         color: .Some(rgb(color)), bg: .Some(ui.Color.from_rgb(color, 0.085))
         hover_bg: .Some(ui.Color.from_rgb(color, 0.18))
@@ -49,7 +47,7 @@ priv fn wire(mut c: ui.canvas.Ctx, x: f32, end: f32, height: f32, color: u32) {
 }
 
 priv fn branch_color(i: u64) -> u32 {
-    match i { 0 => ACCENT, 1 => MINT, _ => GOLD }
+    match i { 0 => CORAL, 1 => INK, _ => GOLD }
 }
 
 priv fn input_role(node: hgb.Expression, i: u64) -> str {
@@ -99,7 +97,10 @@ priv fn children(s: State, mut v: ui.View<Msg>, node: hgb.Expression, width: f32
                 v.col("node", ui.Box { pad: ui.Insets.xy(5.0, 0.0), gap: 7.0 }) { mut v =>
                     v.text_box("role", input_role(node, start + i), .Fill, .Hug, centered(mut v, 12.0, color))
                     v.button_box("go", "#$id  ${child.label}", .Fill, .Hug, tile(mut v, color, 14.0), .Focus(id))
-                    v.text_box("type", type_label(child), .Fill, .Hug, centered(mut v, 12.0, MUTED))
+                    let meta = centered(mut v, 12.0, MUTED)
+                    if child.direct.is_some() {
+                        v.text_box("type", "${type_label(child)}  /  inline", .Fill, .Hug, meta)
+                    } else { v.text_box("type", type_label(child), .Fill, .Hug, meta) }
                 }
                 let n = child.inputs.len()
                 if n > 0 && n <= 3 && span >= 132.0 {
@@ -134,7 +135,7 @@ priv fn draw_graph(s: State, mut v: ui.View<Msg>) {
             v.space()
             if !s.graph.history.is_empty() { choice(mut v, "Back", .Hug, true, .Back) }
             if s.graph.focus != s.graph.home { choice(mut v, "Home", .Hug, false, .Home) }
-            v.text("count", "${nodes.len()} nodes", meta)
+            v.text("count", "${nodes.len()} nodes  /  ${s.snapshot.folded} folded  /  ${s.snapshot.inlined} inline", meta)
         }
         v.rect("divider", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(rgb(EDGE)) }) })
         v.scroll("flow", ui.Box { h: .Fill, pad: ui.Insets.all(20.0) }) { mut v =>
@@ -151,8 +152,8 @@ priv fn draw_graph(s: State, mut v: ui.View<Msg>) {
                 v.spacer("top", .Fill, .Fixed(22.0))
                 v.row("focus", ui.Box {}) { mut v =>
                     v.space()
-                    v.col("root", ui.Box { w: .Fixed(width * 0.55), style: tile(mut v, MINT, 15.0), gap: 5.0 }) { mut v =>
-                        v.text_box("expr", "#$id   ${node.label}", .Fill, .Hug, centered(mut v, 19.0, MINT))
+                    v.col("root", ui.Box { w: .Fixed(width * 0.55), style: tile(mut v, ACCENT, 15.0), gap: 5.0 }) { mut v =>
+                        v.text_box("expr", "#$id   ${node.label}", .Fill, .Hug, centered(mut v, 19.0, CORAL))
                         v.text_box("type", type_label(node), .Fill, .Hug, centered(mut v, 12.0, INK))
                     }
                     v.space()
@@ -171,12 +172,20 @@ priv fn draw_graph(s: State, mut v: ui.View<Msg>) {
                         if last < count { choice(mut v, "More", .Hug, true, .Page(last)) }
                     }
                 }
+                if node.direct is .Some(span) {
+                    let (first, last) = span
+                    let code = s.snapshot.blood[first..last]
+                    v.text_box("lowering", "INLINE   /   $code", .Fill, .Hug, centered(mut v, 14.0, CORAL))
+                    v.spacer("after", .Fill, .Fixed(12.0))
+                }
                 if node.target is .Some(target) {
                     let what = if node.label.ends_with("()") { "method result" } else { "binding" }
                     v.button_box("target", "Follow $what  →  #$target", .Fill, .Hug, tile(mut v, GOLD, 14.0), .Focus(target))
                 } else if node.folded is .Some(value) {
                     v.text_box("fold", "Constant folding   →   $value", .Fill, .Hug, centered(mut v, 16.0, GOLD))
-                } else if node.inputs.is_empty() {
+                } else if node.label == "if" {
+                    v.button_box("paths", "Inspect branch evidence  →  Proof", .Fill, .Hug, tile(mut v, CORAL, 14.0), .Show(.Proof))
+                } else if node.inputs.is_empty() && node.direct.is_none() {
                     v.text_box("leaf", "Leaf expression  ·  no operands", .Fill, .Hug, centered(mut v, 13.0, MUTED))
                 }
             }

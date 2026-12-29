@@ -73,10 +73,10 @@ python3 -m http.server 8000 --directory site
 
 Visit `http://localhost:8000/`. The ignored `site/wasm` link points to the compiled [loop example](../bench/programs/loop.rb), its JavaScript binding and the WASI command. Rebuild it after changing the compiler or the example. The rest of the page works without the modules.
 
-To refresh the compiler tour on Apple Silicon macOS, export all six views of the same sample:
+To refresh the compiler tour on Apple Silicon macOS, export all eight views of the same sample:
 
 ```sh
-for stage in graph tokens tree types blood model; do
+for stage in graph tokens tree types blood proof passes model; do
   nix run .#viewer -- site/viewer/fib.rb --stage "$stage" --png "site/viewer/$stage.png"
 done
 ```

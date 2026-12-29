@@ -1,0 +1,283 @@
+namespace hgb
+
+// A state is a control point, not an execution history. Each arm gets its
+// own point even if the two arms immediately rejoin. State zero is a stop.
+@derive(Copy)
+priv struct PathEdges { yes: u64, no: u64 }
+
+@derive(Copy)
+priv enum PathKind { If, Unless, While, Until, Branch, And, Or, Argument }
+
+priv struct PathSite { at: Token, kind: PathKind, condition: u64, scope: u64, arms: PathEdges }
+
+priv struct PathModel {
+    states: Vec<PathEdges> = [PathEdges { yes: 0, no: 0 }]
+    roots: Vec<u64> = []
+    sites: Vec<PathSite> = []
+}
+
+impl verify.Model<u64, bool> for PathModel {
+    fn init(m: Self, mut out: Vec<u64>) {
+        for root in m.roots { out.push(root) }
+    }
+
+    fn actions(m: Self, s: u64, mut out: Vec<bool>) {
+        if s == 0 { return }
+        out.push(true)
+        if m.states[s].yes != m.states[s].no { out.push(false) }
+    }
+
+    fn step(m: Self, s: u64, a: bool) -> Option<u64> {
+        .Some(if a { m.states[s].yes } else { m.states[s].no })
+    }
+}
+
+priv fn path_to(next: u64) -> PathEdges { PathEdges { yes: next, no: next } }
+
+priv fn path_state(mut m: PathModel, edges: PathEdges) -> u64 {
+    let id = m.states.len()
+    m.states.push(edges)
+    id
+}
+
+priv fn path_site(mut m: PathModel, at: Token, kind: PathKind, condition: u64, yes: u64, no: u64) -> PathEdges {
+    let arms = PathEdges { yes: path_state(mut m, path_to(yes)), no: path_state(mut m, path_to(no)) }
+    m.sites.push(PathSite { at, kind, condition, scope: m.roots.len(), arms })
+    arms
+}
+
+// Reads are deliberately opaque: the binding may have been overwritten.
+priv fn path_truth(p: Program, id: u64) -> Option<bool> {
+    match p.nodes[id].expr {
+        .Nil => .Some(false),
+        .Boolean(b) => .Some(b),
+        .Integer(_) | .Float(_) | .Text(_) | .Template(_, _) | .Array(_) | .ArrayConstant(_) |
+        .Filled(_, _) | .Generate(_, _, _) | .MapRange(_, _, _, _, _) | .Builtin("hash", _) |
+        .ArgCount | .ArgInt(_, _) | .Builtin("Integer", _) => .Some(true),
+        .IsNil(value) => match p.nodes[value].expr {
+            .Nil => .Some(true),
+            .Integer(_) | .Float(_) | .Text(_) | .Boolean(_) | .Array(_) | .ArrayConstant(_) => .Some(false),
+            _ => .None,
+        },
+        .Binary(op, a, b) => {
+            let .Integer(x) = p.nodes[a].expr else { return .None }
+            let .Integer(y) = p.nodes[b].expr else { return .None }
+            match op {
+                .Eq => .Some(x == y), .Ne => .Some(x != y), .Lt => .Some(x < y),
+                .Le => .Some(x <= y), .Gt => .Some(x > y), .Ge => .Some(x >= y),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn path_value(mut m: PathModel, p: Program, id: u64, next: u64) -> u64 {
+    path_expr(mut m, p, id, path_to(next))
+}
+
+// Lower backwards from the continuations for a truthy and a falsy result.
+// This preserves the result of a nested conditional or short circuit even
+// when its own test is unknown. Ordinary operands only contribute control
+// effects. Iterate down left spines rather than recursing on long chains.
+priv fn path_expr(mut m: PathModel, p: Program, root: u64, targets: PathEdges) -> u64 {
+    let id = root
+    let dest = targets
+    loop {
+        let at = p.nodes[id].at
+        match p.nodes[id].expr {
+            .Not(arg) => { dest = PathEdges { yes: dest.no, no: dest.yes }; id = arg; continue },
+            .Branch(c, a, b) => {
+                let yes = path_expr(mut m, p, a, dest)
+                let no = path_expr(mut m, p, b, dest)
+                dest = path_site(mut m, at, .Branch, c, yes, no)
+                id = c
+                continue
+            },
+            .Logical(and_op, a, b) => {
+                let rhs = path_expr(mut m, p, b, dest)
+                dest = if and_op { path_site(mut m, at, .And, a, rhs, dest.no) }
+                    else { path_site(mut m, at, .Or, a, dest.yes, rhs) }
+                id = a
+                continue
+            },
+            .Builtin("let", args) => {
+                let body = path_expr(mut m, p, args[1], dest)
+                dest = path_to(body)
+                id = args[0]
+                continue
+            },
+            _ => {},
+        }
+        let next = if dest.yes == dest.no { dest.yes }
+            else if path_truth(p, id) is .Some(b) { if b { dest.yes } else { dest.no } }
+            else { path_state(mut m, dest) }
+        match p.nodes[id].expr {
+            .ArgInt(index, fallback) => return path_argument(mut m, p, id, index, fallback, next),
+            .Builtin("Integer", args) => return path_argument(mut m, p, id, args[0], args[1], next),
+            // References to a stored handle are not re-evaluations of its initializer.
+            .Builtin("constant", _) | .Builtin("file_close", _) | .Builtin("file_more", _) | .Builtin("file_line", _) => return next,
+            .Builtin("file_puts", args) => return path_value(mut m, p, args[1], next),
+            .Call(_, args) | .New(_, args) | .Send(_, args) | .Builtin(_, args) | .Array(args) | .Template(_, args) => {
+                let i = args.len()
+                while i > 0 { i -= 1; next = path_value(mut m, p, args[i], next) }
+                return next
+            },
+            .Binary(_, a, b) | .Index(a, b) | .Filled(a, b) | .Generate(a, _, b) => {
+                next = path_value(mut m, p, b, next)
+                id = a
+            },
+            .MapRange(a, b, _, _, body) => {
+                next = path_value(mut m, p, body, next)
+                next = path_value(mut m, p, b, next)
+                id = a
+            },
+            .IsNil(arg) | .IsA(arg, _) | .Dup(arg) | .Arg(arg) | .Length(arg) | .SetField(_, _, arg) => id = arg,
+            _ => return next,
+        }
+        dest = path_to(next)
+    }
+}
+
+// The parser specializes ARGV conversions, including the implicit zero
+// fallback of ARGV[i].to_i. The argument's presence is not known statically.
+priv fn path_argument(mut m: PathModel, p: Program, id: u64, index: u64, fallback: u64, next: u64) -> u64 {
+    let rhs = path_value(mut m, p, fallback, next)
+    let arms = path_site(mut m, p.nodes[id].at, .Argument, id, next, rhs)
+    let guard = path_state(mut m, arms)
+    path_value(mut m, p, index, guard)
+}
+
+@derive(Copy)
+priv struct PathIf { after: u64, alternative: u64 }
+
+@derive(Copy)
+priv struct PathLoop { after: u64, header: u64 }
+
+// Statements are flat and balanced by the parser. When scanning backwards
+// the loop condition is not known yet, so reserve a point for its back edge.
+priv fn path_scope(mut m: PathModel, p: Program, stmts: Vec<Statement>, tail: u64) {
+    let next = tail
+    let branches: Vec<PathIf> = []
+    let loops: Vec<PathLoop> = []
+    let i = stmts.len()
+    while i > 0 {
+        i -= 1
+        match stmts[i] {
+            .EndIf => branches.push(PathIf { after: next, alternative: next }),
+            .Else => {
+                let j = branches.len() - 1
+                branches[j].alternative = next
+                next = branches[j].after
+            },
+            .If(c, inverted) => {
+                let other = branches[branches.len() - 1].alternative
+                let _ = branches.try_pop()
+                let at = p.nodes[c].at
+                let arms = if inverted { path_site(mut m, at, .Unless, c, other, next) }
+                    else { path_site(mut m, at, .If, c, next, other) }
+                next = path_expr(mut m, p, c, arms)
+            },
+            .EndLoop => {
+                let header = path_state(mut m, path_to(0))
+                loops.push(PathLoop { after: next, header })
+                next = header
+            },
+            .While(c, until) => {
+                let frame = loops[loops.len() - 1]
+                let _ = loops.try_pop()
+                let at = p.nodes[c].at
+                let arms = if until { path_site(mut m, at, .Until, c, frame.after, next) }
+                    else { path_site(mut m, at, .While, c, next, frame.after) }
+                next = path_expr(mut m, p, c, arms)
+                m.states[frame.header] = path_to(next)
+            },
+            .Break => next = loops[loops.len() - 1].after,
+            .Next => next = loops[loops.len() - 1].header,
+            .Exit(.None) => next = 0,
+            .Exit(.Some(id)) | .Raise(id) => next = path_value(mut m, p, id, 0),
+            .Write(_, index, _, value) => {
+                next = path_value(mut m, p, value, next)
+                next = path_value(mut m, p, index, next)
+            },
+            .Bind(id) | .Store(_, id) | .Print(.Some(id)) | .PrintRaw(id) | .Debug(id) | .Putc(id) |
+            .Evaluate(id) | .Push(_, id) => next = path_value(mut m, p, id, next),
+            .Print(.None) => {},
+        }
+    }
+    m.roots.push(next)
+}
+
+priv fn path_labels(kind: PathKind) -> (str, str, str) {
+    match kind {
+        .If => ("if", "then", "else"), .Unless => ("unless", "else", "then"),
+        .While => ("while", "body", "exit"), .Until => ("until", "exit", "body"),
+        .Branch => ("branch", "truthy", "falsy"), .And => ("&&", "rhs", "skip"),
+        .Or => ("||", "skip", "rhs"), .Argument => ("ARGV", "present", "fallback"),
+    }
+}
+
+priv fn path_reason(p: Program, id: u64, yes: bool, no: bool) -> str {
+    if !yes && !no { return "test unreachable by prior control flow" }
+    if yes && no { return "unknown test" }
+    let value = match p.nodes[id].expr {
+        .Nil => "nil", .Boolean(b) => "$b", .Integer(n) => "integer $n", .Float(_) => "float",
+        .Text(_) | .Template(_, _) => "string", .Builtin("hash", _) => "hash",
+        .ArgCount | .ArgInt(_, _) | .Builtin("Integer", _) => "integer result",
+        .IsNil(_) => "nil? result", .Not(_) => "negation", .Logical(_, _, _) => "short-circuit result",
+        .Branch(_, _, _) | .Builtin("let", _) => "expression result",
+        .Binary(op, a, b) => {
+            if p.nodes[a].expr is .Integer(x) && p.nodes[b].expr is .Integer(y) { "$x ${infix_symbol(op)} $y" }
+            else { "comparison" }
+        },
+        _ => "array",
+    }
+    if yes { "$value is truthy" } else { "$value is falsy" }
+}
+
+priv fn path_evidence(p: Program, options: verify.ExploreOptions) -> str {
+    let m = PathModel {}
+    path_scope(mut m, p, p.main, 0)
+    for f in p.functions {
+        let body = path_value(mut m, p, f.body, 0)
+        path_scope(mut m, p, f.statements, body)
+    }
+    if m.sites.is_empty() { return "No conditional sites in the folded program." }
+    m.sites.sort_by(|a, b| std.Ord.cmp(a.at.start, b.at.start))
+    let spec = verify.spec<PathModel, u64, bool>(move m)
+    let run = spec.try_explore(options)
+    match run.verdict {
+        .Proved { .. } => {},
+        .Bounded { reason, .. } => {
+            let limit = if reason is .MaxStates { "state" } else { "depth" }
+            return "Bounded: Blood verify reached the $limit limit; no exclusions proved.\n"
+        },
+        .Unknown { detail, .. } | .Violated { detail, .. } => return "Unknown: Blood verify: $detail\n",
+        .Sampled { .. } => return "Unknown: Blood verify search was not exhaustive.\n",
+    }
+    let reached = Vec.filled(spec.model.states.len(), false)
+    for i in 0..run.space.states_len() {
+        if run.space.get_cloned(i) is .Some(s) { reached[s] = true }
+    }
+    let out = "Blood verify   /   exhaustive finite reachability\nStates: ${run.space.states_len()}   /   Transitions: ${run.space.generated_edges()}\n\n"
+    let excluded: u64 = 0
+    for site in spec.model.sites {
+        let yes = reached[site.arms.yes]
+        let no = reached[site.arms.no]
+        let (kind, a, b) = path_labels(site.kind)
+        let left = if yes { "possible" } else { excluded += 1; "excluded" }
+        let right = if no { "possible" } else { excluded += 1; "excluded" }
+        out.push("${site.at.line}:${site.at.column}  ")
+        if site.scope == 0 { out.push("main") }
+        else { out.push("def ${p.functions[site.scope - 1].name}") }
+        out.push("  $kind: $a $left, $b $right (${path_reason(p, site.condition, yes, no)})\n")
+    }
+    out.push("$excluded of ${2 * spec.model.sites.len()} outcomes excluded.\n\n")
+    out.push("Each method and main are independent entry points.\nCalls may return, blocks may run, unknown tests allow both outcomes.\n")
+    out.push("Possible means the model allows it, not that Ruby ran it.")
+    out
+}
+
+priv fn path_report(p: Program) -> str {
+    path_evidence(p, .{ name: "folded Ruby paths" })
+}

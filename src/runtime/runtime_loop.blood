@@ -172,7 +172,7 @@ priv fn decode_loop(file: RubyFile, mut guard: Parser, scope: RubyScope, start: 
     move plan
 }
 
-priv fn run_instruction(mut vm: RubyVm, mut regs: Vec<Value>, mut children: Vec<RubyLoop>, inst: RubyInstruction) -> u64 fails { CompileError } {
+priv fn run_instruction(mut vm: RubyVm, mut regs: Vec<Value>, mut children: Vec<RubyLoop>, inst: RubyInstruction) -> u64 needs { std.sys.Stdio } fails { CompileError } {
     let dst = inst.dst
     match inst.op {
         .Binary(op, a, b) => regs[dst] = ruby_operation(mut vm, regs[a], regs[b], op, inst.at)?,
@@ -182,7 +182,7 @@ priv fn run_instruction(mut vm: RubyVm, mut regs: Vec<Value>, mut children: Vec<
             vm.stack.push(caller)
             vm.line = inst.at.line
             for link in children[id].links { children[id].values[link.child] = regs[link.parent] }
-            let count = run_register_loop(mut vm, mut children[id])?
+            let count = run_register_loop(mut vm, mut children[id], inst.at)?
             for link in children[id].links { regs[link.parent] = children[id].values[link.child] }
             vm.line = caller.line
             let _ = vm.stack.try_pop()
@@ -202,8 +202,15 @@ priv fn run_instruction(mut vm: RubyVm, mut regs: Vec<Value>, mut children: Vec<
     0
 }
 
-priv fn run_register_loop(mut vm: RubyVm, mut plan: RubyLoop) -> u64 fails { CompileError } {
-    if plan.children.is_empty() && reduce_loop(mut plan) is .Some(n) { return n }
+priv fn run_register_loop(mut vm: RubyVm, mut plan: RubyLoop, at: Token) -> u64 needs { std.sys.Stdio } fails { CompileError } {
+    if plan.children.is_empty() && reduce_loop(mut plan) is .Some(n) {
+        // A nested loop may have had zero trips on the interpreted pass.
+        if vm.features.trace {
+            if n > 0 { observe_branch(mut vm.files[vm.file], at, true, false) }
+            observe_branch(mut vm.files[vm.file], at, false, false)
+        }
+        return n
+    }
     let count: u64 = 0
     loop {
         for pc in 0..plan.code.len() {
@@ -214,15 +221,19 @@ priv fn run_register_loop(mut vm: RubyVm, mut plan: RubyLoop) -> u64 fails { Com
                     fail move err
                 },
             }
-            if pc + 1 == plan.header && (plan.values[inst.dst] is .Nil | .Bool(false)) != plan.until { return count }
+            if pc + 1 == plan.header {
+                let taken = (plan.values[inst.dst] is .Nil | .Bool(false)) == plan.until
+                if vm.features.trace && (count == 0 || !taken) { observe_branch(mut vm.files[vm.file], at, taken, false) }
+                if !taken { return count }
+            }
         }
         count += 1
     }
 }
 
-priv fn run_hot_loop(mut vm: RubyVm, mut scope: RubyScope, mut guard: Parser, start: u64, end: u64) -> bool fails { CompileError } {
+priv fn run_hot_loop(mut vm: RubyVm, mut scope: RubyScope, mut guard: Parser, start: u64, end: u64) -> bool needs { std.sys.Stdio } fails { CompileError } {
     let .Ok(plan) = try decode_loop(vm.files[vm.file], mut guard, scope, start, end, vm.stack.len()) else { return false }
-    let count = run_register_loop(mut vm, mut plan)?
+    let count = run_register_loop(mut vm, mut plan, guard.tokens[0])?
     for binding in plan.writes { scope.locals.insert(binding.name.clone(), plan.values[binding.slot]) }
     record_iterations(mut vm, scope, count)
     true

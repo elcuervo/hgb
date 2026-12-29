@@ -13,6 +13,7 @@ priv struct PassOptions {
     arena: bool = true
     limit: u64 = 18446744073709551615
     explain: bool = false
+    visual: bool = false
 }
 
 priv fn pass_selection(names: str) -> Option<PassOptions> {
@@ -75,7 +76,9 @@ priv fn choose_pass(mut s: Passes, p: Program, id: u64, pass: str, enabled: bool
         let key = "$pass:$id"
         if valid { s.decisions.push(key.clone()) }
         let action = if !valid { "reject" } else if apply { "apply #${s.count}" } else { "disabled #${s.count}" }
-        s.report.push("$key ${t.line}:${t.column} bytes ${t.start}..${t.end} $action ")
+        if s.opts.visual {
+            s.report.push("$action   /   $pass   /   ${t.line}:${t.column}   /   node #$id\n")
+        } else { s.report.push("$key ${t.line}:${t.column} bytes ${t.start}..${t.end} $action ") }
     }
     apply
 }

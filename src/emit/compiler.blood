@@ -71,6 +71,7 @@ priv fn array_index(len: u64, i: i64) -> u64 {
 
 priv struct Emitter {
     out: str = "namespace program\n\n"
+    direct: Map<u64, (u64, u64)> = Map.new()
     arrays: bool
     floats: bool = false
     buffers: bool = false
@@ -155,9 +156,12 @@ priv fn emitter_call(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, f: u
             break
         }
     }
-    for arg in args {
-        if p.nodes[arg].expr is .Integer(_) || (borrow && types[arg] == .Text && p.nodes[arg].expr is .Read(_)) { continue }
-        emitter_expr(mut e, p, types, arg)
+    let direct = !writer && !borrow && scalar_arguments(mut e, p, types, id, f, args)
+    if !direct {
+        for arg in args {
+            if p.nodes[arg].expr is .Integer(_) || (borrow && types[arg] == .Text && p.nodes[arg].expr is .Read(_)) { continue }
+            emitter_expr(mut e, p, types, arg)
+        }
     }
     invalidate(mut e.passes)
     emitter_indent(mut e)
@@ -175,6 +179,12 @@ priv fn emitter_call(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, f: u
     if p.global_count > 0 { e.out.push("mut globals, ") }
     for i in 0..args.len() {
         if i > 0 { e.out.push(", ") }
+        if direct {
+            let start = e.out.len()
+            emit_scalar(mut e, p, args[i])
+            scalar_preview(mut e, args[i], start)
+            continue
+        }
         let .Some(arg) = argument_at(p, f, args, i) else { assert false; return }
         let target = types[p.functions[f].params[i]]
         if borrow && types[arg] == .Text && p.nodes[arg].expr is .Read(slot) {

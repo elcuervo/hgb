@@ -423,28 +423,36 @@ priv fn emitter_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
         },
         .Call(f, args) => emitter_call(mut e, p, types, id, f, args),
         .Branch(condition, yes, no) => {
-            emitter_expr(mut e, p, types, condition)
-            emitter_line(mut e, "let t$id: ${emitter_storage(e, types[id])} = if ${truth(types, condition)} {")
-            e.depth += 1
-            emitter_expr(mut e, p, types, yes)
-            emitter_line(mut e, converted(types, id, yes))
-            e.depth -= 1
-            emitter_line(mut e, "} else {")
-            e.depth += 1
-            emitter_expr(mut e, p, types, no)
-            if types[no] is .Part(_) && types[id] == .Buffer { emitter_line(mut e, "text_repeat(mut buffers, part_text(t$no), 1, false)") }
-            else if types[no] is .Part(_) && types[id] == .Text { emitter_line(mut e, "part_text(t$no)") }
-            else { emitter_line(mut e, converted(types, id, no)) }
-            e.depth -= 1
-            emitter_line(mut e, "}")
+            let prefix = "let t$id: ${emitter_storage(e, types[id])} = if "
+            emitter_branch(mut e, p, types, id, condition, yes, no, prefix)
         },
         .Param => {
             if e.sizes.contains(id) { emitter_line(mut e, "let size$id = -1i64") }
-            if (types[id] is .Text | Type.Poly) && !e.passes.facts[id].assigned { return }
+            if direct_param(e, types, id) { return }
             let suffix = if types[id] is .Text | .Entry | Type.Poly { ".clone()" } else { "" }
             emitter_line(mut e, "let v$id = arg$id$suffix")
         },
     }
+}
+
+priv fn emitter_branch(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, condition: u64, yes: u64, no: u64, prefix: str) {
+    emit_condition(mut e, p, types, condition, prefix, " {")
+    e.depth += 1
+    if types[yes] != types[id] || !scalar_tail(mut e, p, types, yes) {
+        emitter_expr(mut e, p, types, yes)
+        emitter_line(mut e, converted(types, id, yes))
+    }
+    e.depth -= 1
+    emitter_line(mut e, "} else {")
+    e.depth += 1
+    if types[no] != types[id] || !scalar_tail(mut e, p, types, no) {
+        emitter_expr(mut e, p, types, no)
+        if types[no] is .Part(_) && types[id] == .Buffer { emitter_line(mut e, "text_repeat(mut buffers, part_text(t$no), 1, false)") }
+        else if types[no] is .Part(_) && types[id] == .Text { emitter_line(mut e, "part_text(t$no)") }
+        else { emitter_line(mut e, converted(types, id, no)) }
+    }
+    e.depth -= 1
+    emitter_line(mut e, "}")
 }
 
 priv fn emitter_argument(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, index: u64, fallback: u64, parse_int: str) {

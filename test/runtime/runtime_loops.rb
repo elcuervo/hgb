@@ -13,12 +13,18 @@ Dir.mktmpdir('hgb-loops') do |dir|
     File.write(entry, source)
     Open3.capture3({ 'PATH' => '' }, hgb, 'run', entry, '--runtime', 'blood', *args)
   end
-  compare = lambda do |source, *args|
+  compare = lambda do |source, *args, branches: nil|
     out, err, status = run.call(source, *args)
     raise err unless status.success? && err.empty?
     want, errors, ref = Open3.capture3(RbConfig.ruby, '--disable-gems', entry)
     raise errors unless ref.success?
     raise "#{want.inspect} != #{out.inspect}" unless want == out
+    next unless branches
+
+    traced, log, result = run.call(source, '--trace')
+    observed = log.lines(chomp: true).grep(/\Aobserved branch /)
+    expected = branches.map { |site| "observed branch #{entry}:#{site}" }
+    raise "#{traced}\n#{log}" unless result.success? && traced == want && observed == expected
   end
 
   compare.call(<<~'RUBY', '--profile-out', profile)
@@ -123,7 +129,9 @@ Dir.mktmpdir('hgb-loops') do |dir|
     puts total
   RUBY
 
-  compare.call(<<~'RUBY', '--profile-out', profile)
+  # The inner loop is skipped at first and only runs in the optimized outer loop.
+  branches = ['3:1 while taken', '5:3 while skipped', '5:3 while taken', '3:1 while skipped']
+  compare.call(<<~'RUBY', '--profile-out', profile, branches: branches)
     i = 0
     total = 7
     while i < 10
@@ -139,6 +147,37 @@ Dir.mktmpdir('hgb-loops') do |dir|
     puts i
   RUBY
   raise 'nested backedges' unless JSON.parse(File.read(profile)).fetch('backedges') == 55
+
+  # Both outcomes can occur in one run. Repeated visits must not flood stderr.
+  branches = [
+    '2:3 unless taken else skipped', '16:1 until taken', '2:3 unless skipped else taken',
+    '5:12 if taken', '7:12 if taken', '5:12 if skipped', '7:12 if skipped',
+    '8:3 if taken else skipped', '8:3 if skipped else taken', '16:1 until skipped', '20:1 while skipped'
+  ]
+  compare.call(<<~'RUBY', branches: branches)
+    def choose(v)
+      unless v
+        return 8
+      else
+        puts 0 if v == 0
+      end
+      return 1 if v < 2
+      if v == 2
+        return 2
+      else
+        return 3
+      end
+    end
+    puts choose(nil)
+    i = 0
+    until i == 100
+      puts choose(i)
+      i += 1
+    end
+    while false
+      puts 99
+    end
+  RUBY
 
   compare.call <<~'RUBY'
     class Steps

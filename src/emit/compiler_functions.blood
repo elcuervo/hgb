@@ -9,12 +9,16 @@ priv fn emitter_print_value(mut e: Emitter, p: Program, types: Vec<Type>, id: u6
         emitter_line(mut e, "if count$count > 0 { puts_repeated(count$count.to_u64(), \"\x24{$text}\\n\")? }")
         return
     }
-    emitter_expr(mut e, p, types, id)
     if types[id] == .Int && !wide_value(e.wide, id) {
         e.output.decimal = true
+        if scalar_line(mut e, p, id, "puts_i64(", ")?") { return }
+        emitter_expr(mut e, p, types, id)
         emitter_line(mut e, "puts_i64(t$id)?")
         return
     }
+    if types[id] == .Bool && scalar_line(mut e, p, id, "std.sys.Stdio.write_out(\"\x24{", "}\\n\")?") { return }
+    if types[id] == .Float && scalar_line(mut e, p, id, "std.sys.Stdio.write_out(\"\x24{float_text(", ")}\\n\")?") { return }
+    emitter_expr(mut e, p, types, id)
     match types[id] {
         .Array => {
             if debug { emitter_line(mut e, "debug_array(arrays[t$id])?") }
@@ -64,6 +68,10 @@ priv fn emitter_print_value(mut e: Emitter, p: Program, types: Vec<Type>, id: u6
     }
 }
 
+priv fn direct_param(e: Emitter, types: Vec<Type>, id: u64) -> bool {
+    !e.passes.facts[id].assigned && !wide_slot(e.wide, id) && (types[id] is .Int | .Float | .Bool | .Text | Type.Poly)
+}
+
 priv fn emitter_functions(mut e: Emitter, p: Program, types: Vec<Type>, export: bool) {
     for index in 0..p.functions.len() {
         let f = p.functions[index]
@@ -86,8 +94,7 @@ priv fn emitter_functions(mut e: Emitter, p: Program, types: Vec<Type>, export: 
         for i in 0..f.params.len() {
             if i > 0 { e.out.push(", ") }
             let id = f.params[i]
-            // Unassigned text and tags can borrow the parameter directly.
-            let prefix = if (types[id] is .Text | Type.Poly) && !e.passes.facts[id].assigned { "v" } else { "arg" }
+            let prefix = if direct_param(e, types, id) { "v" } else { "arg" }
             e.out.push("$prefix$id: ${emitter_storage(e, types[id])}")
         }
         if wide_value(e.wide, f.body) { e.out.push(") -> std.bigint.BigInt") }
@@ -103,15 +110,17 @@ priv fn emitter_functions(mut e: Emitter, p: Program, types: Vec<Type>, export: 
         e.out.push(" {\n")
         e.depth = 1
         if worker is .Some(limit) {
-            let arg = f.params[0]
-            emitter_line(mut e, "if arg$arg >= 0 && arg$arg <= $limit { return bounded$index(arg$arg) }")
+            let id = f.params[0]
+            let arg = if direct_param(e, types, id) { "v$id" } else { "arg$id" }
+            emitter_line(mut e, "if $arg >= 0 && $arg <= $limit { return bounded$index($arg) }")
         }
         e.output.guarded = e.output.leaves.contains(index)
         for param in f.params { emitter_expr(mut e, p, types, param) }
         emitter_statements(mut e, p, types, f.statements)
         if ends_in_raise(f.statements) { e.out.push("}\n\n"); continue }
-        emitter_expr(mut e, p, types, f.body)
         let body = f.body
+        if scalar_tail(mut e, p, types, body) { e.out.push("}\n\n"); continue }
+        emitter_expr(mut e, p, types, body)
         let initial = expression_type(p, types, body)
         if e.result == Type.Poly { emitter_line(mut e, tagged(initial, "t$body", false)) }
         else if e.result == .Maybe && initial == .Int { emitter_line(mut e, ".Some(t$body)") }

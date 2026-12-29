@@ -241,6 +241,33 @@ priv struct SlotFact {
     sign: Sign = .Positive
     identity: u64
     assigned: bool = false
+    scalar_depth: u8 = 0
+}
+
+// Syntax children precede parents. Zero marks a materialization boundary;
+// cap nesting so long Ruby chains don't exceed the target parser's depth.
+// A promoted binding is not interchangeable with its initializer.
+priv fn scalar_depth(p: Program, types: Vec<Type>, facts: Vec<SlotFact>, id: u64) -> u8 {
+    let ty = types[id]
+    if !(ty is .Int | .Bool | .Float) { return 0 }
+    let depth = match p.nodes[id].expr {
+        .Integer(_) | .ArgCount => return if ty == .Int { 1 } else { 0 },
+        .Float(_) | .Boolean(_) => return 1,
+        .Read(slot) => return if types[slot] == ty { 1 } else { 0 },
+        .Not(arg) => if types[arg] == .Bool { facts[arg].scalar_depth } else { return 0 },
+        .Binary(op, a, b) => {
+            if op is .Div | .Mod | .Left | .Right || types[a] != types[b] || binary_type(op, types[a], types[b]) != ty { return 0 }
+            if facts[a].scalar_depth == 0 || facts[b].scalar_depth == 0 { return 0 }
+            std.num.max(facts[a].scalar_depth, facts[b].scalar_depth)
+        },
+        .Branch(c, yes, no) => {
+            if types[c] != .Bool || types[yes] != ty || types[no] != ty { return 0 }
+            if facts[c].scalar_depth == 0 || facts[yes].scalar_depth == 0 || facts[no].scalar_depth == 0 { return 0 }
+            std.num.max(facts[c].scalar_depth, std.num.max(facts[yes].scalar_depth, facts[no].scalar_depth))
+        },
+        _ => return 0,
+    }
+    if depth == 0 || depth >= 32 { 0 } else { depth + 1 }
 }
 
 priv fn widen(a: Sign, b: Sign) -> Sign {
@@ -276,6 +303,8 @@ priv fn slot_facts(p: Program, types: Vec<Type>) -> Vec<SlotFact> {
     collect_stores(p.main, mut stores, mut facts)
     for f in p.functions { collect_stores(f.statements, mut stores, mut facts) }
     for id in 0..p.nodes.len() {
+        let depth = scalar_depth(p, types, facts, id)
+        facts[id].scalar_depth = depth
         if types[id] != .Int { facts[id].sign = .Unknown }
         if (types[id] is .Array | .Floats) && !facts[id].assigned && p.nodes[id].expr is .Read(src) && !facts[src].assigned {
             let root = facts[src].identity

@@ -61,7 +61,7 @@ Only enter trusted code. `hirb` uses hgb's Blood interpreter, not CRuby or the a
 
 ## What you can do
 
-- **[Inspect a program](docs/guides/compiler-inspection.md).** Follow an expression from Ruby syntax to inferred types and generated Blood with `--inspect` or the native viewer.
+- **[Inspect a program](docs/guides/compiler-inspection.md).** Use `hgb --proof FILE.rb` for branch exclusions and type errors, or follow an expression into generated Blood with `--inspect --optimizations` and the native viewer.
 - **[Compare with CRuby](docs/guides/differential-testing.md).** `--diff` runs both versions and compares stdout and stderr byte for byte. Only use it with trusted code.
 - **[Build for other targets](docs/guides/targets.md).** Run programs under WASI or export methods to WebAssembly and shared libraries with JavaScript or C bindings.
 - **[Run a project](docs/guides/ruby-projects.md).** Link multiple Ruby files with `hgb run`.

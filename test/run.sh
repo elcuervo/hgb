@@ -65,7 +65,7 @@ run_group() {
       done
       ;;
     optimizations)
-      for name in affine dense dense_sweep rectangular scalar_updates sparse wide unroll scans text_fast buffers collections arena array_pool; do
+      for name in affine dense dense_sweep rectangular scalar_updates inline sparse wide unroll scans text_fast buffers collections arena array_pool; do
         run_ruby "optimizations/$name.rb" "$HGB_BIN"
       done
       run_ruby "optimizations/sort.rb" "$HGB_BIN" "$ROOT/bench/harnesses/spinel.rb"
