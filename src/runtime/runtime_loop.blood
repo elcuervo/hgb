@@ -11,6 +11,7 @@ priv enum RubyOp {
 
 priv struct RubyInstruction { op: RubyOp, dst: u64, at: Token }
 priv struct RubyBinding { name: str, slot: u64 }
+priv enum MethodInput { Array(u64), Field(str, u64) }
 @derive(Copy)
 priv struct RegisterLink { parent: u64, child: u64 }
 priv struct RubyLoop {
@@ -22,6 +23,8 @@ priv struct RubyLoop {
     code: Vec<RubyInstruction> = []
     header: u64 = 0
     until: bool = false
+    parameters: Option<u64> = .None
+    inputs: Vec<MethodInput> = []
 }
 
 priv fn RubyLoop.reg(mut plan: RubyLoop, value: Value) -> u64 {
@@ -50,8 +53,8 @@ priv fn RubyLoop.local(mut plan: RubyLoop, scope: RubyScope, name: str, at: Toke
     slot
 }
 
-// Array handles here are fixed for the loop. A statement rebinding a list
-// rejects the entire plan. Read the current length and contents on every use.
+// A loop knows which locals hold arrays. A method can guard a parameter
+// (or a local referring to the same register) before executing any code.
 priv fn RubyLoop.operand(mut plan: RubyLoop, mut p: Parser, scope: RubyScope) -> u64 fails { CompileError } {
     let at = token_peek(p)
     if token_take(mut p, .Open) {
@@ -59,24 +62,36 @@ priv fn RubyLoop.operand(mut plan: RubyLoop, mut p: Parser, scope: RubyScope) ->
         let _ = token_expect(mut p, .Close, "expected ')'")?
         return id
     }
-    if token_take(mut p, .Name) {
-        let id = plan.local(scope, ruby_word(p, at), at)?
-        if plan.values[id] is .List(array) {
-            if token_take(mut p, .Dot) {
-                let member = token_expect(mut p, .Name, "expected array method")?
-                if !(ruby_word(p, member) is "length" | "size") { fail diagnostic(member, "not a length") }
-                return plan.emit_op(.Length(array), member)
-            }
-            if token_take(mut p, .LeftBracket) {
-                let index = token_peek(p)
-                let sub = plan.expression(mut p, scope, 1)?
-                let _ = token_expect(mut p, .RightBracket, "expected ']'")?
-                return plan.emit_op(.Read(array, sub), index)
-            }
-        }
-        return id
+    if token_take(mut p, .True) || token_take(mut p, .False) { return plan.reg(.Bool(at.kind == .True)) }
+    if plan.parameters is .Some(_) && token_take(mut p, .Instance) {
+        let field = token_expect(mut p, .Name, "expected an instance variable")?
+        let slot = plan.reg(.Nil)
+        plan.inputs.push(.Field(ruby_word(p, field), slot))
+        return slot
     }
-    let _ = token_take(mut p, .Op(.Minus))
+    if token_take(mut p, .Name) {
+        let name = ruby_word(p, at)
+        if name == "nil" { return plan.reg(.Nil) }
+        let id = plan.local(scope, name, at)?
+        if !(token_peek(p).kind is .Dot | .LeftBracket) { return id }
+        if plan.parameters is .Some(count) && id < count { plan.inputs.push(.Array(id)) }
+        else if !(plan.values[id] is .List(_)) { fail diagnostic(at, "not an array input") }
+        if token_take(mut p, .Dot) {
+            let member = token_expect(mut p, .Name, "expected array method")?
+            if !(ruby_word(p, member) is "length" | "size") { fail diagnostic(member, "not a length") }
+            return plan.emit_op(.Length(id), member)
+        }
+        p.pos += 1
+        let index = token_peek(p)
+        let sub = plan.expression(mut p, scope, 1)?
+        let _ = token_expect(mut p, .RightBracket, "expected ']'")?
+        return plan.emit_op(.Read(id, sub), index)
+    }
+    if token_take(mut p, .Op(.Minus)) && (token_peek(p).kind != .Number || token_peek(p).start != at.end) {
+        let zero = plan.reg(.Int(0))
+        let rhs = plan.expression(mut p, scope, precedence(.Star) + 1)?
+        return plan.emit_op(.Binary(.Minus, zero, rhs), at)
+    }
     let digits = token_expect(mut p, .Number, "expected integer")?
     let n = parse_integer_literal(p.source[at.start..digits.end]) catch {
         std.Malformed { .. } | std.Overflow { .. } => fail diagnostic(at, "integer out of range"),
@@ -116,8 +131,8 @@ priv fn RubyLoop.statement(mut plan: RubyLoop, mut p: Parser, scope: RubyScope) 
     p.pos += 1
     let start = plan.code.len()
     let old = slot
-    if assign.kind is .Update(_) && target is .List(array) && sub is .Some(index) {
-        old = plan.emit_op(.Read(array, index), p.tokens[2])
+    if assign.kind is .Update(_) && target is .List(_) && sub is .Some(index) {
+        old = plan.emit_op(.Read(slot, index), p.tokens[2])
     }
     let rhs = plan.expression(mut p, scope, 1)?
     if assign.kind is .Update(op) { rhs = plan.emit_op(.Binary(op, old, rhs), assign) }
@@ -188,13 +203,17 @@ priv fn run_instruction(mut vm: RubyVm, mut regs: Vec<Value>, mut children: Vec<
             let _ = vm.stack.try_pop()
             return count
         },
-        .Length(id) => regs[dst] = .Int(vm.arrays[id].len().to_i64()),
+        .Length(slot) => {
+            let .List(id) = regs[slot] else { fail diagnostic(inst.at, "expected Array") }
+            regs[dst] = .Int(vm.arrays[id].len().to_i64())
+        },
         .Push(id) => ruby_array_push(mut vm, id, regs[dst], inst.at)?,
         .Write(id, sub) => {
             let .Int(index) = regs[sub] else { fail diagnostic(inst.at, "unsupported method '[]='") }
             ruby_array_store(mut vm, id, index, regs[dst], inst.at)?
         },
-        .Read(id, sub) => {
+        .Read(slot, sub) => {
+            let .List(id) = regs[slot] else { fail diagnostic(inst.at, "expected Array") }
             let .Int(n) = regs[sub] else { fail diagnostic(inst.at, "unsupported method '[]'") }
             regs[dst] = ruby_array_load(vm, id, n)
         },
@@ -243,4 +262,139 @@ priv fn record_iterations(mut vm: RubyVm, scope: RubyScope, count: u64) {
     if !vm.recorder.active { return }
     vm.recorder.data.backedges += count
     if scope.sample is .Some(index) { vm.recorder.data.observations[index].backedges += count }
+}
+
+// One attempt per immutable body, so aliases share code but a new definition
+// starts cold. No instruction can send to Ruby or re-enter this register file.
+priv const METHOD_WARMUP: u64 = 8
+
+priv struct MethodExit {
+    at: Token
+    condition: u64
+    pc: u64
+    result: u64
+    next: u64
+}
+
+priv struct RubyMethodCode {
+    inputs: Vec<MethodInput>
+    values: Vec<Value>
+    code: Vec<RubyInstruction>
+    exits: Vec<MethodExit>
+    result: u64
+}
+
+priv fn decode_method(file: RubyFile, body: RubyMethod) -> RubyMethodCode fails { CompileError } {
+    if body.optional < body.params.len() || !body.named.is_empty() || !body.rest.is_empty() || !body.block.is_empty() {
+        fail CompileError { line: body.start, column: 1, message: "not a fixed positional signature" }
+    }
+    let plan = RubyLoop { parameters: .Some(body.params.len()) }
+    for name in body.params {
+        if ruby_runtime_keyword(name) { fail CompileError { line: body.start, column: 1, message: "runtime keyword" } }
+        let slot = plan.reg(.Nil)
+        plan.slots.insert(name.clone(), slot)
+    }
+    // Unlike a loop, each assignment can bind a fresh register. In particular,
+    // y = x; x += 1 must leave y referring to the original value.
+    let scope = RubyScope {}
+    let exits: Vec<MethodExit> = []
+    let result = plan.reg(.Nil)
+    let cursor = body.start
+    while cursor < body.end {
+        let p = ruby_logical_line(file, mut cursor, body.end)?
+        let at = token_peek(p)
+        if at.kind == .Eof { continue }
+        if token_take(mut p, .Return) {
+            let guard = for j in 1..p.tokens.len() { if p.tokens[j].kind == .If { break j } } else { 0 }
+            if guard == 0 {
+                result = plan.expression(mut p, scope, 1)?
+                let _ = token_expect(mut p, .Eof, "unsupported return")?
+                break
+            }
+            // Evaluate the condition first. A skipped return must not
+            // execute even a single trapping or array-mutating operation.
+            let site = p.tokens[guard]
+            p.pos = guard + 1
+            let condition = plan.expression(mut p, scope, 1)?
+            let _ = token_expect(mut p, .Eof, "unsupported guard")?
+            p.tokens[guard].kind = .Eof
+            p.pos = 1
+            let pc = plan.code.len()
+            let value = plan.expression(mut p, scope, 1)?
+            let _ = token_expect(mut p, .Eof, "unsupported return")?
+            exits.push(MethodExit { at: site, condition, pc, result: value, next: plan.code.len() })
+            continue
+        }
+        if at.kind == .Name && p.tokens[1].kind is .Assign | .Update(_) {
+            let name = ruby_word(p, at)
+            if ruby_runtime_keyword(name) { fail diagnostic(at, "runtime keyword") }
+            let assign = p.tokens[1]
+            p.pos = 2
+            result = plan.expression(mut p, scope, 1)?
+            if assign.kind is .Update(op) {
+                let old = plan.local(scope, name, at)?
+                result = plan.emit_op(.Binary(op, old, result), assign)
+            }
+            plan.slots.insert(move name, result)
+        } else {
+            result = plan.expression(mut p, scope, 1)?
+        }
+        let _ = token_expect(mut p, .Eof, "unsupported statement")?
+    }
+    RubyMethodCode { inputs: move plan.inputs, values: move plan.values, code: move plan.code, exits: move exits, result }
+}
+
+priv fn method_segment(mut vm: RubyVm, mut regs: Vec<Value>, code: Vec<RubyInstruction>, start: u64, end: u64) needs { std.sys.Stdio } fails { CompileError } {
+    let children: Vec<RubyLoop> = []
+    for pc in start..end {
+        let _ = run_instruction(mut vm, mut regs, mut children, code[pc])?
+    }
+}
+
+priv fn execute_method(mut vm: RubyVm, mut plan: RubyMethodCode, file: u64, receiver: Value, args: Vec<Value>) -> Option<Value> needs { std.sys.Stdio } fails { CompileError } {
+    // Complete all guards before the first effect. Binary operations retain
+    // ruby_operation's dynamic type checks, including string + and array <<.
+    for i in 0..args.len() {
+        if args[i] is .Keyword(_) { return .None }
+        plan.values[i] = args[i]
+    }
+    for input in plan.inputs {
+        match input {
+            .Array(slot) => if !(args[slot] is .List(_)) { return .None },
+            .Field(name, slot) => {
+                let .Object(id) = receiver else { return .None }
+                plan.values[slot] = vm.objects[id].fields.lookup(name) ?? .Nil
+            },
+        }
+    }
+    let pc: u64 = 0
+    for exit in plan.exits {
+        method_segment(mut vm, mut plan.values, plan.code, pc, exit.pc)?
+        let taken = !(plan.values[exit.condition] is .Nil | .Bool(false))
+        if vm.features.trace { observe_branch(mut vm.files[file], exit.at, taken, false) }
+        if taken {
+            method_segment(mut vm, mut plan.values, plan.code, exit.pc, exit.next)?
+            return .Some(plan.values[exit.result])
+        }
+        pc = exit.next
+    }
+    method_segment(mut vm, mut plan.values, plan.code, pc, plan.code.len())?
+    .Some(plan.values[plan.result])
+}
+
+priv fn run_hot_method(mut vm: RubyVm, method: u64, receiver: Value, args: Vec<Value>) -> Option<Value> needs { std.sys.Stdio } fails { CompileError } {
+    let .Some(plan) = std.mem.replace(mut vm.bodies[method].hot, .None) else { return .None }
+    let file = vm.bodies[method].file
+    let outcome = try execute_method(mut vm, mut plan, file, receiver, args)
+    vm.bodies[method].hot = .Some(move plan)
+    match move outcome {
+        .Ok(value) => value,
+        .Err(error) => {
+            // A successful leaf call never needs to materialize a frame.
+            vm.stack.push(RubyFrame { file: vm.file, line: vm.line })
+            vm.file = file
+            vm.line = error.line
+            fail move error
+        },
+    }
 }

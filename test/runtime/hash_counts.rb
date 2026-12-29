@@ -160,6 +160,27 @@ Dir.mktmpdir('hgb-hash-counts') do |dir|
       params.keys.each { |k| puts k; puts aliased[k] }
       large = {"a" => "1", "b" => "2", "c" => "3", "d" => "4", "e" => "5"}
       puts large["e"]
+      row = {"id" => 9, "n" => -3}
+      row["n"] += row["id"] * 2
+      row["id"] = row["n"] * 2
+      p row["id"]
+      p row["other"]
+      puts row.length
+      puts row.key?("id")
+      puts row.key?("other")
+      names = {"first" => observed("Ada"), "last" => observed("Lovelace")}
+      saved = names["last"]
+      names["last"] = "Byron"
+      puts names["first"]
+      puts names["last"]
+      puts saved
+      p names["missing"]
+      mixed = {"id" => 42, "state" => "initial"}
+      p mixed["id"]
+      mixed["state"] = 17
+      p mixed["state"]
+      p mixed["absent"]
+      puts mixed.key?("state")
     end
     puts "done"
   RUBY

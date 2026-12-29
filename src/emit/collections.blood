@@ -78,21 +78,40 @@ priv fn strings_write(mut items: Vec<str>, i: i64, move value: str) {
 @inline
 priv fn split_space(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
 
-priv fn split_head(s: str) -> (str, u64) {
+@derive(Copy)
+priv struct SplitSpan { start: u64 = 0, end: u64 = 0 }
+
+@inline
+priv fn split_item(text: str, fields: [SplitSpan], i: i64) -> view str from { text } {
+    let span = fields[array_index(fields.len(), i)]
+    text[span.start..span.end]
+}
+
+// A literal space collapses runs. Other bytes keep interior empty fields
+// but Ruby drops trailing empties, so count only through the last nonempty.
+@inline
+priv fn split_selected(s: str, delim: u8, mask: u64, mut fields: [SplitSpan]) -> u64 {
     let i: u64 = 0
-    while i < s.len() && split_space(s.byte(i)) { i += 1 }
-    let start = i
-    while i < s.len() && !split_space(s.byte(i)) { i += 1 }
-    if start == i { return ("", 0u64) }
-    let first = s[start..i].clone()
-    let n: u64 = 1
+    let n: u64 = 0
+    let count: u64 = 0
     while i < s.len() {
-        while i < s.len() && split_space(s.byte(i)) { i += 1 }
-        if i == s.len() { break }
+        if delim == 32 {
+            while i < s.len() && split_space(s.byte(i)) { i += 1 }
+        }
+        let start = i
+        if delim == 32 {
+            while i < s.len() && !split_space(s.byte(i)) { i += 1 }
+        } else {
+            while i < s.len() && s.byte(i) != delim { i += 1 }
+        }
+        if start < i {
+            if n < fields.len() && (mask & (1u64 << n)) != 0 { fields[n] = SplitSpan { start, end: i } }
+            count = n + 1
+        }
         n += 1
-        while i < s.len() && !split_space(s.byte(i)) { i += 1 }
+        i += 1
     }
-    (move first, n)
+    count
 }
 
 priv fn split_parts(s: str, delim: str) -> Vec<str> {

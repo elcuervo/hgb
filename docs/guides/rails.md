@@ -13,6 +13,8 @@ This mode **interprets** a subset of Ruby in the Blood executable. It uses no Ru
 
 Try `./hgb run bench/programs/loop.rb --runtime blood` or `./hgb run bench/programs/arrays.rb --runtime blood`. After the first iteration, eligible `while` and `until` loops reuse decoded operations instead of parsing each statement again. Checked sums and modular recurrences can skip iterations while preserving the final counter and profile counts. Loops with calls or branches still use the ordinary evaluator.
 
+Repeated sends can reuse a method lookup, including a miss. The interpreter checks the receiver class, dispatch kind and message, still enforces visibility, and invalidates cached lookups when methods or inheritance change. On the eighth call it can translate a fixed-argument method into reusable register instructions for arithmetic, comparisons, field and array reads, and simple returns. This skips parsing and local-name lookup, not execution. Unsupported methods keep using the evaluator; an arithmetic error does not replay the call.
+
 The interpreter supports signed 64-bit integer division, remainder, bitwise operations and shifts, and mutable arrays with `Array.new`, `<<`, `push`, `pop`, `first`, `last`, indexed writes and compound updates. Integer overflow is a diagnostic, not promotion to a larger integer.
 
 Pass script arguments after `--`: `./hgb run app.rb --runtime blood -- 42 'two words'`. The script can read `ARGV` and use `to_i` for decimal input. Profile-built scripts accept the same `-- ARGS...` syntax at execution time. Outside profiling, small pure additive recurrences can use the same checked table as native builds.

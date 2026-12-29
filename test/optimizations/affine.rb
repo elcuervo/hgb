@@ -46,6 +46,24 @@ Dir.mktmpdir('hgb-affine') do |dir|
       x
     end
 
+    def indexed(x, i, limit)
+      while limit > i
+        x = (i + 31 * x) % 65521
+        i += 1
+      end
+      puts i
+      x
+    end
+
+    def predecrement(x, i, limit)
+      until i < limit
+        i -= 1
+        x = (x * 3 + i) % 2305843009213693951
+      end
+      puts i
+      x
+    end
+
     # The second multiplication can overflow. A residue bound is required
     # even when the first checked update succeeds.
     def unsafe(x, i)
@@ -73,7 +91,20 @@ Dir.mktmpdir('hgb-affine') do |dir|
     if mode == 4
       puts unsafe(seed, first)
     end
+    if mode == 5
+      puts indexed(seed, first, last)
+    end
     if mode == 0
+      puts indexed(seed, first, last)
+      puts predecrement(seed, last, first)
+      i = first
+      x = seed
+      while i <= last
+        x = (x + i) % 12
+        i += 1
+      end
+      puts x
+      puts i
       puts advance(first)
       puts advance(last)
       puts forward(seed, first, last)
@@ -124,9 +155,11 @@ Dir.mktmpdir('hgb-affine') do |dir|
   min = -(1 << 63)
   max = -min - 1
   good = [[0, -23, -4, 133], [0, 9, 5, 5], [0, 0, 9, -3], [0, 99, -1, 0],
-          [1, max, 7, 7], [2, min, -3, 0], [3, max, 5, 4], [4, 1 << 61, 1, 0]]
+          [1, max, 7, 7], [2, min, -3, 0], [3, max, 5, 4], [4, 1 << 61, 1, 0],
+          [5, 0, min, min + 67], [5, 0, max - 2_031_119, max - 2_031_117]]
   bad = [[1, max, 0, 1], [1, min, 0, 2], [1, max / 5, 0, 5], [4, 1 << 61, 2, 0],
-         [2, 1, min + 1, min], [3, 2, max - 1, max]]
+         [2, 1, min + 1, min], [3, 2, max - 1, max],
+         [5, max, 0, 1], [5, 0, max - 2, max]]
   %w[none reduction all].each do |passes|
     out, status = Open3.capture2e(hgb, file, '--passes', passes, '-o', exe)
     raise out unless status.success?
@@ -158,5 +191,5 @@ Dir.mktmpdir('hgb-affine') do |dir|
   # Bisection must be able to disable every reduction, including the first.
   report, status = Open3.capture2e(hgb, '--inspect', '--optimizations', file, '--passes', 'reduction', '--limit', '0')
   decisions = report.lines.grep(/^reduction:\d+ .*modular affine/)
-  raise report unless status.success? && decisions.size == 5 && decisions.all? { |line| line.include?('disabled #') }
+  raise report unless status.success? && decisions.size == 8 && decisions.all? { |line| line.include?('disabled #') }
 end

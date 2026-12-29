@@ -1,0 +1,82 @@
+namespace hgb
+
+priv fn generator_rewind(checked: Checked, opts: PassOptions) -> Rewind {
+    let p = checked.program
+    let e = Emitter { arrays: true, locals: Vec.filled(p.nodes.len(), false), passes: Passes { opts } }
+    for at in 0..p.main.len() {
+        if p.main[at] is .While(condition, _) {
+            return rewind_arrays(mut e, p, checked.types, p.main, at, condition)
+        }
+    }
+    assert false
+    Rewind {}
+}
+
+test "generator rewind follows block locals and nested reductions across helper calls" {
+    let checked = compile("""
+STEPS = [-1, 1]
+def hits(a, i)
+  STEPS.sum { |j| STEPS.count { |k| a[(i + j + k) % a.length] == 1 } }
+end
+def advance(a)
+  Array.new(a.length) { |i|
+    n = hits(a, i)
+    n == 2 ? 1 : 0
+  }
+end
+a = [1, 0, 1]
+original = a
+i = 0
+while i < 5
+  a = advance(a)
+  i += 1
+end
+p original, a
+""")?
+    let .Bind(slot) = checked.program.main[0] else { assert false; return }
+    let plan = generator_rewind(checked, PassOptions {})
+    assert plan.active && plan.recycle && plan.carried == [slot]
+    assert !generator_rewind(checked, PassOptions { arena: false }).active
+    assert !generator_rewind(checked, PassOptions { limit: 0, explain: true }).active
+}
+
+test "generator rewind distinguishes temporary ranges from aliases carried through a branch" {
+    let source = """
+a = [1, 2]
+i = 0
+while i < 4
+  row = (-1...i).map { |j| a[j] }
+  p row
+  i += 1
+end
+"""
+    let local = compile(source.clone())?
+    let plan = generator_rewind(local, PassOptions {})
+    assert plan.active && plan.recycle && plan.carried.is_empty()
+    let aliased = compile(source.replace("p row", "a = i.even? ? row : a"))?
+    assert !generator_rewind(aliased, PassOptions {}).active
+}
+
+test "generator rewind checks range bounds, block initializers and nested reduction effects" {
+    let source = """
+Box = Struct.new(:row)
+def keep(box, a)
+  box.row = a
+  2
+end
+a = [1, 2]
+box = Box.new(a)
+i = 0
+while i < 4
+  a = GENERATE
+  i += 1
+end
+p box.row
+"""
+    for expr in ["(0...keep(box, a)).map { |k| k }", "Array.new(keep(box, a)) { 7 }",
+            "Array.new(2) { |k| n = keep(box, a); k }",
+            "Array.new(2) { |k| a.count { |v| keep(box, a) == v } }"] {
+        let checked = compile(source.replace("GENERATE", expr))?
+        assert !generator_rewind(checked, PassOptions {}).active
+    }
+}

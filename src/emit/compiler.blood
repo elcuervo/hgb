@@ -98,9 +98,11 @@ priv struct Emitter {
     affine_maps: Vec<AffineMap> = []
     dense_sweeps: bool = false
     values: Vec<bool> = []
+    stack: StackObjects = StackObjects {}
     unused_text: Vec<bool> = []
     locals: Vec<bool> = []
-    heads: Vec<bool> = []
+    fields: Vec<Option<u64>> = []
+    shapes: Set<u64> = Set.new()
     sizes: Set<u64> = Set.new()
     fixed: Vec<bool> = []
     plain: Option<bool> = .None
@@ -154,6 +156,12 @@ priv fn emitter_list(mut e: Emitter, p: Program, ids: Vec<u64>) {
 }
 
 priv fn emitter_call(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, f: u64, args: Vec<u64>) {
+    let field_call = e.stack.methods.contains(f)
+    // A slot cannot be rebound inside an argument expression. Borrow its
+    // final contents after argument effects, including any nested updates.
+    let local: Option<u64> = if field_call && p.nodes[args[0]].expr is .Read(slot) && e.stack.instances.contains(slot) {
+        .Some(slot)
+    } else { .None }
     // A call borrows text. Writers return the owned RHS and a polymorphic
     // argument moves into a tag, so neither may use a view.
     let writer = p.functions[f].name.ends_with("=")
@@ -168,6 +176,7 @@ priv fn emitter_call(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, f: u
     let direct = !writer && !borrow && scalar_arguments(mut e, p, types, id, f, args)
     if !direct {
         for arg in args {
+            if local.is_some() && arg == args[0] { continue }
             if p.nodes[arg].expr is .Integer(_) || (borrow && types[arg] == .Text && p.nodes[arg].expr is .Read(_)) { continue }
             emitter_value(mut e, p, types, arg)
         }
@@ -175,7 +184,9 @@ priv fn emitter_call(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, f: u
     invalidate(mut e.passes)
     emitter_indent(mut e)
     // Ruby assignment evaluates to the RHS, not the writer method's return.
-    let result = if writer { "_" } else { "t$id" }
+    let pool_result = e.stack.constructors.lookup(f)
+    let publish = pool_result.is_some() && !e.stack.instances.contains(id)
+    let result = if writer { "_" } else if publish { "instance$id" } else { "t$id" }
     e.out.push("let $result = ${aot_symbol(p, f)}(")
     if e.io && !e.output.regions.is_empty() { e.out.push("mut output, ") }
     if p.argv { e.out.push("argv, ") }
@@ -183,7 +194,7 @@ priv fn emitter_call(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, f: u
     if e.arrays { e.out.push("mut arrays, ") }
     if e.floats { e.out.push("mut floats, ") }
     if e.buffers { e.out.push("mut buffers, ") }
-    if e.objects { e.out.push("mut objects, ") }
+    if e.objects && !field_call { e.out.push("mut objects, ") }
     if e.collections { e.out.push("mut collections, ") }
     if p.global_count > 0 { e.out.push("mut globals, ") }
     for i in 0..args.len() {
@@ -196,6 +207,13 @@ priv fn emitter_call(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, f: u
         }
         let .Some(arg) = argument_at(p, f, args, i) else { assert false; return }
         let target = types[p.functions[f].params[i]]
+        if field_call && i == 0 {
+            let .Object(c) = target else { assert false; return }
+            if local is .Some(slot) { e.out.push("mut v$slot") }
+            else if e.stack.instances.contains(arg) { e.out.push("mut t$arg") }
+            else { e.out.push("mut objects.pool$c[${convert_ref(target, types[arg], arg)}]") }
+            continue
+        }
         if borrow && types[arg] == .Text && p.nodes[arg].expr is .Read(slot) {
             e.out.push("v$slot")
             continue
@@ -220,6 +238,12 @@ priv fn emitter_call(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, f: u
         if wrap { e.out.push(")") }
     }
     e.out.push(if e.io { ")?\n" } else { ")\n" })
+    // Terminal constructors return initialized storage. Publish it only
+    // for sites whose result still needs a Ruby identity.
+    if publish && pool_result is .Some(c) {
+        emitter_line(mut e, "let t$id = objects.pool$c.len()")
+        emitter_line(mut e, "objects.pool$c.push(move instance$id)")
+    }
     if writer {
         let rhs = args[1]
         if p.nodes[rhs].expr is .Integer(n) { emitter_line(mut e, "let t$id: i64 = $n") }
@@ -269,6 +293,7 @@ priv fn emitter_borrow_text(mut e: Emitter, p: Program, types: Vec<Type>, id: u6
     }
     if p.nodes[id].expr is .Read(slot) { return "v$slot" }
     if pure && p.nodes[id].expr is .Field(slot, field) && types[slot] is .Object(c) {
+        if e.stack.instances.contains(slot) { return "v$slot.f$field" }
         return "objects.pool$c[v$slot].f$field"
     }
     emitter_expr(mut e, p, types, id)
@@ -276,19 +301,40 @@ priv fn emitter_borrow_text(mut e: Emitter, p: Program, types: Vec<Type>, id: u6
 }
 
 priv fn emit_local_split(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, args: Vec<u64>) {
-    if !e.heads[id] {
+    if e.fields.is_empty() || e.fields[id].is_none() {
         let source = emitter_borrow_text(mut e, p, types, args[0], p.nodes[args[1]].expr is .Text(_))
         let delim = emitter_borrow_text(mut e, p, types, args[1], true)
         emitter_line(mut e, "let v$id = split_parts($source, $delim)")
         return
     }
-    let text = if p.nodes[args[0]].expr is .Builtin("strip", inner) && inner.len() == 1 && types[inner[0]] == .Text {
-        let source = emitter_borrow_text(mut e, p, types, inner[0], true)
-        "stripped($source)"
-    } else { emitter_borrow_text(mut e, p, types, args[0], true) }
-    emitter_line(mut e, "let (first$id, count$id) = split_head($text)")
-    emitter_line(mut e, "let head$id: [str; 1] = [move first$id]")
-    emitter_line(mut e, "let v$id = head$id[0..std.num.min(1u64, count$id)]")
+    // Spans live until the last field read. Only an immutable binding can
+    // lend its bytes that long; snapshot reassignable locals and fields.
+    let src = args[0]
+    if p.nodes[src].expr is .Builtin("strip", inner) && inner.len() == 1 && types[inner[0]] == .Text {
+        src = inner[0]
+    }
+    let text = if p.nodes[src].expr is .Read(slot) && types[src] == .Text && !e.passes.facts[slot].assigned {
+        "v$slot"
+    } else {
+        emitter_expr(mut e, p, types, src)
+        "t$src"
+    }
+    let view = if src == args[0] { move text } else { "stripped($text)" }
+    emitter_line(mut e, "let source$id: view str = $view")
+    let .Text(delim) = p.nodes[args[1]].expr else { assert false; return }
+    let mask = e.fields[id] ?? 0
+    let width = std.num.max(1u64, 64u64 - mask.leading_zeros())
+    emitter_line(mut e, "let fields$id: [SplitSpan; $width] = [SplitSpan {}; $width]")
+    emitter_line(mut e, "let count$id = split_selected(source$id, ${delim.byte(0)}, $mask, mut fields$id)")
+    emitter_line(mut e, "let v$id = fields$id[0..std.num.min(${width}u64, count$id)]")
+}
+
+// The caller has already evaluated the subscript. A projected split has
+// only constant nonnegative subscripts, so its truncated span table suffices.
+priv fn string_element(e: Emitter, slot: u64, index: str) -> str {
+    if !e.fields.is_empty() && e.fields[slot].is_some() { return "split_item(source$slot, v$slot, $index)" }
+    let items = if e.locals[slot] { "v$slot" } else { "collections.strings[v$slot]" }
+    "string_item($items, $index)"
 }
 
 // The RHS can observe or even read the old accumulator. Borrow a different
@@ -302,9 +348,9 @@ priv fn emit_text_push(mut e: Emitter, p: Program, types: Vec<Type>, slot: u64, 
             return
         }
         if types[base] == .Strings {
-            let items = if e.locals[src] { "v$src" } else { "collections.strings[v$src]" }
             emitter_expr(mut e, p, types, index)
-            emitter_line(mut e, "v$slot.push(string_item($items, ${as_int(types, index)}))")
+            let item = string_element(e, src, as_int(types, index))
+            emitter_line(mut e, "v$slot.push($item)")
             return
         }
     }
@@ -360,9 +406,9 @@ priv fn emitter_hash_key(mut e: Emitter, p: Program, types: Vec<Type>, key: u64)
     if types[key] is .Text | .MaybeText {
         if types[key] == .Text && p.nodes[key].expr is .Read(slot) { emitter_line(mut e, "let t$key: view str = v$slot") }
         else if p.nodes[key].expr is .Index(array, index) && types[array] == .Strings && p.nodes[array].expr is .Read(src) {
-            let items = if e.locals[src] { "v$src" } else { "collections.strings[v$src]" }
             emitter_expr(mut e, p, types, index)
-            emitter_line(mut e, "let t$key: view str = string_item($items, ${as_int(types, index)})")
+            let item = string_element(e, src, as_int(types, index))
+            emitter_line(mut e, "let t$key: view str = $item")
         } else { emitter_expr(mut e, p, types, key) }
         return
     }
@@ -445,6 +491,7 @@ priv fn generate(p: Program, types: Vec<Type>, opts: PassOptions) -> Emitter {
     if tagged_values { e.out.push(POLY_SUPPORT) }
     if !p.classes.is_empty() {
         e.values = value_classes(p, types)
+        e.stack = stack_objects(p, types, e.values, mut e.passes)
         // Skip ownership and storage of unobservable strings, even in
         // mutable objects. New still evaluates every initializer in order.
         e.unused_text = Vec.filled(types.len(), false)
@@ -460,17 +507,20 @@ priv fn generate(p: Program, types: Vec<Type>, opts: PassOptions) -> Emitter {
             let valid = e.values[c]
             e.values[c] = choose_pass(mut e.passes, p, id, "values", opts.values, valid)
             if opts.explain {
-                let reason = if valid { "immutable, identity unobserved" } else { "requires object identity or non-Copy fields" }
+                let reason = if valid { "immutable, identity unobserved" } else { "not class-wide Copy; requires identity or non-Copy fields" }
                 e.passes.report.push("${p.classes[c].name}: $reason\n")
             }
         }
         e.objects = e.values.contains(false)
     }
     if e.objects { e.arena = object_arena(p, types, e.values, mut e.passes) }
-    if e.arrays || e.floats || e.collections { e.locals = local_arrays(p, types, mut e.passes) }
-    if e.collections && has_builtin(p, "split") { e.heads = word_heads(p, e.locals) }
+    if e.buffers && (opts.arena || opts.explain) { buffer_regions(mut e.arena, p, types, mut e.passes) }
+    if e.arrays || e.floats || e.collections { e.locals = local_arrays(p, types, mut e.passes, mut e.fields) }
     if !p.functions.is_empty() && types.contains(.Text) { e.sizes = text_sizes(p, types, mut e.passes) }
     if e.arrays { e.fixed = fixed_prefixes(p, types, e.locals) }
+    if dictionaries && (opts.local || opts.explain) && e.wide.slots.is_empty() {
+        e.shapes = stable_shapes(p, types, mut e.passes)
+    }
     if e.buffers && e.collections { e.keys = immutable_keys(p, types, mut e.passes) }
     if types.contains(.Float) {
         e.dead = dead_floats(p, types, mut e.passes)
@@ -500,7 +550,7 @@ priv fn generate(p: Program, types: Vec<Type>, opts: PassOptions) -> Emitter {
     if has_builtin(p, "byteslice") || has_builtin(p, "sum") { e.out.push(CHECKSUM_SUPPORT) }
     if has_builtin(p, "JSON.size") { e.out.push(JSON_SUPPORT) }
     if text || e.buffers {
-        e.out.push(BUFFER_SUPPORT)
+        emit_buffers(mut e.out, !e.arena.discarded.is_empty())
         if has_builtin(p, "index") || (e.buffers && has_builtin(p, "include?")) { e.out.push(SEARCH_SUPPORT) }
         if has_builtin(p, "gsub") { e.out.push(GSUB_SUPPORT) }
         for node in p.nodes {
@@ -548,9 +598,15 @@ priv fn generate(p: Program, types: Vec<Type>, opts: PassOptions) -> Emitter {
     for items in p.array_constants {
         emitter_line(mut e, "arrays.push(array_dense(${std.json.encode(items)}))")
     }
+    if e.arrays && generator_slot(p, types, opts) { emitter_line(mut e, "arrays.push(RArray { size: 0 })") }
     if e.collections { emitter_line(mut e, "let collections = Collections {}") }
     if e.floats { emitter_line(mut e, "let floats: Vec<Vec<f64>> = []") }
-    if e.buffers { emitter_line(mut e, "let buffers: Vec<Buffer> = []") }
+    if e.buffers {
+        emitter_line(mut e, "let buffers: Vec<Buffer> = []")
+        if !e.arena.discarded.is_empty() {
+            emitter_line(mut e, "buffers.push(Buffer { data: std.bytes.Bytes.new(), binary: false })")
+        }
+    }
     if e.objects { emitter_line(mut e, "let objects = Objects {}") }
     if p.threaded {
         emitter_line(mut e, "provide { std.tasks.PoolTasks } {")

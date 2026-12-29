@@ -3,7 +3,34 @@ namespace hgb
 priv struct Arena {
     pools: Map<u64, Vec<u64>> = Map.new()
     batches: Map<u64, u64> = Map.new()
+    discarded: Set<u64> = Set.new()
+    temporaries: Set<u64> = Set.new()
     parts: bool = false
+}
+
+// In the typed backend the only containers of mutable string handles are
+// buffer arrays and object fields. Without either, a call can change the
+// bytes of its arguments but cannot publish a new handle except by return.
+// Rewind at the discarded expression, not at a callee's return: the same
+// function may also produce a value that the caller keeps.
+priv fn buffer_regions(mut a: Arena, p: Program, types: Vec<Type>, mut passes: Passes) {
+    if types.contains(Type.Buffers) { return }
+    for layout in p.classes {
+        for field in layout.fields { if types[field] == .Buffer { return } }
+    }
+    a.discards_in(p, types, p.main, mut passes)
+    for f in p.functions { a.discards_in(p, types, f.statements, mut passes) }
+}
+
+priv fn Arena.discards_in(mut a: Arena, p: Program, types: Vec<Type>, stmts: Vec<Statement>, mut passes: Passes) {
+    let enabled = passes.opts.arena
+    for stmt in stmts {
+        let .Evaluate(id) = stmt else { continue }
+        if types[id] != .Buffer || p.runtime_constants.contains(id) { continue }
+        if !(p.nodes[id].expr is .Call(_, _) | .Send(_, _) | .Dup(_) | .Binary(.Star, _, _) | .Builtin(_, _)) { continue }
+        if choose_pass(mut passes, p, id, "arena", enabled, true) { a.discarded.insert(id) }
+        if passes.opts.explain { passes.report.push("discarded result, no buffer publication: buffers\n") }
+    }
 }
 
 // A batch owns the suffix of the buffer, object and reference pools. It
@@ -260,6 +287,7 @@ priv fn Arena.scan(mut a: Arena, p: Program, types: Vec<Type>, graph: PoolGraph,
 priv fn object_arena(p: Program, types: Vec<Type>, values: Vec<bool>, mut passes: Passes) -> Arena {
     if !passes.opts.arena && !passes.opts.explain { return Arena {} }
     let a = Arena {}
+    activation_objects(mut a, p, types, mut passes)
     a.collect_batches(p, types, mut passes)
     let graph = pool_graph(p, types, values)
     if !passes.opts.explain && !graph.roots.contains(false) { return a }

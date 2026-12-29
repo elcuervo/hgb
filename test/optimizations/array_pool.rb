@@ -152,6 +152,106 @@ Dir.mktmpdir('hgb-array-pool') do |dir|
     p sink.row
   RUBY
 
+  compare.call('generators', <<~'RUBY')
+    STEPS = [-1, 0, 1]
+    def hits(row, i)
+      STEPS.sum { |j|
+        STEPS.count { |k| row[(i + j + k) % row.length] == 1 }
+      }
+    end
+
+    def advance(row)
+      Array.new(row.length) { |i|
+        n = hits(row, i)
+        if n == 4
+          row[i]
+        else
+          n == 3 ? 1 : 0
+        end
+      }
+    end
+
+    row = [1, 0, 0, 1, 1, 0, 1]
+    original = row
+    i = 0
+    while i < 9
+      i += 1
+      next if i == 4
+      row = advance(row)
+      p row
+      break if i == 8
+    end
+    p row, original, STEPS
+
+    # Alternate variable-length results, holes and shifted inputs. An
+    # empty range must not expose the previous payload.
+    i = 0
+    while i < 9
+      row = (-1...i - 2).map { |j| row[j] }
+      p row
+      row[10] = i
+      row[1] = nil
+      p row.shift
+      i += 1
+    end
+    p row, original
+
+    i = 0
+    while i < 7
+      row = Array.new(i % 4 + 1) { 9 }
+      p row
+      row[0] = i
+      i += 1
+    end
+    p row
+
+    def scratch(index)
+      temp = (0..index).map { |j| index - j }
+      temp[0]
+    end
+
+    i = 0
+    while i < 5
+      row = Array.new(17) { |j| scratch(j) + i }
+      p row
+      i += 1
+    end
+    p row
+  RUBY
+
+  compare.call('generator_escape', <<~'RUBY')
+    class Archive
+      def initialize(row); @row = row; end
+      def first(row); @row = row; 1; end
+      def row; @row; end
+    end
+
+    row = [5, 6]
+    archive = Archive.new(row)
+    i = 0
+    while i < 5
+      row = Array.new(2) { |j|
+        count = [0].count { |x| archive.first(row) == 1 }
+        row[j] + count
+      }
+      i += 1
+    end
+    p archive.row, row
+
+    def remember(rows, row)
+      rows.push(row)
+      2
+    end
+
+    rows = [row]
+    i = 0
+    while i < 6
+      row = (0...remember(rows, row)).map { |j| row[j] + 1 }
+      i += 1
+    end
+    p rows[0][0], rows[2][1], rows[5][0], row
+  RUBY
+
   compare.call('carried', <<~'RUBY')
     def mk(x)
       [x, x + 1]

@@ -178,6 +178,45 @@ Dir.mktmpdir('hgb-text') do |dir|
       end
     end
     File.delete(output)
+    csv = ",β,,long field that does not fit a small string,ignored,,,".split(",")
+    p csv[0]
+    p csv[1]
+    p csv[2]
+    p csv[3]
+    p csv[5]
+    puts csv.length
+    whitespace = " \vα\t \fβ  γ\r\n".split(" ")
+    p whitespace[1]
+    p whitespace[3]
+    puts whitespace.length
+    only_empty = ",,,".split(",")
+    puts only_empty.length
+    p only_empty[0]
+    sparse = "0|1|2|3|4|5|6|7|8|9".split("|")
+    puts sparse[7]
+    puts sparse.length
+    record = "   40 -9_223_372_036_854_775_808 12suffix +1_024 99999999999999999999999999999"
+    values = record.strip.split(" ")
+    record = "reassigned"
+    puts values[0].to_i
+    puts values[1].to_i
+    puts values[2].to_i
+    puts values[3].to_i
+    puts values[6].to_i
+    puts values[4].length
+    puts record
+    readings = [" +5_0", "-8rest"]
+    puts readings[-1].to_i
+    puts readings[-3].to_i
+    puts readings[0].to_i
+    puts readings[2].to_i
+    row = "a:42:b"
+    cols = row.split(":")
+    saved = cols[1]
+    row = row + ":extra"
+    puts cols[1].to_i
+    puts saved
+    puts row
     fields = " α b c ".strip.split(' ')
     fields[0] = fields[-1]
     fields[3] = "tail"

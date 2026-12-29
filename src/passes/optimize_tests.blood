@@ -43,6 +43,37 @@ puts "#{name * 6}/#{name * 9}"
     }
 }
 
+test "split projection keeps selected fields only for bounded read-only subscripts" {
+    let source = "parts = \"a,b,c\".split(\",\")\nputs parts.length\nputs parts[2]\n"
+    let checked = compile(source.clone())?
+    let on = generate(checked.program, checked.types, PassOptions { explain: true })
+    let .Bind(id) = checked.program.main[0] else { assert false; return }
+    assert on.fields[id] == .Some(4)
+    let off = generate(checked.program, checked.types, PassOptions { explain: true, limit: 0 })
+    assert off.fields[id].is_none() && on.passes.decisions == off.passes.decisions
+    for suffix in ["puts parts[-1]", "puts parts[8]", "puts parts[ARGV[0].to_i]", "parts[0] = \"x\""] {
+        let other = compile("$source$suffix\n")?
+        let view = generate(other.program, other.types, PassOptions {})
+        let .Bind(slot) = other.program.main[0] else { assert false; return }
+        assert view.fields[slot].is_none()
+    }
+}
+
+test "fixed hash keys require a closed set of local reads and replacements" {
+    let source = "row = {\"id\" => 1, \"n\" => 2}\nrow[\"n\"] += 1\nputs row[\"id\"]\n"
+    let checked = compile(source.clone())?
+    let .Bind(id) = checked.program.main[0] else { assert false; return }
+    let on = generate(checked.program, checked.types, PassOptions {})
+    assert on.shapes.contains(id)
+    let off = generate(checked.program, checked.types, PassOptions { local: false })
+    assert !off.shapes.contains(id)
+    for suffix in ["alias_row = row", "row[\"new\"] = 3", "puts row.delete(\"n\")", "key = \"id\"\nputs row[key]", "row.keys.each { |k| puts k }"] {
+        let other = compile("$source$suffix\n")?
+        let view = generate(other.program, other.types, PassOptions {})
+        assert view.shapes.is_empty()
+    }
+}
+
 test "row reservation counts UTF-8 bytes but refuses an observing helper" {
     let source = """
 def row(out, item)
@@ -106,6 +137,21 @@ puts frame.box.point.x
     let readonly = src.replace("Box = Struct.new(:point)", "class Box\n  attr_reader :point\n  def initialize(point)\n    @point = point\n  end\nend")
     let scratch = inspect_with(readonly, false, opts)
     assert scratch.error.is_empty() && scratch.types.contains("iteration-local pools: Point")
+}
+
+test "discarded buffer calls rewind only when no container can retain a handle" {
+    let src = "def copy(s)\n  s.dup\nend\ns = +\"abc\"\ncopy(s)\nkept = copy(s)\nputs kept\n"
+    let checked = compile(src.clone())?
+    let .Evaluate(id) = checked.program.main[1] else { assert false; return }
+    let plan = generate(checked.program, checked.types, PassOptions {})
+    assert plan.arena.discarded.len() == 1 && plan.arena.discarded.contains(id)
+    let off = generate(checked.program, checked.types, PassOptions { limit: 0 })
+    assert off.arena.discarded.is_empty()
+    for sink in ["items = [s]\nputs items[0]\n", "Box = Struct.new(:value)\nbox = Box.new(s)\nputs box.value\n"] {
+        let escaped = compile("$src$sink")?
+        let blocked = generate(escaped.program, escaped.types, PassOptions {})
+        assert blocked.arena.discarded.is_empty()
+    }
 }
 
 test "batch rewind rejects carried handles and mutable reference fields" {

@@ -5,9 +5,25 @@ test "affine maps compose and advance residues with small and wide moduli" {
     assert f.factor == 3 && f.offset == 4 && f.modulus == 11
     let square = affine_square(f)
     assert square.factor == 9 && square.offset == 5 && square.modulus == 11
-    assert affine_advance(3, 4, 11, 1, 0) == 1
-    assert affine_advance(3, 4, 11, 1, 4) == 10
+    assert affine_advance(f, 1, 0, 0) == 1
+    assert affine_advance(f, 1, 0, 4) == 10
     let normalized = affine_map(14, 15, 11)
     assert normalized.factor == 3 && normalized.offset == 4
     assert affine_residue(4294967296, 4294967296, 0, 4294967297) == 1
+}
+
+test "indexed powers match signed scalar steps across the small product boundary" {
+    for m in [1i64, 12i64, 97i64, 4294967296i64, 4294967297i64, 2305843009213693951i64] {
+        for up in [false, true] {
+            let f = indexed_map(3, m, up)
+            let start = if up { -37i64 } else { 37i64 }
+            let i = start
+            let x = 7i64 % m
+            for n in 0..130 {
+                assert affine_advance(f, 7i64 % m, start, n) == x
+                x = (x * 3 + i).rem_floor(m)
+                i += if up { 1 } else { -1 }
+            }
+        }
+    }
 }

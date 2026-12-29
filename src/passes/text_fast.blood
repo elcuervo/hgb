@@ -144,33 +144,36 @@ priv fn text_sizes(p: Program, types: Vec<Type>, mut passes: Passes) -> Set<u64>
     move cached
 }
 
-// Local arrays have no aliases or rebindings. For a space split whose only
-// subscripts are zero, retain just the first field and the exact word count.
-priv fn word_heads(p: Program, locals: Vec<bool>) -> Vec<bool> {
-    let heads = Vec.filled(locals.len(), false)
+// Each bit selects a field to retain; zero means count only. Limit stack
+// storage to eight spans. Negative or dynamic indices need the full array.
+priv fn split_fields(p: Program, locals: Vec<bool>) -> Vec<Option<u64>> {
+    let fields: Vec<Option<u64>> = Vec.filled(locals.len(), .None)
     for id in 0..locals.len() {
-        if locals[id] && p.nodes[id].expr is .Builtin("split", args) && p.nodes[args[1]].expr is .Text(" ") {
-            heads[id] = true
+        if locals[id] && p.nodes[id].expr is .Builtin("split", args) &&
+                p.nodes[args[1]].expr is .Text(delim) && delim.len() == 1 {
+            fields[id] = .Some(0)
         }
     }
     for node in p.nodes {
-        if node.expr is .Index(base, index) && p.nodes[base].expr is .Read(slot) && !(p.nodes[index].expr is .Integer(0)) {
-            heads[slot] = false
+        if node.expr is .Index(base, index) && p.nodes[base].expr is .Read(slot) && fields[slot] is .Some(mask) {
+            fields[slot] = if p.nodes[index].expr is .Integer(i) && i >= 0 && i < 8 {
+                .Some(mask | (1u64 << i.to_u64()))
+            } else { .None }
         }
     }
-    for stmt in p.main { if stmt is .Write(slot, _, _, _) { heads[slot] = false } }
+    for stmt in p.main { if stmt is .Write(slot, _, _, _) { fields[slot] = .None } }
     for f in p.functions {
-        for stmt in f.statements { if stmt is .Write(slot, _, _, _) { heads[slot] = false } }
+        for stmt in f.statements { if stmt is .Write(slot, _, _, _) { fields[slot] = .None } }
     }
-    move heads
+    move fields
 }
 
 // A file cursor can lend its snapshot only to an immediately consuming
 // split. Other line uses, including reassignment, keep the owned string.
-priv fn split_line(p: Program, heads: Vec<bool>, stmts: Vec<Statement>, at: u64, line: u64) -> bool {
+priv fn split_line(p: Program, fields: Vec<Option<u64>>, stmts: Vec<Statement>, at: u64, line: u64) -> bool {
     if at + 1 >= stmts.len() { return false }
     let .Bind(id) = stmts[at + 1] else { return false }
-    if !heads[id] { return false }
+    if fields[id].is_none() { return false }
     let .Builtin("split", args) = p.nodes[id].expr else { return false }
     let base = args[0]
     if p.nodes[base].expr is .Builtin("strip", inner) && inner.len() == 1 { base = inner[0] }

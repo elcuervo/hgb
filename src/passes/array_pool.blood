@@ -4,14 +4,18 @@ namespace hgb
 // element. Reject all other possible sinks, including rows and field writers.
 // Unknown calls (including recursive cycles) retain the normal pool lifetime.
 @derive(Copy)
-priv struct ArrayEffect { allocates: bool = false, escapes: bool = false, fresh: bool = false }
+priv struct ArrayEffect {
+    allocates: bool = false
+    generates: bool = false
+    escapes: bool = false
+    fresh: bool = false
+}
 
-priv struct Rewind { active: bool = false, carried: Vec<u64> = [] }
+priv struct Rewind { active: bool = false, recycle: bool = false, carried: Vec<u64> = [] }
 
 priv struct ArrayRegion {
     effect: ArrayEffect = ArrayEffect {}
     loop_body: bool = false
-    reads: Set<u64> = Set.new()
     carried: Vec<u64> = []
     bound: Set<u64> = Set.new()
 }
@@ -22,8 +26,9 @@ priv fn fresh_value(p: Program, types: Vec<Type>, locals: Vec<bool>, mut effects
     match p.nodes[id].expr {
         .Array(_) | .Filled(_, _) | .MapRange(_, _, _, _, _) | .Generate(_, _, _) | .Dup(_) => true,
         .Builtin(name, _) => name is "range" | "range_exclusive" | "bytes" | "map" | "compact" | "reverse" | "take" | "drop",
-        .Call(f, _) => compute_effect(p, types, locals, mut effects, f).fresh,
-        .Send(name, args) => compute_effect(p, types, locals, mut effects, method_id(p, types, name, args)).fresh,
+        // Ruby writers evaluate to their argument, not the method's return.
+        .Call(f, _) => !p.functions[f].name.ends_with("=") && compute_effect(p, types, locals, mut effects, f).fresh,
+        .Send(name, args) => !name.ends_with("=") && compute_effect(p, types, locals, mut effects, method_id(p, types, name, args)).fresh,
         .Branch(_, a, b) | .Logical(_, a, b) => fresh_value(p, types, locals, mut effects, a) && fresh_value(p, types, locals, mut effects, b),
         _ => false,
     }
@@ -45,22 +50,21 @@ priv fn compute_effect(p: Program, types: Vec<Type>, locals: Vec<bool>, mut effe
     let callee = ArrayRegion {}
     callee.scan(p, types, locals, mut effects, p.functions[f].statements, 0)
     callee.expr(p, types, locals, mut effects, p.functions[f].body)
-    let fresh = !callee.effect.escapes && fresh_function(p, types, locals, mut effects, f)
-    let effect = ArrayEffect { allocates: callee.effect.allocates, escapes: callee.effect.escapes, fresh }
-    effects[f] = .Some(effect)
-    effect
+    callee.effect.fresh = !callee.effect.escapes && fresh_function(p, types, locals, mut effects, f)
+    effects[f] = .Some(callee.effect)
+    callee.effect
 }
 
 priv fn ArrayRegion.invoke(mut r: ArrayRegion, p: Program, types: Vec<Type>, locals: Vec<bool>, mut effects: Vec<Option<ArrayEffect>>, f: u64) {
     if r.effect.escapes { return }
     let effect = compute_effect(p, types, locals, mut effects, f)
     if effect.allocates { r.effect.allocates = true }
+    if effect.generates { r.effect.generates = true }
     if effect.escapes { r.effect.escapes = true }
 }
 
 priv fn ArrayRegion.read(mut r: ArrayRegion, types: Vec<Type>, slot: u64) {
     if types[slot] is .Rows | Type.Poly { r.effect.escapes = true }
-    if r.loop_body && (types[slot] is .Array | .MaybeArray) { let _ = r.reads.insert(slot) }
 }
 
 priv fn ArrayRegion.expr(mut r: ArrayRegion, p: Program, types: Vec<Type>, locals: Vec<bool>, mut effects: Vec<Option<ArrayEffect>>, id: u64) {
@@ -73,6 +77,12 @@ priv fn ArrayRegion.expr(mut r: ArrayRegion, p: Program, types: Vec<Type>, local
         .Array(items) => {
             if array { r.effect.allocates = true }
             for item in items { r.expr(p, types, locals, mut effects, item) }
+        },
+        .Generate(first, _, body) | .MapRange(first, _, _, _, body) => {
+            if array { r.effect.allocates = true; r.effect.generates = true }
+            r.expr(p, types, locals, mut effects, first)
+            if p.nodes[id].expr is .MapRange(_, last, _, _, _) { r.expr(p, types, locals, mut effects, last) }
+            r.expr(p, types, locals, mut effects, body)
         },
         .Binary(_, a, b) | .Logical(_, a, b) | .ArgInt(a, b) | .Index(a, b) | .Filled(a, b) => {
             if array && !locals[id] && p.nodes[id].expr is .Filled(_, _) { r.effect.allocates = true }
@@ -88,14 +98,30 @@ priv fn ArrayRegion.expr(mut r: ArrayRegion, p: Program, types: Vec<Type>, local
             r.expr(p, types, locals, mut effects, a)
             r.expr(p, types, locals, mut effects, b)
         },
+        // Value blocks lower to nested lets. The initializer may have
+        // effects even when its binding is never read by the result.
+        .Builtin("let", args) => {
+            for arg in args { r.expr(p, types, locals, mut effects, arg) }
+        },
         .Builtin(name, args) => {
-            if (!args.is_empty() && object_class(types[args[0]]).is_some()) ||
-                !(name is "pop" | "shift" | "push" | "reverse!" | "empty?" | "first" | "last" | "take" | "drop" |
-                "compact" | "reverse" | "bytes" | "range" | "range_exclusive" | "to_i" | "Integer") {
+            if !args.is_empty() && object_class(types[args[0]]).is_some() {
                 r.effect.escapes = true
                 return
             }
-            if array && !(name is "push" | "reverse!") { r.effect.allocates = true }
+            if args.len() == 3 && (name is "sum" | "count" | "map" | "sort_by") {
+                // The middle operand declares a block parameter; it is
+                // neither evaluated nor an alias of the receiver handle.
+                if array { r.effect.allocates = true }
+                r.expr(p, types, locals, mut effects, args[0])
+                r.expr(p, types, locals, mut effects, args[2])
+                return
+            }
+            if !core_method(name) && !(name is "pop" | "shift" | "push" | "reverse!" | "empty?" | "bytes" |
+                    "range" | "range_exclusive" | "to_i" | "Integer" | "even?" | "odd?" | "include?" | "index" | "sum") {
+                r.effect.escapes = true
+                return
+            }
+            if array && !(name is "push" | "reverse!" | "sort!" | "rotate!") { r.effect.allocates = true }
             for arg in args { r.expr(p, types, locals, mut effects, arg) }
         },
         .Call(f, args) => {
@@ -171,10 +197,27 @@ priv fn rewind_arrays(mut e: Emitter, p: Program, types: Vec<Type>, stmts: Vec<S
     }
     let apply = choose_pass(mut e.passes, p, condition, "arena", enabled, !scope.effect.escapes)
     if e.passes.opts.explain {
-        e.passes.report.push(if scope.effect.escapes { "possible retained array handle\n" } else { "iteration-local integer arrays\n" })
+        if scope.effect.escapes { e.passes.report.push("possible retained array handle\n") }
+        else if scope.effect.generates { e.passes.report.push("iteration-local integer arrays; reuse retired generator storage\n") }
+        else { e.passes.report.push("iteration-local integer arrays\n") }
     }
-    if apply { return Rewind { active: true, carried: move carried } }
+    if apply { return Rewind { active: true, recycle: scope.effect.generates, carried: move carried } }
     Rewind {}
+}
+
+// Functions can be emitted before their callers. Reserve one private slot
+// immediately after the literal constants, without changing their handles.
+// Only a selected loop rewind can publish retired storage to the slot.
+priv fn generator_pool(p: Program, opts: PassOptions) -> bool {
+    !p.threaded && opts.arena && opts.limit > 0
+}
+
+priv fn generator_slot(p: Program, types: Vec<Type>, opts: PassOptions) -> bool {
+    if !generator_pool(p, opts) { return false }
+    for id in 0..types.len() {
+        if (types[id] is .Array | .MaybeArray) && p.nodes[id].expr is .Generate(_, _, _) | .MapRange(_, _, _, _, _) { return true }
+    }
+    false
 }
 
 // A private slot starts fresh and every assignment replaces it with another

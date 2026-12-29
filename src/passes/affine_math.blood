@@ -14,31 +14,61 @@ priv fn affine_residue(x: u64, k: u64, c: u64, m: u64) -> u64 {
     (product + c) % m
 }
 
+// One block maps (x, i) to (factor*x + slope*i + offset, i + stride)
+// modulo m. Ordinary constant-offset recurrences need only the first row.
 @derive(Copy)
-priv struct AffineMap { factor: u64, offset: u64, modulus: u64 }
+priv struct AffineMap {
+    factor: u64
+    offset: u64
+    modulus: u64
+    slope: u64 = 0
+    stride: u64 = 0
+}
 
 priv fn affine_map(factor: i64, offset: i64, modulus: i64) -> AffineMap {
     AffineMap { factor: (factor % modulus).to_u64(), offset: (offset % modulus).to_u64(), modulus: modulus.to_u64() }
 }
 
-// f(f(x)) = k^2 * x + (k*c + c). No inverse or prime modulus required.
+priv fn indexed_map(factor: i64, modulus: i64, ascending: bool) -> AffineMap {
+    let f = affine_map(factor, 0, modulus)
+    f.slope = 1 % f.modulus
+    f.stride = if ascending { f.slope } else { f.modulus - 1 }
+    f
+}
+
+// Composing two equal blocks adds slope*stride to the constant because
+// the second block starts at the advanced index. No modular inverse needed.
 priv fn affine_square(f: AffineMap) -> AffineMap {
-    AffineMap {
-        factor: affine_residue(f.factor, f.factor, 0, f.modulus),
-        offset: if f.offset == 0 { 0 } else { affine_residue(f.offset, f.factor, f.offset, f.modulus) },
-        modulus: f.modulus,
+    let m = f.modulus
+    let next = AffineMap {
+        factor: affine_residue(f.factor, f.factor, 0, m),
+        offset: if f.offset == 0 { 0 } else { affine_residue(f.offset, f.factor, f.offset, m) },
+        modulus: m,
     }
+    if f.slope != 0 {
+        next.slope = affine_residue(f.slope, f.factor, f.slope, m)
+        next.offset = affine_residue(f.slope, f.stride, next.offset, m)
+        next.stride = (f.stride + f.stride) % m
+    }
+    next
 }
 
 // The caller has executed the first checked update and proven that every
 // subsequent source update fits i64. Only the composed maps need more bits.
-priv fn affine_advance(factor: i64, offset: i64, modulus: i64, first: i64, remaining: u64) -> i64 {
+priv fn affine_advance(map: AffineMap, first: i64, index: i64, remaining: u64) -> i64 {
     if remaining == 0 { return first }
-    let f = affine_map(factor, offset, modulus)
+    let f = map
     let x = first.to_u64()
+    let i = if f.slope == 0 { 0u64 } else { index.rem_floor(f.modulus.to_i64()).to_u64() }
     let n = remaining
     loop {
-        if (n & 1) != 0 { x = affine_residue(x, f.factor, f.offset, f.modulus) }
+        if (n & 1) != 0 {
+            x = affine_residue(x, f.factor, f.offset, f.modulus)
+            if f.slope != 0 {
+                x = affine_residue(i, f.slope, x, f.modulus)
+                i = (i + f.stride) % f.modulus
+            }
+        }
         n = n >> 1
         if n == 0 { return x.to_i64() }
         f = affine_square(f)

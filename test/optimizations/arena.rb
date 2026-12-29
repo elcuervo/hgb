@@ -18,6 +18,52 @@ Dir.mktmpdir('hgb-arena') do |dir|
     end
   end
 
+  # Discarding a call must not discard the caller's input or a previous
+  # result. Nested calls can allocate or simply return a modified argument.
+  compare.call([%w[buffers]] * 4, <<~'RUBY')
+    def change(src, n)
+      src.setbyte(0, n)
+      src
+    end
+    def replace(src, n)
+      copy = src.dup
+      change(copy, n)
+      copy
+    end
+    def nested(src, n)
+      tmp = src.dup
+      replace(tmp, n)
+      tmp.setbyte(1, n)
+      tmp
+    end
+    input = +"abcd"
+    held = nested(input, 65)
+    10.times do |i|
+      nested(input, 66 + i)
+      change(input, 75 + i)
+    end
+    puts held
+    puts input
+    puts nested(input, 90)
+    puts replace("éé".b, 65).length
+    puts "x" * 0
+    puts "xy" * 2
+  RUBY
+
+  compare.call([], <<~'RUBY')
+    def retain(store, src)
+      copy = src.dup
+      store << copy
+      copy
+    end
+    saved = [+"first"]
+    alias_store = saved
+    4.times do |i|
+      retain(alias_store, i.to_s)
+    end
+    saved.each { |s| puts s }
+  RUBY
+
   # A helper can publish through an alias. Keep those pages and their mutable
   # buffers while reusing the intervening iterations' handles.
   compare.call([%w[objects buffers]], <<~'RUBY')
@@ -64,6 +110,75 @@ Dir.mktmpdir('hgb-arena') do |dir|
       old.text = fresh.text if i == 1
     end
     puts kept[0].text
+  RUBY
+
+  # Two cursors initially alias the same temporary. Moving one onto an
+  # older node must not change the other. On the zero-trip path a newer
+  # allocation in the same pool must survive the temporary's release.
+  compare.call([%w[Node]], <<~'RUBY')
+    class Node
+      attr_accessor :n, :tail
+      def initialize(n)
+        @n = n
+        @tail = nil
+      end
+    end
+    def link(root, count)
+      head = Node.new(7)
+      a = head
+      b = head
+      i = 0
+      while i < count
+        a.tail = root
+        a = root
+        i += 1
+      end
+      b.n += 1
+      root.n += head.n
+      return b.tail if count > 0
+      root.tail = Node.new(head.n)
+      root.tail
+    end
+    root = Node.new(1)
+    saved = link(root, 0)
+    puts link(root, 2).n
+    puts saved.n
+    puts root.tail.n
+  RUBY
+
+  # The writer receives a possible alias, and a custom method publishes
+  # its receiver. Neither may be mistaken for a simple field borrow.
+  compare.call([], <<~'RUBY')
+    class Node
+      attr_accessor :n, :tail
+      def initialize(n)
+        @n = n
+        @tail = nil
+      end
+      def save_to(other)
+        other.tail = self
+      end
+    end
+    def attach(root, n)
+      head = Node.new(n)
+      copy = head
+      selected = root.tail
+      selected = copy if n > 0
+      root.tail = selected
+      n
+    end
+    def save(root)
+      head = Node.new(42)
+      copy = head
+      copy.save_to(root)
+      0
+    end
+    root = Node.new(1)
+    attach(root, 2)
+    kept = root.tail
+    save(root)
+    puts kept.n
+    puts root.tail.n
   RUBY
 
   # The prefix, last iteration and zero-trip result must all remain live.

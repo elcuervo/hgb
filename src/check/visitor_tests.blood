@@ -1,0 +1,70 @@
+namespace hgb
+
+test "visitor frames follow recursive consumers of a tagged factory result" {
+    let source = """
+class Factory
+  attr_reader :key
+  def initialize(key); @key = key; end
+  def produce(n); {'value' => n}; end
+end
+def visit(factory, n)
+  if n == 0
+    return factory.produce(n)[factory.key]
+  end
+  visit(factory, n - 1) + 1
+end
+factory = Factory.new('value')
+puts factory.is_a?(Factory)
+puts visit(factory, 4)
+"""
+    let checked = compile(source)?
+    let p = checked.program
+    let on = Passes { opts: PassOptions { explain: true } }
+    let limited = Passes { opts: PassOptions { explain: true, limit: 1 } }
+    let off = Passes { opts: PassOptions { explain: true, arena: false } }
+    let selected = visitor_frames(p, mut on)
+    let first = visitor_frames(p, mut limited)
+    let disabled = visitor_frames(p, mut off)
+    assert on.decisions == limited.decisions && on.decisions == off.decisions
+    assert !disabled.contains(true)
+    let .Some(factory) = p.classes[0].methods.lookup("produce") else { assert false; return }
+    let .Some(reader) = p.classes[0].methods.lookup("key") else { assert false; return }
+    assert selected[factory] && first[factory] && !selected[reader]
+    let consumer = for i in 0..p.functions.len() {
+        if p.functions[i].name == "visit" { break i }
+    } else { assert false; return }
+    assert selected[consumer] && !first[consumer]
+}
+
+test "visitor frames cover mutually recursive consumers even when only a later branch allocates" {
+    let source = """
+class Walker
+  def visit(n)
+    if n == 0
+      return {'value' => 9}
+    end
+    step(n - 1)
+  end
+  def step(n)
+    visit(n)
+  end
+  def score(n)
+    visit(n)['value']
+  end
+end
+walker = Walker.new
+puts walker.is_a?(Walker)
+puts walker.score(4)
+"""
+    let checked = compile(source)?
+    let p = checked.program
+    let on = Passes {}
+    let limited = Passes { opts: PassOptions { limit: 2 } }
+    let selected = visitor_frames(p, mut on)
+    let first = visitor_frames(p, mut limited)
+    let .Some(visit) = p.classes[0].methods.lookup("visit") else { assert false; return }
+    let .Some(step) = p.classes[0].methods.lookup("step") else { assert false; return }
+    let .Some(score) = p.classes[0].methods.lookup("score") else { assert false; return }
+    assert selected[visit] && selected[step] && selected[score]
+    assert first[visit] && first[step] && !first[score]
+}

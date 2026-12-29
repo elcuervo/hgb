@@ -2,6 +2,7 @@ namespace hgb
 
 priv fn emit_guarded_count(mut e: Emitter, p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64, binding: Option<u64>) -> bool {
     let .Some(add) = guarded_count(p, types, stmts, at, binding) else { return false }
+    if e.shapes.contains(add.dict) { return false }
     let enabled = e.passes.opts.forward
     let apply = choose_pass(mut e.passes, p, add.cond, "forward", enabled, true)
     if e.passes.opts.explain { e.passes.report.push("guarded integer hash update; stable key and effect-free operands\n") }

@@ -6,13 +6,14 @@ require 'tmpdir'
 hgb = ARGV.fetch(0)
 Dir.mktmpdir('hgb-value-objects') do |dir|
   file = File.join(dir, 'objects.rb')
-  compare = lambda do |eligible, source|
+  compare = lambda do |eligible, source, stack: 0|
     File.write(file, source)
     # Matching output alone would also pass if the optimization never ran.
     report, status = Open3.capture2e(hgb, '--inspect', '--optimizations', file, '--passes', 'values')
     raise report unless status.success? && report.match?(/^values:\d+ .*\bapply\b/) == eligible
+    raise report unless report.lines.grep(/^values:\d+ .*\bapply\b.*stack object/).size == stack
 
-    %w[none values].each do |passes|
+    %w[none values all].each do |passes|
       out, status = Open3.capture2e(hgb, '--diff', file, '--passes', passes)
       raise "#{passes}: #{out}" unless status.success? && out.include?('native output matches CRuby')
     end
@@ -91,8 +92,94 @@ Dir.mktmpdir('hgb-value-objects') do |dir|
     puts Tickets.count
   RUBY
 
-  # A singleton, indirect mutation, generated writers, captured objects,
-  # and an observed string must all retain their pooled representation.
+  # Local and published instances share the same field methods. Nested
+  # arguments update the receiver before the outer call borrows it.
+  compare.call(true, <<~'RUBY', stack: 3)
+    class Tally
+      attr_accessor :n
+      def initialize(n)
+        @n = n
+      end
+      def advance(delta)
+        @n += delta
+        @n * 2
+      end
+    end
+    def make(n)
+      Tally.new(n)
+    end
+    saved = make(10)
+    alias_of_saved = saved
+    carried = Tally.new(-1)
+    total = 0
+    i = 0
+    while i < 8
+      current = Tally.new(i)
+      current.advance(current.advance(2))
+      current.n += i
+      carried = Tally.new(current.n) if i.odd?
+      total += carried.advance(1) + current.n
+      i += 1
+    end
+    puts total
+    puts carried.n
+    alias_of_saved.n = carried.n
+    puts saved.advance(Tally.new(4).n)
+  RUBY
+
+  # One record escapes, another with the same layout is local. Preserve
+  # initializer order, including a different key order and a text payload.
+  compare.call(true, <<~'RUBY', stack: 1)
+    def note(log, n)
+      log << n
+      n
+    end
+    log = []
+    kept = [{ name: "old", amount: 17 }]
+    i = 0
+    while i < 4
+      row = { amount: note(log, i), name: note(log, i + 8).to_s }
+      puts row[:name]
+      puts row[:amount] + kept[0][:amount]
+      i += 1
+    end
+    p log
+    puts kept[0][:name]
+  RUBY
+
+  # Replacing a binding with an older handle, publishing self through a
+  # method and retaining a while-local beyond the loop all prevent promotion.
+  compare.call(false, <<~'RUBY')
+    class Cell
+      attr_accessor :n
+      def initialize(n)
+        @n = n
+      end
+      def save(items)
+        items << self
+        @n
+      end
+    end
+    items = []
+    old = Cell.new(20)
+    current = Cell.new(0)
+    i = 0
+    while i < 3
+      current = old if i == 1
+      current.n += 1
+      sent = Cell.new(i)
+      sent.save(items)
+      last = Cell.new(i + 1)
+      i += 1
+    end
+    puts old.n
+    puts items[0].n
+    puts items[2].n
+    puts last.n
+  RUBY
+
+  # A singleton, indirect mutation, generated writers, and captured or
+  # aliased objects must all retain their pooled representation.
   compare.call(false, <<~'RUBY')
     module Units
       @step = 3
@@ -146,7 +233,9 @@ Dir.mktmpdir('hgb-value-objects') do |dir|
     update(meter, other)
     puts meter.value
     puts cell.value
-    puts Label.new('ready').name
+    label = Label.new('ready')
+    copy = label
+    puts copy.name
     puts Entry.new(Key.new(42)).key.code
   RUBY
 end

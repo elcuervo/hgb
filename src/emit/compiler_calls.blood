@@ -5,11 +5,28 @@ priv fn emitter_builtin(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, n
         emitter_call(mut e, p, types, id, method_id(p, types, name, args), args)
         return
     }
+    if name == "to_i" && p.nodes[args[0]].expr is .Index(base, index) && types[base] == .Strings &&
+            p.nodes[base].expr is .Read(slot) &&
+            text_decision(mut e.passes, p, id, true, "parse integer directly from borrowed array field") {
+        emitter_expr(mut e, p, types, index)
+        let items = if e.locals[slot] { "v$slot" } else { "collections.strings[v$slot]" }
+        let sub = as_int(types, index)
+        let item = string_element(e, slot, sub)
+        // Ruby nil.to_i is zero. Do not touch the missing field, and only
+        // check decimal overflow when this specific conversion executes.
+        emitter_line(mut e, "let size$id = $items.len().to_i64()")
+        emitter_line(mut e, "let t$id = if $sub >= -size$id && $sub < size$id { argv_integer($item) } else { 0i64 }")
+        return
+    }
     if (name is "to_s" | "to_i") && types[args[0]] == .MaybeText {
         let a = args[0]
         emitter_value(mut e, p, types, a)
         if name == "to_i" { emitter_line(mut e, "let t$id = if t$a is .Some(s) { argv_integer(s) } else { 0i64 }") }
         else { emitter_line(mut e, "let t$id = text_or_empty(move t$a)") }
+        return
+    }
+    if name == "key?" && p.nodes[args[0]].expr is .Read(slot) && e.shapes.contains(slot) {
+        emitter_line(mut e, "let t$id = ${shape_key(p, slot, args[1]).is_some()}")
         return
     }
     if name is "delete" | "key?" {

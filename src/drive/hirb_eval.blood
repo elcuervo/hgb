@@ -102,6 +102,8 @@ priv fn hirb_finish(mut vm: RubyVm, file: u64, first_method: u64) {
             return
         }
     }
+    // The next prompt reuses this file index for different source.
+    vm.decoded.clear()
     vm.files[file].lines = []
 }
 

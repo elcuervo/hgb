@@ -52,6 +52,30 @@ priv fn ruby_logical_line(file: RubyFile, mut i: u64, limit: u64) -> Parser fail
     Parser { source: move source, tokens: move tokens }
 }
 
+// Cache syntax only. A recursive invocation can visit the same statement
+// while its caller owns the tokens, so take the entry out until scope exit.
+// The range limit matters for continuations, including multiline word lists.
+priv struct DecodedLine {
+    file: u64
+    start: u64
+    limit: u64
+    after: u64
+    source: str
+    tokens: Vec<Token>
+}
+
+priv const DECODE_SLOTS: u64 = 128
+
+priv fn take_line(mut vm: RubyVm, file: u64, mut i: u64, limit: u64, slot: u64) -> Parser fails { CompileError } {
+    if vm.decoded.is_empty() { vm.decoded = Vec.filled(DECODE_SLOTS, .None) }
+    let entry = std.mem.replace(mut vm.decoded[slot], .None)
+    if entry is .Some(line) && line.file == file && line.start == i && line.limit == limit {
+        i = line.after
+        return Parser { source: move line.source, tokens: move line.tokens }
+    }
+    ruby_logical_line(vm.files[file], mut i, limit)?
+}
+
 priv fn ruby_statement(mut vm: RubyVm, mut p: Parser, mut scope: RubyScope) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
     let at = token_peek(p)
     if at.kind == .Constant && ruby_word(p, at) == "ENV" && p.tokens.len() > 5 && p.tokens[1].kind == .LeftBracket && p.tokens[4].kind is .OrAssign | .Assign {
@@ -252,8 +276,27 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
     while i < end {
         vm.line = i + 1
         if std.text.trim_start_view(vm.files[file].lines[i]).starts_with("#") { i += 1; continue }
-        let p = ruby_logical_line(vm.files[file], mut i, end)?
+        let first_line = i
+        let slot = (file * 31 + i) % DECODE_SLOTS
+        let p = if start == 0 { ruby_logical_line(vm.files[file], mut i, end)? }
+            else { take_line(mut vm, file, mut i, end, slot)? }
+        let after = i
         let at = token_peek(p)
+        let guard_at: u64 = 0
+        defer {
+            if start != 0 && p.tokens.len() <= 128 && p.source.len() <= 4096 {
+                // Postfix guards temporarily terminate the expression at `if`.
+                if guard_at != 0 {
+                    p.tokens[guard_at].kind = .If
+                    p.tokens[0] = at
+                }
+                vm.decoded[slot] = .Some(DecodedLine {
+                    file, start: first_line, limit: end, after,
+                    source: std.mem.replace(mut p.source, ""),
+                    tokens: std.mem.replace(mut p.tokens, []),
+                })
+            }
+        }
         if at.kind == .Eof { continue }
         if at.kind == .Constant && p.tokens.len() == 4 && p.tokens[1].kind == .Assign && ruby_word(p, p.tokens[2]) == "case" {
             let target = ruby_qualified(vm, scope.owner, ruby_word(p, at))
@@ -337,6 +380,7 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
             p.pos += 1
             let name = method_symbol(mut p)?
             vm.undefined.insert("${scope.owner}#$name", true)
+            vm.dispatch_version += 1
         } else if token_take(mut p, .End) {
             let .Some(previous) = outer.try_pop() else { fail diagnostic(at, "unexpected end") }
             scope = move previous
@@ -360,7 +404,10 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
             if klass && token_take(mut p, .Op(.Lt)) {
                 let .Space(base) = ruby_expr(mut vm, mut p, scope, 1)? else { fail diagnostic(t, "expected superclass") }
                 if !vm.spaces[base].is_class || base >= id { fail diagnostic(t, "invalid superclass") }
-                vm.spaces[id].base = base
+                if vm.spaces[id].base != base {
+                    vm.spaces[id].base = base
+                    vm.dispatch_version += 1
+                }
             }
             if token_take(mut p, .Semicolon) {
                 let _ = token_expect(mut p, .End, "only an empty class or module may end inline")?
@@ -379,6 +426,7 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
                 if vm.features.trace { observe_branch(mut vm.files[file], p.tokens[guard], taken, false) }
                 if !taken { continue }
                 p.pos = saved
+                guard_at = guard
                 p.tokens[guard].kind = .Eof
             }
             result = ruby_expr(mut vm, mut p, scope, 1)?
@@ -394,6 +442,7 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
                 let taken = !(condition is .Nil | .Bool(false))
                 if vm.features.trace { observe_branch(mut vm.files[file], p.tokens[j], taken, false) }
                 p.pos = 0
+                guard_at = j
                 p.tokens[j].kind = .Eof
                 if !taken { p.tokens[0].kind = .Eof }
                 break
