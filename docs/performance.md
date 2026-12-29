@@ -72,6 +72,10 @@ Before/after: median of 30 launches per binary, 15 in each order with three warm
 
 The geometric mean of **Spinel time / hgb time** was **2.25×**, the median ratio **1.53×**. These ratios weight each program equally, unlike the sums. The runner timed hgb first. Ten pairs were within 5% of parity. Both medians were under 5 ms on all 15 programs where Spinel was faster, so startup matters.
 
+**Launch-order check, not a replacement for the 75 pairs.** We retimed only those 15 losses using the exact saved executables. Each pair matched again on both output streams. Hyperfine ran 3 warmups and 15 launches per executable in each order, alternating which order ran first across programs. On the combined 30-launch medians, 14 of the 15 changed winner. Only `bm_getivar_module` still favored Spinel (1.1040 vs 1.1219 ms); hgb was 26 µs slower when timed first and 1 µs faster when timed second. No original loss favored Spinel in both orders. This selected rerun cannot estimate a new overall win rate or isolate the effect of process startup.
+
+The benchmark name is not necessarily the operation being timed. For example, `hgb --inspect bm_range_each.rb --optimizations` reports an exact checked sum of 1,499,999,997 for 500 million terms. `bm_getivar_module`, `bm_send_bmethod` and `bm_throw` also trigger loop reductions. To measure dispatch rather than launch cost, compare multiple input sizes with a runtime-dependent result and check the generated code before attributing a difference to individual field reads or calls.
+
 File lengths are for the executables as built, with no additional stripping. For each executable, peak RSS is the median of the 15 process peaks from those same launches. The table takes the median across programs, not the sum of their peaks. The largest memory loss was `bm_ao_render`: 183.4 MiB for hgb and 2.4 MiB for Spinel. On `bm_template_render` the peaks were 2.36 vs 22.69 MiB, and on `bm_threaded_render` 162.67 vs 574.88 MiB.
 
 To reproduce with the pinned, trusted Spinel checkout in `$SPINEL_ROOT` and Hyperfine 2, run from the hgb root in Bash:
