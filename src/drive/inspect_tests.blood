@@ -8,6 +8,30 @@ test "Ruby highlight spans preserve quoted operators, comments and multibyte off
     assert syntax[4].tone == .Operator && src[syntax[4].start..syntax[4].end] == "+"
 }
 
+test "proof decisions preserve unreachable subtrees, joins and loop back edges" {
+    let source = "if false\n  puts ARGV[0] ? 1 : 2\nend\nwhile ARGV.length > 0\n  break if ARGV[0]\nend"
+    let view = check_proof(source, true)
+    let sites = view.decisions
+    assert sites[0].entry && !sites[0].yes.possible && sites[0].yes.next == sites[1].id
+    assert !sites[1].yes.possible && !sites[1].no.possible
+    assert sites[0].no.next == sites[2].id && sites[1].yes.next == sites[2].id
+    assert sites[2].yes.next == sites[3].id && sites[2].no.next == 0
+    assert sites[3].yes.next == 0 && sites[3].no.next == sites[2].id
+}
+
+test "a short circuit and its enclosing test have separate outcomes at one location" {
+    let view = check_proof("def permit(active, admin)\n  return 0 unless active\n  if active || admin\n    return 1\n  end\n  2\nend\nputs permit(true, false)", true)
+    assert view.error.is_empty()
+    let sites = view.decisions
+    assert sites.len() == 3 && sites[0].entry && sites[0].no.next == 0
+    let op = if sites[1].kind == "||" { 1u64 } else { 2u64 }
+    let branch = 3 - op
+    assert sites[op].kind == "||" && sites[0].yes.next == sites[op].id
+    assert sites[op].yes.possible && !sites[op].no.possible
+    assert sites[op].yes.next == sites[branch].id && sites[op].no.next == sites[branch].id
+    assert sites[branch].yes.possible && !sites[branch].no.possible
+}
+
 test "inspect exposes completed stages and rejects invalid input after earlier stages" {
     let view = inspect("puts 1 + 2 * 3", true)
     assert view.error.is_empty()
@@ -30,5 +54,6 @@ test "proof keeps excluded paths and pinpoints the rejected Ruby value" {
     assert highlighted
     assert view.proof.contains("6 < 7 is truthy") && view.proof.contains("excluded")
     assert view.error_line == 6 && view.proof.contains("Integer and String")
+    assert view.decisions[0].yes.possible && !view.decisions[0].no.possible
     assert view.proof.contains("    'free'\n    ^") && view.blood.is_empty()
 }

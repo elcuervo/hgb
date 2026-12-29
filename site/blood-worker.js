@@ -53,7 +53,7 @@ async function run(request) {
   output = "";
   if (!api || request.mode === "p") {
     // A proof needs fresh memory, not another download on every slider step.
-    compiled ??= await WebAssembly.compileStreaming(fetch("wasm/browser.wasm?v=2"));
+    compiled ??= await WebAssembly.compileStreaming(fetch("wasm/browser.wasm?v=3"));
     mode = request.mode;
     started = false;
     status = 0;

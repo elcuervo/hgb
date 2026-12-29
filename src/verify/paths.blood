@@ -297,6 +297,8 @@ priv fn path_reason(p: Program, source: str, id: u64, yes: bool, no: bool, cause
 // Only an exhaustive walk supplies arm reachability. Never let a renderer
 // mistake an unvisited state from a partial search for an impossible arm.
 priv struct PathAnalysis {
+    roots: Vec<u64> = []
+    steps: Vec<PathEdges> = []
     sites: Vec<PathSite> = []
     reached: Vec<bool> = []
     causes: Vec<u64> = []
@@ -344,7 +346,8 @@ priv fn analyze_paths(p: Program, options: verify.ExploreOptions) -> PathSearch 
         if !reached[site.arms.no] { excluded += 1 }
     }
     .Complete(PathAnalysis { sites: move spec.model.sites, reached: move reached, causes: move causes, excluded,
-        states: run.space.states_len(), transitions: run.space.generated_edges() })
+        states: run.space.states_len(), transitions: run.space.generated_edges(),
+        roots: move spec.model.roots, steps: move spec.model.states })
 }
 
 priv fn path_cause(paths: PathAnalysis, site: PathSite) -> u64 {
@@ -371,7 +374,31 @@ priv fn path_subject(p: Program, source: str, id: u64, kind: str) -> str {
     kind.clone()
 }
 
-priv fn path_evidence(p: Program, source: str, options: verify.ExploreOptions, records: bool) -> str {
+// Both outcome markers identify the same decision, even for folded tests
+// that jump directly to one marker. Skip assignments and loop headers, but
+// retain joins and back edges. Every cycle passes through a decision.
+priv fn decision_targets(paths: PathAnalysis) -> Vec<u64> {
+    let ids = Vec.filled(paths.steps.len(), std.u64.MAX)
+    ids[0] = 0
+    for site in paths.sites {
+        ids[site.arms.yes] = site.arms.yes
+        ids[site.arms.no] = site.arms.yes
+    }
+    for start in 1..ids.len() {
+        if ids[start] != std.u64.MAX { continue }
+        let pc = start
+        while ids[pc] == std.u64.MAX { pc = paths.steps[pc].yes }
+        let target = ids[pc]
+        pc = start
+        while ids[pc] == std.u64.MAX {
+            ids[pc] = target
+            pc = paths.steps[pc].yes
+        }
+    }
+    ids
+}
+
+priv fn path_evidence(p: Program, source: str, options: verify.ExploreOptions, records: bool, mut decisions: Vec<ProofDecision>) -> str {
     let search = analyze_paths(p, options)
     let paths = match move search {
         .Incomplete(reason) => return move reason,
@@ -379,6 +406,7 @@ priv fn path_evidence(p: Program, source: str, options: verify.ExploreOptions, r
     }
     if paths.sites.is_empty() { return "No conditional sites in the folded program." }
     paths.sites.sort_by(|a, b| std.Ord.cmp(a.at.start, b.at.start))
+    let targets = if records { decision_targets(paths) } else { [] }
     let out = path_header(paths)
     let open_paths = ""
     if paths.excluded != 0 { out.push("\n01 / Impossible\n") }
@@ -393,6 +421,13 @@ priv fn path_evidence(p: Program, source: str, options: verify.ExploreOptions, r
         let loc = "${site.at.line}:${site.at.column}"
         if records {
             let row = "$loc  $scope  $kind: $a $left, $b $right ($reason)\n"
+            let id = site.arms.yes
+            decisions.push(ProofDecision {
+                id, entry: targets[paths.roots[site.scope]] == id, scope: move scope,
+                line: site.at.line, column: site.at.column, offset: site.at.start, kind: move kind, reason: move reason,
+                yes: ProofArm { label: move a, possible: yes, next: targets[paths.steps[id].yes] },
+                no: ProofArm { label: move b, possible: no, next: targets[paths.steps[site.arms.no].yes] },
+            })
             if yes && no { open_paths.push(row) } else { out.push(row) }
             continue
         }
@@ -420,6 +455,6 @@ priv fn path_evidence(p: Program, source: str, options: verify.ExploreOptions, r
     out
 }
 
-priv fn path_report(p: Program, source: str, records: bool) -> str {
-    path_evidence(p, source, .{ name: "folded Ruby paths", max_states: .Some(50_000) }, records)
+priv fn path_report(p: Program, source: str, records: bool, mut decisions: Vec<ProofDecision>) -> str {
+    path_evidence(p, source, .{ name: "folded Ruby paths", max_states: .Some(50_000) }, records, mut decisions)
 }

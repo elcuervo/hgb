@@ -10,11 +10,24 @@ pub struct Snapshot {
     pub error: str = ""
     pub error_line: u64 = 0
     pub proof: str = ""
+    pub decisions: Vec<ProofDecision> = []
     pub changes: str = ""
     pub folded: u64 = 0
     pub inlined: u64 = 0
     pub nodes: Vec<Expression> = []
 }
+
+/// A decision in the folded control-flow graph. Zero denotes an exit.
+/// Reachability is per outcome, not per history through a shared successor.
+@derive(std.Json)
+pub struct ProofDecision {
+    pub id: u64, pub entry: bool, pub scope: str
+    pub line: u64, pub column: u64, pub offset: u64, pub kind: str, pub reason: str
+    pub yes: ProofArm, pub no: ProofArm
+}
+
+@derive(std.Json)
+pub struct ProofArm { pub label: str, pub possible: bool, pub next: u64 }
 
 @derive(Copy, Eq)
 pub enum Tone { Keyword, Literal, Operator, Name }
@@ -294,7 +307,7 @@ priv fn inspect_stages(source: str, graph: bool, mode: InspectionMode, opts: Pas
         for id in 0..p.nodes.len() { snapshot.nodes.push(describe(p, source, id)) }
     }
     fold(mut p)?
-    snapshot.proof = path_report(p, source, mode == .Records)
+    snapshot.proof = path_report(p, source, mode == .Records, mut snapshot.decisions)
     for id in 0..snapshot.nodes.len() {
         if !snapshot.nodes[id].inputs.is_empty() && p.nodes[id].expr is .Integer(n) {
             snapshot.nodes[id].folded = .Some(n)

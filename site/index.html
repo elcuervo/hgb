@@ -60,7 +60,10 @@
         <span class="label">Proof lab / Blood verify</span>
         <h2>What did the <em>test miss?</em></h2>
         <div class="line cases" role="group" aria-label="Proof example">
-          <button aria-pressed="true">Empty stock</button>
+          <button aria-pressed="true">Release gate</button>
+          <button aria-pressed="false">Retry budget</button>
+          <button aria-pressed="false">Cache miss</button>
+          <button aria-pressed="false">Empty stock</button>
           <button aria-pressed="false">Wrong return type</button>
           <button aria-pressed="false">Repeated guard</button>
           <button aria-pressed="false">Feature flag</button>
@@ -80,7 +83,7 @@
           </label>
         </div>
         <div class="line tools">
-          <label for="proof-source" id="filename">stock.rb</label>
+          <label for="proof-source" id="filename">release.rb</label>
           <button class="end" data-copy="proof-source">Copy Ruby</button>
         </div>
         <div class="editor">
@@ -92,34 +95,22 @@
         </div>
         <div class="line">
           <button id="check-proof" class="primary">Check Ruby</button>
-          <code id="proof-command">hgb --proof stock.rb</code>
+          <code id="proof-command">hgb --proof release.rb</code>
         </div>
         <small id="edit-tip">Edit the Ruby and press Ctrl or Cmd + Enter. The checker doesn’t run it.</small>
       </div>
       <div id="evidence">
         <div class="line tools">
-          <span id="path-count">Checking paths</span>
-          <select id="site" class="end" aria-label="Conditional site" hidden></select>
+          <strong>Scenario tree</strong>
+          <span id="path-count" class="end" aria-live="polite">Checking paths</span>
         </div>
+        <div id="scenario-tree" aria-label="Ruby decisions" hidden></div>
         <div id="proof-state" role="status"></div>
-        <div id="fork" hidden>
-          <code id="condition"></code>
-          <svg viewBox="0 0 400 62" preserveAspectRatio="none" aria-hidden="true">
-            <path d="M200 0 C200 40 100 12 100 56" />
-            <path d="M200 0 C200 40 300 12 300 56" />
-            <circle cx="100" cy="56" r="4" />
-            <circle cx="300" cy="56" r="4" />
-          </svg>
-          <div class="arms">
-            <div><span></span><strong></strong><code></code></div>
-            <div><span></span><strong></strong><code></code></div>
-          </div>
-        </div>
-        <div id="verdict" aria-live="polite" hidden></div>
         <p id="lesson"></p>
-        <small>Blood explores each method separately. “Excluded” means the model
-          can’t reach that outcome. “Possible” means the model allows it, not
-          that a test reached it.</small>
+        <div id="verdict" aria-live="polite" hidden></div>
+        <small>Select a condition to highlight its source. Blood checks each method
+          separately. “Impossible” rules out an outcome. “Possible” means the model
+          allows it, not that a test covered it. At a join, the next check includes all incoming paths.</small>
         <details id="report" hidden>
           <summary>Full compiler output</summary>
           <pre></pre>

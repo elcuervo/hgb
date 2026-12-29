@@ -3,7 +3,8 @@ namespace hgb
 priv fn ruby_paths(source: str) -> str fails { CompileError } {
     let p = parse(source.clone())?
     fold(mut p)?
-    path_report(p, source, true)
+    let decisions: Vec<ProofDecision> = []
+    path_report(p, source, true, mut decisions)
 }
 
 test "folded comparisons exclude nested tests and zero remains truthy" {
@@ -56,6 +57,8 @@ test "assignment and loop reentry cannot reuse stale guards" {
 test "a partial walk cannot certify an absent outcome" {
     let p = parse("puts ARGV[0] ? 1 : 2")?
     fold(mut p)?
-    let report = path_evidence(p, "puts ARGV[0] ? 1 : 2", .{ max_states: .Some(1) }, false)
+    let decisions: Vec<ProofDecision> = []
+    let report = path_evidence(p, "puts ARGV[0] ? 1 : 2", .{ max_states: .Some(1) }, true, mut decisions)
+    assert decisions.is_empty()
     assert report.contains("Bounded") && !report.contains("excluded")
 }

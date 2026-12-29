@@ -16,7 +16,7 @@ function tool(mode, receive) {
   }
   function send(source) {
     if (!worker) {
-      worker = new Worker("blood-worker.js?v=2");
+      worker = new Worker("blood-worker.js?v=3");
       worker.onmessage = ({ data }) => finish(data);
       worker.onerror = () => finish({ error: "The browser worker could not start." });
     }
@@ -57,12 +57,83 @@ $("#reset").onclick = () => {
   source.focus({ preventScroll: true });
 };
 
-const editor = $("#proof-source"), check = $("#check-proof"), site = $("#site");
-const state = $("#proof-state"), verdict = $("#verdict"), fork = $("#fork");
+const editor = $("#proof-source"), check = $("#check-proof"), tree = $("#scenario-tree");
+const state = $("#proof-state"), verdict = $("#verdict");
 const cases = [...document.querySelectorAll(".cases button")];
 const presets = [...document.querySelectorAll(".presets button")];
 const quantity = $("#quantity input"), report = $("#report");
 const examples = [
+  {
+    file: "release.rb",
+    question: "Publishing requires review and a signature. The happy path passes. Can a reviewed but unsigned build ship?",
+    ruby: step => `def release(reviewed, signed)
+  return "draft" unless reviewed
+  if ${["reviewed || signed", "reviewed && signed", "signed"][step]}
+    "publish"
+  else
+    "hold"
+  end
+end
+puts release(true, false)`,
+    line: 3,
+    labels: { 2: ["", '"draft"'], 3: ['"publish"', '"hold"'] },
+    operand: "signed",
+    lessons: [
+      'Line 2 filters out every unreviewed build. On line 3, reviewed is already truthy, so || never reads signed. release(true, false) returns "publish" instead of "hold".',
+      'With &&, every reviewed build reaches the signature check. The impossible skip is harmless now: the first guard already guarantees review.',
+      'Drop the redundant review check. release(true, false) now returns "hold". Test (false, true) for "draft" and (true, true) for "publish".',
+    ],
+  },
+  {
+    file: "retry.rb",
+    question: "A worker has 900 ms left and needs 250 ms for another attempt. Why does it abandon every retryable job?",
+    ruby: step => `def retry_job(transient, busy)
+  return "discard" unless transient
+  if ${step ? "900" : "900 / 1000 * 1000"} >= 250
+    busy ? "queue" : "retry"
+  else
+    "timeout"
+  end
+end
+puts retry_job(true, false)`,
+    line: 3,
+    labels: {
+      2: ["", '"discard"'],
+      3: ["", '"timeout"'],
+      4: ['"queue"', '"retry"'],
+    },
+    lessons: [
+      'Converting 900 ms to whole seconds loses the remainder. Multiplying back gives 0 ms. Blood folds the test to 0 >= 250, so neither queueing nor retrying is reachable.',
+      'Compare milliseconds directly. The timeout is impossible for this budget, but the queue decision is live again. Change 900 to 249 to check the boundary.',
+    ],
+  },
+  {
+    file: "cache.rb",
+    question: "The cache uses −1 for a miss and 0 for the first slot. A refresh bypasses the cache. Can an ordinary miss trigger a rebuild?",
+    ruby: step => `def lookup(matches, refresh)
+  return "bypass" if refresh
+  slot = -1
+  if matches > 0
+    slot = 0
+  end
+  if slot${step ? " >= 0" : ""}
+    "serve"
+  else
+    "rebuild"
+  end
+end
+puts lookup(0, false)`,
+    line: 7,
+    labels: {
+      2: ['"bypass"', ""],
+      4: ["slot = 0", "slot = -1"],
+      7: ['"serve"', '"rebuild"'],
+    },
+    lessons: [
+      'Both assignments reach line 7. Ruby treats −1 and 0 as truthy, so lookup(0, false) tries to serve a missing entry. A hit-only test never exercises the sentinel.',
+      'Check the slot range, not its truthiness. A miss now returns "rebuild" and slot 0 still returns "serve". The model allows both outcomes; test both values.',
+    ],
+  },
   {
     file: "stock.rb",
     question: "Four items are reserved. Can we ship another? Move the stock slider, then compare the two checks.",
@@ -74,7 +145,8 @@ const examples = [
   end
 end
 puts availability()`,
-    arms: ['"ship"', '"restock"'],
+    stock: true,
+    labels: { 2: ['"ship"', '"restock"'] },
     lessons: [
       "In Ruby, even zero and negative numbers are truthy. The restock branch can never run.",
       "Compare the remaining stock with zero. With four items or fewer, the store now asks for a restock.",
@@ -92,7 +164,8 @@ def price(n)
   end
 end
 puts price(3)`,
-    arms: ["n * 7", '"free"'],
+    labels: { 3: ["n * 7", '"free"'] },
+    fixed: { 3: ["n * 7", "0"] },
     lessons: [
       "No input reaches the string. hgb still checks it against the promised Integer return type.",
       'Now price(0) returns "free". A test of price(3) still misses the type error.',
@@ -109,7 +182,7 @@ puts price(3)`,
 end
 puts discount(0)`,
     line: 3,
-    arms: ["return 1", "continue"],
+    labels: { 2: ["return 0", ""], 3: ["return 1", "return 2"] },
     lessons: [
       "Line 2 already returned for nil. At line 3, testing for nil again can’t succeed.",
       "The second guard now checks for zero. The model allows both outcomes.",
@@ -124,7 +197,8 @@ else
   puts "standard"
 end`,
     kind: "if",
-    arms: ['"express"', '"standard"'],
+    labels: { 1: ['"express"', '"standard"'] },
+    operand: "false",
     lessons: [
       "Even with a command-line argument, the disabled flag makes the whole condition false.",
       "Without the flag, shipping depends on whether an argument was supplied.",
@@ -136,6 +210,7 @@ function selectVersion(step) {
   version = step;
   $("#quantity output").textContent = quantity.value;
   editor.value = current.ruby(step, quantity.value);
+  editor.rows = Math.max(9, editor.value.split("\n").length);
   editor.scrollTop = editor.scrollLeft = 0;
   presets.forEach((button, i) => {
     button.hidden = i === 1 && current.lessons.length === 2;
@@ -146,7 +221,7 @@ function selectVersion(step) {
 function selectCase(example) {
   current = example;
   cases.forEach((button, i) => button.setAttribute("aria-pressed", examples[i] === example));
-  $("#quantity").hidden = example !== examples[0];
+  $("#quantity").hidden = !example.stock;
   $("#question").textContent = example.question;
   $("#filename").textContent = example.file;
   $("#proof-command").textContent = `hgb --proof ${example.file}`;
@@ -176,38 +251,118 @@ function highlight(spans) {
   editor.classList.add("highlighted");
   syncScroll();
 }
-function displayBranch(branch) {
-  const [, line, column, , left, yes, right, no, reason] = branch;
-  const lines = editor.value.split("\n");
-  const code = lines[line - 1];
-  const before = lines.slice(0, line - 1).join("\n");
-  const start = line === "1" ? 0 : new TextEncoder().encode(before).length + 1;
+function selectDecision(decision, button) {
+  const { line, offset, reason } = decision;
+  tree.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", false);
+  button.setAttribute("aria-pressed", true);
   overlay.querySelector(".decision")?.classList.remove("decision");
-  overlay.querySelector(`[data-start="${start + Number(column) - 1}"]`)?.classList.add("decision");
-  editor.parentElement.style.setProperty("--decision-line", Number(line) - 1);
+  const token = overlay.querySelector(`[data-start="${offset}"]`);
+  token?.classList.add("decision");
+  editor.parentElement.style.setProperty("--decision-line", line - 1);
   const height = parseFloat(getComputedStyle(editor).lineHeight);
   if ((line - 1) * height < editor.scrollTop || line * height > editor.scrollTop + editor.clientHeight) {
     editor.scrollTop = Math.max(0, (line - 2) * height);
   }
-  $("#condition").textContent = `L${line}  ${code.trim()}`;
-  state.textContent = reason === "unknown test" ? "The condition depends on the input." : reason;
-  const guided = version !== null && (!current.line || current.line === +line) &&
-    (!current.kind || current.kind === branch[3]);
-  $("#lesson").textContent = guided ? current.lessons[version] : "";
-  [yes, no].forEach((status, i) => {
-    const arm = $(".arms").children[i];
-    arm.querySelector("span").textContent = i ? right : left;
-    arm.querySelector("strong").textContent = status;
-    arm.querySelector("code").textContent = !guided ? "" :
-      (current.file === "price.rb" && i && version === 2 ? "0" : current.arms[i]);
-    for (const node of [arm, fork.querySelectorAll("path")[i], fork.querySelectorAll("circle")[i]]) {
-      node.classList.toggle("excluded", status === "excluded");
-    }
-  });
-  fork.hidden = false;
+  if (token && (token.offsetLeft < editor.scrollLeft || token.offsetLeft + token.offsetWidth > editor.scrollLeft + editor.clientWidth)) {
+    editor.scrollLeft = Math.max(0, token.offsetLeft - editor.clientWidth / 2);
+  }
+  state.textContent = `L${line} · ${reason === "unknown test" ? "Both outcomes are possible." : reason}`;
 }
 
-const proof = tool("p", ({ proof: text, spans, error }) => {
+// Choose one parent per decision, preferring a possible route. A shared
+// continuation or a loop links back to its row instead of duplicating paths.
+function drawTree(decisions) {
+  const lines = editor.value.split("\n");
+  const roots = decisions.filter(d => d.entry);
+  const rows = new Map();
+  const parent = new Map(roots.map(d => [d.id, null]));
+  const byId = new Map(decisions.map(d => [d.id, d]));
+  const queue = [...roots], deferred = [];
+  function attach(arm) {
+    if (!arm.next || parent.has(arm.next)) return;
+    parent.set(arm.next, arm);
+    queue.push(byId.get(arm.next));
+  }
+  for (const d of queue) {
+    for (const arm of [d.yes, d.no]) {
+      if (arm.possible) attach(arm);
+      else deferred.push(arm);
+    }
+  }
+  // Excluded arms can themselves contain arbitrarily many decisions.
+  // Code after an unconditional exit has no incoming edge at all.
+  let at = queue.length;
+  for (const arm of deferred) attach(arm);
+  for (const candidate of decisions) {
+    if (!parent.has(candidate.id)) {
+      parent.set(candidate.id, null);
+      queue.push(candidate);
+    }
+    while (at < queue.length) {
+      const { yes, no } = queue[at++];
+      attach(yes);
+      attach(no);
+    }
+  }
+
+  const guided = version !== null;
+  const outcomes = guided ? (version === 2 && current.fixed ? current.fixed : current.labels) : {};
+  const focus = guided && queue.find(d =>
+    (!current.line || current.line === d.line) && (!current.kind || current.kind === d.kind));
+  const active = focus || decisions.find(d => !d.yes.possible || !d.no.possible) || roots[0];
+  const fragment = document.createDocumentFragment();
+  const tag = (name, text) => {
+    const node = document.createElement(name);
+    node.textContent = text;
+    return node;
+  };
+  for (const d of decisions) {
+    const button = tag("button", lines[d.line - 1].trim());
+    button.prepend(tag("span", `L${d.line} · ${d.kind}`));
+    button.setAttribute("aria-pressed", false);
+    button.onclick = () => selectDecision(d, button);
+    rows.set(d.id, button);
+  }
+  for (const d of queue) {
+    const container = parent.get(d.id);
+    const branch = container ? container.container : fragment;
+    if (!container) branch.append(tag("strong", d.entry ? d.scope : `${d.scope} · unreachable`));
+    const list = document.createElement("ul");
+    branch.append(rows.get(d.id), list);
+    const logical = d.kind === "&&" || d.kind === "||";
+    const labels = outcomes[d.line];
+    [d.yes, d.no].forEach((arm, index) => {
+      const item = document.createElement("li");
+      item.classList.toggle("impossible", !arm.possible);
+      const row = document.createElement("div");
+      const verb = arm.label === "rhs" ? "evaluate" : arm.label;
+      row.append(tag("span", verb));
+      const label = logical ? guided && current.operand : labels?.[index];
+      if (label) row.append(tag("code", label));
+      if (arm.next && parent.get(arm.next) !== arm && arm.possible) {
+        const next = byId.get(arm.next);
+        const link = tag("button", `→ L${next.line} ${next.kind}`);
+        link.onclick = () => {
+          rows.get(next.id).focus();
+          rows.get(next.id).click();
+        };
+        row.append(link);
+      } else if (!arm.next && !label && arm.label !== "exit") {
+        row.append(tag("code", "end"));
+      }
+      row.append(tag("b", arm.possible ? "possible" : "impossible"));
+      item.append(row);
+      list.append(item);
+      arm.container = item;
+    });
+  }
+  tree.replaceChildren(fragment);
+  tree.hidden = false;
+  selectDecision(active, rows.get(active.id));
+  $("#lesson").textContent = guided ? current.lessons[version] : "";
+}
+
+const proof = tool("p", ({ proof: text, spans, decisions, error }) => {
   check.disabled = false;
   $("#path-count").textContent = "Blood verify";
   if (error) {
@@ -217,18 +372,11 @@ const proof = tool("p", ({ proof: text, spans, error }) => {
   highlight(spans);
   report.hidden = false;
   report.querySelector("pre").textContent = text;
-  // Read only the compiler's reachability section, never the echoed Ruby line.
   const [paths, types] = text.split("\n\nType check ", 2);
-  const branches = [...paths.matchAll(/^(\d+):(\d+)  .+?  (\S+): (\w+) (possible|excluded), (\w+) (possible|excluded) \((.*)\)$/gm)];
-  if (branches.length) {
-    const excluded = branches.reduce((n, b) => n + (b[5] === "excluded") + (b[7] === "excluded"), 0);
-    $("#path-count").textContent = `${excluded} of ${2 * branches.length} outcomes excluded`;
-    site.replaceChildren(...branches.map(([, line, col, kind], i) => new Option(`L${line}:${col} · ${kind}`, i)));
-    site.hidden = branches.length === 1;
-    site.onchange = () => displayBranch(branches[site.selectedIndex]);
-    if (version !== null) site.selectedIndex = Math.max(0, branches.findIndex(b =>
-      (!current.line || current.line === +b[1]) && (!current.kind || current.kind === b[3])));
-    site.onchange();
+  if (decisions.length) {
+    const excluded = decisions.reduce((n, d) => n + !d.yes.possible + !d.no.possible, 0);
+    $("#path-count").textContent = `${excluded} of ${2 * decisions.length} outcomes impossible`;
+    drawTree(decisions);
   } else {
     state.textContent = paths.split("\n")[0];
   }
@@ -246,7 +394,8 @@ const proof = tool("p", ({ proof: text, spans, error }) => {
 function invalidate() {
   proof.cancel();
   check.disabled = false;
-  site.hidden = fork.hidden = report.hidden = verdict.hidden = true;
+  tree.hidden = report.hidden = verdict.hidden = true;
+  tree.replaceChildren();
   editor.parentElement.style.removeProperty("--error-line");
   editor.parentElement.style.removeProperty("--decision-line");
   editor.classList.remove("highlighted");
@@ -278,7 +427,7 @@ check.onclick = runProof;
 quantity.oninput = () => selectVersion(version);
 presets.forEach((button, i) => {
   button.onclick = () => {
-    $("#quantity").hidden = current !== examples[0];
+    $("#quantity").hidden = !current.stock;
     selectVersion(i === 2 ? current.lessons.length - 1 : i);
   };
 });
