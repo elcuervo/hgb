@@ -46,7 +46,9 @@ cd "$ROOT"
 run_ruby() {
   local file=$1; shift
   echo "== $file"
-  ruby --disable-gems "$ROOT/test/$file" "$@"
+  # Compiler diagnostics include UTF-8 source and tree connectors even when
+  # the build sandbox has only the C locale. Match the compiler's CRuby oracle.
+  ruby --disable-gems -EUTF-8 "$ROOT/test/$file" "$@"
 }
 
 run_group() {
