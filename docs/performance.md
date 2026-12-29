@@ -39,18 +39,18 @@ Before/after: median of 30 launches per binary, 15 in each order with three warm
 
 ## Full native comparison (2026-12-29)
 
-[All 75 native pairs](../site/native.csv) come from a single run of [Spinel 2026.12.22.1](https://github.com/matz/spinel/tree/955e161b4b8b7ddd0b366c81505caae6a6588631/benchmark) against hgb `4f796b5f` on macOS arm64. No local programs, scaled inputs, skips or replacement timings. Both compilers matched CRuby 4.0.10 stdout byte for byte and exited successfully. Stderr also matched except for `bm_sort_by`, whose variable timings were checked for the expected format and input sizes.
+[All 75 native pairs](../site/native.csv) come from a single run of [Spinel 2026.12.22.1](https://github.com/matz/spinel/tree/955e161b4b8b7ddd0b366c81505caae6a6588631/benchmark) against hgb `a194338155` on macOS arm64. No local programs, scaled inputs, skips or replacement timings. Both compilers matched CRuby 4.0.10 stdout byte for byte and exited successfully. Stderr also matched except for `bm_sort_by`, whose variable timings were checked for the expected format and input sizes.
 
 | 75 unmodified programs | hgb | Spinel | Lower for hgb |
 | --- | ---: | ---: | ---: |
-| Sum of median launch times | 710.363 ms | 2,410.763 ms | 55/75 |
+| Sum of median launch times | 714.511 ms | 2,443.794 ms | 60/75 |
 | Median executable | 148.3 KiB | 361.4 KiB | 75/75 |
-| Combined executable size | 11.70 MiB | 24.82 MiB | — |
+| Combined executable size | 11.75 MiB | 24.82 MiB | — |
 | Median peak RSS | 1.77 MiB | 2.09 MiB | 69/75 |
 
-The geometric mean of **Spinel time / hgb time** was **2.13×**, the median ratio **1.39×**. These ratios weight each program equally, unlike the sums. The runner timed hgb first. Six pairs were within 5% of parity. All 20 Spinel wins were on programs where both medians were below 2.1 ms, so startup matters.
+The geometric mean of **Spinel time / hgb time** was **2.25×**, the median ratio **1.53×**. These ratios weight each program equally, unlike the sums. The runner timed hgb first. Ten pairs were within 5% of parity. Both medians were under 5 ms on all 15 programs where Spinel was faster, so startup matters.
 
-File lengths are for the executables as built, with no additional stripping. For each executable, peak RSS is the median of the 15 process peaks from those same launches. The table takes the median across programs, not the sum of their peaks. The largest memory loss was `bm_ao_render`: 183.4 MiB for hgb and 2.4 MiB for Spinel. On `bm_template_render` the peaks were 2.36 vs 22.67 MiB, and on `bm_threaded_render` 159.61 vs 570.02 MiB.
+File lengths are for the executables as built, with no additional stripping. For each executable, peak RSS is the median of the 15 process peaks from those same launches. The table takes the median across programs, not the sum of their peaks. The largest memory loss was `bm_ao_render`: 183.4 MiB for hgb and 2.4 MiB for Spinel. On `bm_template_render` the peaks were 2.36 vs 22.69 MiB, and on `bm_threaded_render` 162.67 vs 574.88 MiB.
 
 To reproduce with the pinned, trusted Spinel checkout in `$SPINEL_ROOT` and Hyperfine 2, run from the hgb root in Bash:
 
@@ -129,7 +129,22 @@ done
 
 With Blood 0.0.25 and unwrapped Clang and wasm-ld 21.1.8 on the same Mac, `bench/programs/loop.rb` produced a 3,661-byte freestanding module with zero imports. The 15,622-byte WASI command imports `fd_write` and `proc_exit`. Sizes are uncompressed and exclude the JavaScript binding and manifests. The function returns `111912599` for `4000000`; the command prints the same value. Build both with `nix build .#web-demo` or follow the [target guide](guides/targets.md).
 
-## RubySpec coverage (historical checkpoint)
+## RubySpec coverage
+
+On 2026-12-29, hgb `a194338155` matched CRuby 4.0.10 on 206 complete examples (503 expectations) from [68 pinned files](guides/differential-testing.md#rubyspec-differential-checks). No compiled probe failed or differed. This selection measures the native compiler, not hirb or RubySpec as a whole.
+
+| Area | Matched | Rejected by compiler | Not translated | Selected |
+| --- | ---: | ---: | ---: | ---: |
+| Integer | 67 | 25 | 60 | 152 |
+| Numeric | 6 | 0 | 4 | 10 |
+| Array | 52 | 43 | 86 | 181 |
+| String | 76 | 102 | 102 | 280 |
+| Nil | 5 | 2 | 1 | 8 |
+| Total | 206 | 172 | 253 | 631 |
+
+Rejections include missing methods such as `String#chomp!` and references to fixture constants such as `ArraySpecs`. The adapter skipped 71 examples with context hooks and 182 with other unsupported fixtures, matchers or nested bodies.
+
+### Historical checkpoint
 
 Both builds ran the same adapter and pinned upstream suites under CRuby 4.0.10. The 68-file, 631-example checkpoint moved 24 examples into native matches: `strip`/`lstrip`/`rstrip` selectors (15), `end_with?` (5), and `start_with?` (4). The 206 matching examples exercise 503 expectations. Of 253 unsupported examples, 71 require context hooks and 182 require other fixtures, matchers, or bodies. See [Differential testing](guides/differential-testing.md) for commands and the [history](history/optimizations.md) for all checkpoints.
 
@@ -138,7 +153,7 @@ Both builds ran the same adapter and pinned upstream suites under CRuby 4.0.10. 
 ```sh
 ruby --disable-gems bench/harnesses/spinel.rb ./hgb /path/to/spinel build/coverage --coverage
 ruby --disable-gems bench/harnesses/spinel.rb ./hgb /path/to/spinel build/results bm_fib bm_nqueens bm_sieve arrays
-ruby --disable-gems bench/harnesses/rubyspec.rb ./hgb build/ruby-spec build/rubyspec.json
+ruby --disable-gems -I build/mspec/lib bench/harnesses/rubyspec.rb ./hgb build/ruby-spec build/rubyspec.json
 ```
 
 For local compile-and-run comparisons, see [Benchmarks](guides/benchmarks.md). Pass isolation and diff commands are in [Optimization workflow](guides/optimizations.md).

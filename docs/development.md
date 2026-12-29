@@ -2,9 +2,20 @@
 
 The Nix flake pins Blood 0.0.25, its standard library and matching package sources for Apple Silicon macOS and x86-64 or arm64 Linux.
 
+## Development install
+
+With [Nix](https://nixos.org/download/), build from the repository’s default branch:
+
+```sh
+curl -fsSL https://hgb.dev/install.sh | sh -s -- --source
+export PATH="$HOME/.hgb/bin:$PATH"
+```
+
+Rerun to update. This explicitly builds untagged source. Only use a repository you trust. Nix keeps the build under `~/.hgb/versions/source`. The installer switches `~/.hgb/bin` only after the build succeeds.
+
 ## Precompiled packages
 
-For regular use, [install hgb](../README.md#02--install) without Nix. The package contains the compiler, its private Blood distribution, the Rails host bridge and the sources required for profile builds. The optional viewer is separate. `--diff` and Ruby host modes still need Ruby.
+For a published stable release, omit `-s -- --source` from the command above. This downloads the latest package without Nix. The package contains the compiler, its private Blood distribution, the Rails host bridge and the sources required for profile builds. The optional viewer is separate. Project linking, `--diff` and Ruby host modes still need Ruby.
 
 To pin a version, use a published tag (replace `v0.1.0` in both places):
 
@@ -81,14 +92,14 @@ Set `HGB_CACHE=0` to force a fresh build. To clear the cache, remove `${XDG_CACH
 
 ## Website
 
-The [hgb website](https://elcuervo.github.io/hgb/) uses plain HTML, CSS and JavaScript in [`site/`](../site/). Its compiler tour uses native viewer captures. The benchmark chart reads [recorded pairs](../site/native.csv); see [performance](performance.md) for the timing and size methodology. Serve `site/` over HTTP. The first command below is only required for the optional WebAssembly demo:
+The [hgb website](https://hgb.dev/) uses plain HTML, CSS and JavaScript in [`site/`](../site/). Its compiler tour uses native viewer captures. The benchmark chart reads [recorded pairs](../site/native.csv); see [performance](performance.md) for the timing and size methodology. Build the browser tools and serve `site/` over HTTP:
 
 ```sh
 nix build .#web-demo --out-link site/wasm
 python3 -m http.server 8000 --directory site
 ```
 
-Visit `http://localhost:8000/`. The ignored `site/wasm` link points to the compiled [loop example](../bench/programs/loop.rb), its JavaScript binding and the WASI command. Rebuild it after changing the compiler or the example. The rest of the page works without the modules.
+Visit `http://localhost:8000/#hirb` or `http://localhost:8000/#proof`. The ignored `site/wasm` link supplies the browser build of the Blood interpreter and proof checker. Rebuild it after changing hgb or `tools/web/`. The console keeps state in a worker until reset or reload. It has an empty environment, in-memory files and no system entropy. Only run trusted snippets. The proof checker analyzes the source without executing it.
 
 To refresh the compiler tour on Apple Silicon macOS, export all eight views of the same sample:
 
@@ -98,7 +109,7 @@ for stage in graph tokens tree types blood proof passes model; do
 done
 ```
 
-For GitHub Pages, choose **Settings → Pages → Build and deployment → Source → GitHub Actions** and restrict the `github-pages` environment to `main`. The [Pages workflow](../.github/workflows/pages.yml) builds the demo and publishes only `site/` on changes to the site, compiler, demo input or build configuration on `main`. For the first deployment, you can also run **Actions → Pages → Run workflow** on `main`.
+For GitHub Pages, choose **Settings → Pages → Build and deployment → Source → GitHub Actions** and restrict the `github-pages` environment to `main`. The [Pages workflow](../.github/workflows/pages.yml) builds the browser tools and publishes only `site/` on changes to the site, compiler, browser tools or build configuration on `main`. For the first deployment, you can also run **Actions → Pages → Run workflow** on `main`.
 
 ## Environment variables
 

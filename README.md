@@ -2,20 +2,20 @@
 
 **Ahead-of-time compiler · Built in [Blood](https://blood-lang.org/)**
 
-hgb compiles a [subset of Ruby](docs/ruby-subset.md) into standalone native executables. **You don’t need Ruby to build or run them.**
+hgb checks a [subset of Ruby](docs/ruby-subset.md) for unreachable branches and type errors before compiling it to a standalone executable. [Try the proof checker](https://hgb.dev/#proof) without running your code.
 
 [Install hgb ↓](#02--install) · [First build](#03--first-build) · [Compiler tour](https://hgb.dev/#viewer) · [Benchmarks](#04--native-benchmarks) · [Docs](docs/README.md)
 
 ## 02 / Install
 
-Get hgb, the matching Blood toolchain and `hirb` in [one package](https://github.com/elcuervo/hgb/releases). No Nix or source checkout required.
+Build the development version with [Nix](https://nixos.org/download/). This installs `hgb`, `hirb` and the matching Blood toolchain.
 
 ```sh
-curl -fsSL https://github.com/elcuervo/hgb/releases/latest/download/install.sh | sh
+curl -fsSL https://hgb.dev/install.sh | sh -s -- --source
 export PATH="$HOME/.hgb/bin:$PATH"
 ```
 
-Add the `export` line to your shell profile. The [installer](site/install.sh) checks the archive’s SHA-256 before extraction. [Install a specific version or install offline ↗](docs/development.md#precompiled-packages)
+Add the `export` line to your shell profile. Prefer a precompiled package? The [installer](site/install.sh) also supports [published releases and offline archives](docs/development.md#precompiled-packages) without Nix.
 
 **Apple Silicon** · macOS 15+ with Xcode Command Line Tools  
 **Linux** · glibc on x86-64 or arm64 with Clang 16+ and LTO support
@@ -83,7 +83,7 @@ blood build hgb.main -o hgb
 
 ## 04 / Native benchmarks
 
-In the [75-program comparison](https://hgb.dev/#benchmarks), hgb ran **2.13× as fast as Spinel** by geometric mean. Both matched CRuby’s stdout on all 75 programs. hgb was faster on 55, produced smaller binaries on all 75 and used less peak memory on 69.
+In the [75-program comparison](https://hgb.dev/#benchmarks), hgb ran **2.25× as fast as Spinel** by geometric mean. Both matched CRuby’s stdout on all 75 programs. hgb was faster on 60, produced smaller binaries on all 75 and used less peak memory on 69.
 
 Apple M5 Pro · macOS arm64 · 15 launches per program · startup included, compilation excluded. [Methodology and newer compiler measurements ↗](docs/performance.md)
 
@@ -92,6 +92,8 @@ Apple M5 Pro · macOS arm64 · 15 launches per program · startup included, comp
 ### Which *Ruby?*
 
 Start with `hgb --check fib.rb`. The compiler infers one concrete signature per method. Classes have fixed fields. Inheritance and reopening classes aren’t supported. [Full Ruby subset ↗](docs/ruby-subset.md)
+
+[Try hirb](https://hgb.dev/#hirb) to run Ruby in the interpreter. Use `hgb run . --proof` to check the methods linked from `main.rb` without running the project. Add `--excluded` to focus on impossible paths. Project linking needs Ruby and Prism.
 
 - [Compare with CRuby](docs/guides/differential-testing.md) · `--diff` executes both versions and compares stdout and stderr byte for byte. Use trusted inputs only.
 - [Run a project](docs/guides/ruby-projects.md) · Link multiple Ruby files with `hgb run`. [Rails hosts](docs/guides/rails.md) use CRuby or JRuby; the separate Blood-only interpreter is experimental.

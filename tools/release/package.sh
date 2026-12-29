@@ -17,6 +17,8 @@ export PATH=/usr/bin:/bin
 export COPYFILE_DISABLE=1
 mkdir -p "$work"/{workspace,dist,home,hgb/bin,hgb/libexec/blood}
 cp -R package.blood workspace.blood src viewer "$work/workspace/"
+mkdir "$work/workspace/tools"
+cp -R tools/web "$work/workspace/tools/"
 cp -R "$work/inputs/pkg/." "$work/workspace/pkg"
 chmod -R u+w "$work/workspace/pkg"
 tar -xzf "$work/inputs/blood.tar.gz" -C "$work/hgb/libexec/blood" blood std-store share LICENSE

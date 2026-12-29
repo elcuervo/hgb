@@ -8,20 +8,24 @@
     <meta name="theme-color" content="#080506" />
     <meta
       name="description"
-      content="Compile a subset of Ruby to native executables with hgb, an experimental ahead-of-time compiler written in Blood."
+      content="Find unreachable Ruby branches and type errors before you run the code. Try the proof checker, then compile a subset of Ruby to native executables with hgb."
     />
     <link rel="stylesheet" href="style.css" />
     <script defer src="site.js"></script>
+    <script type="module" src="lab.js"></script>
   </head>
   <body>
     <main id="top">
       <header>
-        <img class="logo" src="hgb.svg?v=2" alt="hgb" /><a class="end" href="#install"
-          >Install</a
-        ><a href="#benchmarks">Benchmarks</a
+        <img class="logo" src="hgb.svg?v=2" alt="hgb" /><a class="end" href="#proof"
+          >Proof lab</a
+        ><a href="#install">Install</a
+        ><a class="extra" href="#project">CLI</a
+        ><a href="#benchmarks">Speed</a
+        ><a class="extra" href="#hirb">Try hirb</a
         ><a class="extra" href="https://github.com/elcuervo/hgb/tree/main/docs"
           >Docs</a
-        ><a href="https://github.com/elcuervo/hgb">GitHub ↗</a>
+        ><a class="extra" href="https://github.com/elcuervo/hgb">GitHub</a>
       </header>
       <canvas
         width="560"
@@ -29,7 +33,6 @@
         aria-label="Red blood cells orbiting a black hole"
       ></canvas>
       <div class="hero">
-        <span class="label">Ahead-of-time compiler · Built in Blood</span>
         <h1>
           Write Ruby.<br /><em
             >Drip Blood.<span id="baseline"></span
@@ -37,23 +40,95 @@
           ></em>
         </h1>
         <p>
-          hgb compiles a subset of Ruby into standalone native executables. You
-          don’t need Ruby to build or run them.
+          Find branches your Ruby code can never take. Catch a wrong return
+          type before you run a test. Then compile to a native executable.
         </p>
         <div class="actions">
-          <a class="primary" href="#install">Install hgb ↓</a
-          ><a href="#build">See an example</a>
+          <a class="primary" href="#proof">Try the proof checker</a>
+          <a href="#install">Install hgb</a>
         </div>
+        <a class="speed-link" href="#benchmarks">2.25× as fast as Spinel on 75 benchmarks <span>· geometric mean</span></a>
       </div>
       <div class="line bar">
         <span>01 / Hemoglobin</span
-        ><button class="end" id="collapse">Collapse ↯</button
-        ><button id="pause">Pause Ⅱ</button>
+        ><button class="end" id="collapse">Collapse</button
+        ><button id="pause">Pause</button>
       </div>
     </main>
+    <article id="proof" class="lab">
+      <div class="lab-intro">
+        <span class="label">Proof lab / Blood verify</span>
+        <h2>What did the <em>test miss?</em></h2>
+        <div class="line cases" role="group" aria-label="Proof example">
+          <button aria-pressed="true">Empty stock</button>
+          <button aria-pressed="false">Wrong return type</button>
+          <button aria-pressed="false">Repeated guard</button>
+          <button aria-pressed="false">Feature flag</button>
+        </div>
+      </div>
+      <div class="lab-source">
+        <p id="question"></p>
+        <div class="line resets">
+          <div class="line presets" role="group" aria-label="Compare versions">
+            <button aria-pressed="true">Bug</button>
+            <button aria-pressed="false">Change guard</button>
+            <button aria-pressed="false">Fix</button>
+          </div>
+          <label id="quantity" class="end">On hand
+            <input type="range" min="0" max="8" value="4" aria-label="Items on hand" />
+            <output>4</output>
+          </label>
+        </div>
+        <div class="line tools">
+          <label for="proof-source" id="filename">stock.rb</label>
+          <button class="end" data-copy="proof-source">Copy Ruby</button>
+        </div>
+        <div class="editor">
+          <pre id="numbers" aria-hidden="true"></pre>
+          <div class="code-input">
+            <pre id="highlight" aria-hidden="true"></pre>
+            <textarea id="proof-source" rows="9" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" maxlength="16384" aria-describedby="edit-tip"></textarea>
+          </div>
+        </div>
+        <div class="line">
+          <button id="check-proof" class="primary">Check Ruby</button>
+          <code id="proof-command">hgb --proof stock.rb</code>
+        </div>
+        <small id="edit-tip">Edit the Ruby and press Ctrl or Cmd + Enter. The checker doesn’t run it.</small>
+      </div>
+      <div id="evidence">
+        <div class="line tools">
+          <span id="path-count">Checking paths</span>
+          <select id="site" class="end" aria-label="Conditional site" hidden></select>
+        </div>
+        <div id="proof-state" role="status"></div>
+        <div id="fork" hidden>
+          <code id="condition"></code>
+          <svg viewBox="0 0 400 62" preserveAspectRatio="none" aria-hidden="true">
+            <path d="M200 0 C200 40 100 12 100 56" />
+            <path d="M200 0 C200 40 300 12 300 56" />
+            <circle cx="100" cy="56" r="4" />
+            <circle cx="300" cy="56" r="4" />
+          </svg>
+          <div class="arms">
+            <div><span></span><strong></strong><code></code></div>
+            <div><span></span><strong></strong><code></code></div>
+          </div>
+        </div>
+        <div id="verdict" aria-live="polite" hidden></div>
+        <p id="lesson"></p>
+        <small>Blood explores each method separately. “Excluded” means the model
+          can’t reach that outcome. “Possible” means the model allows it, not
+          that a test reached it.</small>
+        <details id="report" hidden>
+          <summary>Full compiler output</summary>
+          <pre></pre>
+        </details>
+      </div>
+    </article>
     <article id="install">
       <div>
-        <span class="label">02 / Install</span>
+        <span class="label">Install / hgb.dev</span>
         <h2>Get <em>hgb.</em></h2>
         <canvas
           width="448"
@@ -62,24 +137,23 @@
           aria-label="A capsule opens to reveal tumbling red blood cells"
         ></canvas>
         <p>
-          The package includes hgb, the matching Blood toolchain, and hirb for
-          interactive Ruby sessions.
+          The development build includes the compiler, the Blood toolchain
+          and <a href="#hirb">hirb</a>, an interactive Ruby console.
         </p>
-        <a href="https://github.com/elcuervo/hgb/releases"
-          >Download a release ↗</a
-        >
+        <a href="install.sh">Read the installer</a>
       </div>
       <div>
         <div class="line tools">
-          Terminal<button class="end" data-copy="cmd">Copy commands</button>
+          Terminal · requires Nix<button class="end" data-copy="cmd">Copy commands</button>
         </div>
         <pre id="cmd">
-curl -fsSL https://github.com/elcuervo/hgb/releases/latest/download/install.sh | sh
+curl -fsSL https://hgb.dev/install.sh | sh -s -- --source
 export PATH="$HOME/.hgb/bin:$PATH"</pre
         >
         <small
-          >Add the export line to your shell profile to keep hgb on your
-          path.</small
+          >Install <a href="https://nixos.org/download/">Nix</a> first. This
+          builds the latest source from GitHub. Add the export line to your
+          shell profile to keep hgb on your path.</small
         >
         <small
           ><b>Apple Silicon</b> · macOS 15+ with Xcode Command Line Tools<br /><b
@@ -89,14 +163,47 @@ export PATH="$HOME/.hgb/bin:$PATH"</pre
         >
         <a
           href="https://github.com/elcuervo/hgb/blob/main/docs/development.md#precompiled-packages"
-          >Manual installation ↗</a
+          >Manual installation</a
         >
+      </div>
+    </article>
+    <article id="project">
+      <div>
+        <span class="label">Project analysis / Terminal</span>
+        <h2>Trace a path<br /><em>across files.</em></h2>
+        <p>
+          Start at <code>main.rb</code>. hgb follows literal
+          <code>require_relative</code> calls and checks the methods your
+          project uses. The report points back to the original files.
+        </p>
+        <small>This checks the linked code, not every file in the directory.
+          Project linking needs Ruby with Prism. It doesn’t run the app.</small>
+        <a href="https://github.com/elcuervo/hgb/blob/main/docs/guides/ruby-projects.md">Project guide</a>
+        <p>Try the stock example in a fresh directory. Add
+          <code>--excluded</code> to see only impossible outcomes.</p>
+        <div class="line tools">Two-file example<button class="end" data-copy="sample-cmd">Copy commands</button></div>
+        <pre id="sample-cmd">mkdir hgb-stock &amp;&amp; cd hgb-stock &amp;&amp;
+curl -fsSLO https://hgb.dev/proofs/main.rb &amp;&amp;
+curl -fsSLO https://hgb.dev/proofs/stock.rb &amp;&amp;
+hgb run . --proof --excluded</pre>
+        <small>Read <a href="proofs/main.rb">main.rb</a> and
+          <a href="proofs/stock.rb">stock.rb</a> first. For one file, use
+          <code>hgb --proof stock.rb</code>.</small>
+      </div>
+      <div>
+        <div class="line tools" id="modes">
+          <button aria-pressed="true" data-report="all">All branches</button>
+          <button aria-pressed="false" data-report="excluded">Excluded only</button>
+          <button class="end" data-copy="project-cmd">Copy command</button>
+        </div>
+        <pre id="project-cmd">hgb run . --proof</pre>
+        <pre id="project-result" aria-live="polite"></pre>
       </div>
     </article>
     <article id="build">
       <div>
-        <span class="label">03 / First build</span>
-        <h2>One source.<br /><em>Two architectures.</em></h2>
+        <span class="label">Native build / Ruby to Blood</span>
+        <h2>From Ruby<br /><em>to a binary.</em></h2>
         <canvas
           width="448"
           height="262"
@@ -104,17 +211,9 @@ export PATH="$HOME/.hgb/bin:$PATH"</pre
           aria-label="Twisting fibers pass through a series of compression rings"
         ></canvas>
         <p>
-          Save the Ruby code as <code>fib.rb</code>. hgb infers the types and
-          generates Blood source. The Blood compiler builds a native executable
-          for your machine.
+          Save this as <code>fib.rb</code>. hgb infers types and generates
+          Blood. The compiled program runs without Ruby.
         </p>
-        <p>
-          Build on ARM64 with Apple Silicon macOS or Linux, or on x86-64 with
-          Linux. Run the same commands on each platform.
-        </p>
-        <a href="#viewer">Open the compiler viewer ↓</a>
-      </div>
-      <div>
         <div class="line tools">
           fib.rb<button class="end" data-copy="ruby">Copy Ruby</button>
         </div>
@@ -131,19 +230,16 @@ puts fib(20)</pre>
 hgb fib.rb -o fib
 ./fib</pre
         >
-        <code>→ 6765</code
+        <code>6765</code
         ><small
-          >Curious about the intermediate code? Run
-          <code>hgb fib.rb</code> without <code>-o</code> to print the generated
-          Blood.</small
+          >Run <code>hgb fib.rb</code> without <code>-o</code> to print the
+          generated Blood.</small
         >
-        <details id="viewer">
-          <summary>Inside the compiler</summary>
-          <p>
-            Follow <a href="viewer/fib.rb">fib.rb</a> from Ruby to Blood in the
-            native viewer.
-          </p>
-          <button id="tour" hidden>Play tour</button>
+      </div>
+      <div id="viewer">
+          <div class="line tools">Inside the compiler
+            <button class="end" id="tour" hidden>Play tour</button>
+          </div>
           <div class="line tools" id="stages"></div>
           <div class="switcher" role="group" aria-label="Compiler explorer">
             <div>
@@ -238,6 +334,7 @@ hgb fib.rb -o fib
                 The model starts each method independently, so both outcomes
                 are possible. Run <code>hgb --proof FILE.rb</code> to see
                 excluded paths and type errors without running Ruby.
+                <a href="#proof">Try it with a broken method.</a>
               </p>
             </div>
             <div>
@@ -283,70 +380,12 @@ hgb fib.rb -o fib
               >nix run .#viewer -- site/viewer/fib.rb</code
             >
           </p>
-        </details>
-        <div id="examples">
-          <details id="wasm">
-            <summary>Ruby in the browser</summary>
-            <p>
-              This function from
-              <a
-                href="https://github.com/elcuervo/hgb/blob/main/bench/programs/loop.rb"
-                >loop.rb</a
-              >
-              runs as WebAssembly. Each step depends on the last, but hgb
-              combines powers of the multiplier to skip ahead.
-            </p>
-            <pre><code><b>def</b> advance(n)
-  value = <em>1</em>
-  <b>while</b> n &gt; <em>0</em>
-    value = (value * <em>48271</em>) % <em>2147483647</em>
-    n -= <em>1</em>
-  <b>end</b>
-  value
-<b>end</b></code></pre>
-            <form id="demo" hidden>
-              <label for="steps">Steps (0 to 4,000,000)</label>
-              <div class="controls">
-                <input
-                  id="steps"
-                  type="number"
-                  inputmode="numeric"
-                  min="0"
-                  max="4000000"
-                  value="4000000"
-                  required
-                />
-                <button type="submit">Run Wasm</button>
-              </div>
-              <output for="steps" aria-live="polite"></output>
-            </form>
-            <p id="wasm-status" role="status">
-              The reference run returned <code>111912599</code> after 4,000,000
-              steps.
-            </p>
-            <details>
-              <summary>Builds and bindings</summary>
-              <p>
-                Blood 0.0.25.
-                <a href="wasm/loop.wasm" download>Wasm function</a>: 3,661
-                bytes, no imports.
-                <a href="wasm/command.wasm" download>WASI command</a>: 15,622
-                bytes, two imports.
-              </p>
-              <a href="wasm/loop.wasm.mjs" download>JavaScript binding</a> ·
-              <a
-                href="https://github.com/elcuervo/hgb/blob/main/docs/guides/targets.md"
-                >Build both targets</a
-              >
-            </details>
-          </details>
-        </div>
       </div>
     </article>
     <article id="benchmarks">
       <div>
-        <span class="label">04 / Native benchmarks</span>
-        <h2><em>2.13×</em><br />as fast.</h2>
+        <span class="label">Execution speed / 75 native programs</span>
+        <h2><em>2.25×</em><br />as fast as Spinel.</h2>
         <canvas
           width="448"
           height="262"
@@ -354,19 +393,21 @@ hgb fib.rb -o fib
           aria-label="Seventy-five ridges respond to the selected benchmark and metric"
         ></canvas>
         <p>
-          Across 75 programs, hgb ran faster than Spinel on 55 and produced
-          smaller executables on all 75. The headline is the geometric mean
-          speedup.
+          hgb ran faster than Spinel on 60 of 75 programs. It produced smaller
+          binaries on all 75 and used less peak memory on 69. Both compilers
+          matched CRuby’s stdout on every program.
         </p>
         <small
-          >Apple M5 Pro · macOS arm64 · 15 timed runs per program. Timings
-          include startup and exclude compilation.</small
+          >Geometric mean speedup · Apple M5 Pro · macOS arm64 · 15 runs per
+          binary. Timings include startup and exclude compilation.</small
         ><a href="https://github.com/elcuervo/hgb/blob/main/docs/performance.md"
-          >Read the methodology ↗</a
+          >Read the methodology</a
         >
         · <a href="native.csv">CSV</a>
       </div>
       <div id="results" hidden>
+        <p>Pick a program to compare the two executables. Times are medians
+          of 15 launches, including startup.</p>
         <div class="line tools">
           <button aria-pressed="true">Time</button
           ><button aria-pressed="false">Binary size</button
@@ -387,7 +428,7 @@ hgb fib.rb -o fib
     </article>
     <article id="subset">
       <div>
-        <span class="label">05 / Compatibility</span>
+        <span class="label">Choosing a runtime</span>
         <h2>Which <em>Ruby?</em></h2>
         <canvas
           width="448"
@@ -396,50 +437,68 @@ hgb fib.rb -o fib
           aria-label="Blood vessels branch outward in a pulsing network"
         ></canvas>
         <p>
-          Start with a small program. Check it against the compiler before
-          building a binary.
+          Start with <code>hgb --check fib.rb</code> to see whether a file
+          fits the native compiler’s Ruby subset.
         </p>
-        <code>hgb --check fib.rb</code>
+        <a href="#proof">Check a branch and its return types</a>
       </div>
       <div>
-        <details open>
-          <summary>Numbers, strings and collections</summary>
-          <p>
-            Use integers, floats, UTF-8 strings, arrays and string-keyed hashes.
-            Dynamic mixing of values is limited, and integer overflow behaves
-            differently from CRuby.
-          </p>
-        </details>
-        <details>
-          <summary>Methods and classes</summary>
-          <p>
-            Recursive methods and fixed-layout classes work. Initialize fields
-            up front. Inheritance, reopening classes and dynamically adding
-            fields are outside the supported subset.
-          </p>
-        </details>
-        <details>
-          <summary>Files and threads</summary>
-          <p>
-            Native programs can read UTF-8 files line by line and write text.
-            Threads support isolated work with explicit inputs. Workers cannot
-            share writes or perform I/O.
-          </p>
-        </details>
+        <h3>Build a standalone program</h3>
+        <p>Use integers, floats, UTF-8 strings, arrays and string-keyed hashes.
+          The compiler needs one concrete signature per method. Classes have
+          fixed fields. Integer overflow differs from CRuby.</p>
+        <h3>Compare with CRuby</h3>
+        <p>Run <code>hgb --diff fib.rb</code> on a trusted file. It executes
+          both versions and compares stdout, stderr and exit status.</p>
+        <h3>Explore a method</h3>
+        <p>Try <a href="#hirb">hirb</a> for quick experiments. Running a snippet
+          in the interpreter doesn’t tell you whether it compiles.</p>
         <a href="https://github.com/elcuervo/hgb/blob/main/docs/ruby-subset.md"
-          >Full Ruby subset ↗</a
+          >Full Ruby subset</a
         >
+      </div>
+    </article>
+    <article id="hirb">
+      <div>
+        <span class="label">Ruby console / Blood interpreter</span>
+        <h2>Try <em>hirb.</em></h2>
+        <p>
+          Run the example, then try <code>twice(7)</code> or <code>_ + 1</code>.
+          The Blood interpreter remembers your methods and stores the last
+          result in <code>_</code>.
+        </p>
+        <small>
+          Only run code you trust. Files stay in memory. The console can’t read
+          your environment or generate secure random bytes. Runs stop after
+          eight seconds. To check types without running Ruby, use the
+          <a href="#proof">proof checker</a>.
+        </small>
+      </div>
+      <div>
+        <div class="line tools">
+          <label for="source">Ruby input</label>
+          <button class="end" id="reset">Reset session</button>
+        </div>
+        <textarea id="source" rows="4" spellcheck="false" autocapitalize="off" autocomplete="off" maxlength="16384">def twice(n)
+  n * 2
+end
+twice(21)</textarea>
+        <div class="line">
+          <button id="run-hirb" class="primary">Run Ruby</button>
+          <span id="session" role="status">Ctrl / Cmd + Enter</span>
+        </div>
+        <pre id="transcript" role="log" aria-label="hirb output" tabindex="0">hirb&gt; </pre>
       </div>
     </article>
     <footer id="docs">
       <button id="motion">Pause motion</button
       ><a href="#top"><img class="logo" src="hgb.svg?v=2" alt="hgb" /></a
-      ><a href="#wasm">WebAssembly</a
-      ><a href="https://blood-lang.org/">Blood ↗</a
+      ><a href="#proof">Proof</a><a href="#hirb">hirb</a
+      ><a href="https://blood-lang.org/">Blood</a
       ><a href="https://github.com/elcuervo/hgb/tree/main/examples"
-        >Examples ↗</a
-      ><a href="https://github.com/elcuervo/hgb/tree/main/docs">Docs ↗</a
-      ><a class="end" href="#top">Back to top ↑</a>
+        >Examples</a
+      ><a href="https://github.com/elcuervo/hgb/tree/main/docs">Docs</a
+      ><a class="end" href="#top">Back to top</a>
     </footer>
     <canvas id="river" aria-hidden="true"></canvas>
   </body>

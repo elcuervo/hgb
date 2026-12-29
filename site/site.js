@@ -251,7 +251,7 @@ function draw() {
 }
 function sync() {
   $("#motion").textContent = halt ? "Play motion" : "Pause motion";
-  $("#pause").textContent = halt ? "Play ▷" : "Pause Ⅱ";
+  $("#pause").textContent = halt ? "Play" : "Pause";
 }
 $("#pause").onclick = () => {
   halt = !halt;
@@ -303,7 +303,7 @@ function loop(now) {
 let rows = [],
   metric = 0,
   idx = 0;
-const sel = $("select"),
+const sel = $("#results select"),
   dots = $("#dots"),
   metrics = [...document.querySelectorAll("#benchmarks button")];
 async function loadBenchmarks() {
@@ -355,7 +355,8 @@ function choose(i) {
   $("#vb").textContent = fmt(b);
   $("#ba").style.width = (a / max(a, b)) * 100 + "%";
   $("#bb").style.width = (b / max(a, b)) * 100 + "%";
-  $("#ratio").textContent = metric ? "" : (b / a).toFixed(2) + "× as fast";
+  $("#ratio").textContent = metric ? "" : a === b ? "Equal time" :
+    `${a < b ? "hgb" : "Spinel"} ${(max(a, b) / min(a, b)).toFixed(2)}× as fast`;
 }
 metrics.forEach(
   (b, j) =>
@@ -371,13 +372,16 @@ document.querySelectorAll("[data-copy]").forEach((b) => {
   b.onclick = async () => {
     let el = $("#" + b.dataset.copy);
     try {
-      await navigator.clipboard.writeText(el.textContent);
-      b.textContent = "Copied ✓";
+      await navigator.clipboard.writeText(el.value ?? el.textContent);
+      b.textContent = "Copied";
     } catch {
-      let range = document.createRange();
-      range.selectNodeContents(el);
-      getSelection().removeAllRanges();
-      getSelection().addRange(range);
+      if (el.select) el.select();
+      else {
+        let range = document.createRange();
+        range.selectNodeContents(el);
+        getSelection().removeAllRanges();
+        getSelection().addRange(range);
+      }
       b.textContent = "Selected · copy manually";
     }
     setTimeout(() => (b.textContent = label), 2200);
@@ -1083,8 +1087,28 @@ draw();
 sizeRiver();
 requestAnimationFrame(loop);
 
-const viewer = $("#viewer"),
-  demo = $("#wasm");
+const modes = document.querySelectorAll("#modes [data-report]");
+async function showProject(mode) {
+  modes.forEach((button) => button.setAttribute("aria-pressed", button === mode));
+  const output = $("#project-result");
+  $("#project-cmd").textContent = "hgb run . --proof" +
+    (mode.dataset.report === "excluded" ? " --excluded" : "");
+  output.textContent = "Loading the stock report…";
+  try {
+    const response = await fetch(`wasm/stock-${mode.dataset.report}.txt`);
+    if (!response.ok) throw new Error(response.status);
+    const text = await response.text();
+    if (mode.matches('[aria-pressed="true"]')) output.textContent = text;
+  } catch {
+    if (mode.matches('[aria-pressed="true"]')) {
+      output.textContent = "Report unavailable. Run the command in your project to see its paths.";
+    }
+  }
+}
+modes.forEach((button) => { button.onclick = () => showProject(button); });
+showProject(modes[0]);
+
+const viewer = $("#viewer");
 const panels = Array.from(viewer.querySelector(".switcher").children);
 const tour = $("#tour");
 let step = 0,
@@ -1121,60 +1145,7 @@ tour.onclick = () => {
     else showStage(step + 1);
   }, 4000);
 };
-viewer.addEventListener("toggle", () => {
-  if (!viewer.open) stopTour();
-});
-async function startDemo() {
-  const form = document.querySelector("#demo");
-  const status = document.querySelector("#wasm-status");
-  const input = form.querySelector("input");
-  const output = form.querySelector("output");
-  const [{ instantiate }, response] = await Promise.all([
-    import("./wasm/loop.wasm.mjs"),
-    fetch("./wasm/loop.wasm"),
-  ]);
-  if (!response.ok) throw new Error(`loop.wasm: HTTP ${response.status}`);
-  const module = await WebAssembly.compile(await response.arrayBuffer());
-  const api = instantiate(module);
-  function run() {
-    const steps = BigInt(input.valueAsNumber);
-    output.value = `advance(${steps}) = ${api.advance(steps)}`;
-  }
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    run();
-  });
-  run();
-  form.hidden = false;
-  status.hidden = true;
-}
-
-demo.addEventListener("toggle", () => {
-  if (!demo.open || demo.dataset.loaded) return;
-  demo.dataset.loaded = "true";
-  startDemo().catch(() => {
-    $("#wasm-status").append(" The live module could not load.");
-  });
-});
-function reveal() {
-  const hash = location.hash;
-  if (hash === "#speed") return location.replace("#benchmarks");
-  const panel =
-    hash === "#viewer"
-      ? viewer
-      : ["#wasm", "#examples"].includes(hash)
-        ? demo
-        : null;
-  if (panel) {
-    panel.open = true;
-    panel.scrollIntoView();
-  }
-}
-addEventListener("hashchange", reveal);
-document.querySelectorAll('a[href="#viewer"],a[href="#wasm"]').forEach(
-  (a) =>
-    (a.onclick = () => {
-      document.querySelector(a.hash).open = true;
-    }),
-);
-reveal();
+new IntersectionObserver(([entry]) => {
+  if (!entry.isIntersecting) stopTour();
+}).observe(viewer);
+if (location.hash === "#speed") location.replace("#benchmarks");

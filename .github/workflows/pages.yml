@@ -6,7 +6,9 @@ on:
     paths:
       - 'site/**'
       - 'bench/programs/loop.rb'
+      - 'host/rails/project.rb'
       - 'src/**'
+      - 'tools/web/**'
       - 'flake.nix'
       - 'flake.lock'
       - 'package.blood'
@@ -33,7 +35,7 @@ jobs:
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
-      - name: Compile the Ruby demo and JavaScript binding
+      - name: Build the browser console and proof checker
         run: nix build .#web-demo --out-link site/wasm
       - name: Upload site
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1

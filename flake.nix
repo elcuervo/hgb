@@ -111,13 +111,31 @@
             default = hgb;
             # The wrapped host compiler adds hardening flags unsupported by wasm32.
             web-demo = pkgs.runCommand "hgb-web-demo" {
-              nativeBuildInputs = [ hgb ];
+              nativeBuildInputs = [ hgb blood pkgs.binaryen ];
               BLOOD_CC = "${clangStdenv.cc.cc}/bin/clang";
             } ''
               export HOME="$TMPDIR" HGB_CACHE=0
               mkdir "$out"
               hgb ${./bench/programs/loop.rb} --target wasm -o "$out/loop.wasm"
               hgb ${./bench/programs/loop.rb} --target wasi -o "$out/command.wasm"
+              # Render both terminal views with the same compiler as the lab.
+              hgb run ${./site/proofs} --proof > all.txt
+              hgb run ${./site/proofs} --proof --excluded > excluded.txt
+              for mode in all excluded; do
+                sed 's|${./site/proofs}/||g' "$mode.txt" > "$out/stock-$mode.txt"
+              done
+              mkdir web
+              cd web
+              cp -R ${project}/. .
+              cp -R ${sdk} pkg
+              blood build web.main --target wasm32-wasip1 -o browser.wasm
+              # Stdin is a direct call. Instrumenting indirect calls too inflates
+              # recursive interpreter frames beyond browser worker stack limits.
+              wasm-opt browser.wasm --enable-simd --enable-bulk-memory \
+                --asyncify --pass-arg=asyncify-imports@wasi_snapshot_preview1.fd_read \
+                --pass-arg=asyncify-ignore-indirect -o suspended.wasm
+              wasm-opt suspended.wasm --enable-simd --enable-bulk-memory \
+                -Oz --coalesce-locals --merge-locals -o "$out/browser.wasm"
             '';
             # Keep the original upstream binary: the Linux Nix wrapper uses
             # a store-specific ELF interpreter that cannot ship in a tarball.
