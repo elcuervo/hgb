@@ -16,7 +16,7 @@ end
 
 def source_path(name, root)
   case name
-  when 'arrays', 'loop', 'puts' then File.join(__dir__, "#{name}.rb")
+  when 'arrays', 'loop', 'puts' then File.expand_path("../programs/#{name}.rb", __dir__)
   when /\Abm_[a-zA-Z0-9_-]+\z/ then File.join(root, 'benchmark', "#{name}.rb")
   else raise 'expected a Spinel bm_* name, arrays, loop or puts (without .rb)'
   end

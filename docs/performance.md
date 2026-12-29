@@ -10,6 +10,21 @@ Status: current methodology and recorded results. For the complete historical lo
 - Report raw medians and ratios; small differences are sensitive to startup and noise. Observed wins are not a guarantee for every machine or run.
 - Never pass untrusted programs to hgb, `--diff`, or the benchmark harnesses. Use fresh output directories and isolated environments for corpus harnesses.
 
+## Scalar emission: six native programs (2026-12-29)
+
+We built the same trusted inputs with hgb `1faeafc` and `9635740`, both with default passes. The number of `let tN` declarations in generated Blood fell from **237 to 147**. These are source temporaries, not heap allocations. Both revisions and Spinel passed the CRuby 4.0.10 output and exit checks.
+
+| Input | Temporaries before → after | Before (ms) | After (ms) | Paired hgb (ms) | Paired Spinel (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `bm_fib` | 19 → 6 | 1.038 | 0.978 | 1.036 | 13.253 |
+| `bm_nqueens` | 117 → 88 | 1.659 | 1.533 | 2.005 | 4.935 |
+| `bm_sieve` | 41 → 14 | 1.228 | 1.095 | 1.609 | 8.268 |
+| `arrays` | 44 → 25 | 1.752 | 1.703 | 2.249 | 3.606 |
+| `loop` | 14 → 12 | 1.201 | 0.968 | 1.143 | 12.576 |
+| `puts` | 2 → 2 | 1.173 | 1.015 | 1.083 | 3.234 |
+
+Before/after: median of 30 launches per binary, 15 in each order with three warmups per order. Paired: a separate run of `bench/harnesses/spinel.rb` with the six names above, using the machine, toolchain and Spinel release below. Times include startup. Even `puts`, with unchanged temporary count, varied substantially. These short runs do not isolate a speedup from inlining. The six pairs do not replace the 75-program record.
+
 ## Full native comparison (2026-12-29)
 
 [All 75 native pairs](../site/native.csv) come from a single run of [Spinel 2026.12.22.1](https://github.com/matz/spinel/tree/955e161b4b8b7ddd0b366c81505caae6a6588631/benchmark) against hgb `4f796b5f` on macOS arm64. No local programs, scaled inputs, skips or replacement timings. Both compilers matched CRuby 4.0.10 stdout byte for byte and exited successfully. Stderr also matched except for `bm_sort_by`, whose variable timings were checked for the expected format and input sizes.
