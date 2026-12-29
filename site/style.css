@@ -307,8 +307,6 @@ footer .logo {
   header .logo {
     width: 54px;
   }
-  header span,
-  header .extra,
   .bar span {
     display: none;
   }
@@ -1063,9 +1061,61 @@ textarea {
 article > div {
   min-width: 0;
 }
-#visibility .lab-intro p {
-  max-width: 75ch;
-  margin: 16px 0 0;
+#sight-examples {
+  margin-top: 20px;
+}
+#sight-examples button {
+  font: 600 16px/2 system-ui, sans-serif;
+}
+#sight-revisions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+#sight-revisions button {
+  --tone: #ff877a;
+  background: #190f0e;
+  color: inherit;
+  text-align: left;
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 12px 18px 16px;
+  overflow-wrap: anywhere;
+  border-left: 2px solid var(--rule);
+}
+#sight-revisions button:last-child {
+  --tone: #9ad5b9;
+  background: #0e1714;
+}
+#sight-revisions button:is(:hover, [aria-pressed="true"]) {
+  border-color: var(--tone);
+}
+#sight-revisions strong { color: var(--tone); }
+#sight-revisions [aria-pressed="true"] strong::after { content: "  /  editing"; }
+#sight-revisions code {
+  color: inherit;
+  white-space: pre-wrap;
+  font-size: clamp(14px, 1.3vw, 20px);
+  width: 100%;
+  max-height: 6.2em;
+  overflow: auto;
+}
+#sight-revisions mark {
+  color: var(--tone);
+  background: color-mix(in srgb, var(--tone) 15%, transparent);
+  font-weight: bold;
+}
+#sight-revisions span {
+  font: 16px/1.45 system-ui, sans-serif;
+  color: var(--dim);
+}
+#sight-revisions span:empty { display: none; }
+@media (prefers-reduced-motion: no-preference) {
+  #sight-revisions button { transition: border-color 160ms; }
+  #sight-revisions .changed mark { animation: reveal-edit 350ms ease-out; }
+  @keyframes reveal-edit { from { background: #ffeedc52; } }
 }
 #sight-impact {
   margin: 16px 0;
@@ -1089,26 +1139,15 @@ article > div {
 #sight-log summary {
   font-size: 16px;
 }
-.sight-tabs {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  border-bottom: 1px solid var(--rule);
-  margin-top: 26px;
+.sight-tabs button, #sight-examples button {
+  padding-block: 5px;
 }
-.sight-tabs button {
-  font: 650 clamp(16px, 1.5vw, 22px)/1.3 system-ui, sans-serif;
-  text-align: left;
-  padding: 12px 8px 14px 0;
-}
-.sight-tabs span {
-  display: block;
-  color: var(--dim);
-  font: 14px/1.5 system-ui, sans-serif;
-  margin-top: 4px;
-}
-.sight-tabs [aria-pressed="true"],
-#sight-revisions [aria-pressed="true"] {
+.sight-tabs [aria-pressed="true"], #sight-examples [aria-pressed="true"] {
   box-shadow: inset 0 -2px currentColor;
+}
+.sight-results > .line + .line {
+  margin-top: 12px;
+  color: var(--dim);
 }
 #visibility .tools {
   padding-block: 6px;
@@ -1121,9 +1160,6 @@ article > div {
 #sight-question {
   margin: 18px 0 10px;
   color: inherit;
-}
-#sight-revisions button {
-  padding-block: 8px;
 }
 #sight-source {
   background: linear-gradient(90deg, #473223, #241712) 0 calc(var(--row, -1) * 1.6em) / 100% 1.6em no-repeat local;
@@ -1198,12 +1234,12 @@ article > div {
   #visibility { display: flex; flex-direction: column; align-items: stretch; gap: 14px; }
   #visibility > div { margin-top: 0; }
   #visibility .lab-intro { order: -2; }
-  .sight-results { display: contents; }
-  #sight-impact { order: -1; margin: 0; font-size: 16px; overflow-wrap: anywhere; }
+  #sight-impact { font-size: 16px; overflow-wrap: anywhere; }
   #sight-source { height: 15em; }
-  .sight-tabs { grid-template-columns: 1fr 1fr; }
-  .sight-tabs button { font-size: 14px; align-self: stretch; display: flex; flex-direction: column; }
-  .sight-tabs span { margin-top: auto; padding-top: 4px; font-size: 12px; }
+  #sight-revisions { grid-template-columns: 1fr; gap: 6px; }
+  #sight-revisions button { padding: 9px 12px; gap: 4px; }
+  #sight-examples button { font-size: 14px; }
+  #sight-revisions span { font-size: 15px; }
   #visibility .line { gap: 6px 12px; }
   .sight-row { font-size: 12px; gap: 4px 8px; }
 }

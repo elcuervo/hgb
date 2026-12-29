@@ -17,16 +17,9 @@
   <body>
     <main id="top">
       <header>
-        <img class="logo" src="hgb.svg?v=2" alt="hgb" /><a class="end" href="#proof"
-          >Proof lab</a
-        ><a href="#visibility">Visibility</a
-        ><a href="#install">Install</a
-        ><a class="extra" href="#project">CLI</a
-        ><a href="#benchmarks">Speed</a
-        ><a class="extra" href="#hirb">Try hirb</a
-        ><a class="extra" href="https://github.com/elcuervo/hgb/tree/main/docs"
-          >Docs</a
-        ><a class="extra" href="https://github.com/elcuervo/hgb">GitHub</a>
+        <img class="logo" src="hgb.svg?v=2" alt="hgb" />
+        <a class="end" href="#proof">Proof</a>
+        <a href="https://github.com/elcuervo/hgb">GitHub</a>
       </header>
       <canvas
         width="560"
@@ -129,31 +122,19 @@
     <article id="visibility" class="lab">
       <div class="lab-intro">
         <span class="label">hgb visibility / Live compiler</span>
-        <h2>Find the bug. <em>See the optimization.</em></h2>
-        <p>Follow a write back to the object it changes, compare two revisions, or see which calculations hgb moves out of runtime. Edit the Ruby to check your own code.</p>
-        <div class="sight-tabs" role="group" aria-label="Compiler view">
-          <button aria-pressed="true">Ownership Vision<span>Which object did I change?</span></button>
-          <button aria-pressed="false">Effect Map<span>Which call writes to stdout?</span></button>
-          <button aria-pressed="false">Semantic Diff<span>Did this edit change behavior?</span></button>
-          <button aria-pressed="false">Optimizations<span>What work did hgb remove?</span></button>
+        <h2>One edit. <em>What changes?</em></h2>
+        <div id="sight-examples" class="line tools" role="group" aria-label="Visibility example"></div>
+        <p id="sight-question"></p>
+        <div id="sight-revisions" role="group" aria-label="Choose a revision to edit">
+          <button aria-pressed="false"><strong>Before</strong><code></code><span></span></button>
+          <button aria-pressed="true"><strong>After</strong><code></code><span></span></button>
         </div>
       </div>
       <div>
         <div class="line tools">
-          <select id="sight-example" aria-label="Visibility example">
-            <option>Shared cart</option>
-            <option>Hidden logging</option>
-            <option>Refund cutoff</option>
-            <option>Price calculation</option>
-            <option>Uncalled method</option>
-          </select>
-          <button class="end" id="sight-reset">Reset example</button>
-        </div>
-        <p id="sight-question"></p>
-        <div class="line tools" id="sight-revisions" role="group" aria-label="Edit revision">
-          <button aria-pressed="false">Before</button>
-          <button aria-pressed="true">After</button>
+          <strong id="sight-editing">Editing After</strong>
           <button class="end" id="sight-save">Use after as baseline</button>
+          <button id="sight-reset">Reset</button>
         </div>
         <div class="editor">
           <pre id="sight-lines" aria-hidden="true"></pre>
@@ -164,9 +145,15 @@
         <small><a href="https://github.com/elcuervo/hgb/blob/main/docs/guides/compiler-inspection.md#review-a-change-without-running-it">Open these views in the native GUI</a> · <a href="#proof">Check impossible branches</a></small>
       </div>
       <div class="sight-results">
-        <div class="line tools">
+        <div class="sight-tabs line tools" role="group" aria-label="Compiler view">
+          <button aria-pressed="true">Ownership</button>
+          <button aria-pressed="false">Effects</button>
+          <button aria-pressed="false">Semantic diff</button>
+          <button aria-pressed="false">Optimizations</button>
+        </div>
+        <div class="line">
           <strong id="sight-count" role="status">Reading Ruby…</strong>
-          <select class="end" id="sight-scope" aria-label="Filter by method"></select>
+          <select class="end" id="sight-scope" aria-label="Filter by method" hidden></select>
         </div>
         <div id="sight-impact" aria-live="polite" hidden></div>
         <div id="sight-map"></div>
@@ -549,8 +536,9 @@ hgb fib.rb -o fib
       ><a href="https://blood-lang.org/">Blood</a
       ><a href="https://github.com/elcuervo/hgb/tree/main/examples"
         >Examples</a
-      ><a href="https://github.com/elcuervo/hgb/tree/main/docs">Docs</a
-      ><a class="end" href="#top">Back to top</a>
+      ><a href="https://github.com/elcuervo/hgb/tree/main/docs">Docs</a>
+      <span>made with ☠ by <a href="https://github.com/elcuervo">elcuervo</a></span>
+      <a class="end" href="#top">Back to top</a>
     </footer>
     <canvas id="river" aria-hidden="true"></canvas>
   </body>

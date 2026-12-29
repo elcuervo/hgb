@@ -1,6 +1,9 @@
 const $ = selector => document.querySelector(selector);
 const examples = [
   {
+    name: "Shared cart", mode: 0,
+    outcomes: ["The copy grows to 3 items. The shopper keeps [3, 7].",
+      "The same return value, 3. But the shopper’s cart is now [3, 7, 9]."],
     question: "Does adding a gift change the shopper’s original cart?",
     after: `def add_gift(items)
   basket = items
@@ -14,6 +17,9 @@ p cart`,
     change: ["basket = items", "basket = items.dup"],
   },
   {
+    name: "Hidden logging", mode: 1,
+    outcomes: ["Only checkout’s result, 108, is printed.",
+      "discount also prints 120. The caller still gets 108."],
     question: "Which call now writes the order total to stdout?",
     after: `def discount(total)
   puts total
@@ -28,6 +34,9 @@ puts checkout(120)`,
     change: ["  puts total\n", ""],
   },
   {
+    name: "Refund cutoff", mode: 2,
+    outcomes: ["Day 30 still qualifies. The refund is 125.",
+      "Day 30 now fails the cutoff. The refund is 0."],
     question: "Can an order exactly 30 days old still be refunded?",
     after: `def refund(days, amount)
   return 0 if days >= 30
@@ -38,6 +47,9 @@ puts refund(30, 125)`,
     change: [">= 30", "> 30"],
   },
   {
+    name: "Price calculation", mode: 3,
+    outcomes: ["The unit price is written as 42.",
+      "hgb folds 6 × 7 to 42. Only the multiplication by quantity remains."],
     question: "Does every call to price need to multiply 6 by 7?",
     after: `def price(quantity)
   quantity * (6 * 7)
@@ -47,6 +59,9 @@ puts price(3)`,
     change: ["(6 * 7)", "42"],
   },
   {
+    name: "Uncalled method", mode: 2,
+    outcomes: ["main calls old_price. No call reaches price in this file.",
+      "main calls price. Check external callers before deleting old_price."],
     question: "Which method has no caller in this file?",
     after: `def old_price(n)
   n * 10
@@ -75,11 +90,53 @@ function tag(name, text, cls) {
 
 export function mountVisibility(tool) {
   const input = $("#sight-source"), lines = $("#sight-lines"), map = $("#sight-map");
-  const count = $("#sight-count"), scope = $("#sight-scope"), example = $("#sight-example");
+  const count = $("#sight-count"), scope = $("#sight-scope");
   const tabs = [...document.querySelectorAll(".sight-tabs button")];
   const revisions = [...document.querySelectorAll("#sight-revisions button[aria-pressed]")];
   const impact = $("#sight-impact"), log = $("#sight-log");
-  let pair, side = 1, mode = 0, timer, report, guided = true;
+  let pair, side = 1, mode = 0, timer, report, example = examples[0];
+  const presets = examples.map(item => {
+    const button = tag("button", item.name);
+    button.onclick = () => { example = item; reset(); };
+    $("#sight-examples").append(button);
+    return button;
+  });
+  // This is a source preview, not a semantic diff. Only show the teaching
+  // notes for the exact preset. Edited code gets evidence from Blood below.
+  function compare(animate = false) {
+    const original = pair[1] === example.after && pair[0] === example.after.replace(...example.change);
+    $("#sight-question").textContent = original ? example.question :
+      pair[0] === pair[1] ? "The revisions match. Edit either one to compare." : "Your Ruby · changed lines";
+    const [left, right] = pair.map(text => text.split("\n"));
+    let start = 0, end = 0;
+    const length = Math.min(left.length, right.length);
+    while (start < length && left[start] === right[start]) start++;
+    while (end < length - start && left.at(-1 - end) === right.at(-1 - end)) end++;
+    // Anchor a pure insertion or deletion to a shared line on both sides.
+    if (start + end === length && left.length !== right.length) {
+      if (end) end--;
+      else if (start) start--;
+    }
+    const changes = [left, right].map(rows => rows.slice(start, rows.length - end).join("\n"));
+    const [a, b] = changes.map(text => Array.from(text));
+    let prefix = 0, suffix = 0;
+    const size = Math.min(a.length, b.length);
+    while (prefix < size && a[prefix] === b[prefix]) prefix++;
+    while (suffix < size - prefix && a.at(-1 - suffix) === b.at(-1 - suffix)) suffix++;
+    revisions.forEach((button, i) => {
+      const code = button.querySelector("code");
+      const chars = i ? b : a;
+      button.classList.toggle("changed", animate);
+      const stop = chars.length - suffix;
+      if (!chars.length) {
+        code.textContent = pair[0] === pair[1] ? "No changes" : "Blank line";
+      } else {
+        code.replaceChildren(chars.slice(0, prefix).join(""), tag("mark", chars.slice(prefix, stop).join("")),
+          chars.slice(stop).join(""));
+      }
+      button.querySelector("span").textContent = original ? example.outcomes[i] : "";
+    });
+  }
   const worker = tool("v", result => {
     report = result;
     draw();
@@ -92,7 +149,9 @@ export function mountVisibility(tool) {
   function show(index) {
     side = index;
     revisions.forEach((button, i) => button.setAttribute("aria-pressed", i === side));
-    input.setAttribute("aria-label", `${revisions[side].textContent} Ruby`);
+    const name = side ? "After" : "Before";
+    input.setAttribute("aria-label", `${name} Ruby`);
+    $("#sight-editing").textContent = `Editing ${name}`;
     input.value = pair[side];
     input.scrollTop = input.scrollLeft = 0;
     number();
@@ -233,13 +292,7 @@ export function mountVisibility(tool) {
       const offset = selected.getBoundingClientRect().top - map.getBoundingClientRect().top;
       if (offset + selected.offsetHeight > map.clientHeight) map.scrollTop = offset - map.clientHeight / 2;
     }
-    const original = examples[example.selectedIndex];
-    const matching = pair[1] === original.after && pair[0] === original.after.replace(...original.change);
-    if (matching && !filter && example.selectedIndex === 0 && (side || mode === 2)) {
-      explain("Shared cart · L2–3", "Removing .dup saves a copy but changes the caller’s cart. Both versions return 3. Only After adds 9 to the original array.");
-    } else if (matching && !filter && example.selectedIndex === 2 && mode === 2) {
-      explain("Refund cutoff · L2", "At exactly 30 days the refund drops from 125 to 0. The new >= guard rejects a day that > allowed.");
-    } else if (focus.impact || focus.detail) {
+    if (focus.impact || focus.detail) {
       explain(`${focus.scope} · L${focus.line}`, focus.impact || focus.detail);
     } else if (mode === 2) {
       explain("Review the changed operations", "Select a removed or added row to see the corresponding revision.");
@@ -262,9 +315,11 @@ export function mountVisibility(tool) {
     $("#sight-tip").textContent = tips[mode];
   }
   function reset() {
-    const { after, change, question } = examples[example.selectedIndex];
+    const { after, change } = example;
     pair = [after.replace(...change), after];
-    $("#sight-question").textContent = question;
+    presets.forEach((button, i) => button.setAttribute("aria-pressed", examples[i] === example));
+    chooseMode(example.mode);
+    compare(true);
     scope.value = "";
     show(1);
     inspect();
@@ -275,41 +330,30 @@ export function mountVisibility(tool) {
     else map.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", false);
   });
   tabs.forEach((button, i) => button.onclick = () => {
+    if (i === mode) return;
     chooseMode(i);
-    if (guided) {
-      example.selectedIndex = i;
-      reset();
-    } else {
-      show(side);
-      inspect();
-    }
+    scope.value = "";
+    show(side);
+    inspect();
   });
   input.oninput = () => {
-    guided = false;
-    $("#sight-question").textContent = "Your Ruby";
     pair[side] = input.value;
+    compare();
     number();
     inspect(300);
   };
   input.onscroll = () => { lines.scrollTop = input.scrollTop; };
   $("#sight-save").onclick = () => {
-    guided = false;
     pair[0] = pair[1];
-    side = 1;
-    tabs[2].click();
+    scope.value = "";
+    chooseMode(2);
+    compare();
+    show(1);
+    inspect();
     input.focus();
   };
   scope.onchange = draw;
-  example.onchange = () => {
-    guided = false;
-    chooseMode(example.selectedIndex < tabs.length ? example.selectedIndex : 0);
-    reset();
-  };
-  $("#sight-reset").onclick = () => {
-    guided = true;
-    reset();
-  };
-  chooseMode(0);
+  $("#sight-reset").onclick = reset;
   const lazy = new IntersectionObserver(([entry]) => {
     if (entry.intersectionRatio < 0.01) return;
     lazy.disconnect();

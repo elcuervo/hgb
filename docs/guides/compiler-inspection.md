@@ -35,7 +35,7 @@ Keys **1–8** select `--stage tokens`, `tree`, `types`, `blood`, `model`, `grap
 
 ## Review a change without running it
 
-[Open Visibility](https://hgb.dev/#visibility) and select **Shared cart**. The proposed edit removes `.dup` from `basket = items.dup`. Both versions return the same length, but only one leaves the caller’s cart alone. Select a row to find its source line. **Use after as baseline** saves the current text as Before, so you can paste a proposed edit into After.
+[Open Visibility](https://hgb.dev/#visibility) to compare **Shared cart**. Both revisions return 3. Removing `.dup` also adds the gift to the caller’s cart. The paired previews highlight the edit; choose either one to edit its Ruby. Change compiler views without changing examples, or select a fact to find its source line. **Use after as baseline** copies After to Before so you can try a new edit. Example explanations disappear as soon as you change the code. The compiler checks it locally without running Ruby.
 
 ```sh
 hgb --inspect after.rb --ownership
