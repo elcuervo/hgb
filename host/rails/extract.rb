@@ -202,6 +202,7 @@ options = {}
 parser = OptionParser.new do |p|
   p.banner = 'usage: hgb verify PATH [--terminal Model.field=label | --forbid Model.field=label] [OPTIONS] [--json]'
   p.on('--flow', 'Explore guards, writes and batch operations without loading the app') { options[:flow] = true }
+  p.on('--bugs', 'Analyze Ruby methods [--against BEFORE] [--replay] [--json|--html]') { options[:bugs] = true }
   p.on('--dot', 'Render --flow as a Graphviz graph') { options[:dot] = true }
   p.on('--workers', 'Check direct Active Job calls without booting the application') { options[:workers] = true }
   p.on('--worker-base NAME', 'Additional Active Job superclass (repeatable)') { |s| (options[:worker_bases] ||= []) << s }
@@ -236,7 +237,14 @@ begin
   parser.parse!
   worker_options = %i[workers worker_bases queues iteration_module]
   raise OptionParser::InvalidArgument unless ARGV.one?
-  if options[:flow]
+  if options[:bugs]
+    raise OptionParser::InvalidArgument unless options.keys == [:bugs]
+    require_relative 'bugs'
+    require_relative 'bug_indexes'
+    input = Hgb::Bugs.new(ARGV.first, options).run
+    Hgb::BugIndexes.collect(input)
+    puts JSON.generate(input)
+  elsif options[:flow]
     raise OptionParser::InvalidArgument unless (options.keys - %i[flow dot]).empty?
     require_relative 'flow'
     puts JSON.generate(Hgb::Flow.new(ARGV.first, options).run)

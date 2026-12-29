@@ -1,0 +1,368 @@
+namespace hgb
+
+// Project one successful acquisition at a time. A release discharges only
+// this obligation. An unrecognised consumer might take ownership: these
+// paths are review leads, never claims that the descriptor was leaked.
+@derive(Copy, Eq)
+priv enum ResourceKind { Handle, Pool, Mutex }
+
+@derive(Copy, Eq)
+priv enum ResourceExit { Normal, Return, Raise, Break, Next }
+
+@derive(Copy)
+priv struct ResourcePath {
+    live: bool = false, aliases: u64 = 0, owns: bool = false
+    exit: ResourceExit = .Normal, origin: u64 = 0
+}
+
+priv struct ResourceSite { id: u64, kind: ResourceKind, slots: Map<str, u64> = Map.new() }
+
+priv fn resource_block(m: BugMethod, id: u64) -> u64 {
+    let args = m.nodes[id].args
+    if args.is_empty() { return 0 }
+    let last = args[args.len() - 1]
+    if m.nodes[last].kind == "block" { last } else { 0 }
+}
+
+// Compare IR expressions, not source text or just the last method name.
+priv fn resource_same(m: BugMethod, a: u64, b: u64) -> bool {
+    if a == b { return true }
+    let x = m.nodes[a]
+    let y = m.nodes[b]
+    if x.kind != y.kind || x.name != y.name || x.args.len() != y.args.len() || x.kind == "unknown" { return false }
+    for i in 0..x.args.len() {
+        if !resource_same(m, x.args[i], y.args[i]) { return false }
+    }
+    true
+}
+
+priv fn resource_mutex(m: BugMethod, id: u64) -> bool {
+    let recv = m.nodes[bug_arg(m, id, 0)]
+    if recv.name.contains("mutex") || recv.name == "lock" || recv.name == "@lock" ||
+        recv.name.contains("MUTEX") || recv.name == "LOCK" { return true }
+    if recv.kind != "read" { return false }
+    let i = id
+    while i > 0 {
+        i -= 1
+        let assignment = m.nodes[i]
+        if assignment.kind != "set" || assignment.name != recv.name { continue }
+        let value = m.nodes[assignment.args[0]]
+        if value.kind != "call" || value.name != "new" { return false }
+        let owner = m.nodes[value.args[0]].name
+        return owner == "Mutex" || owner == "Thread::Mutex"
+    }
+    false
+}
+
+priv fn resource_acquire(m: BugMethod, id: u64) -> Option<ResourceKind> {
+    let n = m.nodes[id]
+    let recv = m.nodes[bug_arg(m, id, 0)]
+    if n.name == "checkout" && (recv.name.contains("pool") || recv.name.contains("POOL")) { return .Some(.Pool) }
+    // Relation#lock builds a query, not an obligation to call unlock.
+    if n.name == "lock" && n.args.len() == 1 && resource_mutex(m, id) { return .Some(.Mutex) }
+    if recv.kind != "const" { return .None }
+    let opened = n.name == "open" || n.name == "new"
+    let handle = match recv.name {
+        "File" | "::File" | "Dir" | "::Dir" | "TCPSocket" | "TCPServer" | "UDPSocket" | "UNIXSocket" |
+        "UNIXServer" | "Socket" | "Zlib::GzipReader" | "Zlib::GzipWriter" => opened,
+        "Zlib::Inflate" | "Zlib::Deflate" => n.name == "new",
+        "IO" | "::IO" => opened || n.name == "popen" || n.name == "for_fd",
+        "Tempfile" | "::Tempfile" => opened || n.name == "create",
+        "URI" | "Zip::File" => n.name == "open",
+        _ => false,
+    }
+    if !handle { return .None }
+    // File.new and Tempfile.new do not implement the block form of open.
+    let last = m.nodes[n.args[n.args.len() - 1]]
+    if (last.kind == "block" || (last.kind == "blockarg" && m.nodes[bug_arg(m, n.args[n.args.len() - 1], 0)].kind != "nil")) &&
+        (n.name == "open" || n.name == "create" || n.name == "popen") { return .None }
+    .Some(.Handle)
+}
+
+priv fn resource_slot(site: ResourceSite, name: str) -> u64 { site.slots.lookup(name) ?? 0 }
+
+priv fn resource_alias(m: BugMethod, site: ResourceSite, s: ResourcePath, id: u64) -> bool {
+    if id == site.id { return true }
+    let n = m.nodes[id]
+    if n.kind == "read" || n.kind == "set" { return (s.aliases & resource_slot(site, n.name)) != 0 }
+    if n.kind == "call" && (n.name == "tap" || n.name == "itself") { return resource_alias(m, site, s, n.args[0]) }
+    false
+}
+
+priv fn resource_returned(m: BugMethod, site: ResourceSite, s: ResourcePath, id: u64) -> bool {
+    let n = m.nodes[id]
+    if n.kind == "array" || n.kind == "pair" || n.kind == "hash" {
+        for child in n.args { if resource_returned(m, site, s, child) { return true } }
+        return false
+    }
+    resource_alias(m, site, s, id)
+}
+
+priv fn resource_release(m: BugMethod, site: ResourceSite, s: ResourcePath, id: u64) -> bool {
+    let n = m.nodes[id]
+    let recv = bug_arg(m, id, 0)
+    match site.kind {
+        .Handle => (n.name == "close" || n.name == "close!") && resource_alias(m, site, s, recv),
+        .Mutex => n.name == "unlock" && resource_same(m, recv, bug_arg(m, site.id, 0)),
+        .Pool => n.name == "checkin" && resource_same(m, recv, bug_arg(m, site.id, 0)) &&
+            resource_alias(m, site, s, bug_arg(m, id, 1)),
+    }
+}
+
+priv fn resource_truth(m: BugMethod, site: ResourceSite, s: ResourcePath, id: u64) -> Option<bool> {
+    let n = m.nodes[id]
+    if n.kind == "true" { return .Some(true) }
+    if n.kind == "nil" || n.kind == "false" { return .Some(false) }
+    if s.live && resource_alias(m, site, s, id) { return .Some(true) }
+    if n.kind == "call" || n.kind == "safe" {
+        let recv = n.args[0]
+        if n.name == "!" && resource_truth(m, site, s, recv) is .Some(b) { return .Some(!b) }
+        if s.live && resource_alias(m, site, s, recv) {
+            if n.name == "nil?" || n.name == "closed?" { return .Some(false) }
+            if n.name == "open?" { return .Some(true) }
+        }
+        if s.live && site.kind == .Mutex && (n.name == "locked?" || n.name == "owned?") &&
+            resource_same(m, recv, bug_arg(m, site.id, 0)) { return .Some(true) }
+    }
+    .None
+}
+
+// Only the witness line differs between two equivalent pending exits.
+priv fn resource_join(mut out: Vec<ResourcePath>, s: ResourcePath) {
+    for prior in out {
+        if prior.live == s.live && prior.exit == s.exit && prior.aliases == s.aliases && prior.owns == s.owns { return }
+    }
+    out.push(s)
+}
+
+priv fn resource_sequence(m: BugMethod, site: ResourceSite, id: u64, s: ResourcePath) -> Vec<ResourcePath> {
+    let n = m.nodes[id]
+    let paths: Vec<ResourcePath> = [s]
+    let next: Vec<ResourcePath> = []
+    for child in n.args {
+        if child == 0 || m.nodes[child].kind == "block" { continue }
+        for p in paths {
+            if p.exit == .Normal { resource_eval(m, site, child, p, mut next) }
+            else { resource_join(mut next, p) }
+        }
+        let old = move paths
+        paths = move next
+        next = move old
+        next.clear()
+        if paths.is_empty() { break }
+    }
+    move paths
+}
+
+priv fn resource_begin(m: BugMethod, site: ResourceSite, id: u64, s: ResourcePath, mut out: Vec<ResourcePath>) {
+    let n = m.nodes[id]
+    let body: Vec<ResourcePath> = []
+    let pending: Vec<ResourcePath> = []
+    resource_eval(m, site, n.args[0], s, mut body)
+    for p in body {
+        if p.exit == .Normal && n.args[2] != 0 {
+            resource_eval(m, site, n.args[2], p, mut pending)
+            continue
+        }
+        let rescue = n.args[1]
+        if p.exit == .Raise {
+            while rescue != 0 {
+                let handler = m.nodes[rescue]
+                let caught = p
+                caught.exit = .Normal
+                caught.origin = 0
+                resource_eval(m, site, handler.args[0], caught, mut pending)
+                if handler.name.is_empty() || handler.name == "StandardError" || handler.name == "Exception" { break }
+                rescue = handler.args[1]
+            }
+            if rescue != 0 { continue }
+        }
+        resource_join(mut pending, p)
+    }
+    for p in pending {
+        if n.args[3] == 0 { resource_join(mut out, p); continue }
+        // A normal ensure restores the pending value/transfer; an abrupt
+        // ensure replaces it. In either case the new alias set survives.
+        let start = p
+        start.exit = .Normal
+        start.origin = 0
+        let cleaned: Vec<ResourcePath> = []
+        resource_eval(m, site, n.args[3], start, mut cleaned)
+        for path in cleaned {
+            let result = path
+            if result.exit == .Normal { result.exit = p.exit; result.origin = p.origin; result.owns = p.owns }
+            resource_join(mut out, result)
+        }
+    }
+}
+
+priv fn resource_call(m: BugMethod, site: ResourceSite, id: u64, path: ResourcePath, mut out: Vec<ResourcePath>) {
+    let n = m.nodes[id]
+    let s = path
+    s.owns = false
+    if id == site.id {
+        s.live = true
+        s.owns = site.kind != .Mutex
+        resource_join(mut out, s)
+        return
+    }
+    if s.live && resource_release(m, site, s, id) { return }
+    let recv = n.args[0]
+    let block = resource_block(m, id)
+    let tap = n.name == "tap" || n.name == "then" || n.name == "yield_self"
+    let raises = bug_interactor_exit(m, id) || (recv == 0 && (n.name == "raise" || n.name == "fail"))
+    let pool = site.kind == .Pool && resource_same(m, recv, bug_arg(m, site.id, 0)) && n.name == "checkin"
+    let getter = (site.kind == .Pool || site.kind == .Mutex) && resource_same(m, id, bug_arg(m, site.id, 0))
+    // The acquisition itself may be in a rescue reached by an earlier send.
+    if raises || (!tap && !pool && !getter && n.name != "itself" && resource_truth(m, site, s, id) is .None) {
+        let error = s
+        error.exit = .Raise
+        error.origin = id
+        resource_join(mut out, error)
+        if raises { return }
+    }
+    if block == 0 {
+        s.owns = n.name == "itself" && resource_alias(m, site, s, recv)
+        resource_join(mut out, s)
+        return
+    }
+    // Unknown yielding calls may skip their block. For tap, bind the same
+    // handle and restore a shadowed local on leaving the block.
+    if !tap { resource_join(mut out, s) }
+    let slot = resource_slot(site, m.nodes[block].name)
+    let saved = s.aliases & slot
+    let bound = tap && resource_alias(m, site, s, recv)
+    if bound { s.aliases |= slot } else { s.aliases &= std.u64.MAX ^ slot }
+    let yielded: Vec<ResourcePath> = []
+    resource_eval(m, site, bug_arg(m, block, 0), s, mut yielded)
+    for p in yielded {
+        let result = p
+        result.aliases = (result.aliases & (std.u64.MAX ^ slot)) | saved
+        if p.exit == .Normal || p.exit == .Next {
+            if n.name == "tap" { result.owns = bound } else if !tap { result.owns = false }
+        }
+        if p.exit == .Break || p.exit == .Next { result.exit = .Normal }
+        resource_join(mut out, result)
+    }
+}
+
+priv fn resource_eval(m: BugMethod, site: ResourceSite, id: u64, path: ResourcePath, mut out: Vec<ResourcePath>) {
+    let s = path
+    s.owns = false
+    let n = m.nodes[id]
+    match n.kind {
+        "begin" => resource_begin(m, site, id, s, mut out),
+        "if" | "and" | "or" | "while" | "until" => {
+            let cond = n.args[0]
+            let tests: Vec<ResourcePath> = []
+            resource_eval(m, site, cond, s, mut tests)
+            for p in tests {
+                if p.exit != .Normal { resource_join(mut out, p); continue }
+                let truth = resource_truth(m, site, p, cond)
+                if n.kind == "if" {
+                    if truth != .Some(false) { resource_eval(m, site, n.args[1], p, mut out) }
+                    if truth != .Some(true) { resource_eval(m, site, n.args[2], p, mut out) }
+                    continue
+                }
+                let take = n.kind == "and" || n.kind == "while"
+                if truth != .Some(take) { resource_join(mut out, p) }
+                if truth == .Some(!take) { continue }
+                if n.kind == "and" || n.kind == "or" { resource_eval(m, site, n.args[1], p, mut out); continue }
+                // Zero or one iteration. A break/next still runs the body's ensure.
+                let body: Vec<ResourcePath> = []
+                resource_eval(m, site, n.args[1], p, mut body)
+                for b in body {
+                    let after = b
+                    if b.exit == .Break || b.exit == .Next { after.exit = .Normal }
+                    if b.exit == .Normal || b.exit == .Next { after.owns = false }
+                    resource_join(mut out, after)
+                }
+            }
+        },
+        "read" => { s.owns = resource_alias(m, site, s, id); resource_join(mut out, s) },
+        "seq" | "set" | "iset" | "call" | "safe" | "return" | "next" | "break" | "array" | "pair" | "hash" |
+        "splat" | "kwsplat" | "blockarg" | "range" | "dstr" | "dsym" | "regexp" => {
+            let paths = resource_sequence(m, site, id, s)
+            for p in paths {
+                if p.exit != .Normal { resource_join(mut out, p); continue }
+                let result = p
+                match n.kind {
+                    "set" => {
+                        let slot = resource_slot(site, n.name)
+                        if p.owns { result.aliases |= slot } else { result.aliases &= std.u64.MAX ^ slot }
+                    },
+                    "iset" => { if p.owns { continue } },
+                    "call" | "safe" => { resource_call(m, site, id, p, mut out); continue },
+                    "return" | "next" | "break" => {
+                        if n.args.len() > 1 {
+                            for arg in n.args { if resource_returned(m, site, p, arg) { result.owns = true } }
+                        }
+                        result.exit = if n.kind == "return" { ResourceExit.Return }
+                            else if n.kind == "next" { ResourceExit.Next } else { ResourceExit.Break }
+                        result.origin = id
+                    },
+                    "array" | "pair" | "hash" => result.owns = p.owns || resource_returned(m, site, p, id),
+                    "dstr" | "dsym" | "regexp" | "range" => result.owns = false,
+                    _ => {},
+                }
+                resource_join(mut out, result)
+            }
+        },
+        "unknown" => {
+            // Inspect nested acquisitions in isolation; do not invent an
+            // evaluation order for the children of an opaque operation.
+            if !s.live {
+                for child in n.args { if child >= site.id { resource_eval(m, site, child, s, mut out) } }
+            }
+            resource_join(mut out, s)
+        },
+        _ => resource_join(mut out, s),
+    }
+}
+
+priv fn resource_lifetime(m: BugMethod, id: u64, kind: ResourceKind, mut out: Vec<BugFinding>) {
+    let site = ResourceSite { id, kind }
+    for index in id..m.nodes.len() {
+        let n = m.nodes[index]
+        if (n.kind == "set" || n.kind == "block") && !n.name.is_empty() && !site.slots.contains(n.name) {
+            let i = site.slots.len()
+            if i < 64 { site.slots.insert(n.name.clone(), 1u64 << i) }
+        }
+    }
+    let paths: Vec<ResourcePath> = []
+    resource_eval(m, site, m.root, ResourcePath {}, mut paths)
+    let best = ResourcePath {}
+    for p in paths {
+        if !p.live || (p.owns && p.exit != .Raise) { continue }
+        if !best.live || p.exit == .Return || (best.exit == .Raise && p.exit == .Normal) { best = p }
+    }
+    if !best.live { return }
+    let action = match kind { .Handle => "close", .Pool => "checkin", .Mutex => "unlock" }
+    let exit = match best.exit {
+        .Normal => "normal exit", .Return => "early return", .Raise => "exceptional exit", .Next => "next", .Break => "break",
+    }
+    let f = bug_finding(m, id, "resource-lifetime", "$exit can bypass $action; use a scoped block or ensure unless ownership transfers")
+    f.evidence = "One successful acquisition; calls may raise, loops and yielding blocks are projected at most once."
+    f.trace.push("L${m.nodes[id].line} ${m.nodes[id].name} succeeds")
+    if best.exit == .Raise {
+        let at = m.nodes[best.origin]
+        f.trace.push("L${at.line} ${at.name} raises")
+    } else if best.exit != .Normal { f.trace.push("L${m.nodes[best.origin].line} $exit") }
+    f.trace.push("$exit without a matching $action")
+    out.push(move f)
+}
+
+priv fn bug_resources(m: BugMethod, indexes: Vec<BugIndex>, mut out: Vec<BugFinding>) {
+    let database = false
+    for id in 1..m.nodes.len() {
+        let n = m.nodes[id]
+        if n.kind != "call" && n.kind != "safe" { continue }
+        if resource_acquire(m, id) is .Some(kind) { resource_lifetime(m, id, kind, mut out) }
+        match n.name {
+            "create" | "create!" | "find_or_create_by" | "find_or_create_by!" | "save" | "save!" |
+            "update" | "update!" | "update_columns" | "update_column" => database = true,
+            _ => {},
+        }
+    }
+    if database { resource_database(m, indexes, mut out) }
+}

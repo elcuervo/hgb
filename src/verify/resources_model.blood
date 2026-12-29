@@ -1,0 +1,77 @@
+namespace hgb
+
+// A commit is one transition. READ COMMITTED transactions can overlap;
+// holding a common lock from observation through commit prevents overlap.
+// A lock covering only one operation does not protect a cached observation.
+@derive(Copy)
+priv struct ResourceRace { insert: bool, serialized: bool }
+
+@derive(Copy, Eq, Hash)
+priv enum ResourceWorker { Start, Observed, Done }
+
+@derive(Copy, Eq, Hash)
+priv struct ResourceRows {
+    a: ResourceWorker = .Start, b: ResourceWorker = .Start
+    version: u64 = 0, seen_a: u64 = 0, seen_b: u64 = 0, stale: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ResourceAction { ReadA, ReadB, CommitA, CommitB }
+
+impl verify.Model<ResourceRows, ResourceAction> for ResourceRace {
+    fn init(_m: Self, mut out: Vec<ResourceRows>) { out.push(ResourceRows {}) }
+
+    fn actions(m: Self, s: ResourceRows, mut out: Vec<ResourceAction>) {
+        if s.a == .Start && (!m.serialized || s.b != .Observed) { out.push(.ReadA) }
+        if s.b == .Start && (!m.serialized || s.a != .Observed) { out.push(.ReadB) }
+        if s.a == .Observed { out.push(.CommitA) }
+        if s.b == .Observed { out.push(.CommitB) }
+    }
+
+    fn step(m: Self, s: ResourceRows, a: ResourceAction) -> Option<ResourceRows> {
+        let next = s
+        let after = if m.insert && s.version > 0 { ResourceWorker.Done } else { ResourceWorker.Observed }
+        match a {
+            .ReadA => { next.a = after; next.seen_a = s.version },
+            .ReadB => { next.b = after; next.seen_b = s.version },
+            .CommitA | .CommitB => {
+                if a == .CommitA { next.a = .Done; next.stale = s.seen_a != s.version }
+                else { next.b = .Done; next.stale = s.seen_b != s.version }
+                next.version += 1
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(m: Self, s: ResourceRows, mut broken: Vec<verify.FailureId>) {
+        if m.insert && s.version > 1 {
+            broken.push(verify.FailureId.invariant("insert", .Custom("one row per key")))
+        } else if !m.insert && s.stale {
+            broken.push(verify.FailureId.invariant("update", .Custom("snapshot still current at write")))
+        }
+    }
+}
+
+priv fn resource_witness(race: ResourceRace, read: u64, write: u64, field: str, mut f: BugFinding) -> bool {
+    let spec = verify.spec<ResourceRace, ResourceRows, ResourceAction>(race)
+    let run = spec.try_explore(.{})
+    if run.verdict is .Violated { witness, .. } && witness is .Trace { steps, .. } {
+        let s = ResourceRows {}
+        for action in steps {
+            let .Some(next) = race.step(s, action) else { return false }
+            let who = if action == .ReadA || action == .CommitA { "A" } else { "B" }
+            if action == .ReadA || action == .ReadB {
+                if race.insert { f.trace.push("L$read $who finds no row for the same $field key") }
+                else { f.trace.push("L$read $who reads $field at version ${s.version}") }
+            } else if race.insert {
+                f.trace.push("L$write $who inserts and commits; matching rows = ${next.version}")
+            } else {
+                let seen = if action == .CommitA { s.seen_a } else { s.seen_b }
+                f.trace.push("L$write $who commits $field from version $seen over version ${s.version}")
+            }
+            s = next
+        }
+        return true
+    }
+    false
+}

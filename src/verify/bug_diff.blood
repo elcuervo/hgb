@@ -1,0 +1,105 @@
+namespace hgb
+
+// Compare the same scalar arguments on both sides, not just the presence of
+// an operator. A changed guard can expose a failure at an unchanged site.
+// Only report witnesses. Exhausting this bounded domain proves nothing.
+priv fn bug_method_key(m: BugMethod, single: bool) -> str {
+    let file = if single { "" } else { m.file }
+    "$file\0${m.scope}\0${m.method}"
+}
+
+priv fn bug_boundaries(m: BugMethod, mut candidates: Vec<i64>, mut slots: Vec<u64>) -> bool {
+    if m.nodes.len() > 128 || m.params.is_empty() || m.params.len() > 2 { return false }
+    for param in m.params {
+        let slot = 0u64
+        for id in 1..m.nodes.len() {
+            if m.nodes[id].kind == "read" && m.nodes[id].name == param { slot = id; break }
+        }
+        if slot == 0 { return false }
+        slots.push(slot)
+    }
+    for id in 1..m.nodes.len() {
+        let n = m.nodes[id]
+        match n.kind {
+            "int" => {
+                let .Some(value) = bug_integer(m, id) else { return false }
+                if value < -1000000 || value > 1000000 { return false }
+                for candidate in [value, value - 1, value + 1] {
+                    if candidates.len() < 15 && !candidates.contains(candidate) { candidates.push(candidate) }
+                }
+            },
+            "call" => {
+                if bug_arg(m, id, 0) == 0 { return false }
+                match n.name {
+                    "+" | "-" | "-@" | "*" | "/" | "%" | "==" | "!=" | "<" | "<=" | ">" | ">=" |
+                    "zero?" | "negative?" | "positive?" | "!" | "nil?" | "[]" | "fetch" | "length" | "size" => {},
+                    _ => return false,
+                }
+            },
+            "seq" | "and" | "or" | "if" | "set" | "read" | "return" | "true" | "false" | "nil" | "array" => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn bug_fail_at(m: BugMethod, slots: Vec<u64>, x: i64, y: i64) -> Option<BugFinding> {
+    let s = ConstraintState {}
+    for i in 0..slots.len() {
+        let n = if i == 0 { x } else { y }
+        s.locals.push(ConstraintLocal { name: slots[i], version: 0, value: constraint_int(n) })
+    }
+    let findings: Vec<BugFinding> = []
+    let _ = constraint_eval(m, m.root, mut s, mut findings)
+    for f in move findings {
+        if f.kind == "zero-divisor" || f.kind == "out-of-range-index" { return .Some(move f) }
+    }
+    .None
+}
+
+priv fn bug_paired(old: BugMethod, current: BugMethod) -> Option<BugFinding> {
+    if current.params.len() != old.params.len() || current.params.is_empty() { return .None }
+    let interesting = for n in current.nodes {
+        if n.kind == "call" && (n.name is "/" | "%" | "[]" | "fetch") { break true }
+    } else { false }
+    if !interesting { return .None }
+    let values: Vec<i64> = [0, 1, -1]
+    let previous: Vec<u64> = []
+    let slots: Vec<u64> = []
+    if !bug_boundaries(current, mut values, mut slots) || !bug_boundaries(old, mut values, mut previous) { return .None }
+    let width = if slots.len() == 1 { 1 } else { values.len() }
+    for x in values {
+        for j in 0..width {
+            let y = values[j]
+            let .Some(f) = bug_fail_at(current, slots, x, y) else { continue }
+            if bug_fail_at(old, previous, x, y).is_some() { continue }
+            let failure = f.kind.clone()
+            f.kind = "new-failure-path"
+            f.revision = "added"
+            f.verdict = "COUNTEREXAMPLE"
+            f.inputs = [x]
+            if slots.len() == 2 { f.inputs.push(y) }
+            f.detail = "Same integer arguments: no modeled numeric failure before; now $failure. ${f.detail}"
+            f.trace.push("Paired method arguments: ${std.json.encode(f.inputs)}")
+            f.replay = if f.replay == "division" { "paired-division" } else { "" }
+            return .Some(move f)
+        }
+    }
+    .None
+}
+
+priv fn bug_differential(old: BugInput, current: BugInput) -> Vec<BugFinding> {
+    let ids = Map.new<str, u64>()
+    for i in 0..old.methods.len() {
+        let key = bug_method_key(old.methods[i], old.single)
+        let index = if ids.contains(key) { old.methods.len() } else { i }
+        ids.insert(move key, index)
+    }
+    let findings: Vec<BugFinding> = []
+    for m in current.methods {
+        let .Some(id) = ids.lookup(bug_method_key(m, current.single)) else { continue }
+        if id == old.methods.len() { continue }
+        if bug_paired(old.methods[id], m) is .Some(f) { findings.push(move f) }
+    }
+    move findings
+}

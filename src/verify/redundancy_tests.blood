@@ -1,0 +1,55 @@
+namespace hgb
+
+priv fn redundancy_case() -> BugMethod {
+    // net = price * rate; gross = price * rate
+    BugMethod { file: "invoice.rb", method: "total", params: ["price", "rate"], root: 9, nodes: [
+        BugNode { kind: "none" },
+        BugNode { kind: "read", name: "price" }, BugNode { kind: "read", name: "rate" },
+        BugNode { kind: "call", name: "*", line: 3, args: [1, 2] },
+        BugNode { kind: "set", name: "net", line: 3, args: [3] },
+        BugNode { kind: "read", name: "price" }, BugNode { kind: "read", name: "rate" },
+        BugNode { kind: "call", name: "*", line: 4, args: [5, 6] },
+        BugNode { kind: "set", name: "gross", line: 4, args: [7] },
+        BugNode { kind: "seq", args: [4, 8] },
+    ] }
+}
+
+test "redundancy changes only the rebound local's version" {
+    let m = redundancy_case()
+    let out: Vec<BugFinding> = []
+    bug_redundancy(m, mut out)
+    assert out.len() == 1 && out[0].kind == "common-subexpression"
+    assert out[0].line == 4 && out[0].trace[0].contains("L3")
+    m.nodes[4].name = "rate"
+    out.clear()
+    bug_redundancy(m, mut out)
+    assert out.is_empty()
+}
+
+test "redundancy respects operand order and separates branch arms" {
+    let m = redundancy_case()
+    m.nodes[7].args = [6, 5]
+    let out: Vec<BugFinding> = []
+    bug_redundancy(m, mut out)
+    assert out.is_empty()
+    m.nodes[7].args = [5, 6]
+    m.nodes[8].name = "net"
+    m.nodes[9] = BugNode { kind: "read", name: "eligible" }
+    m.nodes.push(BugNode { kind: "if", args: [9, 4, 8] })
+    m.root = 10
+    bug_redundancy(m, mut out)
+    assert out.is_empty()
+}
+
+test "redundancy visits RHS reads before killing a binding" {
+    let m = redundancy_case()
+    m.nodes[8].name = "net"
+    m.nodes[5].name = "net"
+    let out: Vec<BugFinding> = []
+    bug_redundancy(m, mut out)
+    assert out.is_empty()
+    m.nodes[5].name = "rate"
+    bug_redundancy(m, mut out)
+    assert out.len() == 1 && out[0].kind == "dead-store" && out[0].line == 3
+    assert out[0].detail.contains("side effects") && out[0].trace[1].contains("L4")
+}

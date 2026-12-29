@@ -19,7 +19,10 @@ priv struct LoopLookup {
 priv struct TupleField { slot: u64, whole: bool }
 
 @derive(std.Json)
-priv struct PartitionInput { file: str, line: u64, group_line: u64, key: Vec<TupleField>, group: u64 }
+priv struct PartitionInput {
+    file: str, line: u64, group_line: u64, key: Vec<TupleField>, group: u64
+    scope: str = "", method: str = ""
+}
 
 @derive(std.Json)
 priv struct PartitionResult { file: str, line: u64, group_line: u64, group: u64, verdict: str, detail: str }
@@ -43,13 +46,18 @@ priv fn partition_result(move p: PartitionInput) -> PartitionResult {
 }
 
 @derive(std.Json)
+priv struct FlowEdge {
+    file: str, method: str, source: str, target: str, origin: u64, line: u64, column: u64
+}
+
+@derive(std.Json)
 priv struct FlowInput {
     base: str
     files: u64, methods: u64, slices: Vec<FlowSlice>, lookups: Vec<LoopLookup>, partitions: Vec<PartitionInput>
-    writes: Vec<WriteSite>, skipped: Vec<str>, issues: Vec<str>
+    edges: Vec<FlowEdge>, writes: Vec<WriteSite>, skipped: Vec<str>, issues: Vec<str>
 }
 
-// One independent projection per local. A lookup miss carries its source line
+// One independent projection per local. A lookup miss carries its binding PC
 // until the next assignment, even across a join with another definition.
 @derive(Copy, Eq, Hash)
 priv enum FlowValue { Nil, False, Truthy }
@@ -58,7 +66,7 @@ priv enum FlowValue { Nil, False, Truthy }
 priv struct FlowState { pc: u64, value: FlowValue, miss: u64 = 0, guard: u64 = 0 }
 
 priv fn flow_binding(op: str) -> bool {
-    op == "bind" || op == "find_by" || op == "set_nil" || op == "set_false" || op == "set_truthy"
+    op == "bind" || op == "lookup" || op == "set_nil" || op == "set_false" || op == "set_truthy"
 }
 
 impl verify.Model<FlowState, FlowValue> for FlowSlice {
@@ -71,9 +79,9 @@ impl verify.Model<FlowState, FlowValue> for FlowSlice {
     fn actions(m: Self, s: FlowState, mut out: Vec<FlowValue>) {
         if s.pc == 0 { return }
         match m.nodes[s.pc - 1].op {
-            "bind" | "find_by" => { out.push(.Nil); out.push(.False); out.push(.Truthy) },
+            "bind" | "lookup" => { out.push(.Nil); out.push(.False); out.push(.Truthy) },
             "set_nil" => out.push(.Nil), "set_false" => out.push(.False), "set_truthy" => out.push(.Truthy),
-            "split" => { out.push(.False); out.push(.Truthy) },
+            "split" | "presence" => { out.push(.False); out.push(.Truthy) },
             _ => out.push(s.value),
         }
     }
@@ -86,8 +94,13 @@ impl verify.Model<FlowState, FlowValue> for FlowSlice {
         }
         let pc = if yes { n.yes } else { n.no }
         if flow_binding(n.op) {
-            let miss = if n.op == "find_by" && a == .Nil { n.line } else { 0 }
+            let miss = if n.op == "lookup" && a == .Nil { s.pc } else { 0 }
             return .Some(FlowState { pc, value: a, miss })
+        }
+        // Filter review leads using Active Support's nil convention, but keep
+        // both outcomes for proofs: plain Ruby can override these predicates.
+        if n.op == "presence" && yes == (n.name == "present?") {
+            return .Some(FlowState { pc, value: s.value, guard: s.guard })
         }
         // Only cite a test if its selected edge actually rules out nil.
         let guard = s.guard
@@ -125,7 +138,7 @@ priv fn flow_reach(move slice: FlowSlice, options: verify.ExploreOptions) -> (Fl
 priv fn flow_event(n: FlowNode, local: str) -> str {
     match n.op {
         "nil" => "$local.nil?", "truth" => "test $local", "safe" => "$local&.${n.name}",
-        "send" => "$local.${n.name}", "pass" => "${n.name}(...$local...)", "split" => "unknown test", "return" => "return",
+        "send" | "presence" => "$local.${n.name}", "pass" => "${n.name}(...$local...)", "split" => "unknown test", "return" => n.name.clone(),
         "set_nil" => "$local = nil", "set_false" => "$local = false", "set_truthy" => "$local = truthy",
         _ => if n.name.is_empty() { "$local = unknown" } else { "$local = ${n.name}(...)" },
     }
@@ -158,6 +171,39 @@ priv struct FlowReport {
     skipped: Vec<str>, issues: Vec<str>
 }
 
+// A miss alone is not a bad dispatch. These common messages exist on
+// NilClass; this says nothing about argument validity or application intent.
+priv fn flow_review_receiver(name: str) -> bool {
+    match name {
+        "nil?" | "!" | "==" | "!=" | "===" | "equal?" | "eql?" | "is_a?" | "kind_of?" |
+        "respond_to?" | "class" | "inspect" | "to_s" | "to_i" | "to_f" | "to_a" | "to_h" |
+        "freeze" | "itself" | "then" | "tap" | "object_id" | "present?" | "blank?" | "presence" |
+        "try" | "try!" | "as_json" | "to_json" | "to_param" | "to_query" | "to_d" | "in?" | "presence_in" |
+        "hash" | "instance_of?" | "yield_self" | "dup" | "clone" | "frozen?" | "methods" | "public_methods" |
+        "send" | "public_send" | "__send__" | "__id__" | "to_enum" | "enum_for" | "instance_variables" |
+        "to_c" | "to_r" | "rationalize" | "&" | "|" | "^" | "<=>" | "=~" | "!~" => false,
+        _ => true,
+    }
+}
+
+priv fn flow_miss_detail(source: str, line: u64) -> str {
+    "possible nil receiver from $source at line $line"
+}
+
+priv fn flow_edge_finding(move e: FlowEdge) -> Option<FlowFinding> {
+    let cleanup = e.source == "ensure"
+    if !cleanup && !flow_review_receiver(e.target) { return .None }
+    let event = if cleanup { "return in ensure" } else { "${e.source}.${e.target}" }
+    let detail = if cleanup { "return can suppress an exception pending at ensure on line ${e.origin}" }
+        else { flow_miss_detail(e.source, e.origin) }
+    .Some(FlowFinding { file: move e.file, method: move e.method, line: e.line, column: e.column,
+        local: "", event: move event, detail: move detail, guard: 0 })
+}
+
+priv fn flow_risky_send(n: FlowNode, r: FlowReach) -> bool {
+    n.op == "send" && r.miss != 0 && flow_review_receiver(n.name)
+}
+
 priv fn flow_findings(mut report: FlowReport, m: FlowSlice, reach: Vec<FlowReach>) {
     let pc = m.nodes.len()
     while pc > 0 {
@@ -165,8 +211,11 @@ priv fn flow_findings(mut report: FlowReport, m: FlowSlice, reach: Vec<FlowReach
         let r = reach[pc]
         pc -= 1
         if flow_binding(n.op) || n.op == "split" || n.op == "return" { continue }
-        let risk = n.op == "send" && r.miss != 0
-        let detail = if risk { "possible nil receiver from find_by at line ${r.miss}" } else { flow_exclusion(n.op, r) }
+        let risk = flow_risky_send(n, r)
+        let detail = if risk {
+            let source = m.nodes[r.miss - 1]
+            flow_miss_detail(source.name, source.line)
+        } else { flow_exclusion(n.op, r) }
         if detail.is_empty() { continue }
         let finding = FlowFinding { file: m.file.clone(), line: n.line, column: n.column,
             method: m.method.clone(), local: m.local.clone(), event: flow_event(n, m.local), detail: move detail, guard: r.guard ?? 0 }

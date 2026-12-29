@@ -1,0 +1,281 @@
+namespace hgb
+
+// The HTML tokenizer sees the script end tag even inside a JSON string.
+// Keep every report field in one inert data block, never in HTML or JS source.
+priv fn bug_view_data(r: BugReport) -> str {
+    std.json.encode(r).replace("<", "\\u003c")
+}
+
+priv fn bug_html(r: BugReport) -> str {
+    let out = """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>hgb / Ruby bug report</title>
+<style>
+"""
+    out.push(BUG_VIEW_STYLE)
+    out.push(BUG_VIEW_BODY)
+    out.push(bug_view_data(r))
+    out.push(BUG_VIEW_SCRIPT)
+    out
+}
+
+priv const BUG_VIEW_BODY: str = """
+</style>
+</head>
+<body>
+<header>
+  <svg role="img" aria-label="hgb" viewBox="0 0 235 146" fill="#ff392b" fill-rule="evenodd">
+    <path d="M0 0h28v39q7-11 22-11 24 0 24 28v58H46V60q0-10-9-10t-9 11v53H0Z"/>
+    <path d="M127 30h27v81q0 35-38 35-35 0-36-27h28q1 7 9 7 10 0 10-12v-13q-7 10-20 10-28 0-28-34V62q0-34 28-34 13 0 20 11Zm-20 33v13q0 13 10 13t10-13V63q0-13-10-13t-10 13Z"/>
+    <path d="M160 0h28v39q7-11 19-11 28 0 28 35v18q0 35-28 35-13 0-20-11v9h-27Zm28 64v16q0 14 10 14t10-14V64q0-14-10-14t-10 14Z"/>
+  </svg>
+  <span>/ &nbsp; Ruby proof</span><span class="end">Offline report</span>
+</header>
+<main>
+  <div class="intro">
+    <h1>Bug <em>report</em></h1>
+    <dl id="totals">
+      <div><dt>Files</dt><dd id="files"></dd></div>
+      <div><dt>Methods</dt><dd id="methods"></dd></div>
+      <div><dt>Findings</dt><dd id="total"></dd></div>
+    </dl>
+  </div>
+  <div class="paths">
+    <p>Current &nbsp;<code id="base"></code></p>
+    <p hidden id="comparison">Before &nbsp; <code id="before"></code></p>
+  </div>
+  <noscript>Enable JavaScript to explore this embedded report. No network connection is needed.</noscript>
+  <details hidden id="limits">
+    <summary id="coverage"></summary>
+    <ul id="notes"></ul>
+  </details>
+  <div role="search" aria-label="Filter findings" id="filters">
+    <label>Search<input type="search" id="query" placeholder="File, method, trace…" autocomplete="off" spellcheck="false"></label>
+    <label>Evidence<select id="verdict"><option value="">All evidence</option></select></label>
+    <label>Check<select id="kind"><option value="">All checks</option></select></label>
+    <label hidden id="changes">Revision<select id="revision"><option value="">All changes</option></select></label>
+  </div>
+  <div class="workspace">
+    <nav aria-label="Findings">
+      <div class="bar"><span class="number">01</span> <span role="status" id="count"></span><button class="end" id="reset">Clear filters</button></div>
+      <ol id="findings"></ol>
+    </nav>
+    <div id="empty" hidden><h2 id="message"></h2><p id="hint"></p></div>
+    <article aria-label="Finding details" id="detail" hidden>
+      <div class="bar">
+        <span class="number">02</span> Evidence
+        <button id="back">Findings</button>
+        <button class="end" id="previous" aria-label="Previous finding">←</button>
+        <span role="status" id="position"></span>
+        <button id="next" aria-label="Next finding">→</button>
+      </div>
+      <div class="body">
+        <div class="meta"><strong id="badge"></strong><span id="check"></span><span id="change"></span></div>
+        <h2 id="headline" tabindex="-1"></h2>
+        <code id="method"></code><code id="location"></code>
+        <div class="evidence">
+          <p id="meaning"></p>
+          <p id="inputs"></p>
+          <p id="replay"></p>
+        </div>
+        <section id="trace" aria-label="Trace">
+          <div class="bar"><span class="number">03</span> Trace
+            <button class="end" id="earlier" aria-label="Previous trace step">↑</button>
+            <span id="step" role="status"></span>
+            <button id="later" aria-label="Next trace step">↓</button>
+          </div>
+          <ol id="steps"></ol>
+        </section>
+      </div>
+    </article>
+  </div>
+</main>
+<footer>Only the reported checks are covered. No findings does not prove a program is bug-free.</footer>
+<script type="application/json" id="report">
+"""
+
+priv const BUG_VIEW_SCRIPT: str = """
+</script>
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+function show(id, text) {
+  const node = byId(id);
+  node.textContent = text;
+  node.hidden = !text;
+}
+// Preserve i64 witnesses. Never display a rounded integer as an exact input.
+const report = JSON.parse(byId('report').textContent, (key, value, context) =>
+  typeof value === 'number' && !Number.isSafeInteger(value)
+    ? context?.source ?? 'integer outside browser precision; see --json' : value);
+const compare = Boolean(report.before);
+show('base', report.base);
+show('before', report.before);
+byId('comparison').hidden = byId('changes').hidden = !compare;
+byId('files').textContent = report.files;
+byId('methods').textContent = report.methods;
+byId('total').textContent = report.findings.length;
+if (report.issues.length || report.skipped.length) {
+  const limits = byId('limits');
+  limits.hidden = false;
+  limits.open = report.issues.length > 0;
+  show('coverage', 'Incomplete coverage  /  Issues: ' + report.issues.length + '  ·  Skipped: ' + report.skipped.length);
+  for (const [label, lines] of [['Issue', report.issues], ['Skipped', report.skipped]]) {
+    for (const line of lines) {
+      const item = document.createElement('li');
+      item.textContent = label + '  /  ' + line;
+      byId('notes').append(item);
+    }
+  }
+}
+
+// The verifier supplies the verdict, revision, ordered steps and replay result.
+const meanings = new Map([
+  ['REVIEW', 'Needs review. The analysis flagged a possibility, not a confirmed bug.'],
+  ['PROVED', 'Proved within the stated model and assumptions, not by running the application.'],
+  ['COUNTEREXAMPLE', 'Counterexample in the model. This is not a reproduction in the source method.'],
+  ['REPRODUCED', 'Reproduced by replaying the isolated source method, not the full application.']
+]);
+const filters = ['verdict', 'kind', 'revision'].map(byId);
+for (const select of filters) {
+  const counts = new Map();
+  for (const finding of report.findings) {
+    const label = finding[select.id];
+    counts.set(label, (counts.get(label) || 0) + 1);
+  }
+  for (const label of [...counts.keys()].sort()) {
+    select.add(new Option(label + ' (' + counts.get(label) + ')', label));
+  }
+}
+
+const list = byId('findings');
+const query = byId('query');
+const narrow = matchMedia('(max-width: 780px)');
+const rows = report.findings.map(f => {
+  const row = document.createElement('li');
+  const button = document.createElement('button');
+  const title = document.createElement('strong');
+  const name = document.createElement('span');
+  const path = document.createElement('span');
+  const method = [f.scope, f.method].filter(Boolean).join(' / ');
+  const location = [f.file, f.line, f.column].join(':');
+  title.dataset.verdict = f.verdict;
+  title.textContent = f.verdict;
+  name.textContent = method;
+  path.textContent = location;
+  button.append(title, '  /  ' + f.kind + (compare ? '  ·  ' + f.revision : ''), name, path);
+  button.setAttribute('aria-controls', 'detail');
+  row.append(button);
+  list.append(row);
+  button.onclick = () => {
+    selectFinding(Number(button.value));
+    if (narrow.matches) {
+      byId('headline').focus({preventScroll: true});
+      byId('detail').scrollIntoView({block: 'start'});
+    }
+  };
+  const text = [location, method, f.kind, f.verdict, f.revision, f.detail, ...f.trace,
+                ...f.inputs, f.replay, f.evidence].join(' ').toLowerCase();
+  return {f, row, button, method, location, text};
+});
+
+const steps = byId('steps');
+let step = 0;
+function selectStep(index) {
+  step = index;
+  const count = steps.children.length;
+  byId('earlier').disabled = index === 0;
+  byId('later').disabled = index === count - 1;
+  show('step', 'Step ' + (index + 1) + ' / ' + count);
+  for (let i = 0; i < count; ++i) {
+    const item = steps.children[i];
+    item.classList.toggle('passed', i < index);
+    item.firstChild.setAttribute('aria-current', i === index ? 'step' : 'false');
+  }
+}
+function renderTrace(trace) {
+  byId('trace').hidden = !trace.length;
+  steps.replaceChildren();
+  trace.forEach((line, i) => {
+    const item = document.createElement('li');
+    const button = document.createElement('button');
+    button.textContent = line;
+    button.onclick = () => selectStep(i);
+    item.append(button);
+    steps.append(item);
+  });
+  if (trace.length) selectStep(0);
+}
+byId('earlier').onclick = () => selectStep(step - 1);
+byId('later').onclick = () => selectStep(step + 1);
+
+let visible = [];
+let selected;
+let position;
+function selectFinding(index) {
+  if (selected) selected.button.removeAttribute('aria-current');
+  position = index;
+  selected = visible[index];
+  byId('detail').hidden = !selected;
+  byId('empty').hidden = Boolean(selected);
+  if (!selected) {
+    show('message', rows.length ? 'No matching findings' : 'No findings reported');
+    show('hint', rows.length ? 'Clear the filters or try a different search.' :
+      report.issues.length || report.skipped.length ? 'Review the coverage gaps above.' : 'Only supported checks were evaluated.');
+    return;
+  }
+  const {f, button, row, method, location} = selected;
+  button.setAttribute('aria-current', 'true');
+  if (row.offsetTop < list.scrollTop) list.scrollTop = row.offsetTop;
+  else if (row.offsetTop + row.offsetHeight > list.scrollTop + list.clientHeight)
+    list.scrollTop = row.offsetTop + row.offsetHeight - list.clientHeight;
+  byId('previous').disabled = index === 0;
+  byId('next').disabled = index === visible.length - 1;
+  show('position', (index + 1) + ' / ' + visible.length);
+  byId('badge').dataset.verdict = f.verdict;
+  show('badge', f.verdict);
+  show('check', f.kind);
+  show('change', compare ? f.revision : '');
+  show('headline', f.detail);
+  show('method', method);
+  show('location', location);
+  show('meaning', meanings.get(f.verdict) || f.verdict);
+  show('inputs', f.inputs.length ? 'Inputs  /  [' + f.inputs.join(', ') + ']' : '');
+  show('replay', f.evidence || f.replay ? 'Replay' + (f.replay ? ' · ' + f.replay : '') + '  /  ' +
+    (f.evidence || 'No replay result recorded.') : '');
+  renderTrace(f.trace);
+}
+function filter() {
+  const term = query.value.trim().toLowerCase();
+  visible = [];
+  for (const entry of rows) {
+    entry.row.hidden = !entry.text.includes(term) || filters.some(s => s.value && s.value !== entry.f[s.id]);
+    if (!entry.row.hidden) {
+      entry.button.value = visible.length;
+      visible.push(entry);
+    }
+  }
+  show('count', 'Findings · ' + visible.length + ' / ' + rows.length);
+  selectFinding(Math.max(0, visible.indexOf(selected)));
+}
+byId('previous').onclick = () => selectFinding(position - 1);
+byId('next').onclick = () => selectFinding(position + 1);
+byId('back').onclick = () => selected.button.focus();
+query.oninput = filter;
+for (const select of filters) select.onchange = filter;
+byId('reset').onclick = () => {
+  query.value = '';
+  for (const select of filters) select.value = '';
+  filter();
+  query.focus();
+};
+filter();
+</script>
+</body>
+</html>
+"""

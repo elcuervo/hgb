@@ -1,0 +1,70 @@
+namespace hgb
+
+// return unless rows.size == @ids.size
+// @ids.each { |id| rows.detect { |row| row.id == id }.position }
+priv fn col_reorder_example() -> BugMethod {
+    BugMethod { file: "order.rb", method: "reorder", params: ["rows"], root: 21, nodes: [
+        BugNode { kind: "none" },
+        BugNode { kind: "read", name: "rows" },
+        BugNode { kind: "call", name: "size", args: [1] },
+        BugNode { kind: "ivar", name: "@ids" },
+        BugNode { kind: "call", name: "size", args: [3] },
+        BugNode { kind: "call", name: "==", line: 2, args: [2, 4] },
+        BugNode { kind: "return" },
+        BugNode { kind: "if", args: [5, 0, 6] },
+        BugNode { kind: "ivar", name: "@ids" },
+        BugNode { kind: "read", name: "rows" },
+        BugNode { kind: "read", name: "row" },
+        BugNode { kind: "call", name: "id", args: [10] },
+        BugNode { kind: "read", name: "id" },
+        BugNode { kind: "call", name: "==", args: [11, 12] },
+        BugNode { kind: "seq", args: [13] },
+        BugNode { kind: "block", name: "row", args: [14] },
+        BugNode { kind: "call", name: "detect", line: 4, args: [9, 15] },
+        BugNode { kind: "call", name: "position", line: 5, args: [16] },
+        BugNode { kind: "seq", args: [17] },
+        BugNode { kind: "block", name: "id", args: [18] },
+        BugNode { kind: "call", name: "each", args: [8, 19] },
+        BugNode { kind: "seq", args: [7, 20] },
+    ] }
+}
+
+test "size equality admits independent smallest miss and repeated valid key" {
+    let findings: Vec<BugFinding> = []
+    bug_collections(col_reorder_example(), mut findings)
+    assert findings.len() == 2
+    let miss = findings[0]
+    let duplicate = findings[1]
+    assert miss.kind == "collection-membership" && miss.line == 5
+    assert miss.inputs.len() == 2 && miss.inputs[0] == 1 && miss.inputs[1] == 2
+    assert duplicate.kind == "collection-duplicates" && duplicate.line == 4
+    assert duplicate.inputs.len() == 3 && duplicate.inputs[0] == 2 && duplicate.inputs[1] == 1 && duplicate.inputs[2] == 1
+}
+
+test "a non-dominating comparison cannot justify an equal-size replay" {
+    let m = col_reorder_example()
+    m.nodes[7].args[2] = 0
+    let findings: Vec<BugFinding> = []
+    bug_collections(m, mut findings)
+    assert findings.len() == 1 && findings[0].kind == "nil-lookup" && findings[0].replay.is_empty()
+}
+
+test "split endpoint replay requires a scalar endpoint and an unsafe send" {
+    let m = BugMethod { file: "path.rb", method: "tail", params: ["text"], root: 5, nodes: [
+        BugNode { kind: "none" }, BugNode { kind: "read", name: "text" }, BugNode { kind: "str", name: "1" },
+        BugNode { kind: "call", name: "split", args: [1, 2] }, BugNode { kind: "call", name: "last", args: [3] },
+        BugNode { kind: "call", name: "strip", line: 4, args: [4] },
+    ] }
+    let findings: Vec<BugFinding> = []
+    bug_collections(m, mut findings)
+    assert findings.len() == 1 && findings[0].replay == "split" && findings[0].line == 4
+    let safe: Vec<BugFinding> = []
+    m.nodes[5].kind = "safe"
+    bug_collections(m, mut safe)
+    m.nodes[5].kind = "call"
+    m.nodes[2].kind = "int"
+    m.nodes[3].args = [1]
+    m.nodes[4].args.push(2)
+    bug_collections(m, mut safe)
+    assert safe.is_empty()
+}

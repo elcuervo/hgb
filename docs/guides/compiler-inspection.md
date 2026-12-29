@@ -88,7 +88,7 @@ end
 puts price(3)
 ```
 
-`hgb --proof price.rb` puts the impossible outcome first: line 3 cannot return `1`. A nil input already returned at line 2. This holds independently of the `price(3)` call. The compiler remembers the most recent local guard or known assignment, distinguishes `false` from `nil`, and forgets a fact on reassignment. Other guards can displace it. Unknown tests allow both paths. Calls are not evaluated.
+`hgb --proof price.rb` puts the impossible outcome first: line 3 cannot return `1`. A nil input already returned at line 2. This holds independently of the `price(3)` call. The compiler remembers two recent local guards or known assignments, distinguishes `false` from `nil`, and forgets a fact on reassignment. Other guards can displace them. Unknown tests allow both paths. Calls are not evaluated.
 
 ```sh
 hgb --proof price.rb --dot | dot -Tsvg > price.svg

@@ -1,0 +1,159 @@
+namespace hgb
+
+@derive(Copy)
+priv enum SummaryEdge { Nil, Masked, Raised, Fault, Write }
+
+priv fn summary_location(m: BugMethod, id: u64) -> str {
+    "${m.file}:L${m.nodes[id].line} ${m.method}"
+}
+
+priv fn summary_label(m: BugMethod, id: u64) -> str {
+    let n = m.nodes[id]
+    let receiver = m.nodes[bug_arg(m, id, 0)]
+    if n.kind == "iset" { return "${n.name} =" }
+    if n.name.is_empty() { return n.kind.clone() }
+    if receiver.kind == "const" { return "${receiver.name}.${n.name}" }
+    n.name.clone()
+}
+
+// Follow the saved witness, not an arbitrary shortest path through the call
+// graph. Resolved calls can span files (reopened Ruby classes).
+priv fn summary_route(methods: Vec<BugMethod>, g: SummaryGraph, start: u64, source: SummarySite,
+    edge: SummaryEdge, mut trace: Vec<str>) {
+    let owner = start
+    let site = source
+    while site.via != 0 {
+        let target = g.targets[owner][site.via]
+        trace.push("${summary_location(methods[owner], site.via)} calls ${methods[target].method}")
+        owner = target
+        let f = g.facts[owner]
+        site = match edge {
+            .Nil => f.value.absent, .Masked => f.value.masked, .Raised => f.raised,
+            .Fault => f.fault, .Write => f.write,
+        }
+    }
+}
+
+priv fn summary_single(m: BugMethod, root: u64) -> u64 {
+    let id = root
+    while m.nodes[id].kind == "seq" && m.nodes[id].args.len() == 1 { id = m.nodes[id].args[0] }
+    id
+}
+
+// Replay only the modeled, argument-free `raise IOError; ensure return nil`
+// edge. A possible error in an application call is not that experiment.
+priv fn summary_replay(caller: BugMethod, lhs: u64, m: BugMethod, site: SummarySite) -> bool {
+    let call = summary_single(caller, lhs)
+    if call != site.via || caller.nodes[call].args.len() != 1 || !m.params.is_empty() { return false }
+    let body = summary_single(m, m.root)
+    if m.nodes[body].kind != "begin" || bug_arg(m, body, 1) != 0 || bug_arg(m, body, 2) != 0 { return false }
+    let fail_at = summary_single(m, bug_arg(m, body, 0))
+    let raised = m.nodes[fail_at]
+    let error = m.nodes[bug_arg(m, fail_at, 1)]
+    let tail = summary_single(m, bug_arg(m, body, 3))
+    raised.kind == "call" && raised.name == "raise" && raised.args.len() == 2 && raised.args[0] == 0 &&
+        error.kind == "const" && error.name == "IOError" && tail == site.id && m.nodes[tail].kind == "return" &&
+        m.nodes[tail].args.len() == 1 && m.nodes[bug_arg(m, tail, 0)].kind == "nil"
+}
+
+priv fn summary_fallback(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, id: u64,
+    condition: SummaryValue, write: SummarySite, mut out: Vec<BugFinding>) {
+    let caller = methods[owner]
+    let masked = methods[condition.masked.owner]
+    let pending = methods[condition.pending.owner]
+    let writer = methods[write.owner]
+    let effect = summary_label(writer, write.id)
+    let result = if condition.masked_nil { "nil" } else { "false" }
+    let detail = "${masked.method} can return $result from ensure instead of propagating an error; || may run $effect after failure."
+    let finding = bug_finding(caller, id, "masked-fallback", detail)
+    summary_route(methods, g, owner, condition.masked, .Masked, mut finding.trace)
+    let explicit = condition.pending.rank == 0
+    summary_route(methods, g, condition.masked.owner, condition.pending, if explicit { .Raised } else { .Fault }, mut finding.trace)
+    let cause = if explicit { "raises ${summary_exception(methods, condition.pending)}" }
+        else { "${summary_label(pending, condition.pending.id)} may raise" }
+    finding.trace.push("${summary_location(pending, condition.pending.id)} $cause")
+    finding.trace.push("${summary_location(masked, condition.masked.id)} ensure can return $result, suppressing the error")
+    finding.trace.push("${summary_location(caller, id)} || selects the fallback")
+    summary_route(methods, g, owner, write, .Write, mut finding.trace)
+    finding.trace.push("${summary_location(writer, write.id)} may execute $effect")
+    if g.targets[owner][condition.masked.via] == condition.masked.owner && condition.pending.owner == condition.masked.owner &&
+        summary_replay(caller, bug_arg(caller, id, 0), masked, condition.masked) { finding.replay = "ensure" }
+    out.push(move finding)
+}
+
+// Match the parameter of a leading `return unless arg`. Its false edge
+// is relevant only when the actual argument can be nil or false.
+priv fn summary_guard_parameter(m: BugMethod) -> Option<u64> {
+    if m.params.len() != 1 { return .None }
+    let first = if m.nodes[m.root].kind == "seq" { bug_arg(m, m.root, 0) } else { m.root }
+    let n = m.nodes[first]
+    if n.kind != "if" || n.args[1] != 0 { return .None }
+    let param = summary_single(m, n.args[0])
+    let exit = m.nodes[summary_single(m, n.args[2])]
+    if m.nodes[param].kind != "read" || m.nodes[param].name != m.params[0] ||
+        exit.kind != "return" || !exit.args.is_empty() { return .None }
+    .Some(param)
+}
+
+// Repeated reads of a memoized getter can all expose one nil-producing
+// expression. Keep each use in the trace; never infer that a later call
+// succeeds just because an earlier one did.
+priv fn summary_cache(m: BugMethod) -> u64 {
+    if !m.params.is_empty() { return 0 }
+    let root = summary_single(m, m.root)
+    if m.nodes[root].kind == "begin" { root = summary_single(m, bug_arg(m, root, 0)) }
+    let n = m.nodes[root]
+    if n.kind != "or" { return 0 }
+    let read = m.nodes[n.args[0]]
+    let write = m.nodes[n.args[1]]
+    if read.kind == "ivar" && write.kind == "iset" && read.name == write.name { root } else { 0 }
+}
+
+priv fn summary_nil_send(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, id: u64,
+    source: SummarySite, mut out: Vec<BugFinding>) {
+    let caller = methods[owner]
+    let origin = methods[source.owner]
+    let name = caller.nodes[id].name
+    let target = g.targets[owner][source.via]
+    let getter = methods[target]
+    let cached = summary_cache(getter)
+    let use = "${summary_location(caller, id)}:${caller.nodes[id].column} dispatches .$name on that result"
+    let finding = if cached != 0 {
+        for i in 0..out.len() {
+            let prior = out[i]
+            if prior.kind == "nil-cache" && prior.file == getter.file && prior.scope == getter.scope &&
+                prior.method == getter.method && prior.line == getter.nodes[cached].line {
+                out[i].trace.push(move use)
+                return
+            }
+        }
+        let f = bug_finding(getter, cached, "nil-cache", "${getter.method} can return nil on a cache miss. Check the initializer and the listed uses.")
+        summary_route(methods, g, target, g.facts[target].value.absent, .Nil, mut f.trace)
+        if summary_guard_parameter(origin) is .Some(param) {
+            f.trace.push("${summary_location(origin, param)} check whether ${origin.nodes[param].name} can be nil or false")
+        }
+        move f
+    } else {
+        let f = bug_finding(caller, id, "nil-return", "${origin.method} can return nil; check the receiver before .$name.")
+        summary_route(methods, g, owner, source, .Nil, mut f.trace)
+        move f
+    }
+    let n = origin.nodes[source.id]
+    let reason = if n.kind == "safe" { "&.${n.name} can short-circuit to nil" }
+        else if n.kind == "call" { "${n.name} can miss" }
+        else if n.kind == "if" { "missing branch yields nil" } else { "returns nil" }
+    finding.trace.push("${summary_location(origin, source.id)} $reason")
+    finding.trace.push(move use)
+    out.push(move finding)
+}
+
+priv fn summary_after_raise(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, id: u64,
+    raised: SummarySite, mut out: Vec<BugFinding>) {
+    let m = methods[owner]
+    let origin = methods[raised.owner]
+    let finding = bug_finding(m, id, "after-raise", "No normal return modeled from ${m.nodes[raised.via].name}; the next statement may be unreachable.")
+    summary_route(methods, g, owner, raised, .Raised, mut finding.trace)
+    finding.trace.push("${summary_location(origin, raised.id)} raises ${summary_exception(methods, raised)}")
+    finding.trace.push("${summary_location(m, id)} skipped on this exit")
+    out.push(move finding)
+}

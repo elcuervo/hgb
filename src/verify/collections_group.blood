@@ -1,0 +1,36 @@
+namespace hgb
+
+// Hash construction keeps the *last* value per key. This complements the
+// first-wins uniq partition model without re-reporting uniq.group_by chains.
+// Restrict the projection to a single field of the unmodified input row.
+priv fn col_field(m: BugMethod, call: u64) -> u64 {
+    let arg = bug_arg(m, call, 1)
+    let block = m.nodes[arg]
+    let body = col_expr(m, bug_arg(m, arg, 0))
+    if block.kind != "block" { return 0 }
+    if m.nodes[call].name == "to_h" {
+        if m.nodes[body].kind != "array" || m.nodes[body].args.len() != 2 { return 0 }
+        if !col_element(m, bug_arg(m, body, 1), block.name) { return 0 }
+        body = bug_arg(m, body, 0)
+    }
+    let n = m.nodes[body]
+    if n.kind != "call" || !col_element(m, bug_arg(m, body, 0), block.name) { return 0 }
+    if n.name == "[]" && n.args.len() == 2 && (m.nodes[n.args[1]].kind is "int" | "sym" | "str") { return n.args[1] }
+    if n.args.len() == 1 { return body }
+    0
+}
+
+priv fn col_group(m: BugMethod, path: ColPath, group: u64, mut out: Vec<BugFinding>) {
+    let values = m.nodes[col_origin(m, path, bug_arg(m, group, 0))]
+    if values.kind != "call" || values.name != "values" || values.args.len() != 1 { return }
+    let index = col_origin(m, path, values.args[0])
+    let n = m.nodes[index]
+    if n.kind != "call" || !(n.name is "index_by" | "to_h") || n.args.len() != 2 { return }
+    let key = m.nodes[col_field(m, index)]
+    let scope = m.nodes[col_field(m, group)]
+    if key.kind == "none" || key.kind != scope.kind || key.name == scope.name { return }
+    let f = bug_finding(m, index, "group-key-loss", "${n.name} overwrites rows before grouping by a different field. Check whether the key is unique across groups.")
+    f.trace.push("L${n.line}: two rows share a hash key; the last replaces the first")
+    f.trace.push("L${m.nodes[group].line}: if their group fields differ, the first group loses a row")
+    out.push(move f)
+}

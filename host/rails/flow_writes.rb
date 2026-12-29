@@ -4,9 +4,12 @@ module Hgb
   # Extract syntax, not verdicts. Only join methods defined in the same body.
   # Do not send application values, conditions or handler arguments to Blood.
   class FlowWrites
-    def initialize(file, sites)
+    def initialize(file, sites, scope: '', singleton: false)
       @file = file
       @sites = sites
+      @scope = scope
+      @singleton = singleton
+      @locked_at = {}
     end
 
     def collect(definitions)
@@ -14,7 +17,7 @@ module Hgb
         @methods = methods.to_h { |m| [m.name, m] }
         methods.each do |method|
           next unless method.body
-          @method = method.name
+          @method = @singleton || method.receiver ? "self.#{method.name}" : method.name
           walk(method.body)
         end
       end
@@ -73,8 +76,25 @@ module Hgb
 
     def site(kind, field, node, read: node, guard: 0, success: 0, strict: false)
       return unless field.to_s.match?(/\A[a-z_]\w*\z/)
-      @sites << { file: @file, method: @method, kind:, field:, line: node.message_loc.start_line,
+      @sites << { file: @file, scope: @scope, method: @method, kind:, field:, line: node.message_loc.start_line,
                   read: read.message_loc.start_line, guard:, success:, strict: }
+    end
+
+    # Only an immediately preceding, unconditional row acquisition inside
+    # the same transaction protects this read. A transaction alone does not.
+    def transaction_locks(node)
+      body = node.block.body
+      return unless body.is_a?(Prism::StatementsNode)
+
+      body.body.each_cons(2) do |claim, write|
+        if call?(claim, :lock!) && !claim.arguments && !claim.block
+          target = receiver(claim.receiver)
+        elsif claim.is_a?(Prism::LocalVariableWriteNode) && call?(claim.value, :find) &&
+              call?(claim.value.receiver, :lock) && !claim.value.receiver.arguments
+          target = claim.name
+        end
+        @locked_at[write] = target if target
+      end
     end
 
     def walk(node)
@@ -85,19 +105,21 @@ module Hgb
           next unless (call?(save, :save) || call?(save, :save!)) && write.is_a?(Prism::CallNode) && write.attribute_write?
           target = receiver(save.receiver)
           field = write.name.to_s.delete_suffix('=').to_sym
-          if receiver(write.receiver) == target && snapshot?(write.arguments&.arguments&.first, target, field)
+          if @locked_at[write] != target && receiver(write.receiver) == target && snapshot?(write.arguments&.arguments&.first, target, field)
             site('snapshot', field, save, read: write)
           end
         end
         lease(node.body) if node.body.last.is_a?(Prism::BeginNode) && node.body.last.rescue_clause
       when Prism::CallNode
         return if node.name == :with_lock
+        transaction_locks(node) if call?(node, :transaction) && node.block.is_a?(Prism::BlockNode)
         if call?(node, :increment_counter) && (node.receiver.is_a?(Prism::ConstantReadNode) || node.receiver.is_a?(Prism::ConstantPathNode))
           args = node.arguments&.arguments
           site('atomic', args.first.unescaped, node) if args&.size == 2 && args.first.is_a?(Prism::SymbolNode)
         end
         keywords(node).each do |field, value|
-          site('snapshot', field, node) if snapshot?(value, receiver(node.receiver), field)
+          target = receiver(node.receiver)
+          site('snapshot', field, node) if @locked_at[node] != target && snapshot?(value, target, field)
         end
       end
       node.compact_child_nodes.each { |child| walk(child) }

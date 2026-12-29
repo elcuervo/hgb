@@ -30,8 +30,8 @@ priv fn flow_graph(mut out: str, m: FlowSlice, reach: Vec<FlowReach>, index: u64
         let r = reach[pc]
         let event = if n.op == "pass" { flow_quote("${m.local} → ${n.name}") } else { flow_quote(flow_event(n, m.local)) }
         let excluded = flow_exclusion(n.op, r)
-        let risk = n.op == "send" && r.miss != 0
-        let note = if risk { "\\nREVIEW  /  possible miss at L${r.miss}" }
+        let risk = flow_risky_send(n, r)
+        let note = if risk { "\\nREVIEW  /  possible miss at L${m.nodes[r.miss - 1].line}" }
             else if !excluded.is_empty() { "\\nPROVED  /  $excluded" } else { "" }
         let style = if risk { "color=\"#ffba80\",fontcolor=\"#ffba80\",fillcolor=\"#291b10\"" }
             else if !excluded.is_empty() { "color=\"#ff392b\",fontcolor=\"#ff877a\",fillcolor=\"#381510\"" }
@@ -149,6 +149,14 @@ priv fn verify_flow(text: str, json: bool, dot: bool) -> u8 needs { std.sys.Env,
             graph.push(" l$i [label=\"${flow_title(q.file)}:${q.start}\\n${q.iterator}\"]; q$i [label=\"L${q.line}  ${flow_quote(q.call)}\\nREVIEW  /  repeated lookup\",fontcolor=\"#ffba80\",color=\"#ffba80\"]; l$i -> q$i [label=\"${flow_quote(q.parameter)}\"];\n")
         }
     }
+    for edge in move input.edges {
+        let .Some(f) = flow_edge_finding(move edge) else { continue }
+        if dot {
+            let id = report.review.len()
+            graph.push(" e$id [label=\"${flow_title(f.file)}:${f.line}  /  ${flow_quote(f.method)}\\nREVIEW  /  ${flow_quote(f.event)}\\n${flow_quote(f.detail)}\",fontcolor=\"#ffba80\",color=\"#ffba80\"];\n")
+        }
+        report.review.push(move f)
+    }
     for site in move input.writes {
         let (write, count) = verify_writes(move site, .{ name: "overlapping writes", max_states: .Some(256) })
         report.states += count
@@ -178,8 +186,8 @@ priv fn verify_flow(text: str, json: bool, dot: bool) -> u8 needs { std.sys.Env,
         if dot { flow_graph(mut graph, m, reach, report.projections) }
         else { flow_findings(mut report, m, reach) }
     }
-    if report.projections == 0 && report.lookups.is_empty() && report.partitions.is_empty() && report.writes.is_empty() {
-        report.issues.push("no analyzable guard, write, partition or loop lookup sites")
+    if report.projections == 0 && report.review.is_empty() && report.lookups.is_empty() && report.partitions.is_empty() && report.writes.is_empty() {
+        report.issues.push("no analyzable guard, receiver, ensure return, write, partition or loop lookup sites")
     }
     if dot {
         for skip in report.skipped { std.sys.Stdio.eprintln("SKIPPED $skip") }

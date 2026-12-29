@@ -1,10 +1,30 @@
 namespace hgb
 
-// Project the most recent local fact, not the whole environment. Forgetting
-// an unrelated guard can admit extra paths, never eliminate a real one.
-// Bits: nil = 1, false = 2, truthy = 4. Point zero stops the search.
+// Keep two independent bindings per cursor. Eviction widens to unknown;
+// it can admit extra paths but never rule out a real one. Point zero exits.
+// Bits: nil = 1, false = 2, truthy = 4.
 @derive(Copy, Eq, Hash)
-priv struct PathCursor { pc: u64, slot: u64 = 0, values: u8 = 7, line: u64 = 0 }
+priv struct PathFact { slot: u64 = 0, values: u8 = 7, line: u64 = 0 }
+
+@derive(Copy, Eq, Hash)
+priv struct PathCursor { pc: u64, recent: PathFact = PathFact {}, prior: PathFact = PathFact {} }
+
+priv fn path_fact(s: PathCursor, slot: u64) -> PathFact {
+    if s.recent.slot == slot { return s.recent }
+    if s.prior.slot == slot { return s.prior }
+    PathFact { slot }
+}
+
+priv fn path_remember(s: PathCursor, pc: u64, fact: PathFact) -> PathCursor {
+    let other = if s.recent.slot == fact.slot { s.prior } else { s.recent }
+    if fact.values == 7 {
+        if s.recent.slot != fact.slot && s.prior.slot != fact.slot {
+            return PathCursor { pc, recent: s.recent, prior: s.prior }
+        }
+        return PathCursor { pc, recent: other }
+    }
+    PathCursor { pc, recent: fact, prior: other }
+}
 
 @derive(Copy)
 priv enum PathRule { Plain, Test(u64, u8, u64), Assign(u64, u8, u64) }
@@ -31,9 +51,10 @@ impl verify.Model<PathCursor, bool> for PathModel {
     fn actions(m: Self, s: PathCursor, mut out: Vec<bool>) {
         if s.pc == 0 { return }
         let edge = m.states[s.pc]
-        if edge.rule is .Test(slot, mask, _) && s.slot == slot {
-            if (s.values & mask) != 0 { out.push(true) }
-            if (s.values & (7 ^ mask)) != 0 { out.push(false) }
+        if edge.rule is .Test(slot, mask, _) {
+            let values = path_fact(s, slot).values
+            if (values & mask) != 0 { out.push(true) }
+            if (values & (7 ^ mask)) != 0 { out.push(false) }
             return
         }
         out.push(true)
@@ -46,18 +67,15 @@ impl verify.Model<PathCursor, bool> for PathModel {
         if pc == 0 { return .Some(PathCursor { pc: 0 }) }
         match edge.rule {
             .Test(slot, mask, line) => {
-                let prior: u8 = if s.slot == slot { s.values } else { 7 }
-                let values = prior & (if a { mask } else { 7 ^ mask })
-                let origin = if prior == values { s.line } else { line }
-                return .Some(PathCursor { pc, slot, values, line: origin })
+                let prior = path_fact(s, slot)
+                let values = prior.values & (if a { mask } else { 7 ^ mask })
+                let origin = if prior.values == values { prior.line } else { line }
+                return .Some(path_remember(s, pc, PathFact { slot, values, line: origin }))
             },
-            .Assign(slot, values, line) => {
-                if values != 7 { return .Some(PathCursor { pc, slot, values, line }) }
-                if slot == s.slot { return .Some(PathCursor { pc }) }
-            },
+            .Assign(slot, values, line) => return .Some(path_remember(s, pc, PathFact { slot, values, line })),
             .Plain => {},
         }
-        .Some(PathCursor { pc, slot: s.slot, values: s.values, line: s.line })
+        .Some(PathCursor { pc, recent: s.recent, prior: s.prior })
     }
 }
 
@@ -375,10 +393,12 @@ priv fn explore_paths(p: Program, options: verify.ExploreOptions, capture: bool)
         reached[s.pc] = true
         if capture { record_path(mut traces, spec.model, s) }
         let edge = spec.model.states[s.pc]
-        if edge.rule is .Test(slot, mask, _) && slot == s.slot && s.line != 0 {
-            let arm = if (s.values & mask) == 0 { edge.no } else { edge.yes }
-            if causes[arm] == 0 { causes[arm] = s.line }
-            else if causes[arm] != s.line { causes[arm] = std.u64.MAX }
+        if edge.rule is .Test(slot, mask, _) {
+            let fact = path_fact(s, slot)
+            if fact.line == 0 { continue }
+            let arm = if (fact.values & mask) == 0 { edge.no } else { edge.yes }
+            if causes[arm] == 0 { causes[arm] = fact.line }
+            else if causes[arm] != fact.line { causes[arm] = std.u64.MAX }
         }
     }
     let excluded: u64 = 0

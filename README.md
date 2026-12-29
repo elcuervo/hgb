@@ -84,6 +84,15 @@ Hgb::RakeTask.new
 
 Add this to your `Rakefile`, set `path: app` in `.hgb.yml`, then run `bundle exec rake hgb`. For a script, `require "hgb"` and call `Hgb.audit("app").report`. [Ruby API, configuration and exit codes](docs/guides/ruby-projects.md)
 
+### Find a failing input
+
+```sh
+hgb verify app --bugs --html > review.html
+hgb verify app --bugs --against ../previous/app --json
+```
+
+Open `review.html` to follow a finding from the guard to its consequence. The default scan uses Ruby with Prism to read code, not boot it. [Compare revisions or replay a witness on trusted code](docs/guides/rails.md#find-bugs-and-compare-revisions).
+
 ### Inside the compiler
 
 [Explore the eight compiler stages and step through the Fibonacci lookup.](https://hgb.dev/#viewer)

@@ -1,0 +1,135 @@
+namespace hgb
+
+priv struct BugOptions {
+    native: bool, path: str, before: str = "", replay: bool = false, json: bool = false, html: bool = false
+}
+
+priv fn bug_options(args: Vec<str>) -> Option<BugOptions> {
+    if args.len() < 3 || args[1].starts_with("--") || args[2] != "--bugs" { return .None }
+    let opts = BugOptions { native: args[0] == "--proof", path: args[1].clone() }
+    let pos = 3u64
+    while pos < args.len() {
+        let flag = args[pos]
+        pos += 1
+        if flag == "--json" && !opts.json && !opts.html { opts.json = true }
+        else if flag == "--html" && !opts.html && !opts.json { opts.html = true }
+        else if flag == "--replay" && !opts.replay { opts.replay = true }
+        else if flag == "--against" && opts.before.is_empty() && pos < args.len() && !args[pos].starts_with("--") && !args[pos].is_empty() {
+            opts.before = args[pos].clone()
+            pos += 1
+        } else { return .None }
+    }
+    .Some(move opts)
+}
+
+priv fn bug_input(path: str, native: bool) -> Option<BugInput> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if native {
+        let .Some(text) = read_compiler_source(path) else { return .None }
+        let data = native_bug_input(move text, path) catch {
+            CompileError { line, column, message } => { std.sys.Stdio.eprintln("$path:$line:$column: $message"); return .None },
+        }
+        return .Some(move data)
+    }
+    let .Some(frontend) = frontend_path("extract.rb") else {
+        std.sys.Stdio.eprintln("hgb --bugs: set HGB_RAILS_FRONTEND to host/rails/extract.rb")
+        return .None
+    }
+    let cmd = std.sys.command(std.sys.Env.var("HGB_RAILS_RUBY") ?? "ruby")
+    std.sys.arg(mut cmd, "--disable-gems")
+    std.sys.arg(mut cmd, frontend)
+    std.sys.arg(mut cmd, "--bugs")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, path)
+    let result = std.sys.Process.run_status(cmd)?
+    if !result.stderr.is_empty() { std.sys.Stdio.eprintln(result.stderr) }
+    if !(result.status is .Code(0)) { return .None }
+    let data = std.json.decode<BugInput>(result.stdout) catch {
+        std.json.Bad { at, expected, .. } => {
+            std.sys.Stdio.eprintln("hgb --bugs: invalid analysis at byte $at; expected $expected")
+            return .None
+        },
+    }
+    if data.single { data.base = path.clone() }
+    .Some(move data)
+}
+
+@derive(std.Json)
+priv struct BugReplay { index: u64, source: bool, confirmed: bool, evidence: str }
+
+// Never pass Ruby source on the command line. Only the opt-in replay host
+// reopens trusted files; the default analysis and comparison are static.
+priv fn bug_replay(mut report: BugReport) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let count = 0u64
+    for f in report.findings { if !f.replay.is_empty() { count += 1 } }
+    if count == 0 { return }
+    let .Some(host) = frontend_path("bug_replay.rb") else { report.issues.push("cannot locate the CRuby replay host"); return }
+    let dir = std.r#test.TempDir.with_prefix("hgb-replay")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let request = dir.join("cases.json")?
+    std.sys.Fs.write_atomic(request, std.json.encode(report))?
+    let cmd = std.sys.command(std.sys.Env.var("HGB_RAILS_RUBY") ?? "ruby")
+    for arg in ["--disable-gems", host, request] { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, 10000000000)
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code(0)) { report.issues.push("CRuby replay failed: ${result.stderr}"); return }
+    let results = std.json.decode<Vec<BugReplay>>(result.stdout) catch {
+        std.json.Bad { .. } => { report.issues.push("invalid CRuby replay result"); return },
+    }
+    let expected = 0u64
+    for row in move results {
+        while expected < report.findings.len() && report.findings[expected].replay.is_empty() { expected += 1 }
+        if row.index != expected || expected >= report.findings.len() { report.issues.push("unexpected replay case"); return }
+        if !row.confirmed { report.issues.push("CRuby did not confirm case ${row.index}") }
+        else if row.source { report.findings[expected].verdict = "REPRODUCED" }
+        report.findings[expected].evidence = move row.evidence
+        expected += 1
+        count -= 1
+    }
+    if count != 0 { report.issues.push("missing CRuby replay results") }
+}
+
+priv fn bug_text(r: BugReport) -> str {
+    let out = "hgb  /  bug analysis  /  ${r.base}\n${r.files} files  /  ${r.methods} methods  /  ${r.findings.len()} findings\n"
+    if !r.before.is_empty() { out.push("Against ${r.before}  /  + added, - removed, = unchanged. Absence is not proof of a fix.\n") }
+    for f in r.findings {
+        let prefix = match f.revision { "added" => "+ ", "removed" => "- ", "unchanged" => "= ", _ => "" }
+        let owner = if f.scope.is_empty() { "" } else { "${f.scope}#" }
+        out.push("\n$prefix${f.verdict}  ${f.file}:${f.line}:${f.column}  $owner${f.method}  /  ${f.kind}\n  ${f.detail}\n")
+        if !f.inputs.is_empty() { out.push("  Inputs: ${std.json.encode(f.inputs)}\n") }
+        for step in f.trace { out.push("  $step\n") }
+        if !f.evidence.is_empty() { out.push("  ${f.evidence}\n") }
+    }
+    for issue in r.issues { out.push("UNKNOWN  $issue\n") }
+    if !r.skipped.is_empty() { out.push("${r.skipped.len()} partial or skipped projections; see --json or --html for locations.\n") }
+    out.push("Review sites are leads. Proofs and counterexamples apply to their stated models.\n")
+    move out
+}
+
+priv fn bug_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(opts) = bug_options(args) else {
+        std.sys.Stdio.eprintln("usage: hgb verify PATH --bugs [--against BEFORE] [--replay] [--json|--html] (or --proof FILE.rb --bugs for the native parser)")
+        return 2
+    }
+    let .Some(data) = bug_input(opts.path, opts.native)? else { return 2 }
+    let single = data.single
+    let report = if opts.before.is_empty() { bug_analyze(move data) } else {
+        let .Some(previous) = bug_input(opts.before, opts.native)? else { return 2 }
+        if single != previous.single { std.sys.Stdio.eprintln("compare two files or two directories"); return 2 }
+        let paired = bug_differential(previous, data)
+        let after = bug_analyze(move data)
+        let before = bug_analyze(move previous)
+        if after.issues.is_empty() && before.issues.is_empty() {
+            bug_compare(mut after, move before, single)
+            for f in move paired { after.findings.push(move f) }
+        } else {
+            after.issues.push("comparison incomplete; showing current findings only")
+            for issue in before.issues { after.issues.push("before: $issue") }
+        }
+        move after
+    }
+    if opts.replay { bug_replay(mut report)? }
+    if opts.json { std.sys.Stdio.write_out(std.json.encode(report))?; std.sys.Stdio.write_out("\n")? }
+    else if opts.html { std.sys.Stdio.write_out(bug_html(report))? }
+    else { std.sys.Stdio.write_out(bug_text(report))? }
+    if report.issues.is_empty() { 0 } else { 2 }
+}

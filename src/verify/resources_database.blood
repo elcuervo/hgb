@@ -1,0 +1,270 @@
+namespace hgb
+
+// Linked reaching definitions avoid copying a local environment per branch.
+// Guard IDs denote the lifetime of a lock, not merely its receiver: leaving
+// and re-entering with_lock does not protect a value from the first block.
+@derive(Copy)
+priv struct ResourceScope {
+    definition: u64 = 0, predicate: u64 = 0, truth: bool = false
+    transaction: u64 = 0, serial: bool = false, guard: u64 = 0, exact: bool = true
+}
+
+priv fn resource_value(m: BugMethod, points: Vec<ResourceScope>, start: u64) -> u64 {
+    let id = start
+    while id != 0 {
+        let n = m.nodes[id]
+        if n.kind == "read" {
+            let def = points[id].definition
+            while def != 0 && m.nodes[def].name != n.name { def = points[def].definition }
+            if def == 0 { break }
+            id = bug_arg(m, def, 0)
+        } else if n.kind == "seq" && !n.args.is_empty() {
+            id = n.args[n.args.len() - 1]
+        } else if n.kind == "call" && (n.name == "with_lock" || n.name == "transaction" || n.name == "synchronize") {
+            id = bug_arg(m, resource_block(m, id), 0)
+        } else { break }
+    }
+    id
+}
+
+priv fn resource_key(m: BugMethod, hash: u64, key: str) -> u64 {
+    if m.nodes[hash].kind != "hash" { return 0 }
+    for pair in m.nodes[hash].args {
+        let name = m.nodes[bug_arg(m, pair, 0)]
+        if name.kind == "sym" && name.name == key { return bug_arg(m, pair, 1) }
+    }
+    0
+}
+
+priv fn resource_serial(m: BugMethod, id: u64) -> bool {
+    let isolation = m.nodes[resource_key(m, bug_arg(m, id, 1), "isolation")]
+    isolation.kind == "sym" && isolation.name == "serializable"
+}
+
+priv fn resource_lock_query(m: BugMethod, id: u64) -> bool {
+    let n = m.nodes[id]
+    if n.kind != "call" || (n.name != "find" && n.name != "find_by" && n.name != "find_by!" && n.name != "first") { return false }
+    let recv = m.nodes[n.args[0]]
+    recv.kind == "call" && recv.name == "lock" && recv.args.len() == 1
+}
+
+priv fn resource_scope(m: BugMethod, id: u64, before: ResourceScope) -> ResourceScope {
+    let n = m.nodes[id]
+    let scope = before
+    if n.name == "transaction" || n.name == "with_lock" {
+        if scope.transaction == 0 { scope.transaction = id }
+        if resource_serial(m, id) { scope.serial = true }
+    }
+    if (n.name == "with_lock" || n.name == "with_advisory_lock" || n.name == "synchronize") && scope.guard == 0 {
+        scope.guard = id
+    }
+    if n.name != "transaction" && n.name != "with_lock" { scope.exact = false }
+    scope
+}
+
+priv fn resource_terminates(m: BugMethod, id: u64) -> bool {
+    let n = m.nodes[id]
+    if n.kind == "seq" && !n.args.is_empty() { return resource_terminates(m, n.args[n.args.len() - 1]) }
+    n.kind == "return" || n.kind == "break" || n.kind == "next" || bug_interactor_exit(m, id) ||
+        (n.kind == "call" && n.args[0] == 0 && (n.name == "raise" || n.name == "fail"))
+}
+
+priv fn resource_predicate(m: BugMethod, points: Vec<ResourceScope>, scope: ResourceScope) -> (u64, bool) {
+    let id = resource_value(m, points, scope.predicate)
+    let truth = scope.truth
+    while m.nodes[id].kind == "call" {
+        let n = m.nodes[id]
+        if n.name == "!" || n.name == "nil?" || n.name == "blank?" { truth = !truth }
+        else if n.name != "present?" { break }
+        id = resource_value(m, points, n.args[0])
+    }
+    (id, truth)
+}
+
+priv fn resource_race(m: BugMethod, points: Vec<ResourceScope>, read: u64, write: u64, field: str,
+    insert: bool, exact: bool, input: i64, mut out: Vec<BugFinding>) {
+    let a = points[read]
+    let b = points[write]
+    let serial = a.transaction != 0 && a.transaction == b.transaction && a.serial
+    let guarded = a.guard != 0 && a.guard == b.guard
+    let model = ResourceRace { insert, serialized: serial || guarded }
+    let kind = if insert { "check-then-insert" } else { "stale-write" }
+    let boundary = if a.guard != 0 && a.guard != b.guard { "The read lock ends before the write. " }
+        else if b.guard != 0 && a.guard != b.guard { "The lock starts after the read. " } else { "" }
+    let detail = if insert { "${boundary}Two workers can insert the same $field key under READ COMMITTED without a unique constraint. Check the index and conflict handling." }
+        else { "${boundary}A cached $field can be stale at commit under READ COMMITTED without a version check. Read and write under one lock or use an atomic update." }
+    let f = bug_finding(m, write, kind, detail)
+    if !resource_witness(model, m.nodes[read].line, m.nodes[write].line, field, mut f) { return }
+    if exact && a.exact && b.exact {
+        f.verdict = "COUNTEREXAMPLE"
+        f.inputs.push(input)
+        f.evidence = if insert { "Two-worker model: empty table, both use $field = $input, inserts succeed." }
+            else { "Two-worker model: same row, $field = 0, each adds $input, both write 1 instead of reaching 2." }
+    } else {
+        f.evidence = "Candidate schedule only; verify the schema, lock identity, and application paths."
+    }
+    out.push(move f)
+}
+
+// Only a complete key suffices, including *every* component of a composite
+// index. The schema adapter excludes partial, expression and nullable keys.
+priv fn resource_unique(m: BugMethod, indexes: Vec<BugIndex>, read: u64, hash: u64, write: u64, mut out: Vec<BugFinding>) -> bool {
+    let receiver = m.nodes[bug_arg(m, read, 0)]
+    for index in indexes {
+        let model = receiver.kind == "const" && (receiver.name == index.model || receiver.name == "::${index.model}")
+        let association = receiver.kind == "call" && receiver.args.len() == 1 && receiver.name == index.table
+        if !model && !association { continue }
+        let covered = for column in index.columns {
+            if resource_key(m, hash, column) == 0 { break false }
+        } else { true }
+        if !covered { continue }
+        let f = bug_finding(m, write, "unique-index", "A unique index on ${index.table} excludes two committed rows with this key. The second insert can still fail.")
+        f.verdict = "PROVED"
+        f.trace.push("L${m.nodes[read].line}: assuming ${receiver.name} maps to ${index.table} by Rails convention")
+        f.trace.push("db/schema.rb:${index.line}: unique, non-null key ${std.json.encode(index.columns)}")
+        f.trace.push("L${m.nodes[write].line}: at most one matching row if the schema is current and the key is unchanged")
+        out.push(move f)
+        return true
+    }
+    false
+}
+
+// Match all lookup columns, including their values. The insert can contain
+// additional attributes. Without schema evidence, keep the review lead.
+priv fn resource_insert(m: BugMethod, indexes: Vec<BugIndex>, points: Vec<ResourceScope>, write: u64, mut out: Vec<BugFinding>) {
+    let n = m.nodes[write]
+    let direct = n.name == "create" || n.name == "create!"
+    let read = write
+    if direct {
+        let (predicate, present) = resource_predicate(m, points, points[write])
+        let check = m.nodes[predicate]
+        if present || check.kind != "call" || (check.name != "exists?" && check.name != "find_by") ||
+            !resource_same(m, check.args[0], n.args[0]) { return }
+        read = predicate
+    } else if n.name == "save" || n.name == "save!" {
+        read = resource_value(m, points, n.args[0])
+        if m.nodes[read].kind != "call" || m.nodes[read].name != "find_or_initialize_by" { return }
+    }
+    let hash = bug_arg(m, read, 1)
+    let keys = m.nodes[hash]
+    if keys.kind != "hash" || keys.args.is_empty() { return }
+    let attributes = if direct { bug_arg(m, write, 1) } else { hash }
+    for pair in keys.args {
+        let key = m.nodes[bug_arg(m, pair, 0)]
+        if key.kind != "sym" { return }
+        let a = bug_arg(m, pair, 1)
+        let b = resource_key(m, attributes, key.name)
+        if b == 0 || !resource_same(m, resource_value(m, points, a), resource_value(m, points, b)) { return }
+    }
+    if resource_unique(m, indexes, read, hash, write, mut out) { return }
+    let field = if keys.args.len() == 1 { m.nodes[bug_arg(m, keys.args[0], 0)].name.clone() } else { "composite" }
+    let value = resource_value(m, points, bug_arg(m, keys.args[0], 1))
+    let scalar = bug_integer(m, value)
+    let param = m.nodes[value].kind == "read" && m.params.contains(m.nodes[value].name)
+    let exact = direct && m.nodes[n.args[0]].kind == "const" && keys.args.len() == 1 && field != "id" &&
+        m.nodes[attributes].args.len() == 1 && n.args.len() == 2 && (param || scalar.is_some())
+    resource_race(m, points, read, write, field, true, exact, scalar ?? 1, mut out)
+}
+
+priv fn resource_update(m: BugMethod, points: Vec<ResourceScope>, id: u64, key: u64, value: u64, mut out: Vec<BugFinding>) {
+    let field = m.nodes[key]
+    if field.kind != "sym" || field.name == "lock_version" { return }
+    let recv = bug_arg(m, id, 0)
+    let expr = resource_value(m, points, value)
+    let op = m.nodes[expr]
+    let increment = op.kind == "call" && op.name == "+" && op.args.len() == 2 && bug_integer(m, op.args[1]) == .Some(1)
+    let read = if increment { resource_value(m, points, op.args[0]) } else { expr }
+    let source = m.nodes[read]
+    let row = resource_value(m, points, recv)
+    let snapshot = source.kind == "call" && source.args.len() == 1 && source.name == field.name &&
+        resource_same(m, resource_value(m, points, source.args[0]), row)
+    if !snapshot {
+        // e.g. `return if job.processed?; job.with_lock { job.update!(processed: true) }`.
+        let (predicate, truth) = resource_predicate(m, points, points[id])
+        let check = m.nodes[predicate]
+        if check.kind != "call" || check.args.len() != 1 || !resource_same(m, resource_value(m, points, check.args[0]), row) ||
+            (check.name != field.name && check.name != "${field.name}?") { return }
+        if (truth && op.kind != "false" && op.kind != "nil") || (!truth && (op.kind == "false" || op.kind == "nil")) { return }
+        read = predicate
+    } else if points[id].guard == 0 && points[read].guard == 0 && value == expr && (!increment || op.args[0] == read) {
+        // Direct unlocked unit increments already belong to the flow pass.
+        return
+    }
+    let exact = snapshot && increment && m.nodes[row].kind == "read" && m.params.contains(m.nodes[row].name)
+    resource_race(m, points, read, id, field.name, false, exact, 1, mut out)
+}
+
+priv fn resource_db_call(m: BugMethod, indexes: Vec<BugIndex>, points: Vec<ResourceScope>, id: u64, mut out: Vec<BugFinding>) {
+    let n = m.nodes[id]
+    match n.name {
+        "create" | "create!" | "find_or_create_by" | "find_or_create_by!" | "save" | "save!" =>
+            resource_insert(m, indexes, points, id, mut out),
+        "update" | "update!" | "update_columns" => {
+            let attrs = m.nodes[bug_arg(m, id, 1)]
+            if attrs.kind != "hash" { return }
+            for pair in attrs.args {
+                resource_update(m, points, id, bug_arg(m, pair, 0), bug_arg(m, pair, 1), mut out)
+            }
+        },
+        "update_column" => resource_update(m, points, id, bug_arg(m, id, 1), bug_arg(m, id, 2), mut out),
+        _ => {},
+    }
+}
+
+priv fn resource_db_visit(m: BugMethod, indexes: Vec<BugIndex>, mut points: Vec<ResourceScope>, id: u64, before: ResourceScope, mut out: Vec<BugFinding>) {
+    if id == 0 { return }
+    points[id] = before
+    let n = m.nodes[id]
+    let scope = before
+    if n.kind == "seq" {
+        for child in n.args {
+            resource_db_visit(m, indexes, mut points, child, scope, mut out)
+            let stmt = m.nodes[child]
+            if resource_terminates(m, child) { break }
+            if stmt.kind == "set" { scope.definition = child }
+            if stmt.kind == "if" {
+                let yes = resource_terminates(m, stmt.args[1])
+                let no = resource_terminates(m, stmt.args[2])
+                if yes && no { break }
+                if yes || no {
+                    if scope.predicate != 0 { scope.exact = false }
+                    scope.predicate = stmt.args[0]
+                    scope.truth = no
+                } else { scope.exact = false }
+            } else if stmt.kind != "set" { scope.exact = false }
+            // SELECT FOR UPDATE and lock! last to commit, not to the end
+            // of the Ruby method. Autocommit does not guard a later write.
+            if scope.transaction != 0 && scope.guard == 0 {
+                let value = if stmt.kind == "set" { stmt.args[0] } else { child }
+                let call = m.nodes[value]
+                if resource_lock_query(m, value) || (call.kind == "call" && (call.name == "lock!" || call.name == "with_lock")) {
+                    // A nested with_lock joins the surrounding transaction.
+                    scope.guard = value
+                }
+            }
+        }
+        return
+    }
+    if n.kind == "if" || n.kind == "and" || n.kind == "or" {
+        resource_db_visit(m, indexes, mut points, n.args[0], before, mut out)
+        if scope.predicate != 0 { scope.exact = false }
+        scope.predicate = n.args[0]
+        for i in 1..n.args.len() {
+            scope.truth = i == 1 && n.kind != "or"
+            resource_db_visit(m, indexes, mut points, n.args[i], scope, mut out)
+        }
+        return
+    }
+    if n.kind == "unknown" || n.kind == "safe" || n.kind == "while" || n.kind == "until" ||
+        n.kind == "begin" || n.kind == "rescue" { scope.exact = false }
+    for child in n.args {
+        let nested = if m.nodes[child].kind == "block" { resource_scope(m, id, scope) } else { scope }
+        resource_db_visit(m, indexes, mut points, child, nested, mut out)
+    }
+    if n.kind == "call" { resource_db_call(m, indexes, points, id, mut out) }
+}
+
+priv fn resource_database(m: BugMethod, indexes: Vec<BugIndex>, mut out: Vec<BugFinding>) {
+    let points = Vec.filled(m.nodes.len(), ResourceScope {})
+    resource_db_visit(m, indexes, mut points, m.root, ResourceScope {}, mut out)
+}

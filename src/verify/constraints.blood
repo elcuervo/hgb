@@ -1,0 +1,276 @@
+namespace hgb
+
+priv fn constraint_forget(mut s: ConstraintState, id: u64) {
+    s.locals.clear()
+    s.orders.clear()
+    s.barrier = id
+    s.captured = true
+}
+
+priv fn constraint_truth(mut s: ConstraintState, value: ConstraintValue, mask: u8, id: u64) -> ConstraintState {
+    let no = s.clone()
+    let v = value.clone()
+    v.mask = value.mask & mask
+    constraint_refine(mut s, v, id)
+    v.mask = value.mask & (31 ^ mask)
+    constraint_refine(mut no, v, id)
+    constraint_propagate(mut s, id)
+    constraint_propagate(mut no, id)
+    move no
+}
+
+priv fn constraint_operator(name: str) -> u8 {
+    match name {
+        "<" | "negative?" => 1, "==" | "zero?" => 2, "<=" => 3,
+        ">" | "positive?" => 4, "!=" | "nonzero?" => 5, ">=" => 6,
+        _ => 0,
+    }
+}
+
+priv fn constraint_split(mut s: ConstraintState, a: ConstraintValue, b: ConstraintValue, mask: u8, id: u64) -> ConstraintState {
+    let no = s.clone()
+    constraint_compare(mut s, a, b, mask, id)
+    constraint_compare(mut no, a, b, 7 ^ mask, id)
+    move no
+}
+
+// True edge stays in s; return the false edge. In particular a false &&
+// can come from either operand, but the right operand sees every fact
+// established on the left. Never re-evaluate a receiver after its arguments.
+priv fn constraint_condition(m: BugMethod, id: u64, mut s: ConstraintState, mut out: Vec<BugFinding>) -> ConstraintState {
+    if !s.live { return ConstraintState { live: false } }
+    let node = m.nodes[id]
+    let left = bug_arg(m, id, 0)
+    let right = bug_arg(m, id, 1)
+    if node.kind == "seq" && !node.args.is_empty() {
+        let last = node.args.len() - 1
+        for i in 0..last { let _ = constraint_eval(m, node.args[i], mut s, mut out) }
+        return constraint_condition(m, node.args[last], mut s, mut out)
+    }
+    if node.kind == "and" || node.kind == "or" {
+        let no = constraint_condition(m, left, mut s, mut out)
+        if node.kind == "and" {
+            let rejected = constraint_condition(m, right, mut s, mut out)
+            constraint_merge(m, mut no, move rejected, id)
+            return move no
+        }
+        let rejected = constraint_condition(m, right, mut no, mut out)
+        constraint_merge(m, mut s, move no, id)
+        return move rejected
+    }
+    if node.kind == "call" && left != 0 {
+        if node.args.len() == 1 && node.name == "!" {
+            let yes = constraint_condition(m, left, mut s, mut out)
+            return std.mem.replace(mut s, move yes)
+        }
+        if node.args.len() == 1 && node.name == "nil?" {
+            let v = constraint_eval(m, left, mut s, mut out)
+            return constraint_truth(mut s, v, 1, id)
+        }
+        if node.args.len() == 3 && node.name == "between?" {
+            let a = constraint_eval(m, left, mut s, mut out)
+            let low = constraint_eval(m, right, mut s, mut out)
+            let high = constraint_eval(m, node.args[2], mut s, mut out)
+            if low.mask == 8 && high.mask == 8 && (a.mask & 8) != 0 {
+                let no = constraint_split(mut s, a, low, 6, id)
+                let bounded = a.clone()
+                constraint_limit(mut bounded, low, 6)
+                let rejected = constraint_split(mut s, bounded, high, 3, id)
+                constraint_merge(m, mut no, move rejected, id)
+                return move no
+            }
+            return s.clone()
+        }
+        let mask = constraint_operator(node.name)
+        let unary = node.name.ends_with("?")
+        if mask != 0 && ((unary && node.args.len() == 1) || (!unary && node.args.len() == 2)) {
+            let a = constraint_eval(m, left, mut s, mut out)
+            let b = if unary { constraint_int(0) } else { constraint_eval(m, right, mut s, mut out) }
+            if (unary || (mask != 2 && mask != 5)) && ((a.mask & 8) == 0 || (b.mask & 8) == 0) { return s.clone() }
+            // Ruby numeric equality crosses type boundaries (1 == 1.0).
+            if !unary && (mask == 2 || mask == 5) &&
+                ((a.mask == 16 && b.mask == 8) || (b.mask == 16 && a.mask == 8)) { return s.clone() }
+            if unary { a.mask = 8 }
+            return constraint_split(mut s, a, b, mask, id)
+        }
+    }
+    let v = constraint_eval(m, id, mut s, mut out)
+    constraint_truth(mut s, v, 28, id)
+}
+
+priv fn constraint_excluded(m: BugMethod, id: u64, dead: ConstraintState, truthy: bool, mut out: Vec<BugFinding>) {
+    if dead.conflict == 0 { return }
+    let edge = if truthy { "truthy" } else { "falsy" }
+    let subject = if m.nodes[dead.conflict].kind == "call" { bug_arg(m, dead.conflict, 0) } else { dead.conflict }
+    let label = if m.nodes[subject].kind == "read" { " for ${m.nodes[subject].name}" } else { "" }
+    let f = bug_finding(m, id, "unreachable-guard", "The $edge outcome$label contradicts incoming facts under Ruby truthiness, built-in equality and Integer comparisons.")
+    f.verdict = "PROVED"
+    if dead.prior != 0 {
+        let prior = m.nodes[dead.prior]
+        if prior.kind == "set" || prior.kind == "read" { f.trace.push("L${prior.line}: ${prior.name} value") }
+        else { f.trace.push("L${prior.line}: prior constraint") }
+    }
+    f.trace.push("L${m.nodes[dead.conflict].line}: $edge outcome excluded")
+    out.push(move f)
+}
+
+priv fn constraint_branch(m: BugMethod, id: u64, mut s: ConstraintState, mut out: Vec<BugFinding>) -> ConstraintValue {
+    let condition = bug_arg(m, id, 0)
+    let no = constraint_condition(m, condition, mut s, mut out)
+    if s.live && !no.live { constraint_excluded(m, condition, no, false, mut out) }
+    if !s.live && no.live { constraint_excluded(m, condition, s, true, mut out) }
+    let a = constraint_eval(m, bug_arg(m, id, 1), mut s, mut out)
+    let b = constraint_eval(m, bug_arg(m, id, 2), mut no, mut out)
+    let v = if !s.live { b } else if !no.live { a } else { constraint_union(a, b, id) }
+    constraint_merge(m, mut s, move no, id)
+    v
+}
+
+priv fn constraint_logical(m: BugMethod, id: u64, mut s: ConstraintState, mut out: Vec<BugFinding>) -> ConstraintValue {
+    let left = bug_arg(m, id, 0)
+    let right = bug_arg(m, id, 1)
+    let no = constraint_condition(m, left, mut s, mut out)
+    let both = m.nodes[id].kind == "and"
+    let skipped = ConstraintValue { mask: if both { 3 } else { 28 } }
+    let value = if both { constraint_eval(m, right, mut s, mut out) } else { constraint_eval(m, right, mut no, mut out) }
+    let v = if s.live && no.live { constraint_union(skipped, value, id) }
+        else if s.live == both { value } else { skipped }
+    constraint_merge(m, mut s, move no, id)
+    v
+}
+
+priv fn constraint_call(m: BugMethod, id: u64, mut s: ConstraintState, mut out: Vec<BugFinding>) -> ConstraintValue {
+    let node = m.nodes[id]
+    let receiver = bug_arg(m, id, 0)
+    let a = constraint_eval(m, receiver, mut s, mut out)
+    if node.kind == "safe" && a.mask == 1 { return a }
+    if node.kind == "safe" && (a.mask & 1) != 0 {
+        let called = s.clone()
+        let receiver_value = a.clone()
+        receiver_value.mask = a.mask & 30
+        constraint_refine(mut called, receiver_value, id)
+        for i in 1..node.args.len() { let _ = constraint_eval(m, node.args[i], mut called, mut out) }
+        constraint_forget(mut s, id)
+        return ConstraintValue {}
+    }
+    let b = ConstraintValue {}
+    for i in 1..node.args.len() { b = constraint_eval(m, node.args[i], mut s, mut out) }
+    if !s.live { return ConstraintValue {} }
+    if bug_interactor_exit(m, id) || (receiver == 0 && (node.name is "raise" | "fail" | "exit" | "abort")) {
+        s.live = false
+        return ConstraintValue {}
+    }
+    if node.args.len() == 1 && receiver != 0 {
+        if (node.name == "size" || node.name == "length") && a.length is .Some(n) { return constraint_int(n) }
+        if node.name == "-@" && a.mask == 8 { return constraint_math(constraint_int(0), a, "-") }
+        if node.name == "to_i" && a.mask == 8 { return a }
+    }
+    if node.args.len() == 2 && receiver != 0 {
+        match node.name {
+            "+" | "-" | "*" => {
+                if a.mask == 8 && b.mask == 8 { return constraint_math(a, b, node.name) }
+            },
+            "/" | "%" | "div" | "modulo" | "divmod" => {
+                constraint_divide(m, id, mut s, a, b, mut out)
+                if a.mask == 8 && b.mask == 8 && node.name != "divmod" { return ConstraintValue { mask: 8 } }
+            },
+            "[]" | "fetch" => {
+                if a.length.is_some() && b.mask == 8 { return constraint_index(m, id, mut s, a, b, mut out) }
+            },
+            _ => {},
+        }
+    }
+    // Unknown sends can reach a mutable array through *any* alias. Captured
+    // locals can also be rebound by an escaped closure during a later call.
+    if s.captured || node.name == "binding" || node.name == "eval" { constraint_forget(mut s, id) }
+    else { s.barrier = id }
+    if node.args.len() == 1 && receiver != 0 {
+        if node.name == "to_f" { return ConstraintValue { mask: 16 } }
+        if node.name == "to_i" { return ConstraintValue { mask: 8 } }
+    }
+    ConstraintValue {}
+}
+
+priv fn constraint_eval(m: BugMethod, id: u64, mut s: ConstraintState, mut out: Vec<BugFinding>) -> ConstraintValue {
+    if !s.live { return ConstraintValue {} }
+    let node = m.nodes[id]
+    match node.kind {
+        "none" | "nil" => return ConstraintValue { mask: 1 },
+        "false" => return ConstraintValue { mask: 2 },
+        "true" => return ConstraintValue { mask: 4 },
+        "int" => {
+            if bug_integer(m, id) is .Some(n) { return constraint_int(n) }
+            return ConstraintValue { mask: 8, contiguous: false }
+        },
+        "str" | "sym" | "float" => return ConstraintValue { mask: 16 },
+        "defined" => return ConstraintValue { mask: 17 },
+        "self" | "ivar" | "const" => return ConstraintValue {},
+        "read" => return constraint_read(m, mut s, id),
+        "set" | "iset" => {
+            let v = constraint_eval(m, bug_arg(m, id, 0), mut s, mut out)
+            if node.kind == "iset" { return v }
+            return constraint_store(m, mut s, id, v)
+        },
+        "splat" | "kwsplat" | "blockarg" | "forward" | "range" => {
+            for child in node.args { let _ = constraint_eval(m, child, mut s, mut out) }
+            // Conversion and Range construction can dispatch user code.
+            constraint_forget(mut s, id)
+            if node.kind == "range" { return ConstraintValue { mask: 16 } }
+        },
+        "seq" | "pair" | "hash" | "array" | "dstr" | "dsym" | "regexp" => {
+            let value = ConstraintValue { mask: 1 }
+            let fixed = true
+            for child in node.args {
+                if m.nodes[child].kind is "unknown" | "splat" { fixed = false }
+                value = constraint_eval(m, child, mut s, mut out)
+                if !s.live { break }
+            }
+            if node.kind == "seq" { return value }
+            if node.kind == "array" && fixed {
+                return ConstraintValue { mask: 16, created: id, length: .Some(node.args.len().to_i64()) }
+            }
+            return ConstraintValue { mask: 16 }
+        },
+        "call" | "safe" => return constraint_call(m, id, mut s, mut out),
+        "if" => return constraint_branch(m, id, mut s, mut out),
+        "and" | "or" => return constraint_logical(m, id, mut s, mut out),
+        "return" | "break" | "next" => {
+            for child in node.args { let _ = constraint_eval(m, child, mut s, mut out) }
+            s.live = false
+        },
+        "while" | "until" => {
+            // Start from an arbitrary iteration, not just the preheader.
+            let body = ConstraintState { captured: true }
+            let other = constraint_condition(m, bug_arg(m, id, 0), mut body, mut out)
+            if node.kind == "until" { body = move other }
+            let _ = constraint_eval(m, bug_arg(m, id, 1), mut body, mut out)
+            constraint_forget(mut s, id)
+        },
+        "block" | "lambda" | "rescue" => {
+            for child in node.args {
+                let local = ConstraintState { captured: true }
+                let _ = constraint_eval(m, child, mut local, mut out)
+            }
+            constraint_forget(mut s, id)
+            if node.kind == "lambda" { return ConstraintValue { mask: 16 } }
+        },
+        "begin" => {
+            let value = constraint_eval(m, bug_arg(m, id, 0), mut s, mut out)
+            let rescue = bug_arg(m, id, 1)
+            let ensure = bug_arg(m, id, 3)
+            if rescue == 0 && ensure == 0 { return value }
+            let _ = constraint_eval(m, bug_arg(m, id, 2), mut s, mut out)
+            s.live = true
+            constraint_forget(mut s, id)
+            let _ = constraint_eval(m, rescue, mut s, mut out)
+            let _ = constraint_eval(m, ensure, mut s, mut out)
+        },
+        _ => constraint_forget(mut s, id),
+    }
+    ConstraintValue {}
+}
+
+priv fn bug_constraints(m: BugMethod, mut out: Vec<BugFinding>) {
+    let s = ConstraintState {}
+    let _ = constraint_eval(m, m.root, mut s, mut out)
+}

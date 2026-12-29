@@ -1,0 +1,18 @@
+namespace hgb
+
+test "offline evidence cannot terminate its script or lose literal inputs" {
+    let path = "a</ScRiPt ><script>bad()</script>&\"\\u003c.rb"
+    let finding = BugFinding { file: path.clone(), scope: "Service", method: "<=>", line: 7, column: 12,
+        kind: "division", verdict: "COUNTEREXAMPLE", detail: "x < 1", revision: "removed",
+        trace: ["L6 x <= 0", "L7 x == 0"], inputs: [9_007_199_254_740_993, 0], replay: "division",
+        evidence: "reduced model only" }
+    let report = BugReport { base: "after", before: "before", files: 1, methods: 1, findings: [move finding],
+        issues: ["<!--\nbroken >"], skipped: ["<dynamic>"] }
+    let data = bug_view_data(report)
+    assert !data.contains("<")
+    let decoded = std.json.decode<BugReport>(data)?
+    assert decoded.findings[0].file == path && decoded.findings[0].method == "<=>"
+    assert decoded.findings[0].inputs[0] == 9_007_199_254_740_993
+    assert decoded.findings[0].trace[0] == "L6 x <= 0" && decoded.findings[0].revision == "removed"
+    assert decoded.issues[0] == "<!--\nbroken >" && decoded.skipped[0] == "<dynamic>"
+}

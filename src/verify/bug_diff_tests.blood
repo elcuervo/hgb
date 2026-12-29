@@ -1,0 +1,25 @@
+namespace hgb
+
+test "a widened integer guard admits a new zero divisor with the same method argument" {
+    let old = native_bug_input("def ratio(x)\n  return 0 if x <= 3\n  8 / (x - 3)\nend\nputs ratio(5)", "old.rb")?
+    let current = native_bug_input("def ratio(x)\n  return 0 if x < 3\n  8 / (x - 3)\nend\nputs ratio(5)", "new.rb")?
+    let delta = bug_differential(old, current)
+    assert delta.len() == 1 && delta[0].kind == "new-failure-path"
+    assert delta[0].inputs.len() == 1 && delta[0].inputs[0] == 3
+    assert bug_differential(current, old).is_empty()
+    assert bug_differential(current, current).is_empty()
+}
+
+test "revision comparison distinguishes duplicate sites from line shifts" {
+    let f = BugFinding { file: "app.rb", scope: "Order", method: "price", kind: "dead-store", line: 2,
+        column: 3, detail: "overwritten at L4" }
+    let before = BugReport { base: "old", files: 1, methods: 1, findings: [f.clone(), f.clone()] }
+    let later = f.clone()
+    later.line = 20
+    later.detail = "overwritten at L22"
+    let report = BugReport { base: "new", files: 1, methods: 1, findings: [move later] }
+    bug_compare(mut report, move before, false)
+    assert report.findings.len() == 2
+    assert report.findings[0].revision == "unchanged" && report.findings[0].line == 20
+    assert report.findings[1].revision == "removed" && report.findings[1].line == 2
+}

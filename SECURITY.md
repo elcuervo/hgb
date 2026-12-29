@@ -13,6 +13,7 @@ Report vulnerabilities through GitHub's private vulnerability reporting / Securi
 hgb is a compiler for trusted source code, not a sandbox:
 
 - Generated executables and `--diff` run the input program. Only compile, diff, replay, or benchmark trusted deterministic code.
+- `--bugs --replay` can execute isolated Ruby method bodies and selector blocks from both revisions in CRuby. The temporary directory and timeout are not a sandbox. Use only trusted inputs and keep reports private: they include paths, names, numeric inputs and source locations.
 - `hgb run PROJECT --diff`, external test scripts, and benchmark harnesses execute both CRuby and native binaries; use pinned checkouts and isolated output directories.
 - Profile files (`--profile-out`) contain private source text and runtime shapes; build caches/cache directories contain compiled program data. Keep them private and clear them when needed (`HGB_CACHE=0` or delete `${XDG_CACHE_HOME:-$HOME/.cache}/hgb`).
 - Blood-only Rails interpretation and hybrid CRuby/JRuby hosts execute application code and gems with the privileges of the launching user. The host does not bundle or sandbox the application, Ruby, JVM, or gems.

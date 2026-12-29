@@ -1,0 +1,557 @@
+namespace hgb
+
+// A site keeps the original expression and the first call on the route to it.
+// Unknown dispatch is not evidence of a nil result or of a write. A zero node
+// means that this particular outcome has no source witness.
+@derive(Copy, Eq)
+priv struct SummarySite { owner: u64 = 0, id: u64 = 0, via: u64 = 0, rank: u8 = 0 }
+
+// A predicate constrains one evaluated value, never a future execution of
+// the same call. Each field is the receiver mask for that predicate result.
+@derive(Copy, Eq)
+priv struct SummaryTest { source: u64 = 0, yes: u8 = 7, no: u8 = 7 }
+
+// Possible normal results: nil = 1, false = 2, truthy = 4. Zero is bottom,
+// not unknown. Keep a masked error paired with its overriding return.
+@derive(Eq)
+priv struct SummaryValue {
+    bits: u8 = 0, absent: SummarySite = SummarySite {}, masked: SummarySite = SummarySite {}
+    pending: SummarySite = SummarySite {}, exit: u64 = 0, exit_nil: bool = false, masked_nil: bool = false
+    source: u64 = 0, predicate: SummaryTest = SummaryTest {}
+}
+
+@derive(Eq)
+priv struct SummaryFlow {
+    value: SummaryValue = SummaryValue {}, returned: SummaryValue = SummaryValue {}
+    raised: SummarySite = SummarySite {}, fault: SummarySite = SummarySite {}, write: SummarySite = SummarySite {}
+}
+
+priv struct SummaryGraph { targets: Vec<Vec<u64>> = [], facts: Vec<SummaryFlow> }
+
+priv struct SummaryLocal { id: u64, value: SummaryValue }
+
+priv struct SummaryScope { owner: u64, emit: bool, locals: Vec<SummaryLocal> = [] }
+
+priv struct SummarySplit { flow: SummaryFlow, no: SummaryScope }
+
+priv fn summary_union(a: SummaryValue, b: SummaryValue) -> SummaryValue {
+    if a.bits == 0 { return b.clone() }
+    if b.bits == 0 { return a.clone() }
+    let v = a.clone()
+    v.bits = a.bits | b.bits
+    if a.source != b.source { v.source = 0 }
+    if a.predicate != b.predicate { v.predicate = SummaryTest {} }
+    if v.absent.id == 0 { v.absent = b.absent }
+    if v.masked.id == 0 { v.masked = b.masked; v.pending = b.pending; v.masked_nil = b.masked_nil }
+    if v.exit == 0 { v.exit = b.exit; v.exit_nil = b.exit_nil }
+    v
+}
+
+priv fn summary_filter(v: SummaryValue, bits: u8) -> SummaryValue {
+    let r = v.clone()
+    r.bits = v.bits & bits
+    if (r.bits & 1) == 0 { r.absent = SummarySite {} }
+    let masked_bit: u8 = if r.masked_nil { 1 } else { 2 }
+    if (r.bits & masked_bit) == 0 { r.masked = SummarySite {}; r.pending = SummarySite {} }
+    r
+}
+
+// Effects accumulate even if a later statement replaces the expression's
+// value. Prefer a concrete external service call over an unqualified getter.
+priv fn summary_effects(mut a: SummaryFlow, b: SummaryFlow) {
+    a.returned = summary_union(a.returned, b.returned)
+    if a.raised.id == 0 { a.raised = b.raised }
+    if a.fault.id == 0 || b.fault.rank > a.fault.rank { a.fault = b.fault }
+    if a.write.id == 0 || b.write.rank > a.write.rank { a.write = b.write }
+}
+
+priv fn summary_merge(mut a: SummaryFlow, b: SummaryFlow) {
+    summary_effects(mut a, b)
+    a.value = summary_union(a.value, b.value)
+}
+
+priv fn summary_bind(m: BugMethod, mut s: SummaryScope, id: u64, v: SummaryValue) {
+    for i in 0..s.locals.len() {
+        if m.nodes[s.locals[i].id].name == m.nodes[id].name { s.locals[i].value = v.clone(); return }
+    }
+    s.locals.push(SummaryLocal { id, value: v.clone() })
+}
+
+priv fn summary_read(m: BugMethod, s: SummaryScope, id: u64) -> SummaryValue {
+    for slot in s.locals {
+        if m.nodes[slot.id].name == m.nodes[id].name { return slot.value.clone() }
+    }
+    SummaryValue { bits: 7 }
+}
+
+// Forget locals rather than assuming an opaque construct cannot change them.
+priv fn summary_forget(mut s: SummaryScope) {
+    for i in 0..s.locals.len() { s.locals[i].value = SummaryValue { bits: 7 } }
+}
+
+priv fn summary_mask(predicate: SummaryTest, bits: u8) -> u8 {
+    let mask: u8 = 0
+    if (bits & 1) != 0 { return 7 }
+    if (bits & 2) != 0 { mask = mask | predicate.no }
+    if (bits & 4) != 0 { mask = mask | predicate.yes }
+    mask
+}
+
+priv fn summary_test(v: SummaryValue, yes: u8, no: u8) -> SummaryTest {
+    if v.source != 0 { return SummaryTest { source: v.source, yes, no } }
+    if v.predicate.source == 0 { return SummaryTest {} }
+    SummaryTest { source: v.predicate.source, yes: summary_mask(v.predicate, yes), no: summary_mask(v.predicate, no) }
+}
+
+priv fn summary_refine(mut s: SummaryScope, v: SummaryValue, bits: u8) {
+    if v.source == 0 && v.predicate.source == 0 { return }
+    let mask = summary_mask(v.predicate, v.bits & bits)
+    for i in 0..s.locals.len() {
+        let source = s.locals[i].value.source
+        if source == 0 { continue }
+        if source == v.source { s.locals[i].value = summary_filter(s.locals[i].value, bits) }
+        else if source == v.predicate.source { s.locals[i].value = summary_filter(s.locals[i].value, mask) }
+    }
+}
+
+priv fn summary_join(m: BugMethod, mut s: SummaryScope, move other: SummaryScope, left: u8, right: u8) {
+    if right == 0 { return }
+    if left == 0 { s = move other; return }
+    for i in 0..s.locals.len() {
+        let v = summary_read(m, other, s.locals[i].id)
+        s.locals[i].value = summary_union(s.locals[i].value, v)
+    }
+    for slot in other.locals {
+        if !summary_has_local(m, s, slot.id) {
+            s.locals.push(SummaryLocal { id: slot.id, value: summary_union(SummaryValue { bits: 7 }, slot.value) })
+        }
+    }
+}
+
+// Keep the truthy continuation in s and the falsy one in no. Joining these
+// before evaluating the next operand loses guards in `a || b || c` and in
+// `return if a || b`. Only paths actually executing the RHS see its writes.
+priv fn summary_split(methods: Vec<BugMethod>, g: SummaryGraph, mut s: SummaryScope, root: u64,
+    mut out: Vec<BugFinding>) -> SummarySplit {
+    let m = methods[s.owner]
+    let id = summary_single(m, root)
+    let n = m.nodes[id]
+    if n.kind == "call" && n.name == "!" && n.args.len() == 1 && n.args[0] != 0 && g.targets[s.owner][id] == methods.len() {
+        let split = summary_split(methods, g, mut s, n.args[0], mut out)
+        let no = std.mem.replace(mut s, move split.no)
+        split.flow.value = summary_boolean(split.flow.value, 3, 4)
+        return SummarySplit { flow: move split.flow, no: move no }
+    }
+    if !(n.kind is "and" | "or") {
+        let f = summary_eval(methods, g, mut s, id, mut out)
+        let no = SummaryScope { owner: s.owner, emit: s.emit }
+        if (f.value.bits & 3) != 0 {
+            if (f.value.bits & 4) != 0 { no = s.clone() } else { no.locals = std.mem.replace(mut s.locals, []) }
+            summary_refine(mut no, f.value, 3)
+        }
+        if (f.value.bits & 4) != 0 { summary_refine(mut s, f.value, 4) }
+        return SummarySplit { flow: move f, no: move no }
+    }
+    let left = summary_split(methods, g, mut s, n.args[0], mut out)
+    let condition = left.flow.value
+    let both = n.kind == "and"
+    let taken: u8 = if both { 4 } else { 3 }
+    if (condition.bits & taken) == 0 { return move left }
+    let right = if both { summary_split(methods, g, mut s, n.args[1], mut out) }
+        else { summary_split(methods, g, mut left.no, n.args[1], mut out) }
+    if both {
+        summary_join(m, mut left.no, move right.no, condition.bits & 3, right.flow.value.bits & 3)
+    } else {
+        if s.emit && condition.masked.via != 0 && right.flow.write.id != 0 {
+            summary_fallback(methods, g, s.owner, id, condition, right.flow.write, mut out)
+        }
+        let passed = std.mem.replace(mut left.no, move right.no)
+        summary_join(m, mut s, move passed, condition.bits & 4, right.flow.value.bits & 4)
+    }
+    left.flow.value = summary_filter(condition, 7 ^ taken)
+    summary_merge(mut left.flow, right.flow)
+    move left
+}
+
+priv fn summary_arm(methods: Vec<BugMethod>, g: SummaryGraph, mut s: SummaryScope, id: u64,
+    index: u64, mut out: Vec<BugFinding>) -> SummaryFlow {
+    let arm = bug_arg(methods[s.owner], id, index)
+    if arm == 0 { return SummaryFlow { value: SummaryValue { bits: 1, absent: SummarySite { owner: s.owner, id } } } }
+    summary_eval(methods, g, mut s, arm, mut out)
+}
+
+priv fn summary_branch(methods: Vec<BugMethod>, g: SummaryGraph, mut s: SummaryScope, id: u64,
+    mut out: Vec<BugFinding>) -> SummaryFlow {
+    let m = methods[s.owner]
+    let split = summary_split(methods, g, mut s, bug_arg(m, id, 0), mut out)
+    let yes = SummaryFlow {}
+    let no = SummaryFlow {}
+    if (split.flow.value.bits & 4) != 0 { yes = summary_arm(methods, g, mut s, id, 1, mut out) }
+    if (split.flow.value.bits & 3) != 0 { no = summary_arm(methods, g, mut split.no, id, 2, mut out) }
+    summary_join(m, mut s, move split.no, yes.value.bits, no.value.bits)
+    summary_merge(mut yes, no)
+    summary_effects(mut yes, split.flow)
+    yes
+}
+
+priv fn summary_has_local(m: BugMethod, s: SummaryScope, id: u64) -> bool {
+    for slot in s.locals { if m.nodes[slot.id].name == m.nodes[id].name { return true } }
+    false
+}
+
+priv fn summary_rescues(names: str, exception: str) -> bool {
+    if names.is_empty() { return true }
+    for name in std.text.split(names, ",") {
+        if name == "StandardError" || name == "Exception" || name == exception { return true }
+    }
+    false
+}
+
+priv fn summary_exception(methods: Vec<BugMethod>, site: SummarySite) -> str {
+    let m = methods[site.owner]
+    if bug_interactor_exit(m, site.id) { return "Interactor::Failure" }
+    let arg = bug_arg(m, site.id, 1)
+    if m.nodes[arg].kind == "const" { m.nodes[arg].name.clone() }
+    else if m.nodes[arg].kind == "str" { "RuntimeError" } else { "an exception" }
+}
+
+priv fn summary_begin(methods: Vec<BugMethod>, g: SummaryGraph, mut s: SummaryScope, id: u64,
+    mut out: Vec<BugFinding>) -> SummaryFlow {
+    let m = methods[s.owner]
+    let body = summary_eval(methods, g, mut s, bug_arg(m, id, 0), mut out)
+    let handler = bug_arg(m, id, 1)
+    let otherwise = bug_arg(m, id, 2)
+    let cleanup = bug_arg(m, id, 3)
+    let handled = SummaryFlow {}
+    while handler != 0 && (body.raised.id != 0 || body.fault.id != 0) {
+        let names = m.nodes[handler].name
+        let catches = body.raised.id != 0 && summary_rescues(names, summary_exception(methods, body.raised))
+        if catches || body.fault.id != 0 {
+            // Failure can precede any assignment in the protected body.
+            let rescue_scope = SummaryScope { owner: s.owner, emit: s.emit }
+            let rescued = summary_eval(methods, g, mut rescue_scope, bug_arg(m, handler, 0), mut out)
+            summary_merge(mut handled, rescued)
+            if catches { body.raised = SummarySite {} }
+            if summary_rescues(names, "") { body.fault = SummarySite {} }
+        }
+        handler = bug_arg(m, handler, 1)
+    }
+    if otherwise != 0 && body.value.bits != 0 {
+        let success = summary_eval(methods, g, mut s, otherwise, mut out)
+        summary_effects(mut body, success)
+        body.value = move success.value
+    }
+    if handled.value.bits != 0 { summary_forget(mut s) }
+    summary_merge(mut body, handled)
+    let pending = if body.raised.id != 0 { body.raised } else { body.fault }
+    if cleanup == 0 || (pending.id == 0 && body.value.bits == 0 && body.returned.bits == 0) { return body }
+    if pending.id != 0 { summary_forget(mut s) }
+    let tail = summary_eval(methods, g, mut s, cleanup, mut out)
+    if pending.id != 0 && tail.returned.exit != 0 {
+        tail.returned.masked = SummarySite { owner: s.owner, id: tail.returned.exit }
+        tail.returned.pending = pending
+        tail.returned.masked_nil = tail.returned.exit_nil
+    }
+    // A normal ensure preserves the original result. A non-local exit from it
+    // replaces *both* an earlier return and an exception in flight.
+    if tail.value.bits == 0 { body = SummaryFlow { write: body.write } }
+    summary_effects(mut body, tail)
+    body
+}
+
+priv fn summary_writes(name: str) -> bool {
+    match name {
+        "save" | "save!" | "create" | "create!" | "update" | "update!" | "update_all" | "update_columns" |
+        "insert" | "insert_all" | "upsert" | "upsert_all" | "delete" | "delete_all" | "destroy" | "destroy!" |
+        "destroy_all" | "write" | "perform_async" | "perform_later" | "deliver_now" | "deliver_later" |
+        "push" | "append" | "<<" | "clear" | "merge!" | "replace" => true,
+        "==" | "===" | "!=" | "<=" | ">=" | "=~" => false,
+        _ => name.ends_with("="),
+    }
+}
+
+priv fn summary_boolean(receiver: SummaryValue, yes: u8, no: u8) -> SummaryValue {
+    let bits: u8 = 0
+    if (receiver.bits & yes) != 0 { bits = 4 }
+    if (receiver.bits & no) != 0 { bits = bits | 2 }
+    SummaryValue { bits, predicate: summary_test(receiver, yes, no) }
+}
+
+priv fn summary_dispatch(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, id: u64,
+    receiver: SummaryValue) -> SummaryFlow {
+    let m = methods[owner]
+    let n = m.nodes[id]
+    let target = g.targets[owner][id]
+    if target < methods.len() {
+        let f = g.facts[target].clone()
+        if f.value.absent.id != 0 { f.value.absent.via = id }
+        if f.value.masked.id != 0 { f.value.masked.via = id }
+        if f.raised.id != 0 { f.raised.via = id }
+        if f.fault.id != 0 { f.fault.via = id }
+        if f.write.id != 0 { f.write.via = id }
+        return f
+    }
+    let recv = bug_arg(m, id, 0)
+    let at = SummarySite { owner, id }
+    if ((recv == 0 || m.nodes[recv].kind == "self") && (n.name == "raise" || n.name == "fail")) ||
+        bug_interactor_exit(m, id) { return SummaryFlow { raised: at } }
+    if n.args.len() == 1 {
+        if n.name == "!" { return SummaryFlow { value: summary_boolean(receiver, 3, 4) } }
+        if n.name == "nil?" { return SummaryFlow { value: summary_boolean(receiver, 1, 6) } }
+        if n.name == "itself" { return SummaryFlow { value: receiver.clone() } }
+    }
+    let f = SummaryFlow { value: SummaryValue { bits: 7 } }
+    if n.args.len() == 1 && n.name == "present?" { f.value = summary_boolean(receiver, 4, 7) }
+    if n.args.len() == 1 && n.name == "blank?" { f.value = summary_boolean(receiver, 7, 4) }
+    if n.args.len() == 1 && n.name == "presence" {
+        f.value.bits = if (receiver.bits & 4) != 0 { 5 } else { 1 }
+        f.value.predicate = summary_test(receiver, 4, 4)
+    }
+    if n.args.len() == 2 && m.nodes[n.args[1]].kind == "nil" {
+        if n.name == "equal?" { f.value = summary_boolean(receiver, 1, 6) }
+        if n.name == "==" { f.value = summary_boolean(receiver, 7, 6) }
+        if n.name == "!=" { f.value = summary_boolean(receiver, 6, 7) }
+    }
+    at.rank = if m.nodes[recv].kind == "const" { 3 } else if recv != 0 { 2 } else { 1 }
+    f.fault = at
+    if summary_writes(n.name) { f.write = at }
+    if recv != 0 {
+        let miss = match n.name {
+            "find_by" | "find_by_id" | "presence" => true,
+            "first" | "last" => n.args.len() == 1,
+            "detect" | "find" => n.args.len() == 2 && m.nodes[n.args[1]].kind == "block",
+            _ => false,
+        }
+        if miss { f.value.absent = at }
+    }
+    f
+}
+
+priv fn summary_call(methods: Vec<BugMethod>, g: SummaryGraph, mut s: SummaryScope, id: u64,
+    mut out: Vec<BugFinding>) -> SummaryFlow {
+    let m = methods[s.owner]
+    let n = m.nodes[id]
+    let recv = bug_arg(m, id, 0)
+    let flow = SummaryFlow { value: SummaryValue { bits: 4 } }
+    if recv != 0 { flow = summary_eval(methods, g, mut s, recv, mut out) }
+    let receiver = flow.value.clone()
+    if receiver.bits == 0 { return flow }
+    let skipped = n.kind == "safe" && (receiver.bits & 1) != 0
+    let bypass = SummaryScope { owner: s.owner, emit: s.emit }
+    let miss = SummaryValue {}
+    if skipped {
+        miss = summary_filter(receiver, 1)
+        if miss.absent.id == 0 { miss.absent = SummarySite { owner: s.owner, id } }
+        if receiver.bits == 1 { flow.value = move miss; return flow }
+        if n.args.len() > 1 {
+            bypass = s.clone()
+            summary_refine(mut bypass, receiver, 1)
+            summary_refine(mut s, receiver, 6)
+        }
+        receiver = summary_filter(receiver, 6)
+    }
+    let argument: u8 = 0
+    for i in 1..n.args.len() {
+        let arg = summary_eval(methods, g, mut s, n.args[i], mut out)
+        if n.args.len() == 2 { argument = arg.value.bits }
+        summary_effects(mut flow, arg)
+        if arg.value.bits == 0 { flow.value = SummaryValue {}; break }
+    }
+    if flow.value.bits != 0 {
+        let requires_receiver = n.kind == "call" && recv != 0 && flow_review_receiver(n.name)
+        if requires_receiver && n.args.len() > 1 && receiver.source != 0 && (receiver.bits & 1) != 0 {
+            // In x.send_to(x.id), the argument dereferences x first.
+            for slot in s.locals {
+                if slot.value.source == receiver.source {
+                    receiver = summary_filter(receiver, slot.value.bits)
+                    break
+                }
+            }
+        }
+        if requires_receiver && (receiver.bits & 1) != 0 {
+            if s.emit && receiver.absent.via != 0 {
+                summary_nil_send(methods, g, s.owner, id, receiver.absent, mut out)
+            }
+            // Arguments have already run. Refine only the original value
+            // and surviving aliases, not a new binding with the same name.
+            summary_refine(mut s, receiver, 6)
+            if receiver.bits == 1 {
+                flow.value = SummaryValue {}
+                if flow.fault.id == 0 { flow.fault = SummarySite { owner: s.owner, id, rank: 2 } }
+                return flow
+            }
+        }
+        let call = summary_dispatch(methods, g, s.owner, id, receiver)
+        // A summary may include a nil exit that this argument excludes.
+        // Re-evaluate just one level, after convergence, without emitting
+        // nested findings or dropping the callee's conservative effects.
+        if s.emit && argument == 4 && call.value.absent.via == id {
+            let target = g.targets[s.owner][id]
+            let callee = methods[target]
+            if summary_guard_parameter(callee) is .Some(param) && !(m.nodes[n.args[1]].kind is "block" | "hash") {
+                let local = SummaryScope { owner: target, emit: false }
+                summary_bind(callee, mut local, param, SummaryValue { bits: 4 })
+                let narrowed = summary_eval(methods, g, mut local, callee.root, mut out)
+                if narrowed.value.absent.id == 0 && narrowed.returned.absent.id == 0 {
+                    call.value.absent = SummarySite {}
+                }
+            }
+        }
+        summary_effects(mut flow, call)
+        flow.value = move call.value
+    }
+    if skipped {
+        if n.args.len() > 1 { summary_join(m, mut s, move bypass, flow.value.bits, 1) }
+        flow.value = summary_union(flow.value, miss)
+        flow.value.predicate = summary_test(receiver, 6, 6)
+    }
+    flow
+}
+
+priv fn summary_eval(methods: Vec<BugMethod>, g: SummaryGraph, mut s: SummaryScope, id: u64,
+    mut out: Vec<BugFinding>) -> SummaryFlow {
+    let m = methods[s.owner]
+    let n = m.nodes[id]
+    let at = SummarySite { owner: s.owner, id }
+    let f = SummaryFlow { value: SummaryValue { bits: 4 } }
+    match n.kind {
+        "none" | "nil" => f.value = SummaryValue { bits: 1, absent: at },
+        "false" => f.value.bits = 2,
+        "true" | "self" | "int" | "str" | "sym" | "const" | "float" => {},
+        "lambda" => summary_forget(mut s),
+        "defined" => f.value.bits = 5,
+        "ivar" | "forward" => f.value.bits = 7,
+        "read" => {
+            f.value = summary_read(m, s, id)
+            if f.value.source == 0 {
+                f.value.source = id
+                summary_bind(m, mut s, id, f.value)
+            }
+        },
+        "set" | "iset" => {
+            f = summary_eval(methods, g, mut s, bug_arg(m, id, 0), mut out)
+            if f.value.bits != 0 {
+                if n.kind == "set" {
+                    if f.value.source == 0 { f.value.source = id }
+                    summary_bind(m, mut s, id, f.value)
+                }
+                else if f.write.id == 0 { f.write = at }
+            }
+        },
+        "call" | "safe" => return summary_call(methods, g, mut s, id, mut out),
+        "if" => return summary_branch(methods, g, mut s, id, mut out),
+        "and" | "or" => {
+            let split = summary_split(methods, g, mut s, id, mut out)
+            summary_join(m, mut s, move split.no, split.flow.value.bits & 4, split.flow.value.bits & 3)
+            return move split.flow
+        },
+        "begin" => return summary_begin(methods, g, mut s, id, mut out),
+        "seq" | "array" | "hash" | "pair" | "return" | "regexp" | "dstr" | "dsym" | "range" |
+        "splat" | "kwsplat" | "blockarg" => {
+            if n.args.is_empty() { f.value = SummaryValue { bits: 1, absent: at } }
+            for i in 0..n.args.len() {
+                let child = summary_eval(methods, g, mut s, n.args[i], mut out)
+                summary_effects(mut f, child)
+                f.value = child.value
+                if f.value.bits == 0 {
+                    if s.emit && n.kind == "seq" && child.raised.via == n.args[i] && child.raised.via != 0 &&
+                        i + 1 < n.args.len() {
+                        summary_after_raise(methods, g, s.owner, n.args[i + 1], child.raised, mut out)
+                    }
+                    return f
+                }
+            }
+            if n.kind == "return" {
+                if n.args.len() > 1 { f.value = SummaryValue { bits: 4 } }
+                if f.value.absent.id != 0 || f.value.bits == 2 {
+                    f.value.exit = id
+                    f.value.exit_nil = f.value.absent.id != 0
+                }
+                f.returned = summary_union(f.returned, f.value)
+                f.value = SummaryValue {}
+            } else if n.kind != "seq" {
+                let coercion = n.kind is "splat" | "kwsplat" | "blockarg"
+                if coercion || n.kind == "range" {
+                    if f.fault.id == 0 { f.fault = SummarySite { owner: s.owner, id, rank: 1 } }
+                    if coercion { summary_forget(mut s) }
+                }
+                f.value = SummaryValue { bits: if coercion { 7 } else { 4 } }
+            }
+        },
+        _ => { summary_forget(mut s); f.value.bits = 7 },
+    }
+    f
+}
+
+// Resolve only a unique definition in the caller's namespace and dispatch
+// mode. Duplicate definitions and arbitrary receivers remain opaque.
+priv fn summary_target(m: BugMethod, id: u64, index: Map<str, u64>, missing: u64) -> u64 {
+    let n = m.nodes[id]
+    if n.kind != "call" && n.kind != "safe" { return missing }
+    let receiver = m.nodes[bug_arg(m, id, 0)]
+    let singleton = m.method.starts_with("self.")
+    if receiver.kind == "const" && receiver.name == m.scope { singleton = true }
+    else if receiver.kind != "none" && receiver.kind != "self" &&
+        !(receiver.kind == "read" && receiver.name == "self") { return missing }
+    let prefix = if singleton { "self." } else { "" }
+    index.lookup("${m.scope}\0$prefix${n.name}") ?? missing
+}
+
+priv fn bug_summaries(methods: Vec<BugMethod>, mut out: Vec<BugFinding>) {
+    let count = methods.len()
+    let index = Map.new<str, u64>()
+    for i in 0..count {
+        let key = "${methods[i].scope}\0${methods[i].method}"
+        let target = if index.lookup(key) is .Some(_) { count } else { i }
+        index.insert(move key, target)
+    }
+    let g = SummaryGraph { facts: Vec.filled(count, SummaryFlow {}) }
+    let callers: Vec<Vec<u64>> = Vec.filled(count, [])
+    let work: Vec<u64> = []
+    let emit: Vec<u64> = []
+    let queued = Vec.filled(count, false)
+    for i in 0..count {
+        let m = methods[i]
+        let targets = Vec.filled(m.nodes.len(), count)
+        let linked = false
+        for id in 1..m.nodes.len() {
+            let target = summary_target(m, id, index, count)
+            if target == count { continue }
+            targets[id] = target
+            linked = true
+            if !queued[target] { work.push(target); queued[target] = true }
+            callers[target].push(i)
+        }
+        g.targets.push(move targets)
+        if linked { emit.push(i) }
+    }
+    // Each fact grows from bottom. No recursive call-stack walk, and a cycle
+    // without an exit cannot invent a nil result, exception or mutation.
+    let cursor: u64 = 0
+    while cursor < work.len() {
+        let i = work[cursor]
+        cursor += 1
+        queued[i] = false
+        let s = SummaryScope { owner: i, emit: false }
+        let f = summary_eval(methods, g, mut s, methods[i].root, mut out)
+        f.value = summary_union(f.value, f.returned)
+        f.value.exit = 0
+        f.value.exit_nil = false
+        // Local identities are meaningful only in the defining method.
+        f.value.source = 0
+        f.value.predicate = SummaryTest {}
+        f.returned = SummaryValue {}
+        let prior = g.facts[i].clone()
+        summary_merge(mut g.facts[i], f)
+        if g.facts[i] == prior { continue }
+        for caller in callers[i] {
+            if !queued[caller] && !callers[caller].is_empty() { work.push(caller); queued[caller] = true }
+        }
+    }
+    // Emit only after convergence; partial summaries could otherwise report
+    // an unreachable continuation before a mutually recursive exit is known.
+    for i in emit {
+        let s = SummaryScope { owner: i, emit: true }
+        let _ = summary_eval(methods, g, mut s, methods[i].root, mut out)
+    }
+}

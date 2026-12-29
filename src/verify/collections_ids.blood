@@ -1,0 +1,218 @@
+namespace hgb
+
+// A row lookup must use the actual element yielded by the request loop.
+// Neither another loop's index nor an unrelated comparison is sufficient.
+priv fn col_element(m: BugMethod, id: u64, name: str) -> bool {
+    m.nodes[id].kind == "read" && m.nodes[id].name == name
+}
+
+priv fn col_row_key(m: BugMethod, id: u64, name: str) -> bool {
+    let n = m.nodes[id]
+    n.kind == "call" && n.name == "id" && n.args.len() == 1 && col_element(m, n.args[0], name)
+}
+
+priv fn col_lookup_key(m: BugMethod, call: u64) -> u64 {
+    let arg = bug_arg(m, call, 1)
+    if m.nodes[call].name == "find_by" {
+        if m.nodes[arg].kind != "hash" || m.nodes[arg].args.len() != 1 { return 0 }
+        let pair = bug_arg(m, arg, 0)
+        let key = m.nodes[bug_arg(m, pair, 0)]
+        if key.kind == "sym" && key.name == "id" { return bug_arg(m, pair, 1) }
+        return 0
+    }
+    if m.nodes[arg].kind != "block" { return 0 }
+    let name = m.nodes[arg].name
+    let body = m.nodes[col_expr(m, bug_arg(m, arg, 0))]
+    if body.kind != "call" || body.name != "==" || body.args.len() != 2 { return 0 }
+    for i in 0..2 {
+        let row = body.args[i]
+        let key = body.args[1 - i]
+        if (col_element(m, row, name) || col_row_key(m, row, name)) && !col_element(m, key, name) { return key }
+    }
+    0
+}
+
+priv fn col_iterator(m: BugMethod, path: ColPath, key: u64) -> u64 {
+    if m.nodes[key].kind != "read" { return 0 }
+    let name = m.nodes[key].name
+    let i = path.bindings.len()
+    while i > 0 {
+        i -= 1
+        let call = path.bindings[i]
+        let n = m.nodes[call]
+        if n.kind == "set" && n.name == name { return 0 }
+        if n.kind != "call" { continue }
+        let params = m.nodes[col_block(m, call)].name
+        if params != name && !params.starts_with("$name,") {
+            if params.ends_with(",$name") || params.contains(",$name,") { return 0 }
+            continue
+        }
+        let recv = bug_arg(m, call, 0)
+        if n.name is "each" | "each_with_index" | "map" { return recv }
+        if n.name == "with_index" && m.nodes[recv].kind == "call" && m.nodes[recv].name == "each" { return bug_arg(m, recv, 0) }
+        return 0
+    }
+    0
+}
+
+@derive(Copy)
+priv struct ColPair { rows: u64, ids: u64, key: u64, distinct: bool }
+
+@derive(Copy, Eq)
+priv enum ColSide { Other, Rows, Keys, Requests, Unique }
+
+priv fn col_id_projection(m: BugMethod, id: u64) -> bool {
+    let n = m.nodes[id]
+    if n.name == "ids" && n.args.len() == 1 { return true }
+    if n.args.len() != 2 { return false }
+    let projection = m.nodes[n.args[1]]
+    if n.name == "pluck" { return projection.kind == "sym" && projection.name == "id" }
+    if !(n.name is "map" | "collect") { return false }
+    let body = col_expr(m, bug_arg(m, n.args[1], 0))
+    if projection.kind == "block" { return col_row_key(m, body, projection.name) }
+    projection.kind == "blockarg" && m.nodes[body].kind == "sym" && m.nodes[body].name == "id"
+}
+
+priv fn col_side(m: BugMethod, path: ColPath, pair: ColPair, root: u64) -> ColSide {
+    let id = col_origin(m, path, root)
+    let unique = false
+    while m.nodes[id].kind == "call" {
+        if col_same(m, path, id, pair.rows) { return .Rows }
+        if col_id_projection(m, id) && col_same(m, path, bug_arg(m, id, 0), pair.rows) { return .Keys }
+        if m.nodes[id].args.len() != 1 || !(m.nodes[id].name is "sort" | "uniq" | "to_set") { break }
+        if m.nodes[id].name != "sort" { unique = true }
+        id = col_origin(m, path, bug_arg(m, id, 0))
+    }
+    if col_same(m, path, id, pair.rows) { return .Rows }
+    if col_same(m, path, id, pair.ids) { return if unique && !pair.distinct { .Unique } else { .Requests } }
+    .Other
+}
+
+priv fn col_count(m: BugMethod, path: ColPath, pair: ColPair, root: u64) -> ColSide {
+    let id = col_origin(m, path, root)
+    let n = m.nodes[id]
+    if n.kind != "call" || n.args.len() != 1 || !(n.name is "length" | "size" | "count") { return .Other }
+    col_side(m, path, pair, n.args[0])
+}
+
+priv fn col_included(m: BugMethod, path: ColPath, pair: ColPair, fact: ColTest) -> bool {
+    let n = m.nodes[fact.id]
+    if n.kind != "call" { return false }
+    let recv = bug_arg(m, fact.id, 0)
+    if n.name == "empty?" && fact.yes && m.nodes[recv].kind == "call" && m.nodes[recv].name == "-" {
+        let base = col_side(m, path, pair, bug_arg(m, recv, 0))
+        let removed = col_side(m, path, pair, bug_arg(m, recv, 1))
+        return (base is .Requests | .Unique) && removed == .Keys
+    }
+    if !fact.yes { return false }
+    if n.name == "include?" { return col_side(m, path, pair, recv) == .Keys && col_same(m, path, bug_arg(m, fact.id, 1), pair.key) }
+    if n.name != "all?" || col_side(m, path, pair, recv) != .Requests { return false }
+    let block = col_block(m, fact.id)
+    let body = col_expr(m, bug_arg(m, block, 0))
+    if m.nodes[body].kind != "call" { return false }
+    let side = col_side(m, path, pair, bug_arg(m, body, 0))
+    if side == .Keys && m.nodes[body].name == "include?" { return col_element(m, bug_arg(m, body, 1), m.nodes[block].name) }
+    side == .Rows && (m.nodes[body].name is "any?" | "find" | "detect") && col_element(m, col_lookup_key(m, body), m.nodes[block].name)
+}
+
+// The two canonical defects are independent. With N distinct existing keys,
+// replace the last request by N+1 (miss), or by 1 (repeat, all keys valid).
+// Search sizes in increasing order; a bounded miss never becomes a proof.
+@derive(Copy)
+priv struct ColShape { size: u64 = 0, miss: bool = true, repeat: bool = true }
+
+priv fn col_restrict(m: BugMethod, path: ColPath, pair: ColPair, fact: ColTest, mut shape: ColShape) {
+    let n = m.nodes[fact.id]
+    if n.kind != "call" { return }
+    if col_included(m, path, pair, fact) { shape.miss = false; return }
+    if n.args.len() != 2 || !(n.name is "==" | "!=") || fact.yes != (n.name == "==") { return }
+    let a = n.args[0]
+    let b = n.args[1]
+    let left = col_count(m, path, pair, a)
+    let right = col_count(m, path, pair, b)
+    if (left == .Requests && (right is .Rows | .Keys)) || (right == .Requests && (left is .Rows | .Keys)) {
+        shape.size = fact.id
+        return
+    }
+    let x = col_side(m, path, pair, a)
+    let y = col_side(m, path, pair, b)
+    if (x == .Keys && (y is .Requests | .Unique)) || (y == .Keys && (x is .Requests | .Unique)) {
+        shape.miss = false
+        shape.repeat = false
+    }
+    if (x == .Requests && y == .Unique) || (y == .Requests && x == .Unique) { shape.repeat = false }
+}
+
+priv fn col_length(m: BugMethod, path: ColPath, pair: ColPair, id: u64, size: i64, repeated: bool) -> Option<i64> {
+    match col_count(m, path, pair, id) {
+        .Other => bug_integer(m, id),
+        .Unique => .Some(if repeated { size - 1 } else { size }),
+        _ => .Some(size),
+    }
+}
+
+priv fn col_candidate(m: BugMethod, path: ColPath, pair: ColPair, size: i64, repeated: bool) -> bool {
+    for fact in path.tests {
+        let n = m.nodes[fact.id]
+        if n.kind != "call" || n.args.len() != 2 { continue }
+        let .Some(a) = col_length(m, path, pair, n.args[0], size, repeated) else { continue }
+        let .Some(b) = col_length(m, path, pair, n.args[1], size, repeated) else { continue }
+        if col_compare(a, n.name, b) == .Some(!fact.yes) { return false }
+    }
+    true
+}
+
+priv fn col_emit(m: BugMethod, guard: u64, size: i64, lookup: u64, send: u64, repeated: bool, mut out: Vec<BugFinding>) {
+    let kind = if repeated { "collection-duplicates" } else { "collection-membership" }
+    let detail = if repeated { "Equal sizes allow duplicate valid IDs: one row is selected twice and another is omitted." }
+        else { "Equal sizes do not guarantee membership: ${m.nodes[lookup].name} can return nil before .${m.nodes[send].name}." }
+    let f = bug_finding(m, if repeated { lookup } else { send }, kind, detail)
+    f.verdict = "COUNTEREXAMPLE"
+    f.replay = if repeated { "duplicates" } else { "membership" }
+    let ids = "["
+    f.inputs.push(size)
+    for i in 1..size.to_u64() { f.inputs.push(i.to_i64()); ids.push("$i, ") }
+    let last = if repeated { 1i64 } else { size + 1 }
+    f.inputs.push(last)
+    ids.push("$last]")
+    f.trace.push("Assume distinct row IDs 1..$size and requested IDs $ids")
+    f.trace.push("L${m.nodes[guard].line}: both sizes = $size")
+    if repeated { f.trace.push("L${m.nodes[lookup].line}: ID 1 occurs twice; ID $size is absent") }
+    else {
+        f.trace.push("L${m.nodes[lookup].line}: no row for ID ${size + 1} → nil")
+        f.trace.push("L${m.nodes[send].line}: nil.${m.nodes[send].name}")
+    }
+    out.push(move f)
+}
+
+priv fn col_permutation(m: BugMethod, path: ColPath, source: u64, send: u64, guarded: bool, mut out: Vec<BugFinding>) -> bool {
+    if path.tests.is_empty() { return false }
+    let key = col_lookup_key(m, source)
+    let ids = col_iterator(m, path, key)
+    let rows = bug_arg(m, source, 0)
+    if ids == 0 || rows == 0 || col_same(m, path, ids, rows) { return false }
+    let records = m.nodes[col_origin(m, path, rows)]
+    if !(records.kind is "read" | "ivar") && !(records.kind == "call" && records.name == "all") { return false }
+    let input = col_origin(m, path, ids)
+    let shape = ColShape { miss: !guarded }
+    if m.nodes[input].kind == "call" && m.nodes[input].name == "uniq" && m.nodes[input].args.len() == 1 {
+        input = col_origin(m, path, bug_arg(m, input, 0))
+        shape.repeat = false
+    }
+    if !(m.nodes[input].kind is "read" | "ivar") { return false }
+    let pair = ColPair { rows, ids: input, key, distinct: !shape.repeat }
+    for fact in path.tests { col_restrict(m, path, pair, fact, mut shape) }
+    if shape.size == 0 { return !shape.miss && !guarded }
+    for size in 1..9 {
+        if shape.miss && col_candidate(m, path, pair, size.to_i64(), false) {
+            col_emit(m, shape.size, size.to_i64(), source, send, false, mut out)
+            shape.miss = false
+        }
+        if shape.repeat && size >= 2 && col_candidate(m, path, pair, size.to_i64(), true) {
+            col_emit(m, shape.size, size.to_i64(), source, send, true, mut out)
+            shape.repeat = false
+        }
+        if !shape.miss && !shape.repeat { break }
+    }
+    true
+}

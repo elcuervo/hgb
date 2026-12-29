@@ -5,13 +5,13 @@ priv fn flow_example() -> FlowSlice {
     FlowSlice { file: "job.rb", method: "perform", local: "x", line: 1, root: 3, nodes: [
         FlowNode { op: "safe", name: "active?", line: 4, column: 6, yes: 0, no: 0 },
         FlowNode { op: "nil", name: "", line: 3, column: 15, yes: 0, no: 1 },
-        FlowNode { op: "find_by", name: "find_by", line: 2, column: 3, yes: 2, no: 2 },
+        FlowNode { op: "lookup", name: "find_by", line: 2, column: 3, yes: 2, no: 2 },
     ] }
 }
 
 test "flow excludes a guarded miss but false still dispatches" {
     let (_, reach, _) = flow_reach(flow_example(), .{})
-    assert reach[2].miss == 2
+    assert reach[2].miss == 3
     assert reach[1].false_seen && reach[1].truthy && !reach[1].nil_seen
     assert flow_exclusion("safe", reach[1]) == "nil excluded"
     assert flow_exclusion("truth", reach[1]).is_empty()
@@ -40,6 +40,30 @@ test "flow requires an entire partition key for deduplication to preserve groups
     assert partition_result(p.clone()).verdict == "UNKNOWN"
     p.key.push(TupleField { slot: 0, whole: true })
     assert partition_result(move p).verdict == "PROVED"
+}
+
+test "Rails presence filters review leads without proving an opaque guard" {
+    let slice = flow_example()
+    slice.nodes[1].op = "presence"
+    slice.nodes[1].name = "blank?"
+    let (_, reach, _) = flow_reach(slice.clone(), .{})
+    assert reach[1].nil_seen && reach[1].miss == 0
+    slice.nodes[1].name = "present?"
+    let (_, inverted, _) = flow_reach(move slice, .{})
+    assert inverted[1].nil_seen && inverted[1].miss != 0
+}
+
+test "flow reviews direct misses and exceptional exits, not nil conversions" {
+    let edge = FlowEdge { file: "batch.rb", method: "call", source: "split.last", target: "to_i",
+        origin: 5, line: 6, column: 7 }
+    assert flow_edge_finding(edge.clone()) is .None
+    edge.target = "delete"
+    let .Some(miss) = flow_edge_finding(edge.clone()) else { assert false; return }
+    assert miss.event == "split.last.delete" && miss.detail.contains("split.last at line 5")
+    edge.source = "ensure"
+    edge.target = "return"
+    let .Some(exit) = flow_edge_finding(move edge) else { assert false; return }
+    assert exit.line == 6 && exit.detail.contains("suppress an exception")
 }
 
 test "flow never turns a bounded search into a proof" {

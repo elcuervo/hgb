@@ -1,0 +1,273 @@
+namespace hgb
+
+// Only facts dominating this expression are on the stack. Bindings hold IR
+// handles, not names: a later assignment must not inherit an earlier guard.
+@derive(Copy)
+priv struct ColTest { id: u64, yes: bool }
+
+priv struct ColPath {
+    bindings: Vec<u64> = []
+    tests: Vec<ColTest> = []
+    reported: Vec<u64> = []
+}
+
+priv fn col_expr(m: BugMethod, root: u64) -> u64 {
+    let id = root
+    while m.nodes[id].kind == "seq" && m.nodes[id].args.len() == 1 { id = bug_arg(m, id, 0) }
+    id
+}
+
+priv fn col_block(m: BugMethod, call: u64) -> u64 {
+    let args = m.nodes[call].args
+    if args.is_empty() { return 0 }
+    let id = args[args.len() - 1]
+    if m.nodes[id].kind == "block" { id } else { 0 }
+}
+
+priv fn col_origin(m: BugMethod, path: ColPath, root: u64) -> u64 {
+    let id = col_expr(m, root)
+    let i = path.bindings.len()
+    while i > 0 && (m.nodes[id].kind is "read" | "ivar") {
+        i -= 1
+        let binding = path.bindings[i]
+        let n = m.nodes[binding]
+        if n.kind is "call" | "safe" {
+            if id < binding && m.nodes[id].kind == "read" {
+                let names = m.nodes[col_block(m, binding)].name
+                let key = m.nodes[id].name
+                if names == key || names.starts_with("$key,") || names.ends_with(",$key") || names.contains(",$key,") { break }
+            }
+        } else if binding < id && n.name == m.nodes[id].name {
+            id = col_expr(m, bug_arg(m, binding, 0))
+        }
+    }
+    id
+}
+
+priv fn col_same(m: BugMethod, path: ColPath, a: u64, b: u64) -> bool {
+    if a == 0 || b == 0 { return false }
+    let x = col_origin(m, path, a)
+    let y = col_origin(m, path, b)
+    x == y || ((m.nodes[x].kind is "read" | "ivar") && m.nodes[x].kind == m.nodes[y].kind && m.nodes[x].name == m.nodes[y].name)
+}
+
+priv fn col_assume(m: BugMethod, mut path: ColPath, root: u64, yes: bool) {
+    let id = col_expr(m, root)
+    let n = m.nodes[id]
+    if n.kind == "call" && n.name == "!" {
+        col_assume(m, mut path, bug_arg(m, id, 0), !yes)
+    } else if (n.kind == "and" && yes) || (n.kind == "or" && !yes) {
+        for child in n.args { col_assume(m, mut path, child, yes) }
+    } else { path.tests.push(ColTest { id, yes }) }
+}
+
+priv fn col_compare(a: i64, op: str, b: i64) -> Option<bool> {
+    match op {
+        "==" => .Some(a == b), "!=" => .Some(a != b), ">" => .Some(a > b),
+        ">=" => .Some(a >= b), "<" => .Some(a < b), "<=" => .Some(a <= b),
+        _ => .None,
+    }
+}
+
+priv fn col_empty_blocked(m: BugMethod, path: ColPath, fact: ColTest, value: u64) -> bool {
+    let n = m.nodes[fact.id]
+    let recv = m.nodes[col_origin(m, path, bug_arg(m, fact.id, 0))]
+    if recv.kind != "call" || !(recv.name is "size" | "length" | "count") || recv.args.len() != 1 { return false }
+    if !col_same(m, path, recv.args[0], value) { return false }
+    if n.name == "zero?" { return !fact.yes }
+    if n.name == "positive?" { return fact.yes }
+    let .Some(limit) = bug_integer(m, bug_arg(m, fact.id, 1)) else { return false }
+    col_compare(0, n.name, limit) == .Some(!fact.yes)
+}
+
+// Check a receiver against a particular path, not just the presence of a
+// guard somewhere in the method. Empty and nil are different hypotheses.
+priv fn col_excluded(m: BugMethod, path: ColPath, value: u64, empty: bool) -> bool {
+    for fact in path.tests {
+        if !empty && fact.yes && col_same(m, path, fact.id, value) { return true }
+        let n = m.nodes[fact.id]
+        if !(n.kind is "call" | "safe") { continue }
+        let recv = bug_arg(m, fact.id, 0)
+        // For x&.owner&.active? to be truthy, every safe receiver in
+        // the chain must have existed. A false result proves no such thing.
+        if !empty && fact.yes {
+            let link = fact.id
+            while m.nodes[link].kind == "safe" {
+                link = bug_arg(m, link, 0)
+                if col_same(m, path, link, value) { return true }
+            }
+        }
+        if empty && col_empty_blocked(m, path, fact, value) { return true }
+        if !col_same(m, path, recv, value) { continue }
+        if (n.name == "present?" && fact.yes) || (n.name == "blank?" && !fact.yes) { return true }
+        if empty {
+            if (n.name == "empty?" && !fact.yes) || (n.name == "any?" && fact.yes) { return true }
+        } else {
+            if (n.name == "nil?" && !fact.yes) || (n.kind == "safe" && fact.yes) { return true }
+            if (n.name is "==" | "!=") && m.nodes[bug_arg(m, fact.id, 1)].kind == "nil" && fact.yes == (n.name == "!=") { return true }
+        }
+    }
+    false
+}
+
+priv fn col_endpoint(m: BugMethod, path: ColPath, source: u64, send: u64, mut out: Vec<BugFinding>) {
+    let split = col_origin(m, path, bug_arg(m, source, 0))
+    let n = m.nodes[split]
+    if col_excluded(m, path, split, true) { return }
+    let endpoint = m.nodes[source].name
+    let message = m.nodes[send].name
+    if (n.kind == "array" && n.args.is_empty()) || (n.kind == "call" && (n.name is "select" | "filter" | "reject") && col_block(m, split) != 0) {
+        let f = bug_finding(m, send, "nil-lookup", "An empty result has no $endpoint element before .$message.")
+        f.trace.push("L${m.nodes[source].line}: [].$endpoint → nil")
+        f.trace.push("L${m.nodes[send].line}: nil.$message")
+        out.push(move f)
+        return
+    }
+    if n.kind != "call" || n.name != "split" || n.args.len() > 2 { return }
+    if n.args.len() == 2 && m.nodes[n.args[1]].kind != "str" { return }
+    let text = col_origin(m, path, bug_arg(m, split, 0))
+    let input = m.nodes[text]
+    let accessor = input.kind == "call" && input.args.len() == 1 && input.args[0] == 0
+    if !(input.kind is "read" | "ivar") && !(input.kind == "call" && input.name == "[]") && !accessor { return }
+    if col_excluded(m, path, text, true) { return }
+    let finding = bug_finding(m, send, "empty-split", "For an empty String, split has no elements; $endpoint returns nil before .$message.")
+    if accessor { finding.trace.push("L${input.line}: check whether ${input.name} can return an empty String") }
+    else { finding.verdict = "COUNTEREXAMPLE" }
+    finding.replay = "split"
+    finding.trace.push("L${n.line}: empty String → split → []")
+    finding.trace.push("L${m.nodes[source].line}: [].$endpoint → nil")
+    finding.trace.push("L${m.nodes[send].line}: nil.$message")
+    out.push(move finding)
+}
+
+priv fn col_send(m: BugMethod, mut path: ColPath, send: u64, mut out: Vec<BugFinding>) {
+    let n = m.nodes[send]
+    let recv = bug_arg(m, send, 0)
+    if recv == 0 || !flow_review_receiver(n.name) { return }
+    let source = col_origin(m, path, recv)
+    let lookup = m.nodes[source]
+    if lookup.kind != "call" || path.reported.contains(source) { return }
+    if lookup.name is "first" | "last" {
+        if n.kind == "safe" || lookup.args.len() != 1 || col_excluded(m, path, source, false) { return }
+        col_endpoint(m, path, source, send, mut out)
+        return
+    }
+    // Active Record find(id) raises. Enumerable find(if_none) has a custom
+    // fallback. Only block-only find/detect has the modeled miss semantics.
+    if lookup.name is "find" | "detect" {
+        if lookup.args.len() != 2 || col_block(m, source) == 0 { return }
+    } else if lookup.name != "find_by" { return }
+    let guarded = n.kind == "safe" || col_excluded(m, path, source, false)
+    if col_permutation(m, path, source, send, guarded, mut out) {
+        path.reported.push(source)
+        return
+    }
+    if guarded { return }
+    let f = bug_finding(m, send, "nil-lookup", "${lookup.name} can return nil before .${n.name}; check the miss path.")
+    f.trace.push("L${lookup.line}: no matching row → nil")
+    f.trace.push("L${n.line}: nil.${n.name}")
+    out.push(move f)
+    path.reported.push(source)
+}
+
+// A missing record is replaced on the only edge where it can be nil.
+// Restrict this to a final direct assignment: a nested conditional or
+// merely calling create_or_find_by! does not repair the old binding.
+priv fn col_fill_miss(m: BugMethod, mut path: ColPath, id: u64) {
+    let n = m.nodes[id]
+    let check = m.nodes[n.args[0]]
+    if check.kind != "call" || check.name != "nil?" || check.args.len() != 1 || n.args[2] != 0 { return }
+    let read = m.nodes[check.args[0]]
+    if read.kind != "read" { return }
+    let body = m.nodes[n.args[1]]
+    if body.kind != "seq" || body.args.is_empty() { return }
+    let store = m.nodes[body.args[body.args.len() - 1]]
+    if store.kind != "set" || store.name != read.name { return }
+    let value = m.nodes[store.args[0]]
+    if value.kind == "call" && (value.name is "create_or_find_by!" | "find_or_create_by!" | "find_by!") {
+        col_assume(m, mut path, n.args[0], false)
+    }
+}
+
+// A true result means this arm cannot fall through. Only keep its opposite
+// as a dominating condition; ordinary branch-local bindings do not escape.
+priv fn col_walk(m: BugMethod, mut path: ColPath, id: u64, mut out: Vec<BugFinding>) -> bool {
+    let n = m.nodes[id]
+    match n.kind {
+        "none" | "unknown" => return false,
+        "seq" => {
+            for child in n.args { if col_walk(m, mut path, child, mut out) { return true } }
+        },
+        "set" | "iset" => {
+            let exits = col_walk(m, mut path, n.args[0], mut out)
+            path.bindings.push(id)
+            return exits
+        },
+        "if" | "and" | "or" | "while" | "until" => {
+            let condition = n.args[0]
+            if col_walk(m, mut path, condition, mut out) { return true }
+            let tests = path.tests.len()
+            let bindings = path.bindings.len()
+            let yes = n.kind != "or" && n.kind != "until"
+            col_assume(m, mut path, condition, yes)
+            let first = col_walk(m, mut path, n.args[1], mut out)
+            path.tests.truncate(tests)
+            path.bindings.truncate(bindings)
+            let second = false
+            if n.kind == "if" {
+                col_assume(m, mut path, condition, !yes)
+                second = col_walk(m, mut path, n.args[2], mut out)
+                path.tests.truncate(tests)
+                path.bindings.truncate(bindings)
+            }
+            if first && second { return true }
+            if first || second { col_assume(m, mut path, condition, second == yes) }
+            if n.kind == "if" && !first && !second { col_fill_miss(m, mut path, id) }
+            if n.kind == "or" && m.nodes[condition].kind == "read" {
+                let fallback = m.nodes[n.args[1]]
+                if fallback.kind == "set" && fallback.name == m.nodes[condition].name &&
+                    (m.nodes[fallback.args[0]].kind is "str" | "int" | "true" | "array" | "hash") {
+                    col_assume(m, mut path, condition, true)
+                }
+            }
+        },
+        "begin" | "rescue" | "lambda" => {
+            let tests = path.tests.len()
+            let bindings = path.bindings.len()
+            for child in n.args {
+                let _ = col_walk(m, mut path, child, mut out)
+                path.tests.truncate(tests)
+                path.bindings.truncate(bindings)
+            }
+        },
+        _ => {
+            for child in n.args {
+                if m.nodes[child].kind == "block" {
+                    let tests = path.tests.len()
+                    let bindings = path.bindings.len()
+                    path.bindings.push(id)
+                    let _ = col_walk(m, mut path, child, mut out)
+                    path.tests.truncate(tests)
+                    path.bindings.truncate(bindings)
+                } else if col_walk(m, mut path, child, mut out) { return true }
+            }
+            if n.kind is "call" | "safe" {
+                if bug_interactor_exit(m, id) || ((n.name is "raise" | "fail") && bug_arg(m, id, 0) == 0) { return true }
+                if n.kind == "call" && n.name == "group_by" { col_group(m, path, id, mut out) }
+                col_send(m, mut path, id, mut out)
+            }
+            return n.kind is "return" | "break" | "next"
+        },
+    }
+    false
+}
+
+priv fn bug_collections(m: BugMethod, mut out: Vec<BugFinding>) {
+    for n in m.nodes {
+        if n.kind == "call" && (n.name is "find" | "find_by" | "detect" | "first" | "last" | "group_by") {
+            let path = ColPath {}
+            let _ = col_walk(m, mut path, m.root, mut out)
+            return
+        }
+    }
+}

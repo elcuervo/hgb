@@ -1,0 +1,35 @@
+namespace hgb
+
+test "recursive summaries need a concrete exit before a caller inherits a miss" {
+    let methods: Vec<BugMethod> = [
+        BugMethod { file: "read.rb", method: "read", root: 2, nodes: [
+            BugNode { kind: "none" }, BugNode { kind: "call", name: "first_step", args: [0], line: 2 },
+            BugNode { kind: "call", name: "title", args: [1], line: 3 }
+        ] },
+        BugMethod { file: "steps.rb", method: "first_step", root: 1, nodes: [
+            BugNode { kind: "none" }, BugNode { kind: "call", name: "next_step", args: [0], line: 4 }
+        ] },
+        BugMethod { file: "steps.rb", method: "next_step", root: 1, nodes: [
+            BugNode { kind: "none" }, BugNode { kind: "call", name: "first_step", args: [0], line: 5 },
+            BugNode { kind: "read", name: "done", line: 6 }, BugNode { kind: "nil", line: 7 },
+            BugNode { kind: "if", args: [2, 3, 1], line: 6 }
+        ] }
+    ]
+    let out: Vec<BugFinding> = []
+    bug_summaries(methods, mut out)
+    assert out.is_empty()
+    methods[2].root = 4
+    bug_summaries(methods, mut out)
+    assert out.len() == 1 && out[0].kind == "nil-return" && out[0].line == 3
+    assert out[0].trace[1].contains("calls next_step") && out[0].trace[2].contains("steps.rb:L7")
+}
+
+test "nil guard drops a masked nil but keeps a masked false on its non-nil edge" {
+    let site = SummarySite { id: 1, via: 2 }
+    let v = SummaryValue { bits: 7, absent: site, masked: site, masked_nil: true, pending: site }
+    let non_nil = summary_filter(v, 6)
+    assert non_nil.absent.id == 0 && non_nil.masked.id == 0
+    v.masked_nil = false
+    assert summary_filter(v, 6).masked.id == 1
+    assert summary_filter(v, 4).masked.id == 0
+}

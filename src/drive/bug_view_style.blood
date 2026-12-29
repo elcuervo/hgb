@@ -1,0 +1,140 @@
+namespace hgb
+
+priv const BUG_VIEW_STYLE: str = """
+:root {
+  color-scheme: dark;
+  --paper: #ffeedc;
+  --dim: #c4aca2;
+  --red: #ff392b;
+  --coral: #ff877a;
+  --rule: #462821;
+  --panel: #140d0c;
+  --mono: 13px/1.55 Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body {
+  margin: auto;
+  width: min(92%, 1440px);
+  font: 16px/1.55 system-ui, sans-serif;
+  background: #080506;
+  color: var(--paper);
+  overflow-wrap: anywhere;
+}
+h1, h2, p, dd, dl, ol, ul { margin: 0; padding: 0 }
+header, footer, .bar, .paths, label, input, select, button, code, .meta, #totals, #notes, summary {
+  font: var(--mono);
+}
+header, .intro, .bar, .meta, #totals { display: flex; align-items: center; gap: 14px }
+header, footer { padding: 18px 0; color: var(--dim) }
+header { border-bottom: 1px solid var(--rule) }
+header svg { width: 55px }
+header .end::before { content: ''; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--red); margin-right: 9px }
+.end { margin-left: auto }
+.intro { justify-content: space-between; flex-wrap: wrap; margin: 28px 0 14px }
+h1 { font: 900 clamp(46px, 5.5vw, 80px)/1 'Arial Black', Arial, sans-serif; letter-spacing: -.06em }
+em { color: var(--red); font: italic 1.23em/.9 Georgia, serif; letter-spacing: -.055em }
+#totals { gap: clamp(20px, 4vw, 60px) }
+#totals div { display: flex; flex-direction: column-reverse }
+dt, label { text-transform: uppercase; font-size: 12px; letter-spacing: .08em; color: var(--dim) }
+dd { font-size: clamp(22px, 2.4vw, 34px); line-height: 1.2; letter-spacing: -.05em }
+.paths, .bar, #location, #hint { color: var(--dim) }
+.paths code { color: var(--paper) }
+code, #notes li, #steps button { white-space: pre-wrap; unicode-bidi: plaintext }
+details { margin-top: 16px; padding: 8px 12px; border-left: 2px solid #ffba80; background: #20150e }
+summary { cursor: pointer; color: #ffba80; padding: 4px 0 }
+#notes { max-height: 25vh; overflow: auto; list-style: none; margin-top: 8px }
+#notes li { padding: 4px 0 }
+#filters { display: flex; gap: 14px; margin: 26px 0 20px }
+label { min-width: 0; flex: 1 }
+label:first-child { flex: 1.6 }
+button, select, input { color: inherit; background: transparent; border: 0; padding: 0; border-radius: 0 }
+button, select { cursor: pointer }
+button:disabled { opacity: .4; cursor: default }
+button:not(:disabled):hover { color: var(--coral) }
+:focus-visible { outline: 2px solid var(--coral); outline-offset: 3px }
+input, select {
+  display: block;
+  margin-top: 6px;
+  background: var(--panel);
+  color: var(--paper);
+  border: 1px solid #8b6056;
+  height: 44px;
+  width: 100%;
+  padding: 0 12px;
+}
+input::placeholder { color: var(--dim) }
+.workspace {
+  border-block: 1px solid var(--rule);
+  display: grid;
+  grid-template-columns: minmax(0, 37%) minmax(0, 1fr);
+  align-items: start;
+}
+nav { position: sticky; top: 0; background: #080506 }
+.bar { gap: 10px; min-height: 54px; border-bottom: 1px solid var(--rule) }
+.number, #reset { color: var(--coral) }
+.number::after { content: ' /'; color: #996d60 }
+.bar button { min-width: 36px; min-height: 36px; font-size: 19px }
+#reset, #back { font-size: 13px; padding-inline: 6px; text-decoration: underline; text-underline-offset: 4px }
+#back { display: none }
+ol { list-style: none }
+ol button { text-align: left; display: block; width: 100%; overflow-wrap: anywhere }
+ol button:focus-visible { outline-offset: -3px }
+#findings { position: relative; overflow-y: auto; max-height: min(68vh, 820px); scrollbar-color: #8b6056 var(--panel) }
+#findings li + li { border-top: 1px solid var(--rule) }
+#findings button { padding: 16px; color: var(--dim); font-size: 12px }
+#findings button:hover { background: var(--panel) }
+#findings [aria-current=true] { background: #291310; box-shadow: inset 3px 0 var(--red) }
+#findings span { display: block }
+#findings span:first-of-type { color: var(--paper); font-size: 15px; margin: 5px 0 2px; font-weight: bold }
+[data-verdict] { color: var(--coral) }
+[data-verdict=REVIEW] { color: #ffba80 }
+[data-verdict=PROVED] { color: #94dece }
+[data-verdict=REPRODUCED] { color: #ffaca5 }
+article, #empty { border-left: 1px solid var(--rule); align-self: stretch; padding-left: clamp(18px, 3vw, 52px) }
+.body, #empty { padding-block: clamp(24px, 3vw, 46px) }
+.meta { flex-wrap: wrap; gap: 6px 14px; color: var(--dim) }
+#change { color: var(--paper); border: 1px solid #754d40; padding: 0 8px }
+h2 { margin: 14px 0 18px; font-size: clamp(23px, 2.2vw, 36px); letter-spacing: -.035em; line-height: 1.22; text-wrap: pretty }
+.body code { display: block }
+#method { font-size: 15px; font-weight: bold }
+.evidence { margin: 24px 0 0; padding: 16px 20px; background: var(--panel); border-left: 2px solid var(--coral) }
+#inputs, #replay { color: var(--dim); margin-top: 8px; font: var(--mono); white-space: pre-wrap }
+#trace { margin-top: 16px }
+#steps { counter-reset: trace; margin-top: 12px }
+#steps li { position: relative; counter-increment: trace }
+#steps li:not(:last-child)::before { content: ''; position: absolute; top: 22px; bottom: -22px; left: 23px; border-left: 1px solid #774b40; pointer-events: none }
+#steps li.passed::before { border-color: var(--red) }
+#steps button { padding: 14px 12px 14px 52px; color: var(--dim) }
+#steps button::before {
+  content: counter(trace);
+  position: absolute;
+  left: 10px;
+  top: 10px;
+  text-align: center;
+  background: #080506;
+  border: 1px solid #8b6056;
+  border-radius: 50%;
+  width: 26px;
+  line-height: 26px;
+}
+#steps button[aria-current=step] { background: #291310; color: var(--paper) }
+#steps button[aria-current=step]::before { background: var(--red); color: #080506; border-color: var(--red); font-weight: bold }
+#steps .passed button::before { color: var(--coral); border-color: var(--red) }
+@media (max-width: 780px) {
+  header { gap: 10px }
+  header svg { width: 44px }
+  .intro { margin-top: 20px }
+  #filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-block: 18px; gap: 10px }
+  #filters:has(#changes[hidden]) label:first-child { grid-column: 1 / -1 }
+  input, select { font-size: 16px; padding: 0 6px }
+  .workspace { display: block }
+  nav { position: static }
+  #findings { max-height: 32vh }
+  #findings button { padding: 10px 12px }
+  article, #empty { padding-left: 0; border: 0; border-top: 1px solid var(--rule) }
+  .bar { gap: 5px }
+  #back { display: block }
+  .evidence { padding: 14px }
+}
+"""

@@ -85,6 +85,94 @@ Dir.mktmpdir('hgb-flow') do |root|
   raise err unless status.success? && JSON.parse(compiled) == report
   run.call(2, '--dot', '--json')
   run.call(2, '--workers')
+  # A completed ensure return overrides a pending exception, unlike normal cleanup.
+  source = <<~'RUBY'
+    def fetch
+      yield
+    ensure
+      return nil
+    end
+    def clean
+      yield
+    ensure
+      -> { return nil }.call
+    end
+  RUBY
+  File.write(file, source)
+  subject = Class.new { class_eval(source) }.new
+  raise unless subject.fetch { raise IOError }.nil?
+  begin
+    subject.clean { raise IOError }
+    raise 'cleanup swallowed the exception'
+  rescue IOError
+  end
+  reviews = JSON.parse(run.call(0, '--json')).fetch('review')
+  raise reviews.inspect unless reviews.one? && reviews.first.values_at('method', 'line', 'event') == ['fetch', 4, 'return in ensure']
+  raise reviews.inspect unless run.call(0).include?('suppress an exception') && run.call(0, '--dot').include?('return in ensure')
+
+  source = <<~'RUBY'
+    def direct(rows)
+      rows.find { |row| row == 1 }
+          .positive?
+    end
+    def username(text)
+      text.split('/').last.delete('@')
+    end
+    def reviewer(users)
+      users.find_by(id: 1).name
+    end
+    def reorder(ids, rows)
+      ids.each do |id|
+        item = rows.detect { |row| row == id }
+        next if item.positive?
+      end
+    end
+    def guarded(ids, rows)
+      ids.each do |id|
+        item = rows.find { |row| row == id }
+        next unless item
+        item.positive?
+      end
+    end
+    def rails(users)
+      record = users.find_by(id: 1)
+      return if record.blank?
+      record.name
+    end
+    def translations(records)
+      records.each do |rows|
+        record = rows.find_by(id: 1)
+        record.save if record.present?
+      end
+    end
+    def other(rows, text)
+      rows.find { true }&.positive?
+      rows.find(1).name
+      rows.detect(-> { 1 }) { false }.positive?
+      rows.find_by!(id: 1).name
+      text.split('/').first(1).size
+      text.split('/').last.to_i
+    end
+  RUBY
+  File.write(file, source)
+  subject = Class.new { class_eval(source) }.new
+  report = JSON.parse(run.call(0, '--json'))
+  expected = [%w[direct find.positive?], %w[username split.last.delete], %w[reviewer find_by.name], %w[reorder item.positive?]]
+  raise report.inspect unless report['review'].map { |f| f.values_at('method', 'event') } == expected
+  raise report.inspect unless report['review'].first['line'] == 3 && report['review'].first['detail'].include?('find at line 2')
+  raise report.inspect unless report['review'].last['detail'].include?('detect at line 13')
+  raise report.inspect unless report['proved'].any? { |f| f.values_at('method', 'event', 'detail') == ['guarded', 'item.positive?', 'nil excluded'] }
+  raise report.inspect if report['proved'].any? { |f| %w[rails translations].include?(f['method']) }
+  { direct: [[], :positive?], username: ['/', :delete], reorder: [[2], :positive?] }.each do |method, (input, message)|
+    args = method == :reorder ? [input, [1]] : [input]
+    begin
+      subject.public_send(method, *args)
+      raise "expected a miss in #{method}"
+    rescue NoMethodError => e
+      raise unless e.receiver.nil? && e.name == message
+    end
+  end
+  raise unless subject.guarded([2], [1]) == [2] && subject.username('/@name') == 'name'
   # Compare the partition rule with Ruby on both orders, repeats and distinct payloads.
   ['r[1]["event"]', '[r[0], r[1]["event"]]'].each do |key|
     source = <<~RUBY

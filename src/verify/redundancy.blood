@@ -1,0 +1,213 @@
+namespace hgb
+
+// Number structurally equal expressions within one method. Numbers survive an
+// effect, but availability does not: a write through *any* alias can change a
+// receiver or argument. A local rebind changes just that operand's version.
+@derive(Copy)
+priv struct RedundancyEntry { number: u64, epoch: u64, last: u64 }
+
+@derive(Copy)
+priv struct RedundancyTerm {
+    number: u64 = 0, prior: u64 = 0, relation: bool = false, pending: bool = false
+}
+
+priv struct Redundancy {
+    terms: Vec<RedundancyTerm>
+    locals: Map<str, u64> = Map.new()
+    values: Map<str, RedundancyEntry> = Map.new()
+    epoch: u64 = 0, captured: bool = false, protected: bool = false
+}
+
+// These are dispatch assumptions for review, not a purity proof. Cheap reads
+// participate in larger keys but do not warrant a diagnostic of their own.
+@derive(Copy, Eq)
+priv enum RedundancyOp { Read, Compute, Scope, Query, Effect }
+
+priv fn redundancy_op(m: BugMethod, id: u64, relation: bool) -> RedundancyOp {
+    let name = m.nodes[id].name
+    let receiver = m.nodes[bug_arg(m, id, 0)]
+    if receiver.kind == "const" || relation {
+        match name {
+            "where" | "order" | "reorder" | "select" | "joins" | "includes" | "group" | "having" |
+            "limit" | "offset" | "distinct" | "all" | "unscoped" => return .Scope,
+            "find" | "find_by" | "find_by!" | "pluck" | "pick" | "ids" | "count" | "sum" | "maximum" |
+            "minimum" | "average" | "first" | "last" | "take" | "sole" => return .Query,
+            "exists?" => match receiver.name {
+                "File" | "::File" | "Dir" | "::Dir" => return .Effect,
+                _ => return .Query,
+            },
+            _ => {},
+        }
+        if (receiver.name == "JSON" || receiver.name == "::JSON") && name == "parse" { return .Compute }
+        return .Effect
+    }
+    match name {
+        "where" => .Scope,
+        "find_by" | "find_by!" | "pluck" | "pick" | "exists?" => .Query,
+        "[]" | "first" | "last" | "size" | "length" | "empty?" | "nil?" | "to_i" | "to_s" | "to_f" |
+        "==" | "!=" | "<" | "<=" | ">" | ">=" | "!" => .Read,
+        "+" | "-" | "*" | "/" | "%" | "**" | "round" | "fetch" | "dig" | "include?" | "index" |
+        "downcase" | "upcase" | "strip" | "squish" | "split" | "gsub" | "sub" | "join" | "sort" |
+        "reverse" | "uniq" | "compact" | "flatten" | "sum" | "min" | "max" => .Compute,
+        _ => .Effect,
+    }
+}
+
+priv fn redundancy_number(mut s: Redundancy, m: BugMethod, id: u64, version: u64, op: RedundancyOp) {
+    let n = m.nodes[id]
+    // Length prefix the name; punctuation in an operator or literal must not
+    // be confused with an operand delimiter. Child numbers preserve order.
+    let key = "${n.kind}:${n.name.len()}:${n.name}:$version"
+    for child in n.args { key.push(":${s.terms[child].number}") }
+    let number = id
+    if s.values.lookup(key) is .Some(old) {
+        number = old.number
+        if old.epoch == s.epoch && (op == .Compute || op == .Query) {
+            s.terms[id].prior = old.last
+            // A repeated pipeline is one lead, not one per nested send.
+            s.terms[n.args[0]].prior = 0
+        }
+    }
+    // A read can instantiate records and run callbacks. Compare the query
+    // itself, never value-number its result or carry other facts through it.
+    if op == .Query { s.epoch += 1 }
+    else { s.terms[id].number = number }
+    s.values.insert(move key, RedundancyEntry { number, epoch: s.epoch, last: id })
+}
+
+priv fn redundancy_overwrite(m: BugMethod, first: u64, second: u64, mut out: Vec<BugFinding>) {
+    let name = m.nodes[first].name
+    let rhs = m.nodes[bug_arg(m, first, 0)]
+    let detail = "$name is overwritten before any local read on this straight-line path."
+    match rhs.kind {
+        "int" | "str" | "sym" | "nil" | "true" | "false" | "read" | "ivar" | "self" => {},
+        _ => detail.push(" Keep the right-hand side: it may have side effects or raise."),
+    }
+    let finding = bug_finding(m, first, "dead-store", detail)
+    finding.trace = ["L${m.nodes[first].line} assign $name", "L${m.nodes[second].line} overwrite $name without reading it"]
+    out.push(move finding)
+}
+
+priv fn redundancy_boundary(mut s: Redundancy) {
+    s.epoch += 1
+    if !s.locals.is_empty() { s.locals = Map.new() }
+}
+
+priv fn redundancy_exit(m: BugMethod, id: u64) -> bool {
+    let n = m.nodes[id]
+    match n.kind {
+        "return" | "next" | "break" => true,
+        "set" | "iset" => redundancy_exit(m, n.args[0]),
+        "call" => bug_interactor_exit(m, id) || (bug_arg(m, id, 0) == 0 && (n.name is "raise" | "fail" | "throw")),
+        _ => false,
+    }
+}
+
+priv fn redundancy_visit(mut s: Redundancy, m: BugMethod, id: u64, discarded: bool, mut out: Vec<BugFinding>) {
+    if id == 0 { return }
+    let n = m.nodes[id]
+    match n.kind {
+        "seq" => {
+            for i in 0..n.args.len() {
+                let child = n.args[i]
+                redundancy_visit(mut s, m, child, discarded || i + 1 < n.args.len(), mut out)
+                if redundancy_exit(m, child) { break }
+            }
+            // Prism represents parentheses by a one-statement sequence.
+            if n.args.len() == 1 {
+                s.terms[id].number = s.terms[n.args[0]].number
+                s.terms[id].relation = s.terms[n.args[0]].relation
+            }
+        },
+        "read" => {
+            let version = s.locals.lookup(n.name) ?? 0
+            if version != 0 {
+                s.terms[version].pending = false
+                s.terms[id].relation = s.terms[version].relation
+            }
+            redundancy_number(mut s, m, id, version, .Read)
+        },
+        "set" => {
+            // The previous binding is still live during RHS evaluation.
+            let rhs = n.args[0]
+            redundancy_visit(mut s, m, rhs, false, mut out)
+            if redundancy_exit(m, rhs) { redundancy_boundary(mut s); return }
+            if s.locals.lookup(n.name) is .Some(old) && s.terms[old].pending {
+                redundancy_overwrite(m, old, id, mut out)
+            }
+            s.terms[id].pending = discarded && !s.captured && !s.protected
+            s.terms[id].relation = s.terms[rhs].relation
+            s.locals.insert(n.name.clone(), id)
+        },
+        "int" | "str" | "sym" | "nil" | "true" | "false" | "self" | "ivar" | "const" => {
+            redundancy_number(mut s, m, id, 0, .Read)
+        },
+        "call" | "array" | "hash" | "pair" => {
+            let known = true
+            for child in n.args {
+                redundancy_visit(mut s, m, child, false, mut out)
+                if s.terms[child].number == 0 { known = false }
+            }
+            if n.kind != "call" {
+                if known { redundancy_number(mut s, m, id, 0, .Read) }
+                return
+            }
+            if n.name == "binding" || n.name == "eval" || n.name == "local_variable_get" {
+                s.captured = true
+                redundancy_boundary(mut s)
+                return
+            }
+            let op = if known { redundancy_op(m, id, s.terms[n.args[0]].relation) } else { RedundancyOp.Effect }
+            if op == .Effect { s.epoch += 1; return }
+            s.terms[id].relation = op == .Scope
+            redundancy_number(mut s, m, id, 0, op)
+        },
+        "return" | "break" | "next" | "iset" => {
+            for child in n.args { redundancy_visit(mut s, m, child, false, mut out) }
+            redundancy_boundary(mut s)
+        },
+        "unknown" => redundancy_boundary(mut s),
+        _ => {
+            // Isolate conditional arms, short-circuit operands, safe sends,
+            // block invocations, loop iterations and exception continuations.
+            let protected = s.protected
+            if n.kind == "begin" && (bug_arg(m, id, 1) != 0 || bug_arg(m, id, 3) != 0) { s.protected = true }
+            redundancy_boundary(mut s)
+            for child in n.args {
+                redundancy_visit(mut s, m, child, false, mut out)
+                redundancy_boundary(mut s)
+            }
+            s.protected = protected
+            // A retained block can later observe its enclosing frame.
+            if n.kind is "block" | "lambda" { s.captured = true }
+        },
+    }
+}
+
+priv fn bug_redundancy(m: BugMethod, mut out: Vec<BugFinding>) {
+    let stores: u64 = 0
+    let calls: u64 = 0
+    for n in m.nodes {
+        if n.kind == "set" { stores += 1 }
+        if n.kind == "call" { calls += 1 }
+        if stores >= 2 || calls >= 2 { break }
+    }
+    if stores < 2 && calls < 2 { return }
+    let s = Redundancy { terms: Vec.filled(m.nodes.len(), RedundancyTerm {}) }
+    redundancy_visit(mut s, m, m.root, false, mut out)
+    for id in 1..m.nodes.len() {
+        let prior = s.terms[id].prior
+        if prior == 0 { continue }
+        let n = m.nodes[id]
+        let query = s.terms[id].number == 0
+        let kind = if query { "repeated-query" } else { "common-subexpression" }
+        let detail = if query {
+            "Repeated ${n.name} with the same operands under Active Record semantics. Check query caching, callbacks and concurrent changes before reusing results."
+        } else {
+            "Repeated ${n.name} with unchanged operands. Check that dispatch is pure and sharing the result preserves object identity requirements."
+        }
+        let finding = bug_finding(m, id, kind, detail)
+        finding.trace = ["L${m.nodes[prior].line} evaluate ${n.name}", "L${n.line} repeat ${n.name} with matching inputs"]
+        out.push(move finding)
+    }
+}

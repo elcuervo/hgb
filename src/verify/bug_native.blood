@@ -1,0 +1,179 @@
+namespace hgb
+
+// Lower before folding: a bad divisor or overwritten expression must still
+// have its Ruby operands and source position when the analysis sees it.
+priv struct BugBuilder {
+    nodes: Vec<BugNode> = [BugNode { kind: "none" }]
+    strings: Map<str, u64> = Map.new()
+    opaque: bool = false
+    pos: u64 = 0
+}
+
+priv fn bug_node(mut b: BugBuilder, at: Token, kind: str, name: str, move args: Vec<u64>) -> u64 {
+    let id = b.nodes.len()
+    if kind == "unknown" { b.opaque = true }
+    b.nodes.push(BugNode { kind: kind.clone(), name: name.clone(), line: at.line, column: at.column, args: move args })
+    id
+}
+
+priv fn native_bug_expr(mut b: BugBuilder, v: Vision, p: Program, id: u64, depth: u64) -> u64 {
+    let at = p.nodes[id].at
+    if depth >= 192 { return bug_node(mut b, at, "unknown", "depth", []) }
+    let d = depth + 1
+    let kind = "call"
+    let name = ""
+    let args: Vec<u64> = []
+    match p.nodes[id].expr {
+        .Integer(n) => { kind = "int"; name = "$n" },
+        .Float(_) => kind = "float",
+        .Nil => kind = "nil", .Boolean(t) => kind = if t { "true" } else { "false" },
+        .Text(t) => {
+            kind = "str"
+            let key = b.strings.lookup(t) ?? (b.strings.len() + 1)
+            if !b.strings.contains(t) { b.strings.insert(t.clone(), key) }
+            name = "$key"
+        },
+        .Read(slot) | .Narrow(slot, _) => { kind = "read"; name = sight_name(v, p, slot) },
+        .Param => { kind = "read"; name = sight_name(v, p, id) },
+        .Singleton(owner) => { kind = "const"; name = p.classes[owner].name.clone() },
+        .Binary(_, a, c) | .Logical(_, a, c) | .Index(a, c) => {
+            match p.nodes[id].expr {
+                .Binary(op, _, _) => name = sight_op(op),
+                .Logical(and_op, _, _) => kind = if and_op { "and" } else { "or" },
+                _ => name = "[]",
+            }
+            args.push(native_bug_expr(mut b, v, p, a, d))
+            args.push(native_bug_expr(mut b, v, p, c, d))
+        },
+        .Branch(c, yes, no) => {
+            kind = "if"
+            for part in [c, yes, no] { args.push(native_bug_expr(mut b, v, p, part, d)) }
+        },
+        .IsNil(a) | .Not(a) | .Length(a) | .Dup(a) => {
+            name = match p.nodes[id].expr { .IsNil(_) => "nil?", .Not(_) => "!", .Length(_) => "length", _ => "dup" }
+            args.push(native_bug_expr(mut b, v, p, a, d))
+        },
+        .Call(_, items) | .Send(_, items) | .Builtin(_, items) | .Array(items) | .New(_, items) | .Template(_, items) => {
+            match p.nodes[id].expr {
+                .Array(_) => kind = "array",
+                .Template(_, _) => kind = "dstr",
+                .Call(f, _) => { name = p.functions[f].name.clone(); if p.functions[f].owner.is_none() { args.push(0) } },
+                .Send(label, _) => name = label.clone(),
+                .New(owner, _) => { name = "new"; args.push(bug_node(mut b, at, "const", p.classes[owner].name, [])) },
+                .Builtin(label, _) => {
+                    if label is "constant" | "file_close" | "file_more" | "file_line" | "file_puts" {
+                        return bug_node(mut b, at, "unknown", label, [])
+                    }
+                    kind = "unknown"; name = label.clone()
+                },
+                _ => kind = "unknown",
+            }
+            for item in items { args.push(native_bug_expr(mut b, v, p, item, d)) }
+        },
+        .ArrayConstant(i) => {
+            kind = "array"
+            for n in p.array_constants[i] { args.push(bug_node(mut b, at, "int", "$n", [])) }
+        },
+        .Field(_, field) | .SetField(_, field, _) => {
+            let token = p.nodes[field].at
+            name = "@${v.source[token.start..token.end]}"
+            kind = "ivar"
+            if p.nodes[id].expr is .SetField(_, _, value) {
+                kind = "iset"
+                args.push(native_bug_expr(mut b, v, p, value, d))
+            }
+        },
+        _ => kind = "unknown",
+    }
+    bug_node(mut b, at, kind, name, move args)
+}
+
+// Parser statements are balanced. Stop before the delimiter owned by the
+// caller so that nested branches keep separate reaching definitions.
+priv fn native_bug_seq(mut b: BugBuilder, v: Vision, p: Program, stmts: Vec<Statement>, tail: Option<u64>) -> u64 {
+    let body: Vec<u64> = []
+    while b.pos < stmts.len() {
+        let s = stmts[b.pos]
+        if s is .Else | .EndIf | .EndLoop { break }
+        b.pos += 1
+        match s {
+            .If(c, _) | .While(c, _) => {
+                let condition = native_bug_expr(mut b, v, p, c, 0)
+                let yes = native_bug_seq(mut b, v, p, stmts, .None)
+                let no = 0u64
+                if stmts[b.pos] is .Else { b.pos += 1; no = native_bug_seq(mut b, v, p, stmts, .None) }
+                b.pos += 1
+                let at = p.nodes[c].at
+                if s is .While(_, until) {
+                    body.push(bug_node(mut b, at, if until { "until" } else { "while" }, "", [condition, yes]))
+                } else {
+                    let arms: Vec<u64> = if s is .If(_, true) { [condition, no, yes] } else { [condition, yes, no] }
+                    body.push(bug_node(mut b, at, "if", "", move arms))
+                }
+            },
+            .Bind(value) | .Store(_, value) => {
+                let slot = if s is .Store(t, _) { t } else { value }
+                let id = native_bug_expr(mut b, v, p, value, 0)
+                body.push(bug_node(mut b, p.nodes[value].at, "set", sight_name(v, p, slot), [id]))
+            },
+            .Evaluate(value) => body.push(native_bug_expr(mut b, v, p, value, 0)),
+            .Print(.Some(value)) | .PrintRaw(value) | .Debug(value) | .Putc(value) | .Raise(value) | .Exit(.Some(value)) => {
+                let id = native_bug_expr(mut b, v, p, value, 0)
+                let name = match s { .Raise(_) => "raise", .Exit(_) => "exit", .Debug(_) => "p", .PrintRaw(_) => "print", .Putc(_) => "putc", _ => "puts" }
+                body.push(bug_node(mut b, p.nodes[value].at, "call", name, [0, id]))
+            },
+            .Push(slot, value) | .Write(slot, _, _, value) => {
+                let at = p.nodes[value].at
+                let args: Vec<u64> = [bug_node(mut b, at, "read", sight_name(v, p, slot), [])]
+                if s is .Write(_, index, _, _) { args.push(native_bug_expr(mut b, v, p, index, 0)) }
+                args.push(native_bug_expr(mut b, v, p, value, 0))
+                body.push(bug_node(mut b, at, "call", if s is .Push(_, _) { "<<" } else { "[]=" }, move args))
+            },
+            .Break | .Next | .Exit(.None) | .Print(.None) => {
+                body.push(b.nodes.len())
+                let kind = match s { .Break => "break", .Next => "next", _ => "call" }
+                let name = match s { .Exit(_) => "exit", .Print(_) => "puts", _ => "" }
+                let args: Vec<u64> = if kind == "call" { [0] } else { [] }
+                b.nodes.push(BugNode { kind: move kind, name: move name, args: move args })
+            },
+            _ => {},
+        }
+    }
+    if tail is .Some(id) { body.push(native_bug_expr(mut b, v, p, id, 0)) }
+    let root = b.nodes.len()
+    let line = if body.is_empty() { 1 } else { b.nodes[body[0]].line }
+    b.nodes.push(BugNode { kind: "seq", args: move body, line, column: 1 })
+    root
+}
+
+priv fn native_bug_input(move source: str, path: str) -> BugInput fails { CompileError } {
+    let tokens = lex(source)?
+    let parser = Parser { source: move source, tokens: move tokens, track_names: true }
+    parser_program(mut parser)?
+    let v = Vision { source: move parser.source, bindings: move parser.bindings }
+    let p = move parser.program
+    let file = std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
+    let data = BugInput { base: path.clone(), files: 1, single: true }
+    for i in 0..(p.functions.len() + 1) {
+        if i == 0 && p.main.is_empty() { continue }
+        let b = BugBuilder {}
+        let scope = ""
+        let method = "<main>"
+        let params: Vec<str> = []
+        let root = 0u64
+        if i == 0 { root = native_bug_seq(mut b, v, p, p.main, .None) }
+        else {
+            let f = p.functions[i - 1]
+            method = f.name.clone()
+            if f.owner is .Some(c) { scope = p.classes[c].name.clone() }
+            for param in f.params { params.push(sight_name(v, p, param)) }
+            let tail: Option<u64> = if ends_in_raise(f.statements) { .None } else { .Some(f.body) }
+            root = native_bug_seq(mut b, v, p, f.statements, tail)
+        }
+        let line = b.nodes[root].line
+        if b.opaque { data.skipped.push("$file:$line $method: opaque native expressions") }
+        data.methods.push(BugMethod { file: file.clone(), scope: move scope, method: move method, params: move params,
+            line, nodes: move b.nodes, root })
+    }
+    move data
+}

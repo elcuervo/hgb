@@ -1,0 +1,254 @@
+namespace hgb
+
+// The mask distinguishes nil, false, true, Integer and other truthy values.
+// Bounds are inclusive and absent at infinity: Ruby Integer does not wrap.
+// An exclusion keeps a hole such as `return if n == 0` inside an interval.
+@derive(Eq)
+priv struct ConstraintValue {
+    mask: u8 = 31
+    low: Option<i64> = .None, high: Option<i64> = .None, except: Option<i64> = .None
+    length: Option<i64> = .None, created: u64 = 0
+    source: u64 = 0, guard: u64 = 0
+    contiguous: bool = true
+}
+
+// version identifies the defining assignment (or phi), source the value
+// number. A copy gets a fresh version but shares refinements until rebound.
+priv struct ConstraintLocal { name: u64, version: u64, value: ConstraintValue }
+
+// Possible relative orders of two live value numbers: <, ==, >.
+@derive(Copy)
+priv struct ConstraintOrder { left: u64, right: u64, mask: u8, guard: u64 }
+
+priv struct ConstraintState {
+    locals: Vec<ConstraintLocal> = [], orders: Vec<ConstraintOrder> = []
+    live: bool = true, conflict: u64 = 0, prior: u64 = 0
+    barrier: u64 = 0, captured: bool = false
+}
+
+priv fn constraint_int(n: i64) -> ConstraintValue {
+    ConstraintValue { mask: 8, low: .Some(n), high: .Some(n) }
+}
+
+priv fn constraint_point(x: ConstraintValue) -> Option<i64> {
+    if x.mask == 8 && x.low == x.high { x.low } else { .None }
+}
+
+priv fn constraint_lower(mut x: ConstraintValue, low: Option<i64>) {
+    if low is .Some(n) && n > (x.low ?? std.i64.MIN) { x.low = low }
+    else if x.low.is_none() { x.low = low }
+}
+
+priv fn constraint_upper(mut x: ConstraintValue, high: Option<i64>) {
+    if high is .Some(n) && n < (x.high ?? std.i64.MAX) { x.high = high }
+    else if x.high.is_none() { x.high = high }
+}
+
+priv fn constraint_shift(bound: Option<i64>, delta: i64) -> Option<i64> {
+    if bound is .Some(n) && (try n.checked_add(delta)) is .Ok(v) { .Some(v) } else { .None }
+}
+
+priv fn constraint_normalize(mut x: ConstraintValue) {
+    if (x.mask & 8) == 0 { return }
+    if x.low is .Some(lo) && x.high is .Some(hi) && (lo > hi || (lo == hi && x.except == x.low)) {
+        x.mask = x.mask & 23
+        return
+    }
+    if x.except.is_some() {
+        if x.low == x.except { x.low = constraint_shift(x.low, 1) }
+        if x.high == x.except { x.high = constraint_shift(x.high, -1) }
+    }
+}
+
+priv fn constraint_exclude(mut x: ConstraintValue, n: i64) {
+    if x.except.is_some() && x.except != .Some(n) { x.contiguous = false }
+    x.except = .Some(n)
+}
+
+priv fn constraint_union(a: ConstraintValue, b: ConstraintValue, id: u64) -> ConstraintValue {
+    if a == b { return a.clone() }
+    let v = ConstraintValue { mask: a.mask | b.mask, guard: id, contiguous: false }
+    if a.source == b.source { v.source = a.source }
+    if a.low is .Some(x) && b.low is .Some(y) { v.low = if x < y { a.low } else { b.low } }
+    if a.high is .Some(x) && b.high is .Some(y) { v.high = if x > y { a.high } else { b.high } }
+    if a.except == b.except { v.except = a.except }
+    if a.length == b.length {
+        v.length = a.length
+        v.created = if a.created < b.created { a.created } else { b.created }
+    }
+    v
+}
+
+priv fn constraint_slot(m: BugMethod, s: ConstraintState, id: u64) -> Option<u64> {
+    for i in 0..s.locals.len() {
+        if m.nodes[s.locals[i].name].name == m.nodes[id].name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn constraint_read(m: BugMethod, mut s: ConstraintState, id: u64) -> ConstraintValue {
+    if constraint_slot(m, s, id) is .Some(i) {
+        if s.locals[i].value.source == 0 { s.locals[i].value.source = id }
+        let v = s.locals[i].value.clone()
+        if v.created <= s.barrier { v.length = .None }
+        return v
+    }
+    let v = ConstraintValue { source: id }
+    s.locals.push(ConstraintLocal { name: id, version: 0, value: v.clone() })
+    v
+}
+
+priv fn constraint_store(m: BugMethod, mut s: ConstraintState, id: u64, rhs: ConstraintValue) -> ConstraintValue {
+    let v = rhs.clone()
+    if v.source == 0 { v.source = id }
+    let local = ConstraintLocal { name: id, version: id, value: v.clone() }
+    if constraint_slot(m, s, id) is .Some(i) { s.locals[i] = local }
+    else { s.locals.push(local) }
+    v
+}
+
+priv fn constraint_reverse(mask: u8) -> u8 {
+    ((mask & 1) << 2) | (mask & 2) | ((mask & 4) >> 2)
+}
+
+priv fn constraint_order(s: ConstraintState, a: u64, b: u64) -> Option<ConstraintOrder> {
+    for edge in s.orders {
+        if edge.left == a && edge.right == b { return .Some(edge) }
+        if edge.left == b && edge.right == a {
+            return .Some(ConstraintOrder { left: a, right: b, mask: constraint_reverse(edge.mask), guard: edge.guard })
+        }
+    }
+    .None
+}
+
+// Incoming locals are in the same order up to the fork. Drop facts that
+// exist on only one edge, and never join a return/raise back into a path.
+priv fn constraint_merge(m: BugMethod, mut s: ConstraintState, move right: ConstraintState, id: u64) {
+    if !right.live { return }
+    if !s.live { s = move right; return }
+    if right.barrier > s.barrier { s.barrier = right.barrier }
+    s.captured = s.captured || right.captured
+    let keep = 0u64
+    for i in 0..s.locals.len() {
+        let local = s.locals[i].clone()
+        let j = i
+        if i >= right.locals.len() || right.locals[i].name != local.name {
+            let .Some(index) = constraint_slot(m, right, local.name) else { continue }
+            j = index
+        }
+        let other = right.locals[j]
+        if local.version != other.version { local.version = id }
+        local.value = constraint_union(local.value, other.value, id)
+        s.locals[keep] = local
+        keep += 1
+    }
+    s.locals.truncate(keep)
+    keep = 0
+    for i in 0..s.orders.len() {
+        let edge = s.orders[i]
+        let .Some(other) = constraint_order(right, edge.left, edge.right) else { continue }
+        edge.mask = edge.mask | other.mask
+        if edge.mask == 7 { continue }
+        if edge.guard != other.guard { edge.guard = id }
+        s.orders[keep] = edge
+        keep += 1
+    }
+    s.orders.truncate(keep)
+}
+
+priv fn constraint_refine(mut s: ConstraintState, value: ConstraintValue, id: u64) {
+    if !s.live { return }
+    let v = value.clone()
+    constraint_normalize(mut v)
+    if v.mask == 0 {
+        s.live = false
+        s.conflict = id
+        s.prior = if v.guard != 0 { v.guard } else { v.source }
+        return
+    }
+    if v.source == 0 { return }
+    v.guard = id
+    for i in 0..s.locals.len() {
+        if s.locals[i].value.source == v.source { s.locals[i].value = v.clone() }
+    }
+}
+
+priv fn constraint_limit(mut x: ConstraintValue, y: ConstraintValue, mask: u8) {
+    if mask == 2 {
+        x.mask = x.mask & y.mask
+        constraint_lower(mut x, y.low)
+        constraint_upper(mut x, y.high)
+        if y.except is .Some(n) { constraint_exclude(mut x, n) }
+    } else if mask == 5 {
+        if y.mask == 1 || y.mask == 2 || y.mask == 4 { x.mask = x.mask & (31 ^ y.mask) }
+        if constraint_point(y) is .Some(n) { constraint_exclude(mut x, n) }
+    } else {
+        x.mask = x.mask & 8
+        if mask == 1 { constraint_upper(mut x, constraint_shift(y.high, -1)) }
+        if mask == 3 { constraint_upper(mut x, y.high) }
+        if mask == 4 { constraint_lower(mut x, constraint_shift(y.low, 1)) }
+        if mask == 6 { constraint_lower(mut x, y.low) }
+    }
+}
+
+// Revisit relations when either endpoint changes (x < y; y <= 3 implies
+// x <= 2). Only value numbers still held by a local participate. A pass
+// per edge covers a simple chain without iterating indefinitely on cycles.
+priv fn constraint_propagate(mut s: ConstraintState, id: u64) {
+    if !s.live { return }
+    for _ in 0..s.orders.len() {
+        let changed = false
+        for i in 0..s.orders.len() {
+            let edge = s.orders[i]
+            let a = ConstraintValue {}
+            let b = ConstraintValue {}
+            for local in s.locals {
+                if local.value.source == edge.left { a = local.value.clone() }
+                if local.value.source == edge.right { b = local.value.clone() }
+                if a.source != 0 && b.source != 0 { break }
+            }
+            if a.source == 0 || b.source == 0 { continue }
+            let x = a.clone()
+            let y = b.clone()
+            constraint_limit(mut x, b, edge.mask)
+            constraint_limit(mut y, a, constraint_reverse(edge.mask))
+            if x != a { constraint_refine(mut s, x, id); changed = true }
+            if y != b { constraint_refine(mut s, y, id); changed = true }
+            if !s.live { return }
+        }
+        if !changed { return }
+    }
+}
+
+priv fn constraint_compare(mut s: ConstraintState, a: ConstraintValue, b: ConstraintValue, relation: u8, id: u64) {
+    if !s.live { return }
+    let mask = relation
+    if a.source != 0 && b.source != 0 {
+        if a.source == b.source { mask = mask & 2 }
+        let prior = constraint_order(s, a.source, b.source)
+        if prior is .Some(edge) { mask = mask & edge.mask }
+        if mask == 0 {
+            s.live = false
+            s.conflict = id
+            s.prior = if prior is .Some(e) { e.guard } else { a.source }
+            return
+        }
+        let edge = ConstraintOrder { left: a.source, right: b.source, mask, guard: id }
+        if prior.is_some() {
+            for i in 0..s.orders.len() {
+                let old = s.orders[i]
+                if (old.left == a.source && old.right == b.source) || (old.left == b.source && old.right == a.source) {
+                    s.orders[i] = edge
+                    break
+                }
+            }
+        } else if a.source != b.source { s.orders.push(edge) }
+    }
+    let x = a.clone()
+    let y = b.clone()
+    constraint_limit(mut x, b, mask)
+    constraint_limit(mut y, a, constraint_reverse(mask))
+    constraint_refine(mut s, x, id)
+    constraint_refine(mut s, y, id)
+    constraint_propagate(mut s, id)
+}

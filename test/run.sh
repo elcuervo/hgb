@@ -76,6 +76,7 @@ run_group() {
       run_ruby "rails/rails.rb" "$HGB_BIN" "$ROOT/host/rails/replay.rb"
       run_ruby "rails/workers.rb" "$HGB_BIN"
       run_ruby "rails/flow.rb" "$HGB_BIN"
+      for file in test/rails/bugs*.rb; do run_ruby "${file#test/}" "$HGB_BIN"; done
       run_ruby "rails/rack.rb" "$HGB_BIN"
       ;;
     projects)

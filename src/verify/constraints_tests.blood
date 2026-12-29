@@ -1,0 +1,54 @@
+namespace hgb
+
+test "constraint witnesses respect both signed Ruby array boundaries" {
+    for size in 0i64..=4i64 {
+        for n in (-6i64)..=6i64 {
+            let sample = constraint_bad_index(size, constraint_int(n))
+            if n < -size || n >= size { assert sample == .Some(n) }
+            else { assert sample.is_none() }
+        }
+    }
+    let both = ConstraintValue { mask: 8, low: .Some(-4), high: .Some(4) }
+    assert constraint_bad_index(2, both) == .Some(2)
+    both.except = .Some(2)
+    assert constraint_bad_index(2, both) == .Some(-3) || constraint_bad_index(2, both) == .Some(3)
+    assert constraint_bad_index(1, constraint_int(std.i64.MIN)) == .Some(std.i64.MIN)
+}
+
+test "constraint arithmetic widens unrepresentable Ruby bounds rather than wrapping" {
+    let big = constraint_int(std.i64.MAX)
+    let small = constraint_int(std.i64.MIN)
+    assert constraint_point(constraint_math(big, constraint_int(1), "+")).is_none()
+    assert constraint_point(constraint_math(small, constraint_int(1), "-")).is_none()
+    assert constraint_point(constraint_math(big, big, "*")).is_none()
+    assert constraint_point(constraint_math(big, big, "-")) == .Some(0)
+    let hull = constraint_union(constraint_int(-1), constraint_int(1), 7)
+    assert constraint_sample(hull).is_none()
+}
+
+test "constraint edges retain unrelated guards, including through aliases, until rebinding" {
+    let m = BugMethod { file: "cost.rb", method: "quote", root: 13, nodes: [
+        BugNode { kind: "none" },
+        BugNode { kind: "read", name: "n", line: 2 },
+        BugNode { kind: "set", name: "saved", line: 2, args: [1] },
+        BugNode { kind: "read", name: "saved", line: 3 },
+        BugNode { kind: "call", name: "zero?", line: 3, args: [3] },
+        BugNode { kind: "read", name: "enabled", line: 3 },
+        BugNode { kind: "and", args: [4, 5] },
+        BugNode { kind: "return", line: 3 },
+        BugNode { kind: "if", args: [6, 0, 7] },
+        BugNode { kind: "int", name: "5", line: 4 },
+        BugNode { kind: "set", name: "saved", line: 4, args: [9] },
+        BugNode { kind: "read", name: "n", line: 5 },
+        BugNode { kind: "call", name: "/", line: 5, args: [9, 11] },
+        BugNode { kind: "seq", args: [2, 8, 10, 12] },
+    ] }
+    let findings: Vec<BugFinding> = []
+    bug_constraints(m, mut findings)
+    assert findings.len() == 1 && findings[0].kind == "zero-divisor"
+    assert findings[0].line == 5 && findings[0].inputs[0] == 5 && findings[0].inputs[1] == 0
+    m.nodes[10].name = "n"
+    findings.clear()
+    bug_constraints(m, mut findings)
+    assert findings.is_empty()
+}

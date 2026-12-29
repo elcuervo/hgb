@@ -3,7 +3,7 @@ namespace hgb
 @derive(std.Json)
 priv struct WriteSite {
     file: str, method: str, kind: str, field: str, line: u64, read: u64
-    guard: u64 = 0, success: u64 = 0, strict: bool = false
+    guard: u64 = 0, success: u64 = 0, strict: bool = false, scope: str = ""
 }
 
 @derive(std.Json)

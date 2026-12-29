@@ -1,0 +1,53 @@
+namespace hgb
+
+test "a common lock across read and commit excludes duplicate inserts and stale writes" {
+    for insert in [true, false] {
+        let spec = verify.spec<ResourceRace, ResourceRows, ResourceAction>(ResourceRace { insert, serialized: true })
+        let run = spec.try_explore(.{})
+        assert run.verdict is .Proved { .. }
+        let committed = false
+        for i in 0..run.space.states_len() {
+            let .Some(state) = run.space.get_cloned(i) else { continue }
+            if state.a == .Done && state.b == .Done {
+                committed = true
+                if insert { assert state.version == 1 } else { assert state.version == 2 && !state.stale }
+            }
+        }
+        assert committed
+    }
+}
+
+test "a composite unique key excludes duplicates only with every column on the same table" {
+    let m = BugMethod { file: "import.rb", method: "insert", root: 8, nodes: [
+        BugNode { kind: "none" }, BugNode { kind: "const", name: "Event" },
+        BugNode { kind: "sym", name: "tenant" }, BugNode { kind: "int", name: "1" },
+        BugNode { kind: "pair", args: [2, 3] }, BugNode { kind: "sym", name: "code" },
+        BugNode { kind: "pair", args: [5, 3] }, BugNode { kind: "hash", args: [4, 6] },
+        BugNode { kind: "call", name: "find_or_create_by!", args: [1, 7] },
+    ] }
+    let indexes: Vec<BugIndex> = [BugIndex { table: "events", model: "Event", columns: ["code", "tenant"], line: 10 }]
+    let out: Vec<BugFinding> = []
+    resource_database(m, indexes, mut out)
+    assert out.len() == 1 && out[0].kind == "unique-index"
+    m.nodes[1].name = "Order"
+    resource_database(m, indexes, mut out)
+    assert out[1].kind == "check-then-insert"
+    m.nodes[1].name = "Event"
+    m.nodes[7].args = [6]
+    resource_database(m, indexes, mut out)
+    assert out[2].kind == "check-then-insert"
+}
+
+test "read committed allows two matching inserts and a write from an old snapshot" {
+    for insert in [true, false] {
+        let model = ResourceRace { insert, serialized: false }
+        let f = BugFinding { file: "receipt.rb", method: "apply", scope: "Receipt", line: 9, column: 3,
+            kind: "write", detail: "" }
+        assert resource_witness(model, 4, 9, "total", mut f)
+        assert f.trace.len() == 4
+        assert f.trace[0].starts_with("L4 ") && f.trace[1].starts_with("L4 ")
+        assert f.trace[2].starts_with("L9 ") && f.trace[3].starts_with("L9 ")
+        if insert { assert f.trace[3].ends_with("rows = 2") }
+        else { assert f.trace[3].ends_with("version 0 over version 1") }
+    }
+}

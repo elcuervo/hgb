@@ -10,6 +10,7 @@ module Hgb
 
     def run
       @slices = []
+      @edges = []
       @lookups = []
       @partitions = []
       @writes_model = []
@@ -25,17 +26,34 @@ module Hgb
       end
       base = File.directory?(@path) ? @path : File.dirname(@path)
       { base: File.join(base, ''), files: files.size, methods: @methods, slices: @slices, lookups: @lookups, partitions: @partitions,
-        writes: @writes_model, skipped: @skipped, issues: @issues }
+        edges: @edges, writes: @writes_model, skipped: @skipped, issues: @issues }
     end
 
     private
 
-    def visit(node)
+    def visit(node, method = nil, cleanup = nil)
+      case node
+      when Prism::DefNode
+        method = node
+        cleanup = nil
+        @methods += 1
+        project(method, method.body) if method.body
+      when Prism::BlockNode
+        cleanup = nil
+        project(method, node.body, block: true) if method && node.body && !node.locals.empty?
+      when Prism::LambdaNode, Prism::ClassNode, Prism::ModuleNode, Prism::SingletonClassNode
+        method = cleanup = nil
+      when Prism::EnsureNode
+        cleanup = node
+      when Prism::ReturnNode
+        edge(method, cleanup, node, 'ensure', 'return') if method && cleanup
+      when Prism::CallNode
+        if method && !node.safe_navigation? && (source = lookup_source(node.receiver))
+          edge(method, node.receiver, node, source, node.name)
+        end
+      end
       if node.is_a?(Prism::StatementsNode) && node.body.any? { |child| child.is_a?(Prism::DefNode) }
         FlowWrites.new(@file, @writes_model).collect(node.body.grep(Prism::DefNode))
-      elsif node.is_a?(Prism::DefNode)
-        @methods += 1
-        project(node) if node.body
       elsif node.is_a?(Prism::CallNode) && node.name == :group_by && node.receiver.is_a?(Prism::CallNode) && node.receiver.name == :uniq
         partition(node)
       elsif node.is_a?(Prism::CallNode) && ITERATORS.include?(node.name) && node.block.is_a?(Prism::BlockNode)
@@ -45,7 +63,16 @@ module Hgb
           lookups(node.block.body, node, names) if node.block.body && !names.empty?
         end
       end
-      node.compact_child_nodes.each { |child| visit(child) }
+      node.compact_child_nodes.each { |child| visit(child, method, cleanup) }
+    end
+
+    # Direct receivers and ensure exits need no local binding. Preserve both
+    # locations even if the surrounding method cannot be projected.
+    def edge(method, from, to, source, target)
+      start = from.is_a?(Prism::CallNode) ? from.message_loc : from.location
+      finish = to.is_a?(Prism::CallNode) ? to.message_loc || to.location : to.location
+      @edges << { file: @file, method: method.name, source:, target:, origin: start.start_line,
+                  line: finish.start_line, column: finish.start_column + 1 }
     end
 
     # Tuple selectors only. Keep the root slot and whether it was used whole,
@@ -122,9 +149,11 @@ module Hgb
       nested ||= node.is_a?(Prism::BlockNode) || node.is_a?(Prism::LambdaNode)
       if node.type.to_s.match?(/\Alocal_variable_.*(?:write|target)_node\z/)
         @writes[node.name] += 1
-        @locals[node.name] = true if !nested && node.is_a?(Prism::LocalVariableWriteNode) && lookup?(node.value)
+        if !nested && node.is_a?(Prism::LocalVariableWriteNode) && node.depth.zero? && lookup_source(node.value)
+          @locals[node.name] = true
+        end
       end
-      unless nested
+      unless nested || @block_scope
         case node
         when Prism::IfNode, Prism::UnlessNode then select_local(node.predicate)
         when Prism::AndNode, Prism::OrNode then select_local(node.left)
@@ -135,15 +164,16 @@ module Hgb
       node.compact_child_nodes.each { |child| scan(child, nested) }
     end
 
-    def project(method)
+    def project(method, body, block: false)
+      @block_scope = block
       @locals = {}
       @writes = Hash.new(0)
-      scan(method.body)
+      scan(body)
       @locals.each_key do |local|
         @local = local
         @nodes = []
         @bound = 0
-        root = lower(method.body, 0, 0)
+        root = lower(body, 0, 0)
         # A write hidden in an opaque expression or captured block would invalidate a guard.
         raise Unsupported, 'unmodeled local write' unless @bound == @writes[local]
         next if @nodes.none? { |n| %w[truth nil safe send pass].include?(n[:op]) }
@@ -157,8 +187,19 @@ module Hgb
       node.is_a?(Prism::LocalVariableReadNode) && node.depth.zero? && node.name == @local
     end
 
-    def lookup?(node)
-      node.is_a?(Prism::CallNode) && node.name == :find_by
+    def lookup_source(node)
+      return unless node.is_a?(Prism::CallNode)
+
+      case node.name
+      when :find_by then 'find_by'
+      when :find, :detect
+        node.name if node.block.is_a?(Prism::BlockNode) && !node.arguments
+      when :first, :last
+        base = node.receiver
+        if !node.arguments && !node.block && base.is_a?(Prism::CallNode) && base.name == :split && !base.block
+          "split.#{node.name}"
+        end
+      end
     end
 
     # Reverse construction: point zero exits. Different continuations consume the
@@ -189,8 +230,8 @@ module Hgb
         lower(node.predicate, positive, negative)
       when Prism::AndNode then lower(node.left, lower(node.right, yes, no), no)
       when Prism::OrNode then lower(node.left, yes, lower(node.right, yes, no))
-      when Prism::ReturnNode
-        exit_point = point(node, 'return', 0, 0)
+      when Prism::ReturnNode, Prism::NextNode, Prism::BreakNode
+        exit_point = point(node, 'return', 0, 0, node.keyword_loc.slice)
         lower(node.arguments, exit_point, exit_point)
       when Prism::LocalVariableReadNode
         read?(node) && yes != no ? point(node, 'truth', yes, no) : unknown(node, yes, no)
@@ -198,13 +239,14 @@ module Hgb
         return lower(node.value, yes, no) unless node.name == @local
         @bound += 1
         value = node.value
+        source = lookup_source(value)
         op = case value
              when Prism::NilNode then 'set_nil'
              when Prism::FalseNode then 'set_false'
              when Prism::TrueNode, Prism::IntegerNode, Prism::StringNode, Prism::SymbolNode then 'set_truthy'
-             else lookup?(value) ? 'find_by' : 'bind'
+             else source ? 'lookup' : 'bind'
              end
-        dest = point(node, op, yes, no, value.is_a?(Prism::CallNode) ? value.name : '')
+        dest = point(node, op, yes, no, source || (value.is_a?(Prism::CallNode) ? value.name : ''))
         lower(value, dest, dest)
       when Prism::CallNode then call(node, yes, no)
       when Prism::BeginNode, Prism::RescueModifierNode, Prism::CaseNode, Prism::CaseMatchNode,
@@ -226,6 +268,9 @@ module Hgb
       if !node.safe_navigation? && !node.arguments && !node.block
         return lower(receiver, no, yes) if node.name == :! && receiver
         return point(node, 'nil', yes, no) if node.name == :nil? && read?(receiver)
+        if %i[blank? present?].include?(node.name) && read?(receiver)
+          return point(node, 'presence', yes, no, node.name)
+        end
       end
       dest = unknown(node, yes, no)
       if node.arguments

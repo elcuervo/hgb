@@ -1,0 +1,61 @@
+namespace hgb
+
+// Postorder expression IR shared by the AOT parser and the Prism adapter.
+// Zero is absent, not a Ruby nil literal. Unknown nodes are effect barriers.
+@derive(std.Json)
+priv struct BugNode { kind: str, name: str = "", line: u64 = 0, column: u64 = 0, args: Vec<u64> = [] }
+
+@derive(std.Json)
+priv struct BugMethod {
+    file: str, scope: str = "", method: str, line: u64 = 1, params: Vec<str> = [], nodes: Vec<BugNode>, root: u64
+    interactor: bool = false
+}
+
+@derive(std.Json)
+priv struct BugIndex { table: str, model: str, columns: Vec<str>, line: u64 }
+
+@derive(std.Json)
+priv struct BugInput {
+    base: str, files: u64, single: bool, methods: Vec<BugMethod> = [], partitions: Vec<PartitionInput> = []
+    writes: Vec<WriteSite> = [], skipped: Vec<str> = [], issues: Vec<str> = []
+    indexes: Vec<BugIndex> = []
+}
+
+@derive(std.Json)
+priv struct BugFinding {
+    file: str, scope: str, method: str, line: u64, column: u64, kind: str, verdict: str = "REVIEW", detail: str
+    trace: Vec<str> = [], inputs: Vec<i64> = [], replay: str = "", revision: str = "current", evidence: str = ""
+}
+
+@derive(std.Json)
+priv struct BugReport {
+    base: str, before: str = "", files: u64, methods: u64, findings: Vec<BugFinding> = []
+    issues: Vec<str> = [], skipped: Vec<str> = []
+}
+
+priv fn bug_finding(m: BugMethod, id: u64, kind: str, detail: str) -> BugFinding {
+    let n = m.nodes[id]
+    BugFinding { file: m.file.clone(), scope: m.scope.clone(), method: m.method.clone(), line: n.line,
+        column: n.column, kind: kind.clone(), detail: detail.clone() }
+}
+
+priv fn bug_arg(m: BugMethod, id: u64, index: u64) -> u64 {
+    if index < m.nodes[id].args.len() { m.nodes[id].args[index] } else { 0 }
+}
+
+// Interactor::Context#fail! raises Interactor::Failure. Don't infer this
+// contract from an arbitrary bang method, local variable or safe send.
+priv fn bug_interactor_exit(m: BugMethod, id: u64) -> bool {
+    let n = m.nodes[id]
+    if !m.interactor || n.kind != "call" || n.name != "fail!" { return false }
+    let recv = m.nodes[bug_arg(m, id, 0)]
+    recv.kind == "call" && recv.name == "context" && recv.args.len() == 1 && recv.args[0] == 0
+}
+
+priv fn bug_integer(m: BugMethod, id: u64) -> Option<i64> {
+    if m.nodes[id].kind != "int" { return .None }
+    let value = std.num.parse_i64(m.nodes[id].name) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    .Some(value)
+}

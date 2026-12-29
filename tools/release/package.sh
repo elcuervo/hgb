@@ -35,7 +35,7 @@ install -m 755 tools/release/hgb.sh "$work/hgb/bin/hgb"
 ln -s hgb "$work/hgb/bin/hirb"
 install -m 644 LICENSE "$work/hgb/"
 mkdir -p "$work/hgb/host/rails"
-install -m 644 host/rails/{extract,lifecycle,workers,flow,flow_writes,project,once,host,jvm_host}.rb \
+install -m 644 host/rails/{extract,lifecycle,workers,flow,flow_writes,bugs,bug_indexes,bug_replay,project,once,host,jvm_host}.rb \
     host/rails/{batch.h,jvm.c} "$work/hgb/host/rails/"
 
 # Profile builds compile a small runtime, not the compiler or its tests.

@@ -99,6 +99,36 @@ Use a single top-level class or module with only signed, multiline `def self.nam
 
 For a pure scalar native service, `HgbNative::Batch.total([[125, 3, false], [150, 2, true]])` calls the compiled method over rows and returns `[375, 0]`. This is opt-in; the scalar method remains available. `RAILS_ENV=test ./ledger-host runner "$PWD/bench/harnesses/rails_batch.rb"` compares Ruby, scalar native and batch calls, including conversion and SQLite request timings.
 
+## Find bugs and compare revisions
+
+```sh
+hgb verify app --bugs
+hgb verify lib --bugs --json
+hgb verify app --bugs --against ../previous/app --html > review.html
+hgb --proof math.rb --bugs
+```
+
+`verify` uses Prism to read one file or a directory. A Rails root selects `app/`; scan `lib/` separately. `--proof FILE.rb --bugs` uses the native parser on the supported subset before constant folding. Neither command runs the application by default. This is a diagnostic pass, not an AOT type check or an automatic rewrite.
+
+Open the offline HTML report to search by file or method, filter by evidence or revision and step through the trace. **REVIEW** is a lead, **PROVED** excludes an alternative under the stated assumptions, and **COUNTEREXAMPLE** gives a witness in a model, not necessarily a reachable application input. **REPRODUCED** means an isolated Ruby method or source projection exhibited the behavior, not that a live request did. JSON `inputs` are the operands or IDs described by the finding, not necessarily arguments to the original method.
+
+For example, change `return 0 if x <= 3` to `return 0 if x < 3` before `8 / (x - 3)`. `--against` can find `x = 3` even though the division did not change. It compares findings by relative file (ignored for two individual files), scope, method, kind and evidence, keeping repeated occurrences. It also explores matching small scalar methods with the same integer arguments in both revisions: up to two parameters and 15 candidate values drawn from zero, ±1 and literal boundaries. `added`, `removed` and `unchanged` refer to reported facts; an absent witness is not a proof of equivalence or a fix. A failed input scan prevents comparison.
+
+Add `--replay` **only for trusted checkouts on both sides**. It runs a separate CRuby process in a private directory, not a sandbox. It tries supported isolated method bodies and tuple selector blocks without requiring the file or loading its initializers. `evidence` distinguishes actual source replay from reduced models (e.g. an empty split, a missing ID, or two writes from one snapshot). A model-only replay never promotes a finding to **REPRODUCED**. Some leads have no replay. Exit 2 indicates invalid input, incomplete processing or failed replay, not a count of bugs. Inspect `skipped` for opaque syntax, even on exit 0.
+
+Prism follows embedded expressions in interpolated strings, symbols and regexps, short-circuit instance assignments, argument forwarding, splats, `case`/`when` and supported parallel assignments. A splat can change an array's length. A forwarded call can have unknown effects. Recognizing the syntax does not establish a callee's behavior or mean that the native compiler can execute the method.
+
+What the analysis assumes:
+
+- Local assignments create new versions. Simultaneous tests, early exits, signed integer bounds and fixed array sizes can exclude a branch or expose a zero divisor or invalid index. Built-in operators are assumed; negative Ruby indices count from the end. Mutable aliases, calls, loops and opaque expressions can invalidate facts.
+- Unique calls in the same lexical scope can propagate nil, exceptional exits and mutations through helpers, including `ensure` returns hiding errors before a write. Dynamic dispatch, inheritance and callbacks are not resolved in general.
+- Equal collection sizes do not imply equal members or unique IDs. The ID model looks for small witnesses with distinct existing IDs `1..N`, up to eight rows. Check actual input validation, ordering and database constraints.
+- Dead stores concern the assigned value, not the effects of computing it. Repeated expressions and queries are review sites; check mutable identity, dispatch, callbacks, caching and concurrent changes before sharing results.
+- Resource reviews consider normal, early and exceptional exits. Check ownership transfers and cleanup contracts. Database schedules assume ordinary Active Record behavior and the indicated isolation/locking rules. A transaction alone need not serialize reads. Verify unique indexes, optimistic locking and surrounding serialization before acting.
+- On a Rails root or its `app/` directory, hgb reads the sibling `db/schema.rb` without running it. A `unique-index` result excludes duplicate commits only for the stated table mapping, an unchanged key and a current schema. It does not exclude a uniqueness exception. Partial, expression, nullable and incomplete keys do not discharge the warning. Custom table mappings and callbacks require review.
+- Nil reviews follow successful safe-navigation chains and local repairs on the missing-record path. In a class directly including `Interactor`, `context.fail!` is assumed to raise `Interactor::Failure`; an unrelated `fail!` or a local variable called `context` does not get that contract.
+- For `@value ||= load_value(...)`, a `nil-cache` review lists the affected sends together at the getter. A missing value is not cached by `||=`. Repeated calls can return different results. A definite truthy argument can exclude a helper's leading `return unless argument` but does not exclude other nil exits.
+
 ## Trace a local value without booting Rails
 
 ```sh
@@ -111,7 +141,8 @@ For a pure scalar native service, `HgbNative::Batch.total([[125, 3, false], [150
 
 - **Overlapping writes** shows a possible ordering for two workers on one row, with a source line for each step. `row.update(total: row.total + delta)` can lose an increment if both workers read the same snapshot. Check the caller for serialization or optimistic locking. Prefer an atomic database increment for a plain counter; if a threshold controls a side effect, protect that decision too.
 - A timed claim made under `with_lock` can expire before the original worker finishes. The model compares a later completion with a late rescue write after the row is reclaimed. Check for an ownership token in the **settlement** update, not just a lock during acquisition.
-- A `find_by` miss can reach a receiver in the model. Check whether the method handles `nil` and whether the lookup can actually miss.
+- A `find_by` miss, a block `find`/`detect` with no fallback, or `split(...).first`/`.last` can produce a nil receiver. For example, `"/".split("/").last.delete("@")` calls `delete` on nil. Check input constraints and whether the receiver handles nil. Reviews assume ordinary Ruby and Active Record dispatch. They respect Active Support's `blank?` and `present?` guards, but these predicates remain opaque for proofs.
+- A `return` in `ensure` can hide an exception. If the return expression completes, the caller receives that value instead of the pending error. Check that a failed lookup cannot trigger the same fallback as a successful lookup with no matches.
 - A constant lookup uses an iterator parameter. Check query logs before batching; preserve ordering, missing-record behavior, callbacks and locking.
 - `uniq` before `group_by` can lose a group. For example, `rows.uniq { |r| r[1] }.group_by { |id, _| id }` drops the second row of `[[1, 7], [2, 7]]`. Include `r[0]` in a compound key if uniqueness is per ID. The tuple check assumes ordinary arrays, hashes and stable scalar keys, not custom dispatch or equality. It compares literal-index key projections to a whole positional group field (zero-based); it cannot infer business rules or whether two such rows share a batch.
 
@@ -119,7 +150,7 @@ JSON `writes` entries include `kind`, `field`, `verdict` and an ordered `trace`.
 
 **PROVED** excludes an outcome in the stated model. In a guard projection each local starts as `nil`, `false` or truthy. An assignment resets that knowledge; calls may return arbitrary values. Blood explores both sides of unknown tests, respects short circuiting and early returns, and assumes standard `!` and `nil?`, no reflective local writes and no nonlocal re-entry. `&.` skips only `nil`, not `false`. A non-nil receiver need not have the requested method. Results do not establish runtime reachability, database invariants or general interprocedural behavior.
 
-Guard checks select explicit method bodies with local guards, safe navigation or `find_by` assignments. Block bodies are outside the guard model. Unsupported local writes and control flow are reported as skipped, not proved. Write and iterator checks are independent, including in skipped methods. Exit 2 indicates input errors, incomplete exploration or no analyzable sites; otherwise exit 0 covers only reported sites. Use `--json` or `--dot`, not both.
+Guard checks select explicit method bodies with local guards, safe navigation or lookup assignments. A lookup assigned to a block-local variable is checked within one invocation of that block; captured variables and effects across iterations are not modeled. Unsupported local writes and control flow are reported as skipped, not proved. Direct receiver chains and returns in `ensure` are structural reviews, not reachability checks. They can appear even in skipped methods, like write and iterator checks. The `ensure` check does not follow returns through nested blocks or lambdas. Exit 2 indicates input errors, incomplete exploration or no analyzable sites; otherwise exit 0 covers only reported sites. Use `--json` or `--dot`, not both.
 
 ## Check worker calls before boot
 

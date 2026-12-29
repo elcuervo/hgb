@@ -1,0 +1,126 @@
+namespace hgb
+
+priv fn constraint_sum(a: Option<i64>, b: Option<i64>, subtract: bool) -> Option<i64> {
+    let .Some(x) = a else { return .None }
+    let .Some(y) = b else { return .None }
+    if subtract {
+        if (try x.checked_sub(y)) is .Ok(n) { return .Some(n) }
+    } else if (try x.checked_add(y)) is .Ok(n) { return .Some(n) }
+    .None
+}
+
+priv fn constraint_math(a: ConstraintValue, b: ConstraintValue, op: str) -> ConstraintValue {
+    if a.mask != 8 || b.mask != 8 { return ConstraintValue {} }
+    if op == "-" && a.source != 0 && a.source == b.source { return constraint_int(0) }
+    let v = ConstraintValue { mask: 8, contiguous: false }
+    if op == "*" {
+        if constraint_point(a) is .Some(x) && constraint_point(b) is .Some(y) &&
+            (try x.checked_mul(y)) is .Ok(n) { return constraint_int(n) }
+        if constraint_point(a) == .Some(0) || constraint_point(b) == .Some(0) { return constraint_int(0) }
+        return v
+    }
+    let subtract = op == "-"
+    v.low = constraint_sum(a.low, if subtract { b.high } else { b.low }, subtract)
+    v.high = constraint_sum(a.high, if subtract { b.low } else { b.high }, subtract)
+    if constraint_point(b).is_some() {
+        v.except = constraint_sum(a.except, b.low, subtract)
+        v.contiguous = a.contiguous
+    } else if constraint_point(a).is_some() {
+        v.except = constraint_sum(a.low, b.except, subtract)
+        v.contiguous = b.contiguous
+    }
+    v
+}
+
+priv fn constraint_contains(x: ConstraintValue, n: i64) -> bool {
+    if x.low is .Some(lo) && n < lo { return false }
+    if x.high is .Some(hi) && n > hi { return false }
+    x.except != .Some(n)
+}
+
+// Choose a minimum-magnitude operand in the intersection. A join can fill
+// holes in a range: don't invent inputs from the interior of such a hull.
+priv fn constraint_sample(x: ConstraintValue) -> Option<i64> {
+    if constraint_point(x) is .Some(n) && constraint_contains(x, n) { return x.low }
+    if !x.contiguous { return .None }
+    let n = 0i64
+    if x.low is .Some(lo) && lo > 0 { n = lo }
+    if x.high is .Some(hi) && hi < 0 { n = hi }
+    if constraint_contains(x, n) { return .Some(n) }
+    if n < std.i64.MAX && constraint_contains(x, n + 1) { return .Some(n + 1) }
+    if n > std.i64.MIN && constraint_contains(x, n - 1) { return .Some(n - 1) }
+    .None
+}
+
+priv fn constraint_trace(m: BugMethod, s: ConstraintState, v: ConstraintValue, mut f: BugFinding) {
+    if v.source != 0 {
+        for local in s.locals {
+            if local.value.source != v.source || local.version == 0 { continue }
+            let at = m.nodes[local.version]
+            let action = if at.kind == "set" { "assigned" } else { "joined" }
+            f.trace.push("L${at.line}: ${m.nodes[local.name].name} $action")
+            break
+        }
+    }
+    if v.guard != 0 { f.trace.push("L${m.nodes[v.guard].line}: incoming constraint") }
+}
+
+priv fn constraint_divide(m: BugMethod, id: u64, mut s: ConstraintState, a: ConstraintValue, b: ConstraintValue, mut out: Vec<BugFinding>) {
+    if b.mask != 8 || !constraint_contains(b, 0) || (a.mask & 8) == 0 { return }
+    let certain = constraint_point(b) == .Some(0)
+    if !certain && (!b.contiguous || b.low.is_none() || b.high.is_none()) { return }
+    let op = m.nodes[id].name
+    let reason = if certain { "is zero" } else { "admits zero in its bounded range" }
+    let f = bug_finding(m, id, "zero-divisor", "Divisor $reason; built-in Integer#$op raises ZeroDivisionError at zero.")
+    constraint_trace(m, s, b, mut f)
+    if certain && a.mask == 8 { f.verdict = "PROVED" }
+    if constraint_sample(a) is .Some(n) {
+        f.inputs = [n, 0]
+        f.verdict = "COUNTEREXAMPLE"
+        if op == "/" { f.replay = "division" }
+        f.trace.push("L${m.nodes[id].line}: Integer operands ($n, 0), not method arguments")
+    }
+    out.push(move f)
+    if certain && a.mask == 8 { s.live = false }
+}
+
+priv fn constraint_bad_index(size: i64, index: ConstraintValue) -> Option<i64> {
+    let after = index.clone()
+    constraint_lower(mut after, .Some(size))
+    let before = index.clone()
+    constraint_upper(mut before, .Some(-size - 1))
+    let positive = constraint_sample(after)
+    let negative = constraint_sample(before)
+    if positive is .Some(p) && negative is .Some(n) {
+        return if n.unsigned_abs() < p.unsigned_abs() { negative } else { positive }
+    }
+    if positive.is_some() { positive } else { negative }
+}
+
+priv fn constraint_index(m: BugMethod, id: u64, mut s: ConstraintState, array: ConstraintValue, index: ConstraintValue, mut out: Vec<BugFinding>) -> ConstraintValue {
+    let .Some(size) = array.length else { return ConstraintValue {} }
+    if index.mask != 8 || array.created <= s.barrier { return ConstraintValue {} }
+    let certain = size == 0 || (index.low is .Some(lo) && lo >= size) || (index.high is .Some(hi) && hi < -size)
+    if !certain && (!index.contiguous || index.low.is_none() || index.high.is_none()) { return ConstraintValue {} }
+    let fetch = m.nodes[id].name == "fetch"
+    let result = if fetch { "Array#fetch raises IndexError" } else { "Array#[] returns nil" }
+    let reason = if certain { "is outside" } else { "can fall outside" }
+    let sample = constraint_bad_index(size, index)
+    if !certain && sample.is_none() { return ConstraintValue {} }
+    let f = bug_finding(m, id, "out-of-range-index", "Index $reason the signed interval [${-size}, $size); built-in $result.")
+    f.verdict = "PROVED"
+    constraint_trace(m, s, array, mut f)
+    constraint_trace(m, s, index, mut f)
+    if sample is .Some(n) {
+        f.verdict = "COUNTEREXAMPLE"
+        f.inputs = [size, n]
+        if !fetch && size <= 128 { f.replay = "index" }
+        f.trace.push("L${m.nodes[id].line}: Array size $size, index $n (operand model)")
+    }
+    out.push(move f)
+    if certain {
+        if fetch { s.live = false }
+        return ConstraintValue { mask: 1 }
+    }
+    ConstraintValue {}
+}

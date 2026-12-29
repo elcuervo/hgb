@@ -54,6 +54,12 @@ test "assignment and loop reentry cannot reuse stale guards" {
     assert looped.contains("body possible, exit possible") && looped.contains("x is falsy")
 }
 
+test "interleaved guards keep independent provenance and only reset the reassigned local" {
+    let report = ruby_paths("x = ARGV[0]\ny = ARGV[1]\nif x\n  if y\n    puts 1 if x.nil?\n    x = ARGV[2]\n    puts 2 if y.nil?\n    puts 3 if x.nil?\n  end\nend")?
+    assert report.contains("x cannot be nil after L3") && report.contains("y cannot be nil after L4")
+    assert report.contains("2 of 10 outcomes excluded")
+}
+
 test "a partial walk cannot certify an absent outcome" {
     let p = parse("puts ARGV[0] ? 1 : 2")?
     fold(mut p)?
