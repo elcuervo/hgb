@@ -19,6 +19,6 @@ Gem::Specification.new do |spec|
   spec.required_ruby_version = ">= 3.0"
   spec.bindir = "exe"
   spec.executables = %w[hgb hirb]
-  spec.files = %w[exe/hgb exe/hirb exe/launch.rb] + Dir["libexec/*.tar.gz"]
-  spec.require_paths = ["libexec"]
+  spec.files = HgbRelease::GEM_FILES + Dir["libexec/*.tar.gz"]
+  spec.require_paths = ["lib"]
 end

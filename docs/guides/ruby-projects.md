@@ -57,6 +57,58 @@ Each linked method is analyzed independently, even when its caller has an unknow
 
 A type error, even on an excluded arm, leaves the tree or summary on stdout and sends a diagnostic with the original file and line to stderr. Link, parse or fold errors stop the analysis before a report is available. An incomplete search gives no exclusion counts, but type checking still runs. A complete, well-typed report exits `0` whether or not it finds exclusions. Project or type errors exit `1`; invalid arguments and incomplete searches exit `2`.
 
+## Check a project from Ruby or Rake
+
+With the native `hgb` gem installed, use `Hgb.audit` to check each Ruby file independently. Unlike `hgb run --proof`, it does not start from an entry point or follow calls across files. It never runs the target.
+
+```ruby
+require 'hgb'
+
+result = Hgb.audit('lib')
+$stderr.write(result.stderr)
+unless result.stdout.empty?
+  result.report.fetch('results').each do |file|
+    puts "#{file['file']}: #{file['status']} (#{file['excluded']} exclusions)"
+  end
+end
+exit result.exitstatus
+```
+
+The default format is JSON. Use `format: :text` for terminal output or `Hgb.audit('lib', format: :sarif)` for code scanning. `result.stdout` and `result.stderr` are the original streams. `result.report` parses JSON or SARIF on demand, including reports with rejected files. Check `result.success?` or `result.exitstatus`: audit returns `0` for a complete check even with exclusions, `1` for rejected files and `2` for skipped or incomplete checks, including an empty directory.
+
+The gem uses its own bundled executable, not `hgb` on `PATH`. To use a source build, pass `binary: './hgb'` to any check or to the Rake task. This is a path, not a shell command. `Hgb.flow('app')` and `Hgb.workers('.', worker_bases: ['Service::Job'], queues: 'config/queues')` run the [Prism-based checks](rails.md#trace-a-local-value-without-booting-rails) instead of the compiler. They require CRuby with Prism and accept JSON or text.
+
+### Share one check with Rake
+
+Save `.hgb.yml` in the project root:
+
+```yaml
+mode: audit
+path: lib
+format: text
+```
+
+Add this to a trusted Rakefile (Rake is optional). Do not add an `:environment` prerequisite.
+
+```ruby
+require 'hgb/rake_task'
+Hgb::RakeTask.new
+```
+
+Run `bundle exec rake hgb`. The task forwards both streams and the check's exit status. Use `Hgb::RakeTask.new(:jobs, config: 'jobs.yml')` to register another check under `rake jobs`. The task doesn't boot Rails, but Rake itself executes the Rakefile. To inspect an unfamiliar checkout, call `Hgb.project(config: 'checkout/.hgb.yml')` from a trusted Ruby script instead.
+
+Only `Hgb.project` and the task read configuration. Without a file, both default to a JSON audit of `.`. An explicit `config:` must exist. Paths are relative to the configuration file's directory, except `queues`, which is relative to the worker project `path`. For example, `jobs.yml` can select extra job classes and an iteration contract:
+
+```yaml
+mode: workers
+path: .
+worker_bases: [Service::Job, Billing::Job]
+iteration_module: Iteration
+queues: config/queues
+```
+
+Use one YAML mapping. `mode` is `audit`, `flow` or `workers`; `path` is a relative path without `..`; `format` is `json`, `text` or (audit only) `sarif`. The three worker-specific options above are optional. Use literal strings, quoting ambiguous values such as `"on"`. Duplicate or unknown keys, flags in place of paths, tags, aliases, ERB and executable overrides are rejected. Invalid configuration raises `Hgb::ConfigError` in Ruby and exits `2` in Rake.
+
 ## Link a Rails helper
 
 To run real Rails code without booting the framework, put this entry next to a Chatwoot checkout named `chatwoot`:

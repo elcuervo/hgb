@@ -3,6 +3,10 @@
 require "rubygems"
 
 module HgbRelease
+  GEM_FILES = %w[
+    exe/hgb exe/hirb exe/launch.rb
+    lib/hgb.rb lib/hgb/config.rb lib/hgb/rake_task.rb
+  ].freeze
   PLATFORMS = {
     "macos-arm64" => "arm64-darwin",
     "linux-arm64" => "aarch64-linux",
@@ -34,6 +38,7 @@ module HgbRelease
     abort "wrong hgb version in gem" unless spec.metadata["hgb_version"] == VERSION
     abort "wrong gem platform: #{spec.platform}" unless spec.platform.to_s == platform(host)
     abort "wrong gem executables" unless spec.executables.sort == %w[hgb hirb]
+    abort "wrong gem load path" unless spec.require_paths == ["lib"]
   end
 
   def self.verify_package(directory, host)
@@ -43,8 +48,8 @@ module HgbRelease
     verify(spec, host)
     archive = "hgb-#{host}.tar.gz"
     digest = File.read(File.join(directory, "#{archive}.sha256")).split.first
-    expected = %W[exe/hgb exe/hirb exe/launch.rb libexec/#{digest}.tar.gz]
-    unless digest&.match?(/\A[0-9a-f]{64}\z/) && spec.files.sort == expected
+    expected = GEM_FILES + ["libexec/#{digest}.tar.gz"]
+    unless digest&.match?(/\A[0-9a-f]{64}\z/) && spec.files.sort == expected.sort
       abort "unexpected payload or wrong native archive for #{file}"
     end
     file

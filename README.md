@@ -67,11 +67,21 @@ A possible outcome is one the model allows, not one a test ran. Even an excluded
 ```sh
 hgb audit app
 hgb audit app --json
+hgb audit app --sarif > hgb.sarif
 ```
 
 This checks each `.rb` file independently without running Ruby or loading the application. It counts files that pass the AOT front end, files it rejects and checks it skipped, with source locations for impossible outcomes. A rejection can mean unsupported Ruby or missing project context, not necessarily an application bug. Use `hgb run . --proof` instead for linked `require_relative` dependencies.
 
 The version 1 JSON report includes one `results` entry per checked, rejected or skipped path. CLI columns count UTF-8 bytes from 1; `unicode_column` counts Unicode code points. Symlinked files, unreadable or invalid UTF-8 inputs, files over 8 MiB and bounded searches are reported as skipped. Directory traversal does not follow links. Exit codes: `0` complete, `1` rejected files, `2` incomplete or empty scan, invalid usage or I/O failure.
+
+The platform gem also exposes the same report to Ruby and Rake:
+
+```ruby
+require "hgb/rake_task"
+Hgb::RakeTask.new
+```
+
+Add this to your `Rakefile`, set `path: app` in `.hgb.yml`, then run `bundle exec rake hgb`. For a script, `require "hgb"` and call `Hgb.audit("app").report`. [Ruby API, configuration and exit codes](docs/guides/ruby-projects.md)
 
 ### Inside the compiler
 

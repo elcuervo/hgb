@@ -82,6 +82,7 @@ run_group() {
       run_ruby "projects/project.rb" "$HGB_BIN"
       run_ruby "projects/audit.rb" "$HGB_BIN"
       run_ruby "projects/sarif.rb" "$HGB_BIN"
+      run_ruby "projects/ruby_api.rb" "$HGB_BIN"
       run_ruby "projects/native_cache.rb" "$HGB_BIN"
       ;;
     targets)

@@ -62,6 +62,12 @@ gem_env=(env -i PATH="$work/gem-home/bin:${ruby%/*}:$system_path" HOME="$work/ge
     GEM_HOME="$work/gem-home" GEM_PATH="$work/gem-home" HGB_CACHE=0)
 "${gem_env[@]}" "$ruby" -S gem install --norc --local --no-document --bindir "$work/gem-home/bin" "$gem_file"
 "${gem_env[@]}" "$ruby" "$contract" installed "$host"
+# Exercise a cold gem install from Ruby without the gem's executables on PATH.
+printf 'path: fib.rb\n' > .hgb.yml
+"${gem_env[@]}" PATH="$system_path" "$ruby" -rhgb -e '
+    result = Hgb.project
+    abort "#{result.stdout}\n#{result.stderr}" unless result.success? && result.report.fetch("checked") == 1
+'
 check_cli gem "${gem_env[@]}"
 
 # Check the two runtime dependencies that a regular native build won't touch.

@@ -22,6 +22,7 @@ digest=$(shasum -a 256 < "$archive")
 payload="$work/package/libexec/${digest%% *}.tar.gz"
 ln "$archive" "$payload" || cp "$archive" "$payload"
 cp "$repo/hgb.gemspec" "$repo/package.blood" "$work/package/"
+cp -R "$repo/lib" "$work/package/"
 cp "$repo/tools/release/release.rb" "$work/package/tools/release/"
 cp "$repo/exe/launch.rb" "$work/package/exe/"
 for command in hgb hirb; do

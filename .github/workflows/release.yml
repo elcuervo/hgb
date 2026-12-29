@@ -21,6 +21,7 @@ on:
       - site/install.sh
       - hgb.gemspec
       - exe/**
+      - lib/**
       - LICENSE
   workflow_dispatch:
 

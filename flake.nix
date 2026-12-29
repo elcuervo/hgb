@@ -47,7 +47,7 @@
             root = ./.;
             fileset = lib.fileset.unions [
               ./package.blood ./workspace.blood ./src ./viewer
-              ./host ./test ./bench ./examples ./tools
+              ./host ./lib ./test ./bench ./examples ./tools
             ];
           };
           blood = pkgs.stdenvNoCC.mkDerivation {
