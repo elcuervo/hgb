@@ -1,0 +1,15 @@
+namespace hgb
+
+test "partial audits do not classify unexplored outcomes as impossible" {
+    let row = AuditFile { file: "order.rb" }
+    audit_source(mut row, "puts ARGV[0] ? 1 : 2", .{ max_states: .Some(1) })?
+    assert row.status == "skipped" && row.detail.contains("Bounded")
+    assert row.decisions == 0 && row.excluded == 0 && row.findings.is_empty()
+}
+
+test "an audit retains the proof when the excluded arm breaks the contract" {
+    let row = AuditFile { file: "price.rb" }
+    let result = try audit_source(mut row, "#: (Integer) -> Integer\ndef price(n)\n  if true\n    n\n  else\n    'free'\n  end\nend\nputs price(3)", .{})
+    assert !(result is .Ok(_))
+    assert row.excluded == 1 && row.findings[0].line == 3 && row.findings[0].detail.contains("excluded")
+}

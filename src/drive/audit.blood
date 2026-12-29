@@ -1,0 +1,146 @@
+namespace hgb
+
+// Independent compilation units, not a linked program. Keep an explicit row
+// for every incomplete check; a partial walk never contributes exclusions.
+@derive(std.Json)
+priv struct AuditFinding {
+    line: u64, column: u64, unicode_column: u64 = 0, detail: str
+}
+
+@derive(std.Json)
+priv struct AuditFile {
+    file: str, status: str = "checked", detail: str = ""
+    line: u64 = 0, column: u64 = 0, unicode_column: u64 = 0
+    decisions: u64 = 0, excluded: u64 = 0, findings: Vec<AuditFinding> = []
+}
+
+@derive(std.Json)
+priv struct AuditReport {
+    version: u64 = 1, files: u64 = 0, checked: u64 = 0, rejected: u64 = 0, skipped: u64 = 0
+    decisions: u64 = 0, excluded: u64 = 0, results: Vec<AuditFile> = []
+}
+
+priv fn AuditReport.add(mut report: AuditReport, move row: AuditFile) {
+    report.files += 1
+    match row.status {
+        "checked" => report.checked += 1,
+        "rejected" => report.rejected += 1,
+        _ => report.skipped += 1,
+    }
+    report.decisions += row.decisions
+    report.excluded += row.excluded
+    report.results.push(move row)
+}
+
+priv fn audit_location(source: str, line: u64, column: u64) -> u64 {
+    if column <= 1 { return column }
+    let start: u64 = 0
+    for _ in 1..line { let _ = std.bytes.next_line(source, mut start) }
+    source[start..start + column - 1].char_count() + 1
+}
+
+priv fn audit_source(mut row: AuditFile, source: str, options: verify.ExploreOptions) fails { CompileError } {
+    let p = parse(source.clone())?
+    fold(mut p)?
+    let paths = match analyze_paths(p, options) {
+        .Incomplete(reason) => {
+            row.status = "skipped"
+            row.detail = reason.trim()
+            return
+        },
+        .Complete(result) => move result,
+    }
+    row.decisions = paths.sites.len()
+    row.excluded = paths.excluded
+    if paths.excluded > 0 {
+        for site in paths.sites {
+            let yes = paths.reached[site.arms.yes]
+            let no = paths.reached[site.arms.no]
+            if yes && no { continue }
+            let (kind, a, b) = path_labels(site.kind)
+            let reason = path_reason(p, source, site.condition, yes, no, path_cause(paths, site))
+            let outcome = if yes { b } else if no { a } else { "$a and $b" }
+            let t = site.at
+            let unicode_column = source[t.start + 1 - t.column..t.start].char_count() + 1
+            row.findings.push(AuditFinding { line: t.line, column: t.column, unicode_column,
+                detail: "$kind: $outcome excluded; $reason" })
+        }
+        row.findings.sort_by(|a, b| if a.line == b.line { std.Ord.cmp(a.column, b.column) } else { std.Ord.cmp(a.line, b.line) })
+    }
+    // Preserve completed proofs even if inference rejects a dead branch.
+    let _ = program_types(p)?
+}
+
+priv fn audit_file(move file: str) -> AuditFile needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, 8 * 1024 * 1024) catch {
+        std.sys.IoError { .. } => return AuditFile { file: move file, status: "skipped", detail: "cannot read regular file within 8 MiB limit" },
+    }
+    let source = std.bytes.Bytes.into_str(move bytes) catch {
+        std.Malformed { .. } => return AuditFile { file: move file, status: "skipped", detail: "expected UTF-8 source" },
+    }
+    let row = AuditFile { file: move file }
+    audit_source(mut row, source, .{ name: "file audit", max_states: .Some(50_000) }) catch {
+        CompileError { line, column, message } => {
+            row.status = "rejected"
+            row.line = line
+            row.column = column
+            row.unicode_column = audit_location(source, line, column)
+            row.detail = move message
+        },
+    }
+    move row
+}
+
+priv fn audit_project(root: str) -> AuditReport needs { std.sys.Fs } {
+    let report = AuditReport {}
+    let .Ok(info) = try std.sys.Fs.stat(root) else {
+        report.add(AuditFile { file: root.clone(), status: "skipped", detail: "cannot inspect path" })
+        return report
+    }
+    let pending: Vec<(str, std.sys.FileKind)> = [(root.clone(), info.kind)]
+    while pending.try_pop() is .Some((file, kind)) {
+        if kind == .Dir {
+            let .Ok(entries) = try std.sys.Fs.list(file) else {
+                report.add(AuditFile { file: move file, status: "skipped", detail: "cannot list directory" })
+                continue
+            }
+            for entry in entries {
+                if entry.kind == .Dir || entry.name.ends_with(".rb") {
+                    pending.push((std.path.join(file, entry.name), entry.kind))
+                }
+            }
+        } else if kind != .File || !file.ends_with(".rb") {
+            report.add(AuditFile { file: move file, status: "skipped", detail: "expected a regular .rb file or directory; links are not followed" })
+        } else {
+            report.add(audit_file(move file))
+        }
+    }
+    report.results.sort_by(|a, b| std.Ord.cmp(a.file, b.file))
+    move report
+}
+
+priv fn audit_text(report: AuditReport) -> str {
+    let out = "hgb  /  independent Ruby files  /  ${report.files} paths\n"
+    out.push("${report.checked} checked, ${report.rejected} rejected, ${report.skipped} skipped\n")
+    out.push("${report.excluded} of ${2 * report.decisions} outcomes excluded\n")
+    if report.files == 0 { out.push("No Ruby files found.\n") }
+    for row in report.results {
+        out.push("${row.status}  ${row.file}")
+        if row.line != 0 { out.push(":${row.line}:${row.column}") }
+        if !row.detail.is_empty() { out.push("  ${row.detail}") }
+        out.push("\n")
+        for note in row.findings { out.push("  ${note.line}:${note.column}  ${note.detail}\n") }
+    }
+    out
+}
+
+priv fn audit_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if (args.len() != 2 && !(args.len() == 3 && args[2] == "--json")) || args[1].starts_with("--") {
+        std.sys.Stdio.eprintln("usage: hgb audit FILE.rb|DIR [--json]")
+        return 2
+    }
+    let report = audit_project(args[1])
+    let out = if args.len() == 3 { "${std.json.encode(report)}\n" } else { audit_text(report) }
+    if !write_output(out) || report.files == 0 || report.skipped > 0 { return 2 }
+    if report.rejected > 0 { 1 } else { 0 }
+}
