@@ -39,10 +39,13 @@ priv struct RubyMethod {
     reader: bool = false
     series: Option<RubySeries> = .None
     targets: Vec<u64> = []
+    warmup: u64 = METHOD_WARMUP
+    hot: Option<RubyMethodCode> = .None
 }
 priv struct RubyVm {
     features: Features
     files: Vec<RubyFile> = []
+    decoded: Vec<Option<DecodedLine>> = []
     file: u64 = 0
     line: u64 = 1
     stack: Vec<RubyFrame> = []
@@ -52,6 +55,8 @@ priv struct RubyVm {
     errors: Vec<MissingFeature> = []
     methods: Map<str, u64> = Map.new()
     undefined: Map<str, bool> = Map.new()
+    dispatch_version: u64 = 0
+    dispatch: Vec<Option<RubyDispatch>> = []
     bodies: Vec<RubyMethod> = []
     objects: Vec<RubyObject> = []
     strings: Vec<str> = []
@@ -270,8 +275,18 @@ priv fn RubyVm.invoke(mut vm: RubyVm, method: u64, message: str, receiver: Value
         args.len() == 1 && args[0] is .Int(n) && series_lookup(series, n, vm.stack.len()) is .Some(value) {
         return value
     }
-    let scope = RubyScope { owner: vm.bodies[method].owner, receiver, method: .Some(method), arguments: args.clone() }
-    if vm.recorder.active { scope.sample = .Some(profile_observe(mut vm, method, message, receiver, args)) }
+    let sample: Option<u64> = if vm.recorder.active { .Some(profile_observe(mut vm, method, message, receiver, args)) } else { .None }
+    if vm.bodies[method].warmup > 0 {
+        vm.bodies[method].warmup -= 1
+        if vm.bodies[method].warmup == 0 {
+            let file = vm.bodies[method].file
+            let decoded = try decode_method(vm.files[file], vm.bodies[method])
+            if decoded is .Ok(plan) { vm.bodies[method].hot = .Some(move plan) }
+        }
+    }
+    if vm.bodies[method].hot is .Some(_) && vm.stack.len() < 128 && args.len() == vm.bodies[method].params.len() &&
+        run_hot_method(mut vm, method, receiver, args)? is .Some(value) { return value }
+    let scope = RubyScope { owner: vm.bodies[method].owner, receiver, method: .Some(method), arguments: args.clone(), sample }
     let positional = args.len()
     while positional > 0 && args[positional - 1] is .Keyword(_) { positional -= 1 }
     for j in 0..positional { if args[j] is .Keyword(_) { fail diagnostic(at, "positional argument after keyword") } }
@@ -325,30 +340,68 @@ priv fn RubyVm.invoke(mut vm: RubyVm, method: u64, message: str, receiver: Value
 priv fn ruby_install_method(mut vm: RubyVm, move key: str, method: u64) {
     if !vm.undefined.is_empty() { let _ = vm.undefined.remove(key) }
     vm.methods.insert(move key, method)
+    vm.dispatch_version += 1
 }
 
-priv fn ruby_lookup(vm: RubyVm, owner: u64, separator: str, name: str) -> Option<u64> {
+priv fn ruby_lookup(vm: RubyVm, owner: u64, singleton: bool, name: str) -> Option<u64> {
+    let separator = if singleton { "." } else { "#" }
     let klass = owner
     loop {
-        if vm.undefined.contains("$klass$separator$name") { return .None }
-        if vm.methods.lookup("$klass$separator$name") is .Some(id) { return .Some(id) }
-        if separator == "." {
-            let modules = vm.spaces[klass].extensions.len()
-            for i in 0..modules {
-                let mixin = vm.spaces[klass].extensions[modules - 1 - i]
-                if vm.methods.lookup("$mixin#$name") is .Some(id) { return .Some(id) }
-            }
-        }
-        if separator == "#" {
-            let modules = vm.spaces[klass].includes.len()
-            for i in 0..modules {
-                let mixin = vm.spaces[klass].includes[modules - 1 - i]
-                if vm.methods.lookup("$mixin#$name") is .Some(id) { return .Some(id) }
-            }
+        let key = "$klass$separator$name"
+        if !vm.undefined.is_empty() && vm.undefined.contains(key) { return .None }
+        if vm.methods.lookup(key) is .Some(id) { return .Some(id) }
+        let modules = if singleton { vm.spaces[klass].extensions.len() } else { vm.spaces[klass].includes.len() }
+        for i in 0..modules {
+            let index = modules - 1 - i
+            let mixin = if singleton { vm.spaces[klass].extensions[index] } else { vm.spaces[klass].includes[index] }
+            let mixin_key = "$mixin#$name"
+            if !vm.undefined.is_empty() && vm.undefined.contains(mixin_key) { return .None }
+            if vm.methods.lookup(mixin_key) is .Some(id) { return .Some(id) }
         }
         if klass == 0 || vm.spaces[klass].base == 0 { return .None }
         klass = vm.spaces[klass].base
     }
+}
+
+// A source location selects a slot; it does not identify a message (hirb,
+// defaults and interpolation can all reuse locations). Guard the entire
+// lookup key and version, including for misses. Never cache a receiver.
+priv const DISPATCH_SLOTS: u64 = 256
+
+@derive(Copy)
+priv struct RubyTarget { version: u64, method: Option<u64> }
+priv struct RubyDispatch { owner: u64, singleton: bool, name: str, target: RubyTarget }
+
+// Resolve without mutating the VM so super can borrow the defining name
+// directly from its method body. Only a cache fill needs an owned name.
+priv fn ruby_resolve(vm: RubyVm, owner: u64, singleton: bool, name: str, at: Token) -> (RubyTarget, Option<u64>) {
+    let site = vm.file * 31 + at.line * 17 + at.column + owner * 7 + name.len()
+    let slot = (if singleton { site + 1 } else { site }) % DISPATCH_SLOTS
+    if !vm.dispatch.is_empty() && vm.dispatch[slot] is .Some(entry) &&
+        entry.target.version == vm.dispatch_version && entry.owner == owner &&
+        entry.singleton == singleton && entry.name == name {
+        return (entry.target, .None)
+    }
+    let method = ruby_lookup(vm, owner, singleton, name)
+    let target = RubyTarget { version: vm.dispatch_version, method }
+    (target, if name.len() <= 128 { .Some(slot) } else { .None })
+}
+
+priv fn ruby_cache_dispatch(mut vm: RubyVm, slot: u64, owner: u64, singleton: bool, move name: str, target: RubyTarget) {
+    if vm.dispatch.is_empty() { vm.dispatch = Vec.filled(DISPATCH_SLOTS, .None) }
+    vm.dispatch[slot] = .Some(RubyDispatch { owner, singleton, name: move name, target })
+}
+
+priv fn ruby_dispatch(mut vm: RubyVm, owner: u64, singleton: bool, name: str, at: Token) -> RubyTarget {
+    let (target, fill) = ruby_resolve(vm, owner, singleton, name, at)
+    if fill is .Some(slot) { ruby_cache_dispatch(mut vm, slot, owner, singleton, name.clone(), target) }
+    target
+}
+
+priv fn ruby_visible_target(mut vm: RubyVm, owner: u64, name: str, at: Token) -> RubyTarget fails { CompileError } {
+    let target = ruby_dispatch(mut vm, owner, false, name, at)
+    if target.method is .Some(body) && vm.bodies[body].hidden { fail diagnostic(at, "private method '$name'") }
+    target
 }
 
 priv fn subclass_of(vm: RubyVm, id: u64, name: str) -> bool {
@@ -363,7 +416,9 @@ priv fn subclass_of(vm: RubyVm, id: u64, name: str) -> bool {
 priv fn ruby_super(mut vm: RubyVm, scope: RubyScope, args: Vec<Value>, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
     let .Some(method) = scope.method else { fail diagnostic(at, "super outside method") }
     let base = vm.spaces[scope.owner].base
-    let .Some(parent) = ruby_lookup(vm, base, "#", vm.bodies[method].name) else {
+    let (target, fill) = ruby_resolve(vm, base, false, vm.bodies[method].name, at)
+    if fill is .Some(slot) { ruby_cache_dispatch(mut vm, slot, base, false, vm.bodies[method].name.clone(), target) }
+    let .Some(parent) = target.method else {
         if subclass_of(vm, base, "Exception") && vm.bodies[method].name == "initialize" && args.len() == 1 && scope.receiver is .Object(obj) {
             vm.objects[obj].fields.insert("exception:message", args[0])
             return scope.receiver
@@ -391,7 +446,7 @@ priv fn ruby_decimal(text: str, at: Token) -> Value fails { CompileError } {
     .Int(value)
 }
 
-priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, at: Token, checked: Option<RubyTarget>) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
     if name == "inspect" && args.is_empty() {
         if receiver is .Symbol(i) { return ruby_text(mut vm, ":${vm.strings[i]}") }
         if receiver is .Text(i) {
@@ -424,7 +479,7 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
         fail diagnostic(at, "unsupported kind_of? operand")
     }
     if receiver is .Space(id) {
-        if ruby_lookup(vm, id, ".", name) is .Some(method) { return vm.invoke(method, name, receiver, args, at)? }
+        if ruby_dispatch(mut vm, id, true, name, at).method is .Some(method) { return vm.invoke(method, name, receiver, args, at)? }
         let owner = vm.spaces[id].name.clone()
         if owner == "SecureRandom" { return secure_random(mut vm, name, args, at)? }
         if owner == "Thread" {
@@ -442,8 +497,9 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
             if vm.spaces[mixin].is_class { fail diagnostic(at, "cannot extend a class") }
             if name == "extend" { vm.spaces[id].extensions.push(mixin) }
             else { vm.spaces[id].includes.push(mixin) }
+            vm.dispatch_version += 1
             let callback = if name == "extend" { "extended" } else { "included" }
-            if ruby_lookup(vm, mixin, ".", callback) is .Some(hook) {
+            if ruby_lookup(vm, mixin, true, callback) is .Some(hook) {
                 let _ = vm.invoke(hook, callback, .Space(mixin), [receiver], at)?
             }
             return receiver
@@ -474,7 +530,7 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
             if owner == "File" { fail diagnostic(at, "File.new is not supported") }
             let obj: Value = .Object(vm.objects.len())
             vm.objects.push(RubyObject { klass: id })
-            if ruby_lookup(vm, id, "#", "initialize") is .Some(init) { let _ = vm.invoke(init, "initialize", obj, args, at)? }
+            if ruby_dispatch(mut vm, id, false, "initialize", at).method is .Some(init) { let _ = vm.invoke(init, "initialize", obj, args, at)? }
             else if subclass_of(vm, id, "Exception") && args.len() == 1 {
                 vm.objects[vm.objects.len() - 1].fields.insert("exception:message", args[0])
             } else if !args.is_empty() { fail diagnostic(at, "wrong number of arguments to new") }
@@ -485,8 +541,13 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
     }
     if receiver is .Object(id) {
         let klass = vm.objects[id].klass
-        if ruby_lookup(vm, klass, "#", name) is .Some(method) { return vm.invoke(method, name, receiver, args, at)? }
-        if vm.undefined.contains("$klass#$name") { fail diagnostic(at, "undefined method '$name'") }
+        // An argument can redefine the method or change its visibility.
+        // Reuse the preflight result only while the lookup graph is intact.
+        let target = if checked is .Some(prior) {
+            if prior.version == vm.dispatch_version { prior } else { ruby_visible_target(mut vm, klass, name, at)? }
+        } else { ruby_dispatch(mut vm, klass, false, name, at) }
+        if target.method is .Some(method) { return vm.invoke(method, name, receiver, args, at)? }
+        if !vm.undefined.is_empty() && vm.undefined.contains("$klass#$name") { fail diagnostic(at, "undefined method '$name'") }
         if subclass_of(vm, klass, "Hash") {
             if name == "size" && args.is_empty() { return .Int(vm.objects[id].fields.len().to_i64()) }
             if (name == "[]" || name == "key?" || name == "fetch") && args.len() == 1 || (name == "[]=" || name == "fetch") && args.len() == 2 {

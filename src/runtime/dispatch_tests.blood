@@ -1,0 +1,48 @@
+namespace hgb
+
+test "hirb resolves different messages and receivers at reused send sites" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let session = hirb_session()?
+        let _ = hirb_eval(mut session, [
+            "class Pair", "  def one", "    1", "  end", "  def two", "    2", "  end",
+            "  def self.one", "    3", "  end", "end", "pair = Pair.new",
+        ])?
+        assert hirb_eval(mut session, ["pair.one"])? == "1"
+        assert hirb_eval(mut session, ["pair.two"])? == "2"
+        assert hirb_eval(mut session, ["Pair.one"])? == "3"
+        assert hirb_eval(mut session, ["pair.one"])? == "1"
+    }
+}
+
+test "undef in an included module invalidates inherited methods and misses" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let session = hirb_session()?
+        let _ = hirb_eval(mut session, [
+            "module Rates", "  def rate", "    10", "  end", "end",
+            "class Parent", "  include Rates", "end", "class Child < Parent; end", "item = Child.new",
+        ])?
+        assert hirb_eval(mut session, ["item.rate"])? == "10"
+        let _ = hirb_eval(mut session, ["module Rates", "  undef :rate", "end"])?
+        assert hirb_eval(mut session, ["Child.method_defined?(:rate)"])? == "false"
+        assert hirb_eval(mut session, ["item.rate"])? == ""
+        let _ = hirb_eval(mut session, ["module Rates", "  def rate", "    20", "  end", "end"])?
+        assert hirb_eval(mut session, ["Child.method_defined?(:rate)"])? == "true"
+        assert hirb_eval(mut session, ["item.rate"])? == "20"
+    }
+}
+
+test "a send rechecks visibility after argument evaluation changes the definition" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+        let session = hirb_session()?
+        let _ = hirb_eval(mut session, [
+            "class Item", "  def cost(flag)", "    1", "  end", "  def quote", "    cost(false)", "  end",
+            "end", "item = Item.new",
+        ])?
+        std.sys.write_text("change.rb", "class Item\n  private\n  def cost(flag)\n    2\n  end\nend\n")?
+        assert hirb_eval(mut session, ["item.cost(false)"])? == "1"
+        assert hirb_eval(mut session, ["item.cost(require_relative('change'))"])? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("private method 'cost'")
+        assert hirb_eval(mut session, ["item.quote"])? == "2"
+        assert hirb_eval(mut session, ["item.cost(false)"])? == ""
+    }
+}

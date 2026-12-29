@@ -1,16 +1,72 @@
 namespace hgb
 
-// Closed-world polymorphic programs keep ordinary Ruby method calls in
-// native code. Only their data is tagged. The object handle is the base
-// offset of its fields, never a pointer into a reallocating vector.
+// The program's classes are closed. Use the discriminant itself for the
+// class instead of storing a second word alongside every tagged payload.
+// Both signed Ruby integers and field offsets retain their full width.
+priv fn emit_visitor_cells(mut out: str, classes: u64) {
+    out.push("@derive(Copy, Eq)\npriv enum Cell { Nil, Int(i64), Bool(bool), Text(u64), Array(u64), Dict(u64), Miss")
+    for c in 0..classes { out.push(", Object$c(u64)") }
+    out.push(" }\n\n@inline\npriv fn object_offset(x: Cell) -> Option<u64> {\n    match x {\n")
+    for c in 0..classes { out.push("        .Object$c(pos) => .Some(pos),\n") }
+    out.push("        _ => .None,\n    }\n}\n")
+}
+
 priv const VISITOR_SUPPORT: str = """
-@derive(Copy, Eq)
-priv enum Cell { Nil, Int(i64), Bool(bool), Text(u64), Array(u64), Dict(u64), Object(u64, u64) }
 
 // Most lexical frames have one binding. Keep it inline, borrowing the
 // immutable text handle, and allocate a map only on a second distinct key.
 @derive(Copy)
 priv struct Frame { key: u64 = std.u64.MAX, value: Cell = .Nil, extra: u64 = std.u64.MAX }
+
+// Non-frame storage lives for the program. A published dictionary pins its
+// prefix; later invocations can still reuse everything above that prefix.
+@inline
+priv fn retain_frame(mut h: Heap, value: Cell) {
+    if FRAME_ARENA && value is .Dict(i) { h.retained_frames = std.num.max(h.retained_frames, i + 1) }
+}
+
+// Only a younger handle or a new overflow map can make a dictionary
+// depend on later storage. Log these writes by dictionary count, not call
+// depth: even an unmarked helper can publish its caller's argument.
+@derive(Copy)
+priv struct FrameWrite { frames: u64, overflow: u64, sink: u64 }
+
+priv fn frame_write(mut h: Heap, sink: u64) {
+    let frames = h.dicts.len()
+    if !h.frame_writes.is_empty() {
+        let last = h.frame_writes.len() - 1
+        let previous = h.frame_writes[last]
+        if previous.frames == frames {
+            if sink < previous.sink { h.frame_writes[last].sink = sink }
+            return
+        }
+    }
+    h.frame_writes.push(FrameWrite { frames, overflow: h.overflow.len(), sink })
+}
+
+priv fn rewind_writes(mut h: Heap, mark: u64) -> bool {
+    let overflow = h.overflow.len()
+    while !h.frame_writes.is_empty() {
+        let write = h.frame_writes[h.frame_writes.len() - 1]
+        if write.frames <= mark { break }
+        // Local sinks cannot outlive an enclosing rewind either. If an
+        // older sink blocks us, keep its earlier overflow snapshot intact.
+        if write.sink < mark { return false }
+        overflow = write.overflow
+        let _ = h.frame_writes.try_pop()
+    }
+    h.overflow.truncate(overflow)
+    true
+}
+
+@inline
+priv fn leave_frames(mut h: Heap, mark: u64, result: Cell) -> Cell {
+    if h.dicts.len() == mark || h.retained_frames > mark { return result }
+    if result is .Dict(i) && i >= mark { return result }
+    if !h.frame_writes.is_empty() && !rewind_writes(mut h, mark) { return result }
+    h.dicts.truncate(mark)
+    result
+}
 
 @inline
 priv fn number(x: Cell) -> i64 {
@@ -26,8 +82,27 @@ priv fn text_id(x: Cell) -> u64 {
 
 @inline
 priv fn base(x: Cell) -> u64 {
-    let .Object(_, offset) = x else { assert false; return 0 }
+    let .Some(offset) = object_offset(x) else { assert false; return 0 }
     offset
+}
+
+// Object offsets never move or repeat in a stable heap. Index by offset
+// instead of duplicating keys in a hash table. Sparse gaps need only empty
+// page descriptors; a cached Ruby nil is distinct from a cache miss.
+priv const PAGE_SIZE: u64 = 64
+
+@inline
+priv fn cached_cell(pages: Vec<Vec<Cell>>, offset: u64) -> Cell {
+    let page = offset / PAGE_SIZE
+    if page >= pages.len() || pages[page].is_empty() { return .Miss }
+    pages[page][offset % PAGE_SIZE]
+}
+
+priv fn cache_cell(mut pages: Vec<Vec<Cell>>, offset: u64, value: Cell) {
+    let page = offset / PAGE_SIZE
+    while pages.len() <= page { pages.push([]) }
+    if pages[page].is_empty() { pages[page] = Vec.filled(PAGE_SIZE, Cell.Miss) }
+    pages[page][offset % PAGE_SIZE] = value
 }
 
 @inline
@@ -47,6 +122,7 @@ priv fn save_array(mut h: Heap, move items: Vec<Cell>) -> Cell {
 
 priv fn push_item(mut h: Heap, a: Cell, item: Cell) -> Cell {
     let .Array(i) = a else { assert false; return .Nil }
+    retain_frame(mut h, item)
     h.arrays[i].push(item)
     a
 }
@@ -98,12 +174,14 @@ priv fn cell_write(mut h: Heap, a: Cell, index: Cell, value: Cell) {
         .Dict(i) => {
             let key = text_id(index)
             let frame = h.dicts[i]
+            if FRAME_ARENA && value is .Dict(j) && j > i { frame_write(mut h, i) }
             if frame.key == std.u64.MAX || frame.key == key || h.texts[frame.key] == h.texts[key] {
                 h.dicts[i].key = key
                 h.dicts[i].value = value
                 return
             }
             if frame.extra == std.u64.MAX {
+                if FRAME_ARENA { frame_write(mut h, i) }
                 h.dicts[i].extra = h.overflow.len()
                 h.overflow.push(Map.new())
             }
@@ -113,6 +191,7 @@ priv fn cell_write(mut h: Heap, a: Cell, index: Cell, value: Cell) {
             let n = number(index)
             let pos = if n < 0 { h.arrays[i].len() - n.unsigned_abs() } else { n.to_u64() }
             while h.arrays[i].len() <= pos { h.arrays[i].push(Cell.Nil) }
+            retain_frame(mut h, value)
             h.arrays[i][pos] = value
         },
         _ => assert false,

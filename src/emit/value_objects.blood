@@ -67,3 +67,290 @@ priv fn value_classes(p: Program, types: Vec<Type>) -> Vec<bool> {
     for f in p.functions { output_identities(mut values, types, f.statements) }
     values
 }
+
+// Unlike immutable values, these instances have one owner. A field method
+// borrows that owner's actual storage, never a copy of a mutable instance.
+// Other sites of the same class can still publish ordinary pool indices.
+priv struct StackObjects {
+    instances: Set<u64> = Set.new()
+    constructors: Map<u64, u64> = Map.new()
+    methods: Set<u64> = Set.new()
+}
+
+priv fn instance_field(ty: Type) -> bool {
+    value_field(ty) || ty is .Text | .MaybeText
+}
+
+// Such a method needs no access to the object pool while its receiver is
+// borrowed. In particular it cannot pass self on, return it or allocate
+// another instance. Do not infer this from a method's name or return type.
+priv fn field_expression(p: Program, types: Vec<Type>, receiver: u64, id: u64) -> bool {
+    if !instance_field(types[id]) { return false }
+    match p.nodes[id].expr {
+        .Integer(_) | .Boolean(_) | .Float(_) | .Text(_) | .Nil => true,
+        .Read(slot) => instance_field(types[slot]),
+        .Field(slot, _) => slot == receiver,
+        .SetField(slot, _, rhs) => slot == receiver && field_expression(p, types, receiver, rhs),
+        .Binary(_, a, b) | .Logical(_, a, b) =>
+            field_expression(p, types, receiver, a) && field_expression(p, types, receiver, b),
+        .Not(a) | .IsNil(a) => field_expression(p, types, receiver, a),
+        .Branch(cond, yes, no) => field_expression(p, types, receiver, cond) &&
+            field_expression(p, types, receiver, yes) && field_expression(p, types, receiver, no),
+        _ => false,
+    }
+}
+
+priv fn field_method(p: Program, types: Vec<Type>, f: Function) -> bool {
+    let receiver = f.params[0]
+    for i in 1..f.params.len() { if !instance_field(types[f.params[i]]) { return false } }
+    for stmt in f.statements {
+        match stmt {
+            .Bind(id) | .Evaluate(id) | .If(id, _) | .Store(_, id) => {
+                if !field_expression(p, types, receiver, id) { return false }
+            },
+            .Else | .EndIf => {},
+            _ => return false,
+        }
+    }
+    field_expression(p, types, receiver, f.body)
+}
+
+// Only terminal New can transfer an initialized instance out of a
+// constructor. Early materialization can already have published self.
+priv fn terminal_constructor(p: Program, c: u64) -> bool {
+    let layout = p.classes[c]
+    if layout.singleton { return false }
+    if layout.record { return true }
+    let .Some(f) = layout.constructor else { return false }
+    if !(p.nodes[p.functions[f].body].expr is .New(_, _)) { return false }
+    for stmt in p.functions[f].statements { if stmt is .Exit(_) { return false } }
+    true
+}
+
+priv fn stack_layout(p: Program, types: Vec<Type>, c: u64) -> bool {
+    for field in p.classes[c].fields { if !instance_field(types[field]) { return false } }
+    terminal_constructor(p, c)
+}
+
+// An accessor may read or overwrite a reference field, but must never
+// expose the receiver itself. Its argument is checked separately as a
+// publication, so the field cannot contain an alias of a local temporary.
+priv fn pool_accessor(p: Program, f: Function) -> bool {
+    if !f.statements.is_empty() { return false }
+    match p.nodes[f.body].expr {
+        .Field(slot, _) => slot == f.params[0],
+        .SetField(slot, _, rhs) => slot == f.params[0] && f.params.len() == 2 && reads_slot(p, rhs, f.params[1]),
+        _ => false,
+    }
+}
+
+priv struct ObjectUses {
+    layouts: Set<u64> = Set.new()
+    field_methods: Set<u64> = Set.new()
+    candidates: Set<u64> = Set.new()
+    escapes: Set<u64> = Set.new()
+    stores: Vec<(u64, u64)> = []
+    borrows: Vec<(u64, u64)> = []
+    pooled: bool = false
+    sources: Map<u64, u64> = Map.new()
+    aliases: Vec<(u64, u64)> = []
+}
+
+priv fn ObjectUses.fresh(s: ObjectUses, p: Program, types: Vec<Type>, id: u64) -> bool {
+    let .Object(c) = types[id] else { return false }
+    if !s.layouts.contains(c) { return false }
+    match p.nodes[id].expr {
+        .New(_, _) => p.classes[c].record,
+        .Call(f, _) => p.classes[c].constructor == .Some(f),
+        _ => false,
+    }
+}
+
+// Each assignment adds a directed edge, including conditional stores and
+// backedges. Publishing the destination can publish any source, but a
+// later assignment from an old node does not publish the old destination.
+priv fn ObjectUses.alias(mut s: ObjectUses, p: Program, types: Vec<Type>, dst: u64, value: u64) {
+    let .Read(src) = p.nodes[value].expr else { return }
+    let .Some(c) = object_class(types[src]) else { return }
+    if !s.layouts.contains(c) { return }
+    let next = s.sources.lookup(dst) ?? std.u64.MAX
+    s.sources.insert(dst, s.aliases.len())
+    s.aliases.push((src, next))
+}
+
+priv fn ObjectUses.close_aliases(mut s: ObjectUses) {
+    let work: Vec<u64> = []
+    for dst in s.sources.keys_view() { if s.escapes.contains(dst) { work.push(dst) } }
+    while work.try_pop() is .Some(dst) {
+        let edge = s.sources.lookup(dst) ?? std.u64.MAX
+        while edge != std.u64.MAX {
+            let (src, next) = s.aliases[edge]
+            if s.escapes.insert(src) { work.push(src) }
+            edge = next
+        }
+    }
+}
+
+// Check every parent, not just one occurrence of a shared expression ID.
+priv fn ObjectUses.escape(mut s: ObjectUses, p: Program, types: Vec<Type>, id: u64) {
+    if p.nodes[id].expr is .Read(slot) {
+        if object_class(types[slot]).is_some() { let _ = s.escapes.insert(slot) }
+    } else if types[id] is .Object(_) { let _ = s.escapes.insert(id) }
+}
+
+priv fn ObjectUses.statements(mut s: ObjectUses, p: Program, types: Vec<Type>, stmts: Vec<Statement>) {
+    let depth: u64 = 0
+    for stmt in stmts {
+        if s.pooled {
+            // A deferred release must enclose every possible alias use,
+            // including bindings lifted out of a loop or conditional.
+            if stmt is .If(_, _) | .While(_, _) { depth += 1 }
+            if stmt is .EndIf | .EndLoop { depth -= 1 }
+            if stmt is .Bind(id) && types[id] is .InputFile | .OutputFile { depth += 1 }
+            if stmt is .Evaluate(id) && p.nodes[id].expr is .Builtin("file_close", _) { depth -= 1 }
+        }
+        match stmt {
+            .Bind(id) => {
+                if depth == 0 && s.fresh(p, types, id) { let _ = s.candidates.insert(id) }
+                else if s.pooled { s.alias(p, types, id, id) }
+                else { s.escape(p, types, id) }
+            },
+            .Store(slot, value) => {
+                if s.pooled { s.alias(p, types, slot, value); continue }
+                // All definitions, including loop backedges, must use the
+                // same representation. Nullable, lifted locals stay handles.
+                if types[slot] is .Object(_) && types[slot] == types[value] && s.fresh(p, types, value) {
+                    s.stores.push((slot, value))
+                } else {
+                    if types[slot] is .Object(_) { s.escapes.insert(slot) }
+                    s.escape(p, types, value)
+                }
+            },
+            .Evaluate(id) | .Print(.Some(id)) | .PrintRaw(id) | .Debug(id) | .Putc(id) | .Exit(.Some(id)) |
+            .While(id, _) | .If(id, _) | .Raise(id) | .Push(_, id) => s.escape(p, types, id),
+            .Write(_, index, _, value) => {
+                s.escape(p, types, index)
+                s.escape(p, types, value)
+            },
+            .Exit(.None) | .Print(.None) | .EndLoop | .EndIf | .Else | .Next | .Break => {},
+        }
+    }
+}
+
+priv fn ObjectUses.expressions(mut s: ObjectUses, p: Program, types: Vec<Type>) {
+    for node in p.nodes {
+        match node.expr {
+            .Send(name, args) => {
+                let receiver = args[0]
+                let f = method_id(p, types, name, args)
+                let borrow = s.field_methods.contains(f)
+                if borrow && p.nodes[receiver].expr is .Read(slot) {
+                    if !s.pooled { s.borrows.push((slot, f)) }
+                } else if borrow && !s.pooled && s.fresh(p, types, receiver) {
+                    s.candidates.insert(receiver)
+                    s.borrows.push((receiver, f))
+                } else { s.escape(p, types, receiver) }
+                for i in 1..args.len() { s.escape(p, types, args[i]) }
+            },
+            .New(_, args) | .Call(_, args) | .Builtin(_, args) | .Template(_, args) | .Array(args) => {
+                for arg in args { s.escape(p, types, arg) }
+            },
+            .Branch(a, b, c) | .MapRange(a, b, _, _, c) => {
+                s.escape(p, types, a)
+                s.escape(p, types, b)
+                s.escape(p, types, c)
+            },
+            .Binary(_, a, b) | .Logical(_, a, b) | .ArgInt(a, b) | .Index(a, b) | .Filled(a, b) | .Generate(a, _, b) => {
+                s.escape(p, types, a)
+                s.escape(p, types, b)
+            },
+            .Arg(a) | .Length(a) | .IsNil(a) | .IsA(a, _) | .Dup(a) | .Not(a) => s.escape(p, types, a),
+            .SetField(slot, _, value) => {
+                s.escapes.insert(slot)
+                s.escape(p, types, value)
+            },
+            .Narrow(slot, _) | .Field(slot, _) => { let _ = s.escapes.insert(slot) },
+            .Param | .Read(_) | .Integer(_) | .Float(_) | .Boolean(_) | .Text(_) | .Nil | .Singleton(_) | .ArgCount | .ArrayConstant(_) => {},
+        }
+    }
+}
+
+// Unlike stack objects, nodes with reference fields keep their ordinary
+// pool identity. Only the lifetime of the fresh handle is shortened.
+priv fn activation_objects(mut arena: Arena, p: Program, types: Vec<Type>, mut passes: Passes) {
+    let uses = ObjectUses { pooled: true }
+    for c in 0..p.classes.len() {
+        let linked = for field in p.classes[c].fields { if object_class(types[field]).is_some() { break true } } else { false }
+        if !linked || !terminal_constructor(p, c) { continue }
+        uses.layouts.insert(c)
+        for f in p.classes[c].methods.values_view() {
+            if pool_accessor(p, p.functions[f]) { uses.field_methods.insert(f) }
+        }
+    }
+    if uses.layouts.is_empty() { return }
+    for f in p.functions {
+        uses.statements(p, types, f.statements)
+        uses.escape(p, types, f.body)
+    }
+    if uses.candidates.is_empty() { return }
+    uses.expressions(p, types)
+    uses.close_aliases()
+    let enabled = passes.opts.arena
+    for id in 0..p.nodes.len() {
+        if !uses.candidates.contains(id) { continue }
+        let .Object(c) = types[id] else { continue }
+        let valid = !uses.escapes.contains(id)
+        if choose_pass(mut passes, p, id, "arena", enabled, valid) { arena.temporaries.insert(id) }
+        if passes.opts.explain {
+            let reason = if valid { "activation-local aliases, release if last in pool" } else { "alias may escape" }
+            passes.report.push("$reason: ${p.classes[c].name}\n")
+        }
+    }
+}
+
+priv fn stack_objects(p: Program, types: Vec<Type>, values: Vec<bool>, mut passes: Passes) -> StackObjects {
+    let stack = StackObjects {}
+    if !passes.opts.values && !passes.opts.explain { return stack }
+    let uses = ObjectUses {}
+    for c in 0..p.classes.len() {
+        if values[c] || !stack_layout(p, types, c) { continue }
+        uses.layouts.insert(c)
+        for f in p.classes[c].methods.values_view() {
+            if field_method(p, types, p.functions[f]) { uses.field_methods.insert(f) }
+        }
+    }
+    if uses.layouts.is_empty() { return stack }
+    uses.statements(p, types, p.main)
+    for f in p.functions {
+        uses.statements(p, types, f.statements)
+        uses.escape(p, types, f.body)
+    }
+    uses.expressions(p, types)
+    let enabled = passes.opts.values
+    for id in 0..p.nodes.len() {
+        if !uses.candidates.contains(id) { continue }
+        let .Object(c) = types[id] else { continue }
+        let valid = !uses.escapes.contains(id)
+        let apply = choose_pass(mut passes, p, id, "values", enabled, valid)
+        if passes.opts.explain {
+            let reason = if valid { "stack object; fresh owner, field-only borrows" } else { "alias, escaping use or unproven receiver call" }
+            passes.report.push("${p.classes[c].name}: $reason\n")
+        }
+        if !apply { continue }
+        stack.instances.insert(id)
+        if p.classes[c].constructor is .Some(f) {
+            stack.constructors.insert(f, c)
+            stack.instances.insert(p.functions[f].body)
+        }
+    }
+    for (slot, value) in uses.stores {
+        if stack.instances.contains(slot) { stack.instances.insert(value) }
+    }
+    for (slot, f) in uses.borrows {
+        if stack.instances.contains(slot) {
+            stack.methods.insert(f)
+            stack.instances.insert(p.functions[f].params[0])
+        }
+    }
+    move stack
+}

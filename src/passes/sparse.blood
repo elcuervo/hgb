@@ -131,6 +131,40 @@ priv fn array_filled(count: u64, value: Option<i64>) -> RArray {
     RArray { size: count }
 }
 
+// Only called after every carried handle has been promoted. Keep one
+// dense allocation, not the shift offset, holes or sparse side table.
+priv fn array_retire(mut arrays: Vec<RArray>, mark: u64, spare: u64) {
+    let best = spare
+    let length = arrays[spare].data.len()
+    for i in mark..arrays.len() {
+        let n = if arrays[i].spill.is_empty() { arrays[i].data.len() } else { arrays[i].spill[0].data.len() }
+        if n > length { best = i; length = n }
+    }
+    if best == spare { return }
+    let data = if arrays[best].spill.is_empty() { std.mem.replace(mut arrays[best].data, []) }
+        else { std.mem.replace(mut arrays[best].spill[0].data, []) }
+    arrays[spare] = array_dense(move data)
+}
+
+// Detach the allocation before evaluating the block. Nested generators
+// and arbitrary pool growth then cannot observe a partially built result.
+priv fn generator_data(mut spare: RArray, count: u64, fill: Option<i64>) -> Vec<i64> {
+    if count == 0 { return [] }
+    if spare.data.is_empty() {
+        if fill is .Some(n) { return Vec.filled(count, n) }
+        return Vec.with_capacity(count)
+    }
+    let data = std.mem.replace(mut spare.data, [])
+    if fill is .Some(n) && data.len() == count {
+        data.items.fill(n)
+    } else {
+        data.clear()
+        data.reserve(count)
+        if fill is .Some(n) { for _ in 0..count { data.push(n) } }
+    }
+    move data
+}
+
 priv fn range_length(first: i64, last: i64, exclusive: bool) -> u64 {
     if last < first { return 0 }
     // A range crossing zero can span more than i64.MAX, even before

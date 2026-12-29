@@ -57,7 +57,7 @@ priv fn visitor_immutable(stmts: Vec<Statement>) -> bool {
 
 // Heap reads in a recursive expression are stable only when no operation
 // in this closed program writes existing storage. Allocation in the caller
-// is harmless: handles are never reused. Only cache a recursive expression
+// is harmless: object offsets are never reused. Only cache a recursive expression
 // over self and one object, with no calls except readers and itself.
 priv fn stable_heap(p: Program) -> bool {
     if !visitor_immutable(p.main) { return false }
@@ -88,13 +88,94 @@ priv fn visitor_pure(p: Program, f: u64, id: u64, mut recursive: bool) -> bool {
     }
 }
 
+// A helper can return a fresh dictionary to a caller that only consumes it.
+// Give that caller a mark too. Propagate through all possible tagged callees,
+// including cycles, without assuming any particular dispatch at run time.
+priv struct VisitorFrames {
+    callers: Vec<Vec<u64>> = []
+    allocates: Vec<bool>
+}
+
+priv fn VisitorFrames.expr(mut r: VisitorFrames, p: Program, f: u64, id: u64) {
+    if r.allocates[f] { return }
+    match p.nodes[id].expr {
+        .Builtin("hash", _) => r.allocates[f] = true,
+        .Call(target, args) => {
+            r.callers[target].push(f)
+            for arg in args { r.expr(p, f, arg) }
+        },
+        .Send(name, args) | .Builtin(name, args) => {
+            if p.nodes[id].expr is .Send(_, _) || core_method(name) {
+                for c in p.classes {
+                    if c.methods.lookup(name) is .Some(target) && p.functions[target].params.len() == args.len() {
+                        r.callers[target].push(f)
+                    }
+                }
+            }
+            for arg in args { r.expr(p, f, arg) }
+        },
+        .Array(args) | .New(_, args) | .Template(_, args) => {
+            for arg in args { r.expr(p, f, arg) }
+        },
+        .IsA(a, _) | .IsNil(a) | .Not(a) | .Length(a) | .SetField(_, _, a) => r.expr(p, f, a),
+        .Binary(_, a, b) | .Logical(_, a, b) | .Index(a, b) | .Generate(a, _, b) => {
+            r.expr(p, f, a)
+            r.expr(p, f, b)
+        },
+        .Branch(c, a, b) => { r.expr(p, f, c); r.expr(p, f, a); r.expr(p, f, b) },
+        _ => {},
+    }
+}
+
+priv fn visitor_frames(p: Program, mut passes: Passes) -> Vec<bool> {
+    let r = VisitorFrames { allocates: Vec.filled(p.functions.len(), false) }
+    let enabled = passes.opts.arena
+    if !enabled && !passes.opts.explain { return move r.allocates }
+    let hashes = for node in p.nodes { if node.expr is .Builtin("hash", _) { break true } } else { false }
+    if !hashes { return move r.allocates }
+    for _ in p.functions { r.callers.push([]) }
+    let pending: Vec<u64> = []
+    for i in 0..p.functions.len() {
+        let f = p.functions[i]
+        for stmt in f.statements {
+            match stmt {
+                .Bind(id) | .Store(_, id) | .Evaluate(id) | .If(id, _) | .While(id, _) | .Exit(.Some(id)) |
+                .Push(_, id) | .Print(.Some(id)) | .Debug(id) => r.expr(p, i, id),
+                .Write(_, key, _, value) => { r.expr(p, i, key); r.expr(p, i, value) },
+                _ => {},
+            }
+        }
+        r.expr(p, i, f.body)
+        if r.allocates[i] { pending.push(i) }
+    }
+    while pending.try_pop() is .Some(target) {
+        for caller in r.callers[target] {
+            if !r.allocates[caller] { r.allocates[caller] = true; pending.push(caller) }
+        }
+    }
+    for i in 0..p.functions.len() {
+        if !r.allocates[i] { continue }
+        let f = p.functions[i]
+        r.allocates[i] = choose_pass(mut passes, p, f.body, "arena", enabled, true)
+        if passes.opts.explain { passes.report.push("${f.name}: rewind unretained visitor frames on return\n") }
+    }
+    move r.allocates
+}
+
 priv struct Visitor {
     out: str = "namespace program\n\n"
     offsets: Vec<u64>
     io: bool = false
+    rewind: bool = false
 }
 
 priv fn Visitor.line(mut s: Visitor, text: str) { s.out.push(text); s.out.push("\n") }
+
+priv fn Visitor.result(mut s: Visitor, value: str, early: bool) {
+    let prefix = if early { "return " } else { "" }
+    if s.rewind { s.line("${prefix}leave_frames(mut h, mark, $value)") }
+    else { s.line("$prefix$value") }
+}
 
 priv fn Visitor.call(s: Visitor, f: u64, args: Vec<u64>) -> str {
     let call = "method$f(mut h"
@@ -135,16 +216,20 @@ priv fn Visitor.expr(mut s: Visitor, p: Program, id: u64) {
         .Field(slot, field) => s.line("${binding}h.fields[base(v$slot) + ${s.offsets[field]}]"),
         .SetField(slot, field, value) => {
             s.expr(p, value)
+            s.line("retain_frame(mut h, t$value)")
             s.line("h.fields[base(v$slot) + ${s.offsets[field]}] = t$value")
             s.line("${binding}t$value")
         },
         .New(c, args) => {
             s.args(p, args)
-            s.line("${binding}Cell.Object($c, h.fields.len())")
+            s.line("${binding}Cell.Object$c(h.fields.len())")
             if args.is_empty() { s.line("h.fields.push(Cell.Nil)") }
             for field in p.classes[c].fields {
                 for i in 0..args.len() {
-                    if new_field(p, c, i, args[i]) == field { s.line("h.fields.push(t${args[i]})"); break }
+                    if new_field(p, c, i, args[i]) == field {
+                        s.line("retain_frame(mut h, t${args[i]})\nh.fields.push(t${args[i]})")
+                        break
+                    }
                 }
             }
         },
@@ -155,7 +240,7 @@ priv fn Visitor.expr(mut s: Visitor, p: Program, id: u64) {
         },
         .IsA(arg, ty) => {
             s.expr(p, arg)
-            let pattern = match ty { .Object(c) => ".Object($c, _)", .Int => ".Int(_)", .Text => ".Text(_)", .Array => ".Array(_)", _ => { assert false; "" } }
+            let pattern = match ty { .Object(c) => ".Object$c(_)", .Int => ".Int(_)", .Text => ".Text(_)", .Array => ".Array(_)", _ => { assert false; "" } }
             s.line("${binding}Cell.Bool(t$arg is $pattern)")
         },
         .IsNil(arg) => { s.expr(p, arg); s.line("${binding}Cell.Bool(t$arg is .Nil)") },
@@ -196,7 +281,7 @@ priv fn Visitor.expr(mut s: Visitor, p: Program, id: u64) {
         .Array(items) => {
             s.args(p, items)
             s.line("let items$id: Vec<Cell> = []")
-            for item in items { s.line("items$id.push(t$item)") }
+            for item in items { s.line("retain_frame(mut h, t$item)\nitems$id.push(t$item)") }
             s.line("${binding}save_array(mut h, move items$id)")
         },
         .Generate(n, index, value) => {
@@ -204,7 +289,7 @@ priv fn Visitor.expr(mut s: Visitor, p: Program, id: u64) {
             s.line("assert number(t$n) >= 0\nlet items$id: Vec<Cell> = []\nfor i$id in 0..number(t$n).to_u64() {")
             s.line("let v$index = Cell.Int(i$id.to_i64())")
             s.expr(p, value)
-            s.line("items$id.push(t$value)\n}\n${binding}save_array(mut h, move items$id)")
+            s.line("retain_frame(mut h, t$value)\nitems$id.push(t$value)\n}\n${binding}save_array(mut h, move items$id)")
         },
         .Builtin("hash", args) => {
             s.line("${binding}Cell.Dict(h.dicts.len())\nh.dicts.push(Frame {})")
@@ -226,8 +311,8 @@ priv fn Visitor.expr(mut s: Visitor, p: Program, id: u64) {
                     let .Some(f) = p.classes[c].methods.lookup(name) else { continue }
                     if p.functions[f].params.len() != args.len() { continue }
                     if p.functions[f].statements.is_empty() && p.nodes[p.functions[f].body].expr is .Field(_, field) {
-                        s.line(".Object($c, pos) => h.fields[pos + ${s.offsets[field]}],")
-                    } else { s.line(".Object($c, _) => ${s.call(f, args)},") }
+                        s.line(".Object$c(pos) => h.fields[pos + ${s.offsets[field]}],")
+                    } else { s.line(".Object$c(_) => ${s.call(f, args)},") }
                 }
                 s.line("_ => { assert false; Cell.Nil },\n}")
                 if writer { s.line("${binding}t${args[1]}") }
@@ -267,8 +352,8 @@ priv fn Visitor.statements(mut s: Visitor, p: Program, stmts: Vec<Statement>) {
             },
             .Else => s.line("} else {"), .EndIf | .EndLoop => s.line("}"),
             .Break => s.line("break"), .Next => s.line("continue"),
-            .Exit(.None) => s.line("return Cell.Nil"),
-            .Exit(.Some(id)) => { s.expr(p, id); s.line("return t$id") },
+            .Exit(.None) => s.result("Cell.Nil", true),
+            .Exit(.Some(id)) => { s.expr(p, id); s.result("t$id", true) },
             .Push(slot, value) => { s.expr(p, value); s.line("let _ = push_item(mut h, v$slot, t$value)") },
             .Write(slot, index, .None, value) => {
                 s.expr(p, index); s.expr(p, value)
@@ -292,12 +377,14 @@ priv fn visitor_code(p: Program, opts: PassOptions) -> Emitter {
     for layout in p.classes {
         for i in 0..layout.fields.len() { s.offsets[layout.fields[i]] = i }
     }
-    s.line(BUFFER_SUPPORT)
+    emit_buffers(mut s.out, false)
     s.line(INSPECT_TEXT_SUPPORT)
     s.line(ARG_INT_SUPPORT)
     s.line(SHIFT_SUPPORT)
+    emit_visitor_cells(mut s.out, p.classes.len())
     s.line(VISITOR_SUPPORT)
     s.line("priv struct Heap {\nfields: Vec<Cell> = []\ntexts: Vec<str> = []\narrays: Vec<Vec<Cell>> = []\ndicts: Vec<Frame> = []\noverflow: Vec<Map<str, Cell>> = []")
+    s.line("retained_frames: u64 = 0\nframe_writes: Vec<FrameWrite> = []")
     let stable = stable_heap(p)
     for i in 0..p.functions.len() {
         let f = p.functions[i]
@@ -307,9 +394,11 @@ priv fn visitor_code(p: Program, opts: PassOptions) -> Emitter {
         if !visitor_pure(p, i, f.body, mut recursive) || !recursive { continue }
         cache[i] = choose_pass(mut passes, p, f.body, "recursion", opts.recursion, true)
         if opts.explain { passes.report.push("immutable recursive visitor; key by receiver and argument identity\n") }
-        if cache[i] { s.line("cache$i: Map<u64, Cell> = Map.new()\nowner$i: Cell = .Nil") }
+        if cache[i] { s.line("cache$i: Vec<Vec<Cell>> = []\nowner$i: Cell = .Nil") }
     }
     s.line("}")
+    let frames = visitor_frames(p, mut passes)
+    s.line("priv const FRAME_ARENA: bool = ${frames.contains(true)}")
     let effects = if s.io { " needs { std.sys.Stdio } fails { std.sys.IoError }" } else { "" }
     for i in 0..p.functions.len() {
         let f = p.functions[i]
@@ -320,16 +409,21 @@ priv fn visitor_code(p: Program, opts: PassOptions) -> Emitter {
         if cache[i] {
             let receiver = f.params[0]
             let arg = f.params[1]
-            s.line("if h.owner$i != v$receiver { h.cache$i = Map.new(); h.owner$i = v$receiver }")
-            s.line("if v$arg is .Object(_, key) && h.cache$i.lookup(key) is .Some(hit) { return hit }")
+            s.line("if h.owner$i != v$receiver { retain_frame(mut h, v$receiver); h.cache$i.clear(); h.owner$i = v$receiver }")
+            s.line("let key = object_offset(v$arg)")
+            s.line("if key is .Some(pos) { let hit = cached_cell(h.cache$i, pos); if hit != .Miss { return hit } }")
         }
+        s.rewind = frames[i]
+        if s.rewind { s.line("let mark = h.dicts.len()") }
         s.statements(p, f.statements)
         s.expr(p, f.body)
         if cache[i] {
-            s.line("if h.owner$i == v${f.params[0]} && v${f.params[1]} is .Object(_, pos) { h.cache$i.insert(pos, t${f.body}) }")
+            s.line("if h.owner$i == v${f.params[0]} && key is .Some(pos) { retain_frame(mut h, t${f.body}); cache_cell(mut h.cache$i, pos, t${f.body}) }")
         }
-        s.line("t${f.body}\n}")
+        s.result("t${f.body}", false)
+        s.line("}")
     }
+    s.rewind = false
     s.line("pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\nlet h = Heap {}")
     s.statements(p, p.main)
     s.line("}")

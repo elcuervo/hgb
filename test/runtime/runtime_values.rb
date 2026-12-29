@@ -123,6 +123,122 @@ Dir.mktmpdir do |dir|
     puts(false && (1 / 0), true || (1 / 0))
   RUBY
 
+  # Revisit the same call sites as the method tables change. In particular,
+  # a miss for initialize or for method_defined? must not outlive a definition.
+  compare.call <<~'RUBY'
+    class Parent
+      def self.price
+        90
+      end
+    end
+    class Product < Parent; end
+    def build
+      Product.new
+    end
+    def priced
+      Product.method_defined?(:price)
+    end
+    def read(item)
+      item.price
+    end
+    first = build
+    puts priced
+    puts read(Product)
+    class Parent
+      def initialize
+        @price = 40
+      end
+      attr_reader :price
+    end
+    second = build
+    puts priced
+    puts(read(first) == nil, read(second), read(Product))
+    class Product
+      alias_method :original, :price
+      def price
+        super() + 2
+      end
+    end
+    puts(read(second), second.original)
+    class Parent
+      def price
+        80
+      end
+    end
+    puts(read(second), second.original)
+    class Product
+      undef :price
+    end
+    puts priced
+    class Product
+      alias_method :price, :original
+    end
+    puts(priced, read(second))
+  RUBY
+
+  compare.call <<~'RUBY'
+    module Initial
+      def amount
+        1
+      end
+    end
+    class Source
+      include Initial
+      extend Initial
+    end
+    class View
+      def self.read(item)
+        item.amount
+      end
+    end
+    module Override
+      def amount
+        2
+      end
+      def self.included(base)
+        puts View.read(base.new)
+      end
+      def self.extended(base)
+        puts View.read(base)
+      end
+    end
+    item = Source.new
+    puts(View.read(item), View.read(Source))
+    class Source
+      include Override
+      extend Override
+    end
+    puts(View.read(item), View.read(Source))
+    module Override
+      def amount
+        3
+      end
+    end
+    puts(View.read(item), View.read(Source))
+  RUBY
+
+  # Argument evaluation can replace a method already found on the receiver.
+  compare.call <<~'RUBY'
+    class Order
+      def total(n)
+        n + 1
+      end
+      def quantity(change)
+        if change
+          def total(n)
+            n * 3
+          end
+        end
+        4
+      end
+    end
+    def quote(order, change)
+      order.total(order.quantity(change))
+    end
+    order = Order.new
+    puts(quote(order, false), quote(order, true), quote(order, false))
+  RUBY
+
   compare.call <<~'RUBY'
     def update(values, passes)
       total = 0

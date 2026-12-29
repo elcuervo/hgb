@@ -1,0 +1,35 @@
+namespace hgb
+
+test "hot methods rebind locals without overwriting old values or evaluating skipped returns" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let session = hirb_session()?
+        let slot = session.vm.bodies.len()
+        let _ = hirb_eval(mut session, [
+            "def weighted(x, y)", "  old = x", "  x += y", "  return -x if y < 0",
+            "  return old / y if y > 1", "  x * old", "end",
+        ])?
+        for _ in 0..METHOD_WARMUP { assert hirb_eval(mut session, ["weighted(7, 0)"])? == "49" }
+        assert session.vm.bodies[slot].hot is .Some(_)
+        assert hirb_eval(mut session, ["weighted(7, -2)"])? == "-5"
+        assert hirb_eval(mut session, ["weighted(7, 3)"])? == "2"
+        assert hirb_eval(mut session, ["weighted(-3, 1)"])? == "6"
+    }
+}
+
+test "register methods reject keywords and preserve the call limit and trap frames" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+        let session = hirb_session()?
+        let slot = session.vm.bodies.len()
+        let _ = hirb_eval(mut session, ["def divide(n)", "  42 / n", "end", "def outer(n)", "  divide(n)", "end"])?
+        for _ in 0..METHOD_WARMUP { assert hirb_eval(mut session, ["divide(7)"])? == "6" }
+        assert session.vm.bodies[slot].hot is .Some(_)
+        assert hirb_eval(mut session, ["divide(n: 7)"])? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("wrong number of arguments")
+        assert hirb_eval(mut session, ["outer(0)"])? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("(hirb):2:6: division by zero\n  from (hirb):5\n  from (hirb):1")
+        session.vm.stack = Vec.filled(127, RubyFrame { file: 0, line: 1 })
+        assert hirb_eval(mut session, ["outer(6)"])? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Ruby call depth exceeded")
+        assert hirb_eval(mut session, ["divide(6)"])? == "7"
+    }
+}

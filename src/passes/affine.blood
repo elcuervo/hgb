@@ -7,9 +7,8 @@ priv struct AffineLoop {
     bound: u64
     ascending: bool
     inclusive: bool
-    factor: i64
-    offset: i64
-    modulus: i64
+    map: AffineMap
+    index_limit: i64
 }
 
 // Split either spelling of a commutative operation with a literal operand.
@@ -19,7 +18,8 @@ priv fn affine_literal(p: Program, lhs: u64, rhs: u64) -> Option<(u64, i64)> {
     .None
 }
 
-// The only writes must be an independent unit step and x = (k*x+c) % m.
+// The only writes must be a unit step and x = (k*x+c) % m, where c
+// is constant or the counter (read either before or after the step).
 // Normalize the test into the direction of the step, including `until` and
 // reversed comparisons. The bound is read once, never evaluated speculatively.
 priv fn affine_loop(p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64) -> Option<AffineLoop> {
@@ -34,17 +34,26 @@ priv fn affine_loop(p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64
     let .Binary(.Mod, expr, divisor) = p.nodes[update].expr else { return .None }
     let .Integer(modulus) = p.nodes[divisor].expr else { return .None }
     if modulus <= 0 { return .None }
+    let indexed = false
     let (product, offset) = if p.nodes[expr].expr is .Binary(.Plus, left, right) {
-        let .Some(pair) = affine_literal(p, left, right) else { return .None }
-        pair
+        if reads_slot(p, left, counter) { indexed = true; (right, 0i64) }
+        else if reads_slot(p, right, counter) { indexed = true; (left, 0i64) }
+        else {
+            let .Some(pair) = affine_literal(p, left, right) else { return .None }
+            pair
+        }
     } else { (expr, 0i64) }
-    let .Binary(.Star, left, right) = p.nodes[product].expr else { return .None }
-    let .Some((old, factor)) = affine_literal(p, left, right) else { return .None }
-    if !reads_slot(p, old, state) { return .None }
-    // The first update is checked in source order. All later inputs are in
-    // [0,m), so proving the largest multiply and add also proves every prefix.
+    let factor = if indexed && reads_slot(p, product, state) { 1i64 } else {
+        let .Binary(.Star, left, right) = p.nodes[product].expr else { return .None }
+        let .Some((old, k)) = affine_literal(p, left, right) else { return .None }
+        if !reads_slot(p, old, state) { return .None }
+        k
+    }
+    // After one checked update x is a residue. The product is nonnegative,
+    // so even a negative index cannot underflow. Guard its upper bound below.
     let .Ok(max_product) = try (modulus - 1).checked_mul(factor) else { return .None }
-    if max_product > std.i64.MAX - offset { return .None }
+    let index_limit = std.i64.MAX - max_product
+    if offset > index_limit { return .None }
 
     let reversed = reads_slot(p, rhs, counter)
     if !reversed && !reads_slot(p, lhs, counter) { return .None }
@@ -56,7 +65,9 @@ priv fn affine_loop(p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64
     let .Binary(dir, prev, unit) = p.nodes[step].expr else { return .None }
     if !(p.nodes[unit].expr is .Integer(1)) || !reads_slot(p, prev, counter) { return .None }
     if dir != (if ascending { Operator.Plus } else { Operator.Minus }) { return .None }
-    .Some(AffineLoop { counter, state, bound, ascending, inclusive, factor, offset, modulus })
+    let map = if indexed { indexed_map(factor, modulus, ascending) } else { affine_map(factor, offset, modulus) }
+    if indexed && a == counter { map.offset = map.stride }
+    .Some(AffineLoop { counter, state, bound, ascending, inclusive, map, index_limit })
 }
 
 // Compile f^(2^j) once per bit of the unsigned trip count. An invocation
@@ -64,13 +75,15 @@ priv fn affine_loop(p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64
 priv fn affine_tables(mut e: Emitter) {
     for id in 0..e.affine_maps.len() {
         let f = e.affine_maps[id]
-        let shifted = f.offset != 0
-        let size: u64 = if shifted { 128 } else { 64 }
+        let indexed = f.slope != 0
+        let shifted = indexed || f.offset != 0
+        let size: u64 = if indexed { 256 } else if shifted { 128 } else { 64 }
         e.out.push("\npriv const AFFINE_$id: [u64; $size] = [")
         for bit in 0..64 {
             if bit != 0 { e.out.push(", "); f = affine_square(f) }
             e.out.push("${f.factor}")
             if shifted { e.out.push(", ${f.offset}") }
+            if indexed { e.out.push(", ${f.slope}, ${f.stride}") }
         }
         e.out.push("]\n")
     }
@@ -81,8 +94,21 @@ priv fn select_affine(mut e: Emitter, p: Program, types: Vec<Type>, stmts: Vec<S
     if wide_slot(e.wide, s.state) || wide_slot(e.wide, s.counter) || wide_value(e.wide, s.bound) { return .None }
     let enabled = e.passes.opts.reduction
     let apply = choose_pass(mut e.passes, p, condition, "reduction", enabled, true)
-    if e.passes.opts.explain { e.passes.report.push("modular affine powers, checked first step and bounded residues\n") }
+    if e.passes.opts.explain {
+        e.passes.report.push(if s.map.slope != 0 {
+            "indexed modular affine powers, checked first step and guarded index range\n"
+        } else { "modular affine powers, checked first step and bounded residues\n" })
+    }
     if apply { .Some(s) } else { .None }
+}
+
+priv fn affine_product(name: str, x: str, k: str, modulus: u64) -> str {
+    if modulus <= AFFINE_SMALL_MAX { return "let $name = $x * $k" }
+    """
+    let (_, $name) = std.u64.div_rem_wide(std.u64.mul_wide($x, $k), $modulus) catch {
+        std.DivByZero { .. } | std.Overflow { .. } => { assert false; break },
+    }
+    """
 }
 
 // An inclusive loop also performs the step past the bound, which may
@@ -90,30 +116,40 @@ priv fn select_affine(mut e: Emitter, p: Program, types: Vec<Type>, stmts: Vec<S
 // fits u64 even if it crosses zero and is larger than i64.MAX.
 priv fn affine_tail(mut maps: Vec<AffineMap>, s: AffineLoop) -> str {
     let id = maps.len()
-    let f = affine_map(s.factor, s.offset, s.modulus)
+    let f = s.map
     maps.push(f)
     let past = if !s.inclusive { "" } else if s.ascending { " + 1" } else { " - 1" }
     let (hi, lo) = if s.ascending { ("stop", "v${s.counter}") } else { ("v${s.counter}", "stop") }
-    let stride = if f.offset == 0 { "" } else { " * 2" }
+    let indexed = f.slope != 0
+    let stride = if indexed { " * 4" } else if f.offset == 0 { "" } else { " * 2" }
     let value = "v${s.state}"
-    let add = if f.offset == 0 { "" } else { " + AFFINE_${id}[index + 1]" }
-    let product = if f.modulus <= AFFINE_SMALL_MAX {
-        "let product = $value.to_u64() * factor"
-    } else {
+    let add = if indexed || f.offset != 0 { " + AFFINE_${id}[index + 1]" } else { "" }
+    let product = affine_product("product", "$value.to_u64()", "factor", f.modulus)
+    let result = "(product$add) % ${f.modulus}"
+    let guard = ""
+    let advance = ""
+    if indexed {
+        // The larger endpoint bounds every remaining read, including a
+        // pre-increment. If uncertain, keep executing the checked body.
+        guard = """
+        if v${s.counter} == stop { break }
+        if $hi > ${s.index_limit} { continue }
+        let input = v${s.counter}.rem_floor(${f.modulus}).to_u64()
         """
-        let (_, product) = std.u64.div_rem_wide(std.u64.mul_wide($value.to_u64(), factor), ${f.modulus}) catch {
-            std.DivByZero { .. } | std.Overflow { .. } => { assert false; break },
-        }
-        """
+        advance = affine_product("term", "input", "AFFINE_${id}[index + 2]", f.modulus)
+        advance.push("\ninput = (input + AFFINE_${id}[index + 3]) % ${f.modulus}")
+        result = "($result + term) % ${f.modulus}"
     }
     """
     let stop = t${s.bound}$past
+    $guard
     let remaining = $hi.to_u64().wrapping_sub($lo.to_u64())
     while remaining != 0 {
         let index = remaining.trailing_zeros()$stride
         let factor = AFFINE_${id}[index]
         $product
-        $value = ((product$add) % ${f.modulus}).to_i64()
+        $advance
+        $value = ($result).to_i64()
         remaining = remaining & (remaining - 1)
     }
     v${s.counter} = stop

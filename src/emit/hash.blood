@@ -14,6 +14,95 @@ priv fn entry_value(ty: Type, id: u64) -> str {
 
 priv fn dict_type(ty: Type) -> bool { ty is .Dict | .TextDict | .MixedDict }
 
+// A shape stores values in locals named after the literal key nodes. Only
+// the compiler searches the key list. Bound that search and the stack frame.
+priv fn shape_key(p: Program, slot: u64, key: u64) -> Option<u64> {
+    let .Builtin("hash", args) = p.nodes[slot].expr else { return .None }
+    let .Text(name) = p.nodes[key].expr else { return .None }
+    for i in 0..args.len() / 2 {
+        let field = args[2 * i]
+        if p.nodes[field].expr is .Text(text) && name == text { return .Some(field) }
+    }
+    .None
+}
+
+priv fn shape_bindings(p: Program, stmts: Vec<Statement>, mut candidates: Vec<bool>) {
+    for stmt in stmts {
+        match stmt {
+            .Bind(id) => {
+                let .Builtin("hash", args) = p.nodes[id].expr else { continue }
+                if args.is_empty() || args.len() > 32 { continue }
+                // Repeated keys still evaluate all values. Leave them to the
+                // ordered map rather than dropping a potentially effectful RHS.
+                candidates[id] = for i in 0..args.len() / 2 {
+                    let key = args[i * 2]
+                    if shape_key(p, id, key) != .Some(key) { break false }
+                } else { true }
+            },
+            .Write(slot, key, _, _) => {
+                if candidates[slot] && shape_key(p, slot, key).is_none() { candidates[slot] = false }
+            },
+            _ => {},
+        }
+    }
+}
+
+// Whitelist individual receiver reads, not names. Passing or returning the
+// hash, key enumeration, deletion and dynamic subscripts all expose the map.
+priv fn stable_shapes(p: Program, types: Vec<Type>, mut passes: Passes) -> Set<u64> {
+    let shapes: Set<u64> = Set.new()
+    let candidates = Vec.filled(types.len(), false)
+    shape_bindings(p, p.main, mut candidates)
+    for f in p.functions { shape_bindings(p, f.statements, mut candidates) }
+    let receiver = Vec.filled(types.len(), false)
+    for node in p.nodes {
+        match node.expr {
+            .Index(base, key) => if p.nodes[key].expr is .Text(_) { receiver[base] = true },
+            .Builtin("key?", args) => if args.len() == 2 && p.nodes[args[1]].expr is .Text(_) { receiver[args[0]] = true },
+            .Length(base) => receiver[base] = true,
+            _ => {},
+        }
+    }
+    for id in 0..types.len() {
+        if !receiver[id] && p.nodes[id].expr is .Read(slot) { candidates[slot] = false }
+    }
+    let enabled = passes.opts.local
+    for id in 0..types.len() {
+        if !candidates[id] || passes.facts[id].assigned || !dict_type(types[id]) { continue }
+        if choose_pass(mut passes, p, id, "local", enabled, true) { shapes.insert(id) }
+        if passes.opts.explain { passes.report.push("fixed hash slots, literal keys with no escape or shape change\n") }
+    }
+    move shapes
+}
+
+priv fn shape_value(types: Vec<Type>, slot: u64, value: u64) -> str {
+    match types[slot] {
+        .MixedDict => entry_value(types[value], value),
+        .TextDict => "move t$value",
+        _ => as_int(types, value),
+    }
+}
+
+priv fn emit_shape(mut e: Emitter, p: Program, types: Vec<Type>, slot: u64) {
+    let .Builtin("hash", args) = p.nodes[slot].expr else { assert false; return }
+    for i in 0..args.len() / 2 {
+        let key = args[i * 2]
+        let value = args[i * 2 + 1]
+        emitter_expr(mut e, p, types, value)
+        emitter_line(mut e, "let field$key = ${shape_value(types, slot, value)}")
+    }
+}
+
+priv fn shape_read(p: Program, types: Vec<Type>, slot: u64, key: u64) -> str {
+    let pos = shape_key(p, slot, key)
+    if types[slot] == .MixedDict {
+        return if pos is .Some(field) { "field$field.clone()" } else { "HashEntry.Nil" }
+    }
+    let .Some(field) = pos else { return ".None" }
+    let suffix = if types[slot] == .TextDict { ".clone()" } else { "" }
+    ".Some(field$field$suffix)"
+}
+
 // A key taken from a string array can be borrowed for the entire update
 // if the guard and its two arms are its only consumers.
 priv fn only_count_key(p: Program, slot: u64, guard: u64, hit: u64, read: u64, miss: u64) -> bool {

@@ -1,6 +1,6 @@
 # Benchmarks
 
-- `programs/` — Ruby inputs compiled by hgb: `arrays.rb`, `loop.rb`, `puts.rb`, `dispatch.rb`, `integer.rb`.
+- `programs/` — Ruby inputs compiled by hgb: `arrays.rb`, `loop.rb`, `puts.rb`, `dispatch.rb`, `integer.rb`, `indexed.rb`.
 - `harnesses/` — runners: `spinel.rb` (output coverage and paired benchmarking), `throughput.rb` (native scaling), `rubyspec.rb` (RubySpec differential adapter), `rails_batch.rb` (native batch timing inside a Rails host).
 - `targets.mjs` — WASM/cdylib build, startup, and call measurements.
 
@@ -13,6 +13,22 @@ Rules:
 With Hyperfine 2, a successful paired `spinel.rb` run writes `native.csv` in the output directory, one row per requested program. For both executables it records median launch time (ms), file size (bytes), and median peak resident memory (bytes) from the same 15 timed launches after 3 warmups. Failed pairs prevent export. Hyperfine 1.x still produces timing results without a CSV.
 
 To regenerate the CSV without executing any programs, keep `summary.json`, each case's `hyperfine.json`, and both original binaries together and run `ruby --disable-gems bench/harnesses/spinel.rb --export build/results`.
+
+## Indexed arithmetic
+
+`programs/indexed.rb` takes a step count and a seed. It scales the arithmetic control in [Performance](../docs/performance.md) without baking either input into the executable. Unlike `integer.rb`, it adds the index rather than mixing it in with XOR. Compare a previous and current hgb build with default passes, or disable `reduction` to isolate the rewrite. Keep compilation outside the timer.
+
+```sh
+out=$(mktemp -d)
+file=bench/programs/indexed.rb
+./hgb "$file" --passes reserve,bounds,forward,remainder,recursion,values,local,arena -o "$out/scalar"
+./hgb "$file" -o "$out/jump"
+ruby --disable-gems "$file" 60000000 42 > "$out/ref" || exit 1
+for exe in scalar jump; do
+  "$out/$exe" 60000000 42 > "$out/result" && cmp "$out/ref" "$out/result" || exit 1
+done
+hyperfine -N --warmup 3 --runs 15 "$out/scalar 60000000 42" "$out/jump 60000000 42"
+```
 
 ## Native throughput versus Spinel
 

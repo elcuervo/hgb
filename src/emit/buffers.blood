@@ -1,11 +1,32 @@
 namespace hgb
 
+priv fn emit_buffers(mut out: str, recycle: bool) {
+    out.push("priv const RECYCLE_BUFFERS: bool = $recycle\n")
+    out.push(BUFFER_SUPPORT)
+}
+
 priv const BUFFER_SUPPORT: str = """
 // A handle indexes the shared pool, never the backing storage. setbyte can
 // invalidate UTF-8, so only borrow bytes, even for a non-binary string.
 priv struct Buffer {
     data: std.bytes.Bytes
     binary: bool
+}
+
+// Only programs with a discarded-buffer region reserve slot zero. No Ruby
+// handle refers to it. Nested marks preserve the entire caller-owned prefix.
+priv fn release_buffers(mut buffers: Vec<Buffer>, mark: u64) {
+    if buffers.len() == mark { return }
+    if buffers[mark].data.len() <= 8388608 {
+        let spare = std.mem.take(mut buffers[mark].data)
+        buffers[0].data = move spare
+    }
+    buffers.truncate(mark)
+}
+
+@inline
+priv fn can_reuse_bytes(buffers: Vec<Buffer>, count: i64, size: u64) -> bool {
+    RECYCLE_BUFFERS && count == 1 && size > 0 && buffers[0].data.len() == size
 }
 
 priv fn repeat_bytes(bytes: [u8], count: i64) -> std.bytes.Bytes {
@@ -36,13 +57,24 @@ priv fn repeat_text_value(s: str, count: i64) -> str {
 
 priv fn text_repeat(mut buffers: Vec<Buffer>, s: str, count: i64, binary: bool) -> u64 {
     let id = buffers.len()
-    buffers.push(Buffer { data: repeat_bytes(s, count), binary })
+    let data = if can_reuse_bytes(buffers, count, s.len()) {
+        let spare = std.mem.take(mut buffers[0].data)
+        spare.clear()
+        spare.push_str(s)
+        move spare
+    } else { repeat_bytes(s, count) }
+    buffers.push(Buffer { data: move data, binary })
     id
 }
 
 priv fn buffer_repeat(mut buffers: Vec<Buffer>, src: u64, count: i64, binary: bool) -> u64 {
     let id = buffers.len()
-    let data = repeat_bytes(buffers[src].data, count)
+    let data = if can_reuse_bytes(buffers, count, buffers[src].data.len()) {
+        let spare = std.mem.take(mut buffers[0].data)
+        spare.clear()
+        spare.push_bytes(buffers[src].data)
+        move spare
+    } else { repeat_bytes(buffers[src].data, count) }
     let raw = binary || buffers[src].binary
     buffers.push(Buffer { data: move data, binary: raw })
     id

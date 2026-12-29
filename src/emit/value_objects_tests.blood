@@ -1,0 +1,145 @@
+namespace hgb
+
+test "mutable instances keep a single representation across loop stores and pass limits" {
+    let source = """
+Point = Struct.new(:x)
+point = Point.new(0)
+i = 0
+while i < 3
+  point = Point.new(point.x + i)
+  point.x += 1
+  i += 1
+end
+puts point.x
+"""
+    let checked = compile(source)?
+    let p = checked.program
+    let .Bind(slot) = p.main[0] else { assert false; return }
+    let .Store(dst, rhs) = p.main[3] else { assert false; return }
+    let on = generate(p, checked.types, PassOptions { explain: true, arena: false })
+    assert slot == dst && !on.values[0]
+    assert on.stack.instances.contains(slot) && on.stack.instances.contains(rhs)
+    let .Some(reader) = p.classes[0].methods.lookup("x") else { assert false; return }
+    let .Some(writer) = p.classes[0].methods.lookup("x=") else { assert false; return }
+    assert on.stack.methods.contains(reader) && on.stack.methods.contains(writer)
+    let off = generate(p, checked.types, PassOptions { explain: true, limit: 0, arena: false })
+    assert off.stack.instances.is_empty() && off.stack.methods.is_empty()
+    assert on.passes.decisions == off.passes.decisions
+}
+
+test "escaping sites do not poison other allocations of the same mutable class" {
+    let source = """
+Box = Struct.new(:value)
+def share(box)
+  box
+end
+local = Box.new(1)
+other = Box.new(2)
+alias_of_other = other
+passed = Box.new(3)
+kept = Box.new(4)
+items = [kept]
+local.value = alias_of_other.value + share(passed).value
+puts local.value + items[0].value
+"""
+    let checked = compile(source)?
+    let p = checked.program
+    let plan = generate(p, checked.types, PassOptions {})
+    let .Bind(first) = p.main[0] else { assert false; return }
+    assert plan.stack.instances.contains(first)
+    for i in [1u64, 3u64, 4u64] {
+        let .Bind(slot) = p.main[i] else { assert false; return }
+        assert !plan.stack.instances.contains(slot)
+    }
+}
+
+test "an initializer publishing self cannot return an unpooled instance" {
+    let source = """
+class Saved
+  attr_accessor :n
+  def initialize(n, log)
+    @n = n
+    log << self
+  end
+end
+log = []
+item = Saved.new(1, log)
+item.n = 2
+puts log[0].n
+"""
+    let checked = compile(source)?
+    let plan = generate(checked.program, checked.types, PassOptions {})
+    assert plan.stack.instances.is_empty() && !plan.values[0]
+}
+
+test "only unpublished reference nodes with local receiver aliases are reclaimed" {
+    let source = """
+Link = Struct.new(:n, :tail)
+def update(root, count)
+  scratch = Link.new(-1, nil)
+  a = scratch
+  b = scratch
+  i = 0
+  while i < count
+    a.tail = root
+    a = root
+    i += 1
+  end
+  b.n += 1
+  root.tail = scratch.tail
+  root
+end
+root = Link.new(1, nil)
+result = update(root, 2)
+puts result.tail.n
+"""
+    let checked = compile(source)?
+    let p = checked.program
+    let .Bind(result) = p.main[1] else { assert false; return }
+    let .Call(f, _) = p.nodes[result].expr else { assert false; return }
+    let .Bind(scratch) = p.functions[f].statements[0] else { assert false; return }
+    let on = generate(p, checked.types, PassOptions { explain: true })
+    assert on.arena.temporaries.contains(scratch) && !on.stack.instances.contains(scratch)
+    let off = generate(p, checked.types, PassOptions { explain: true, limit: 0 })
+    assert off.arena.temporaries.is_empty() && on.passes.decisions == off.passes.decisions
+    let disabled = generate(p, checked.types, PassOptions { arena: false })
+    assert disabled.arena.temporaries.is_empty()
+}
+
+test "an alias reaching a nullable store, call argument or return retains the node" {
+    let source = """
+Link = Struct.new(:n, :tail)
+def publish(root, n)
+  head = Link.new(n, nil)
+  copy = head
+  maybe = root.tail
+  maybe = copy if n > 0
+  root.tail = maybe
+  n
+end
+def keep(root, node)
+  root.tail = node
+end
+def send_node(root)
+  head = Link.new(2, root)
+  a = head
+  b = a
+  keep(root, b)
+  0
+end
+def build(root)
+  head = Link.new(3, root)
+  a = head
+  b = root
+  b = a if root.n > 0
+  b
+end
+root = Link.new(1, nil)
+puts publish(root, 1)
+puts send_node(root)
+puts build(root).n
+"""
+    let checked = compile(source)?
+    let plan = generate(checked.program, checked.types, PassOptions {})
+    assert plan.arena.temporaries.is_empty()
+}

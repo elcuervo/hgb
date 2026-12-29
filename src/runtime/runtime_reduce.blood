@@ -4,7 +4,7 @@ namespace hgb
 // iterations only when all operands are stable and every intermediate fits.
 // Otherwise the register loop retains the exact failing operation and line.
 @derive(Copy)
-priv struct LinearTerm { factor: i64 = 1, offset: i64 = 0, modulus: i64 = 0 }
+priv struct LinearTerm { factor: i64 = 1, offset: i64 = 0, modulus: i64 = 0, indexed: bool = false }
 
 priv fn invariant_integer(plan: RubyLoop, id: u64) -> Option<i64> {
     // A nested loop can be re-entered with old temporary values. Only a
@@ -16,7 +16,7 @@ priv fn invariant_integer(plan: RubyLoop, id: u64) -> Option<i64> {
 
 // Walk the data dependencies backwards. Every instruction must be consumed:
 // an unexamined temporary might read an array, mutate an alias or trap.
-priv fn linear_term(plan: RubyLoop, end: u64, reg: u64, source: u64) -> Option<LinearTerm> {
+priv fn linear_term(plan: RubyLoop, end: u64, reg: u64, source: u64, index: Option<u64>) -> Option<LinearTerm> {
     let term = LinearTerm {}
     let id = reg
     let i = end
@@ -28,7 +28,9 @@ priv fn linear_term(plan: RubyLoop, end: u64, reg: u64, source: u64) -> Option<L
         i -= 1
     }
     if i > 1 && plan.code[i - 1].dst == id && plan.code[i - 1].op is .Binary(.Plus, a, b) {
-        if invariant_integer(plan, b) is .Some(n) { term.offset = n; id = a }
+        if index == .Some(b) { term.indexed = true; id = a }
+        else if index == .Some(a) { term.indexed = true; id = b }
+        else if invariant_integer(plan, b) is .Some(n) { term.offset = n; id = a }
         else if invariant_integer(plan, a) is .Some(n) { term.offset = n; id = b }
         else { return .None }
         i -= 1
@@ -68,7 +70,7 @@ priv fn linear_sum(term: LinearTerm, first: i64, count: i64) -> Option<i64> fail
     .Some(cycle.checked_mul(count / term.modulus)?.checked_add(tail)?)
 }
 
-priv fn reduced_value(plan: RubyLoop, state: u64, counter: u64, low: i64, count: i64) -> Option<i64> fails { std.Overflow } {
+priv fn reduced_value(plan: RubyLoop, state: u64, counter: u64, start: i64, count: i64, up: bool) -> Option<i64> fails { std.Overflow } {
     let .Int(x) = plan.values[state] else { return .None }
     let last = plan.code.len() - 2
     if plan.code[last].dst != state { return .None }
@@ -76,14 +78,23 @@ priv fn reduced_value(plan: RubyLoop, state: u64, counter: u64, low: i64, count:
         if last == 1 && invariant_integer(plan, term) is .Some(step) {
             return .Some(x.checked_add(step.checked_mul(count)?)?)
         }
-        let .Some(linear) = linear_term(plan, last, term, counter) else { return .None }
+        let .Some(linear) = linear_term(plan, last, term, counter, .None) else { return .None }
+        let low = if up { start } else { start - (count - 1) }
         let .Some(delta) = linear_sum(linear, low, count)? else { return .None }
         return .Some(x.checked_add(delta)?)
     }
-    let .Some(term) = linear_term(plan, last + 1, state, state) else { return .None }
+    let .Some(term) = linear_term(plan, last + 1, state, state, .Some(counter)) else { return .None }
     if term.modulus == 0 || x < 0 || x >= term.modulus { return .None }
-    let _ = linear_value(term, term.modulus - 1)?
-    .Some(affine_advance(term.factor, term.offset, term.modulus, x, count.to_u64()))
+    let map = if term.indexed {
+        // A nonnegative product cannot underflow when adding a signed index.
+        let high = if up { start + (count - 1) } else { start }
+        let _ = (term.modulus - 1).checked_mul(term.factor)?.checked_add(high)?
+        indexed_map(term.factor, term.modulus, up)
+    } else {
+        let _ = linear_value(term, term.modulus - 1)?
+        affine_map(term.factor, term.offset, term.modulus)
+    }
+    .Some(affine_advance(map, x, start, count.to_u64()))
 }
 
 priv fn reduce_loop(mut plan: RubyLoop) -> Option<u64> {
@@ -107,8 +118,7 @@ priv fn reduce_loop(mut plan: RubyLoop) -> Option<u64> {
     }
     let .Ok(count) = try (if up { stop } else { start }).checked_sub(if up { start } else { stop }) else { return .None }
     if count <= 0 { return .Some(0) }
-    let low = if up { start } else { stop + 1 }
-    let .Ok(.Some(result)) = try reduced_value(plan, state, counter, low, count) else { return .None }
+    let .Ok(.Some(result)) = try reduced_value(plan, state, counter, start, count, up) else { return .None }
     plan.values[state] = .Int(result)
     plan.values[counter] = .Int(stop)
     .Some(count.to_u64())

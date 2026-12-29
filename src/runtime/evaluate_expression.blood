@@ -170,7 +170,7 @@ priv fn ruby_atom(mut vm: RubyVm, mut p: Parser, scope: RubyScope) -> Value need
             }
             return .Nil
         }
-        return ruby_send(mut vm, scope.receiver, name, args, at)?
+        return ruby_send(mut vm, scope.receiver, name, args, at, .None)?
     }
     if at.kind == .Op(.Div) { fail diagnostic(at, "unsupported regexp literal") }
     if token_take(mut p, .Op(.Minus)) && (token_peek(p).kind != .Number || token_peek(p).start != at.end ||
@@ -290,13 +290,13 @@ priv fn ruby_expr(mut vm: RubyVm, mut p: Parser, scope: RubyScope, min: u64) -> 
             // RHS, which may itself mutate the receiver or grow the heap.
             let old: Value = if assign.kind == .Assign { .Nil }
                 else if value is .List(id) && key is .Int(n) { ruby_array_load(vm, id, n) }
-                else { ruby_send(mut vm, value, "[]", [key], index)? }
+                else { ruby_send(mut vm, value, "[]", [key], index, .None)? }
             if assign.kind is .Assign | .Update(_) {
                 p.pos += 1
                 let rhs = ruby_expr(mut vm, mut p, scope, 1)?
                 let item = if assign.kind is .Update(op) { ruby_operation(mut vm, old, rhs, op, assign)? } else { rhs }
                 if value is .List(id) && key is .Int(n) { ruby_array_store(mut vm, id, n, item, index)? }
-                else { let _ = ruby_send(mut vm, value, "[]=", [key, item], index)? }
+                else { let _ = ruby_send(mut vm, value, "[]=", [key, item], index, .None)? }
                 return item
             }
             value = old
@@ -309,20 +309,21 @@ priv fn ruby_expr(mut vm: RubyVm, mut p: Parser, scope: RubyScope, min: u64) -> 
             let .Space(owner) = value else { fail diagnostic(at, "expected module") }
             let method = method_symbol(mut p)?
             let _ = token_expect(mut p, .Close, "expected ')'")?
-            value = .Bool(ruby_lookup(vm, owner, "#", method) is .Some(_))
+            value = .Bool(ruby_dispatch(mut vm, owner, false, method, at).method is .Some(_))
             continue
         }
         if name == "synchronize" && token_take(mut p, .LeftBrace) {
             value = ruby_sync(mut vm, mut p, scope, value, at)?
             continue
         }
-        if value is .Object(id) && ruby_lookup(vm, vm.objects[id].klass, "#", name) is .Some(body) && vm.bodies[body].hidden {
-            fail diagnostic(at, "private method '$name'")
-        }
+        let checked: Option<RubyTarget> = if value is .Object(id) {
+            let klass = vm.objects[id].klass
+            .Some(ruby_visible_target(mut vm, klass, name, at)?)
+        } else { .None }
         let args = if token_take(mut p, .Open) { ruby_values(mut vm, mut p, scope, .Close)? }
             else if token_peek(p).kind is .Constant | .ArrayClass | .Number | .String || (token_peek(p).kind == .Name && ruby_word(p, token_peek(p)) != "and") { ruby_values(mut vm, mut p, scope, .Eof)? }
             else { [] }
-        value = ruby_send(mut vm, value, name, args, at)?
+        value = ruby_send(mut vm, value, name, args, at, checked)?
     }
     if min <= 100 && token_take(mut p, .Power) {
         let at = token_peek(p)

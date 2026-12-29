@@ -80,6 +80,7 @@ priv fn direct_param(e: Emitter, types: Vec<Type>, id: u64) -> bool {
 priv fn emitter_functions(mut e: Emitter, p: Program, types: Vec<Type>, export: bool) {
     for index in 0..p.functions.len() {
         let f = p.functions[index]
+        let field_method = e.stack.methods.contains(index)
         invalidate(mut e.passes)
         e.result = types[f.body]
         let worker: Option<i64> = if f.params.len() == 1 && types[f.params[0]] != .Int { .None }
@@ -93,16 +94,22 @@ priv fn emitter_functions(mut e: Emitter, p: Program, types: Vec<Type>, export: 
         if e.arrays { e.out.push("mut arrays: Vec<RArray>, ") }
         if e.floats { e.out.push("mut floats: Vec<Vec<f64>>, ") }
         if e.buffers { e.out.push("mut buffers: Vec<Buffer>, ") }
-        if e.objects { e.out.push("mut objects: Objects, ") }
+        if e.objects && !field_method { e.out.push("mut objects: Objects, ") }
         if e.collections { e.out.push("mut collections: Collections, ") }
         if p.global_count > 0 { e.out.push("mut globals: [i64; ${p.global_count}], ") }
         for i in 0..f.params.len() {
             if i > 0 { e.out.push(", ") }
             let id = f.params[i]
+            if field_method && i == 0 {
+                let .Object(c) = types[id] else { assert false; return }
+                e.out.push("mut v$id: Instance$c")
+                continue
+            }
             let prefix = if direct_param(e, types, id) { "v" } else { "arg" }
             e.out.push("$prefix$id: ${emitter_storage(e, types[id])}")
         }
-        if wide_value(e.wide, f.body) { e.out.push(") -> std.bigint.BigInt") }
+        if e.stack.constructors.lookup(index) is .Some(c) { e.out.push(") -> Instance$c") }
+        else if wide_value(e.wide, f.body) { e.out.push(") -> std.bigint.BigInt") }
         else { e.out.push(") -> ${emitter_storage(e, types[f.body])}") }
         let tasks = if p.threaded { ", std.tasks.Tasks" } else { "" }
         if e.io {
@@ -120,7 +127,10 @@ priv fn emitter_functions(mut e: Emitter, p: Program, types: Vec<Type>, export: 
             emitter_line(mut e, "if $arg >= 0 && $arg <= $limit { return bounded$index($arg) }")
         }
         e.output.guarded = e.output.leaves.contains(index)
-        for param in f.params { emitter_value(mut e, p, types, param) }
+        for param in f.params {
+            if field_method && param == f.params[0] { continue }
+            emitter_value(mut e, p, types, param)
+        }
         emitter_statements(mut e, p, types, f.statements)
         if ends_in_raise(f.statements) { e.out.push("}\n\n"); continue }
         let body = f.body

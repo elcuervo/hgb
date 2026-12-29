@@ -51,12 +51,19 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                     emitter_line(mut e, "}")
                     continue
                 }
+                let discard = e.arena.discarded.contains(id)
+                if discard { emitter_line(mut e, "let mark$id = buffers.len()") }
                 emitter_value(mut e, p, types, id)
                 if p.runtime_constants.contains(id) { emitter_line(mut e, "constants.c$id = .Some(move t$id)") }
                 else { emitter_line(mut e, "let _ = t$id") }
+                if discard { emitter_line(mut e, "release_buffers(mut buffers, mark$id)") }
             },
             .Bind(id) => {
                 if !e.dead.is_empty() && e.dead[id] { continue }
+                if e.shapes.contains(id) {
+                    emit_shape(mut e, p, types, id)
+                    continue
+                }
                 if (types[id] is .InputFile | .OutputFile) && p.nodes[id].expr is .Builtin(_, args) {
                     let path = args[0]
                     emitter_expr(mut e, p, types, path)
@@ -96,8 +103,8 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                         continue
                     }
                 }
-                if p.nodes[id].expr is .Builtin("file_line", args) && !e.heads.is_empty() &&
-                        !e.passes.facts[id].assigned && split_line(p, e.heads, stmts, at, id) {
+                if p.nodes[id].expr is .Builtin("file_line", args) && !e.fields.is_empty() &&
+                        !e.passes.facts[id].assigned && split_line(p, e.fields, stmts, at, id) {
                     emitter_line(mut e, "let v$id = next_line(v${args[0]}.text, mut v${args[0]}.pos)")
                     continue
                 }
@@ -127,6 +134,11 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                 } else if types[id] == .Float && initial == .Int {
                     emitter_line(mut e, "let v$id = t$id.to_f64()")
                 } else { emitter_line(mut e, "let v$id = t$id") }
+                // t$id is the original handle even if v$id is rebound.
+                // Later allocations may escape, so never rewind past one.
+                if types[id] is .Object(c) && e.arena.temporaries.contains(id) {
+                    emitter_line(mut e, "defer { if objects.pool$c.len() == t$id + 1 { objects.pool$c.truncate(t$id) } }")
+                }
                 if types[id] == .Array && p.nodes[id].expr is .Array(items) && items.is_empty() {
                     let count = capacity(p, stmts, at, id)
                     let enabled = e.passes.opts.reserve
@@ -306,6 +318,7 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                     let invert = if until { "!" } else { "" }
                     emitter_line(mut e, "if ${invert}t$condition {")
                     e.depth += 1
+                    if affine.map.slope != 0 { emitter_line(mut e, "loop {"); e.depth += 1 }
                     for pos in at + 1..at + 3 {
                         let .Store(slot, value) = stmts[pos] else { assert false; continue }
                         emitter_expr(mut e, p, types, value)
@@ -313,6 +326,11 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                     }
                     let tail = affine_tail(mut e.affine_maps, affine)
                     emitter_line(mut e, tail)
+                    if affine.map.slope != 0 {
+                        emitter_line(mut e, "break")
+                        e.depth -= 1
+                        emitter_line(mut e, "}")
+                    }
                     e.depth -= 1
                     emitter_line(mut e, "}")
                     skip = at + 4
@@ -432,10 +450,15 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                     for slot in rewind.carried {
                         emitter_line(mut e, "if v$slot >= arrays$condition {")
                         e.depth += 1
-                        emitter_line(mut e, "arrays[carry${condition}_${slot}] = std.mem.replace(mut arrays[v$slot], RArray { size: 0 })")
+                        // Move the result below the mark and retire the old
+                        // carry, never the potentially aliased initial input.
+                        emitter_line(mut e, "arrays.swap(carry${condition}_${slot}, v$slot)")
                         emitter_line(mut e, "v$slot = carry${condition}_${slot}")
                         e.depth -= 1
                         emitter_line(mut e, "}")
+                    }
+                    if rewind.recycle {
+                        emitter_line(mut e, "array_retire(mut arrays, arrays$condition, ${p.array_constants.len()})")
                     }
                     emitter_line(mut e, "arrays.truncate(arrays$condition)")
                 }
@@ -485,6 +508,14 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                 emitter_push_item(mut e, types, types[array], "v$array", value)
             },
             .Write(array, index, op, value) => {
+                if e.shapes.contains(array) {
+                    let .Some(field) = shape_key(p, array, index) else { assert false; continue }
+                    emitter_expr(mut e, p, types, value)
+                    let rhs = shape_value(types, array, value)
+                    let update = if op is .Some(k) { binary(k, "field$field", rhs) } else { move rhs }
+                    emitter_line(mut e, "field$field = $update")
+                    continue
+                }
                 if (types[array] == .Dict || (types[array] == .Array && !e.fixed[array])) && e.wide.slots.is_empty() &&
                         count_add(p, types, array, index, op, value) is .Some(add) {
                     let enabled = e.passes.opts.forward

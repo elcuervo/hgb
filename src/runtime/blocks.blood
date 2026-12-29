@@ -88,7 +88,7 @@ priv fn defined_guard(mut vm: RubyVm, mut p: Parser, owner: u64) -> bool needs {
     let _ = token_expect(mut p, .Open, "expected '('")?
     let name = method_symbol(mut p)?
     let _ = token_expect(mut p, .Close, "expected ')'")?
-    let skip = ruby_lookup(vm, owner, "#", name) is .Some(_)
+    let skip = ruby_dispatch(mut vm, owner, false, name, at).method is .Some(_)
     if vm.features.trace { observe_branch(mut vm.files[vm.file], at, !skip, false) }
     skip
 }
@@ -98,7 +98,7 @@ priv fn ruby_alias(mut vm: RubyVm, mut p: Parser, owner: u64, at: Token) needs {
     if ruby_word(p, at) == "alias_method" { let _ = token_expect(mut p, .Comma, "expected ','")? }
     let source = method_symbol(mut p)?
     if token_peek(p).kind != .Eof && defined_guard(mut vm, mut p, owner)? { return }
-    let .Some(id) = ruby_lookup(vm, owner, "#", source) else { fail diagnostic(at, "cannot alias undefined method '$source'") }
+    let .Some(id) = ruby_lookup(vm, owner, false, source) else { fail diagnostic(at, "cannot alias undefined method '$source'") }
     ruby_install_method(mut vm, "$owner#$target", id)
 }
 

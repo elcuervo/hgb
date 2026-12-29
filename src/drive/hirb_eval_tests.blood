@@ -12,6 +12,14 @@ test "hirb restores the prompt scope and releases a lock when a method fails" {
     }
 }
 
+test "hirb prompt reuse does not replay a previous branch body" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let session = hirb_session()?
+        assert hirb_eval(mut session, ["if true", "  17", "end"])? == "17"
+        assert hirb_eval(mut session, ["if true", "  21", "end"])? == "21"
+    }
+}
+
 test "hirb distinguishes shared values from recursive arrays and hashes" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
         let session = hirb_session()?

@@ -130,9 +130,13 @@ priv fn emitter_value(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
             // payload locally, even if the block itself grows the array pool.
             let integers = !(types[id] is .Objects(_) | Type.MaybeObjects(_) | Type.Buffers | .Strings | .Floats)
             let dense = integers && types[value] == .Int
+            let recycle = (types[id] is .Array | .MaybeArray) && generator_pool(p, e.passes.opts)
             if dense && p.nodes[value].expr is .Integer(n) {
                 emitter_line(mut e, "let t$id = arrays.len()")
-                emitter_line(mut e, "arrays.push(array_dense(Vec.filled(count$id.to_u64(), $n)))")
+                if recycle {
+                    emitter_line(mut e, "let data$id = generator_data(mut arrays[${p.array_constants.len()}], count$id.to_u64(), .Some($n))")
+                    emitter_line(mut e, "arrays.push(array_dense(move data$id))")
+                } else { emitter_line(mut e, "arrays.push(array_dense(Vec.filled(count$id.to_u64(), $n)))") }
                 return
             }
             if types[id] is .Objects(_) | Type.MaybeObjects(_) {
@@ -146,10 +150,11 @@ priv fn emitter_value(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
             } else if types[id] == .Floats {
                 emitter_line(mut e, "let t$id = floats.len()")
                 emitter_line(mut e, "floats.push(Vec.with_capacity(count$id.to_u64()))")
-            } else if dense {
-                emitter_line(mut e, "let data$id: Vec<i64> = Vec.with_capacity(count$id.to_u64())")
             } else {
-                emitter_line(mut e, "let data$id = RArray { size: count$id.to_u64(), data: Vec.with_capacity(count$id.to_u64()) }")
+                let storage = if recycle { "generator_data(mut arrays[${p.array_constants.len()}], count$id.to_u64(), .None)" }
+                    else { "Vec.with_capacity(count$id.to_u64())" }
+                if dense { emitter_line(mut e, "let data$id: Vec<i64> = $storage") }
+                else { emitter_line(mut e, "let data$id = RArray { size: count$id.to_u64(), data: $storage }") }
             }
             let offset = if range { "i$id" } else { "v$index" }
             emitter_line(mut e, "for $offset in 0i64..count$id {")
@@ -205,7 +210,8 @@ priv fn emitter_value(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
                     emitter_line(mut e, "let t$arg = move v$slot")
                 } else { emitter_value(mut e, p, types, arg) }
             }
-            if e.values[c] { emitter_line(mut e, "let t$id = Instance$c {") }
+            let direct_instance = e.values[c] || e.stack.instances.contains(id)
+            if direct_instance { emitter_line(mut e, "let t$id = Instance$c {") }
             else {
                 emitter_line(mut e, "let t$id = objects.pool$c.len()")
                 emitter_line(mut e, "objects.pool$c.push(Instance$c {")
@@ -217,25 +223,26 @@ priv fn emitter_value(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
                 let prefix = if types[field] is .Text | .Entry { "move " } else { "" }
                 emitter_line(mut e, "    f$field: $prefix$val,")
             }
-            emitter_line(mut e, if e.values[c] { "}" } else { "})" })
+            emitter_line(mut e, if direct_instance { "}" } else { "})" })
         },
         .Field(slot, field) => {
             let .Object(c) = types[slot] else { assert false; return }
             let suffix = if types[field] is .Text | .MaybeText | .Entry | Type.Poly { ".clone()" } else { "" }
-            let receiver = if e.values[c] { "v$slot" } else { "objects.pool$c[v$slot]" }
+            let receiver = if e.values[c] || e.stack.instances.contains(slot) { "v$slot" } else { "objects.pool$c[v$slot]" }
             emitter_line(mut e, "let t$id = $receiver.f$field$suffix")
         },
         .SetField(slot, field, value) => {
             let .Object(c) = types[slot] else { assert false; return }
+            let receiver = if e.stack.instances.contains(slot) { "v$slot" } else { "objects.pool$c[v$slot]" }
             emitter_value(mut e, p, types, value)
             if types[field] == Type.Poly {
                 let stored = tagged(types[value], "t$value", true)
-                emitter_line(mut e, "objects.pool$c[v$slot].f$field = $stored")
+                emitter_line(mut e, "$receiver.f$field = $stored")
             } else {
                 let suffix = if types[field] is .Text | .MaybeText | .Entry { ".clone()" } else { "" }
                 let stored = if types[field] == .MaybeText && types[value] == .Text { ".Some(t$value.clone())" }
                     else { "${converted(types, field, value)}$suffix" }
-                emitter_line(mut e, "objects.pool$c[v$slot].f$field = $stored")
+                emitter_line(mut e, "$receiver.f$field = $stored")
             }
             emitter_line(mut e, "let t$id = t$value")
         },
@@ -310,6 +317,11 @@ priv fn emitter_value(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
             emitter_line(mut e, "arrays.push(array_filled(count$count.to_u64(), $item))")
         },
         .Index(array, index) => {
+            if p.nodes[array].expr is .Read(slot) && e.shapes.contains(slot) {
+                let ty = match types[slot] { .TextDict => "Option<str>", .MixedDict => "HashEntry", _ => "Option<i64>" }
+                emitter_line(mut e, "let t$id: $ty = ${shape_read(p, types, slot, index)}")
+                return
+            }
             if types[array] == .Int {
                 emitter_expr(mut e, p, types, array)
                 emitter_expr(mut e, p, types, index)
@@ -319,7 +331,11 @@ priv fn emitter_value(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
             }
             if types[array] == .Strings && p.nodes[array].expr is .Read(slot) && e.locals[slot] {
                 emitter_expr(mut e, p, types, index)
-                emitter_line(mut e, "let t$id = strings_at(v$slot, ${as_int(types, index)})")
+                let sub = as_int(types, index)
+                if !e.fields.is_empty() && e.fields[slot].is_some() {
+                    let item = string_element(e, slot, sub)
+                    emitter_line(mut e, "let t$id: Option<str> = if $sub < count$slot.to_i64() { .Some($item.to_owned()) } else { .None }")
+                } else { emitter_line(mut e, "let t$id = strings_at(v$slot, $sub)") }
                 return
             }
             if types[array] is .Text | .MaybeText | .Buffer {
@@ -390,13 +406,21 @@ priv fn emitter_value(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
             emitter_line(mut e, "let t$id = $reader(arrays[t$array], ${as_int(types, index)})")
         },
         .Length(array) => {
+            if p.nodes[array].expr is .Read(slot) && e.shapes.contains(slot) {
+                let .Builtin("hash", args) = p.nodes[slot].expr else { assert false; return }
+                emitter_line(mut e, "let t$id: i64 = ${args.len() / 2}")
+                return
+            }
             if p.nodes[array].expr is .Index(receiver, index) && types[receiver] == .Strings {
-                let pool = if p.nodes[receiver].expr is .Read(slot) && e.locals[slot] { "v$slot" } else {
+                let sub = as_int(types, index)
+                let item = if p.nodes[receiver].expr is .Read(slot) && e.locals[slot] {
+                    string_element(e, slot, sub)
+                } else {
                     emitter_expr(mut e, p, types, receiver)
-                    "collections.strings[t$receiver]"
+                    "string_item(collections.strings[t$receiver], $sub)"
                 }
                 emitter_expr(mut e, p, types, index)
-                emitter_line(mut e, "let t$id = text_length($pool[array_index($pool.len(), ${as_int(types, index)})])")
+                emitter_line(mut e, "let t$id = text_length($item)")
                 return
             }
             if types[array] is .Text | .MaybeText {
@@ -419,7 +443,7 @@ priv fn emitter_value(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
                 return
             }
             if (types[array] is .Array | .Floats | .Strings) && p.nodes[array].expr is .Read(slot) && e.locals[slot] {
-                if !e.heads.is_empty() && e.heads[slot] { emitter_line(mut e, "let t$id = count$slot.to_i64()"); return }
+                if !e.fields.is_empty() && e.fields[slot].is_some() { emitter_line(mut e, "let t$id = count$slot.to_i64()"); return }
                 emitter_line(mut e, "let t$id = v$slot.len().to_i64()")
                 return
             }
