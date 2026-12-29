@@ -10,4 +10,8 @@ Rules:
 - Keep generated reports and executables under ignored `build/` directories or fresh temporary paths; never commit outputs.
 - Compare against CRuby 4 on identical input, check output/exit before timing, and report raw medians with warmups/sample counts.
 
+With Hyperfine 2, a successful paired `spinel.rb` run writes `native.csv` in the output directory, one row per requested program. For both executables it records median launch time (ms), file size (bytes), and median peak resident memory (bytes) from the same 15 timed launches after 3 warmups. Failed pairs prevent export. Hyperfine 1.x still produces timing results without a CSV.
+
+To regenerate the CSV without executing any programs, keep `summary.json`, each case's `hyperfine.json`, and both original binaries together and run `ruby --disable-gems bench/harnesses/spinel.rb --export build/results`.
+
 Commands and methodology are documented in [Performance](../docs/performance.md) and [Benchmarks guide](../docs/guides/benchmarks.md). Use `test/run.sh --targets` for the manual target checks.

@@ -78,18 +78,78 @@ def preflight(compilers, source, dir)
   timings.empty? ? {} : { timing_stderr: timings }
 end
 
-def measure(dir)
-  run('hyperfine', 'hyperfine', '-N', '--warmup', '3', '--runs', '15',
-      '--export-json', 'hyperfine.json', './hgb', './spinel', chdir: dir)
-  results = JSON.parse(File.read(File.join(dir, 'hyperfine.json'))).fetch('results')
-  results.to_h do |row|
-    # Hyperfine 2 groups its statistics by metric; 1.x reports seconds directly.
-    seconds = row.fetch('median') { row.fetch('summary').fetch('time_wall_clock').fetch('median') }
-    [row.fetch('command'), seconds * 1000]
+SAMPLES = 15
+
+def median_rss(row)
+  samples = row.fetch('measurements')
+  raise "expected #{SAMPLES} measurements" unless samples.size == SAMPLES
+
+  peaks = samples.map do |sample|
+    raise 'nonzero measurement exit code' unless sample.fetch('exit_code') == 0
+
+    rss = sample.fetch('memory_peak_resident')
+    bytes = rss.fetch('value')
+    unless rss.fetch('unit') == 'byte' && bytes.is_a?(Numeric) && bytes.positive? && bytes == bytes.to_i
+      raise 'expected peak resident memory in whole bytes'
+    end
+    bytes.to_i
   end
+  peaks.sort![SAMPLES / 2]
+end
+
+def native_pair(dir)
+  rows = JSON.parse(File.read(File.join(dir, 'hyperfine.json'))).fetch('results')
+  raise 'expected two native commands' unless rows.size == 2
+
+  commands = rows.to_h { |row| [row.fetch('command'), row] }
+  hgb, spinel = commands.fetch_values('./hgb', './spinel')
+  # Hyperfine 1.x has wall seconds but no peak resident memory.
+  if rows.all? { |row| row.key?('median') }
+    return { hgb_ms: hgb.fetch('median') * 1000, spinel_ms: spinel.fetch('median') * 1000 }
+  end
+
+  hgb_ms, spinel_ms = [hgb, spinel].map do |row|
+    wall = row.fetch('summary').fetch('time_wall_clock')
+    raise 'expected wall time in seconds' unless wall.fetch('unit') == 'second' && wall.fetch('count') == SAMPLES
+
+    wall.fetch('median') * 1000
+  end
+  { hgb_ms:, spinel_ms:, hgb_bytes: File.size(File.join(dir, 'hgb')), spinel_bytes: File.size(File.join(dir, 'spinel')),
+    hgb_rss_bytes: median_rss(hgb), spinel_rss_bytes: median_rss(spinel) }
+end
+
+def export_native(output, results)
+  # Case names accepted by source_path contain no CSV delimiters.
+  csv = +"program,hgb_ms,spinel_ms,hgb_bytes,spinel_bytes,hgb_rss_bytes,spinel_rss_bytes\n"
+  results.each do |row|
+    csv << format("%s,%.6f,%.6f,%d,%d,%d,%d\n", *row.fetch_values(
+      :name, :hgb_ms, :spinel_ms, :hgb_bytes, :spinel_bytes, :hgb_rss_bytes, :spinel_rss_bytes
+    ))
+  end
+  File.write(File.join(output, 'native.csv'), csv)
 end
 
 return unless $PROGRAM_NAME == __FILE__
+
+if ARGV.first == '--export'
+  abort "usage: ruby --disable-gems #{$PROGRAM_NAME} --export OUTPUT_DIR" unless ARGV.size == 2
+  output = ARGV.last
+  summary = JSON.parse(File.read(File.join(output, 'summary.json'))).fetch('results')
+  abort 'expected a nonempty paired benchmark summary' if summary.empty?
+  results = summary.map do |record|
+    name = record.fetch('name')
+    source_path(name, output) # Validate saved names before using them as paths.
+    abort "#{name}: #{record['error']}" if record.key?('error')
+    pair = native_pair(File.join(output, name))
+    abort "#{name}: peak resident memory requires Hyperfine 2" unless pair.key?(:hgb_rss_bytes)
+    unless record.fetch_values('hgb_ms', 'spinel_ms') == pair.fetch_values(:hgb_ms, :spinel_ms)
+      abort "#{name}: wall times do not match summary.json"
+    end
+    { name:, **pair }
+  end
+  export_native(output, results)
+  exit
+end
 
 hgb, root, output, *names = ARGV
 abort "usage: ruby --disable-gems #{$PROGRAM_NAME} HGB SPINEL_ROOT NEW_OUTPUT_DIR (--coverage | CASE ...)" if names.empty?
@@ -138,14 +198,19 @@ results = names.map do |name|
   dir = File.join(output, name)
   Dir.mkdir(dir)
   comparison = preflight(compilers, source, dir)
-  times = measure(dir)
-  hgb_ms = times.fetch('./hgb')
-  spinel_ms = times.fetch('./spinel')
-  printf "%-24s %12.3f %12.3f\n", name, hgb_ms, spinel_ms
-  { name:, hgb_ms:, spinel_ms:, **comparison }
+  run('hyperfine', 'hyperfine', '-N', '--warmup', '3', '--runs', SAMPLES.to_s,
+      '--export-json', 'hyperfine.json', './hgb', './spinel', chdir: dir)
+  pair = native_pair(dir)
+  printf "%-24s %12.3f %12.3f\n", name, pair[:hgb_ms], pair[:spinel_ms]
+  { name:, **pair, **comparison }
 rescue RuntimeError, SystemCallError, JSON::ParserError, KeyError => e
   warn "#{name}: #{e.message}"
   { name:, error: e.message }
 end
 File.write(File.join(output, 'summary.json'), JSON.pretty_generate(ruby: RUBY_DESCRIPTION, results:))
 exit 1 if results.any? { |result| result.key?(:error) }
+if results.all? { |result| result.key?(:hgb_rss_bytes) }
+  export_native(output, results)
+else
+  warn 'No native.csv: peak resident memory requires Hyperfine 2 for every case'
+end
