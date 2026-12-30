@@ -60,6 +60,28 @@ Each round launches every engine at every size, measuring monotonic wall time fr
 
 The table shows median nanoseconds per iteration and the middle half of the round estimates (quartiles, **not** confidence limits). The last row summarizes **within-round** hgb minus Spinel slopes. If its interval crosses zero, treat the direction as unsettled. These measure optimized loops, not isolated call or field access latency: either compiler may inline calls or keep fields in registers. They supplement, not replace, the 75-program launch comparison.
 
+## Project compatibility and speed
+
+Run the [project testbed](harnesses/projects.rb) from the repository root on trusted inputs. Use a fresh private directory for each report. The locked gems are separate from the default test suite.
+
+```sh
+nix develop
+blood build hgb.main --release -o hgb
+export GEM_HOME="$PWD/build/project-gems"
+BUNDLE_PATH__SYSTEM=true BUNDLE_FROZEN=true BUNDLE_GEMFILE="$PWD/bench/projects/Gemfile" \
+  bundle install --prefer-local
+out=$(mktemp -d)
+ruby --disable-gems bench/harnesses/projects.rb ./hgb "$out/results"
+```
+
+- **Savings** runs the pure Ruby calculator under CRuby, native hgb (AOT) and the Blood interpreter. **Shipping** exercises the gem-free Rack interface with 100 calls under CRuby and Blood.
+- **Rack, Hanami, Sinatra and Rails** run small [deposit quote applications](projects/) on the real gems. Each receives the same five GETs via `Rack::MockRequest`: two terms, a rounding boundary, an invalid term and a missing route. Rails uses `Rails::Application` and Action Controller without a database. No network server is involved.
+- **Blood** attempts each original entry without Ruby. **Hybrid** keeps the entire framework on CRuby and replaces only the [interest calculation](projects/deposit.rb) with an hgb shared library via Fiddle. A hybrid match does not mean hgb can boot the framework.
+
+`summary.json` records versions, commands, streams, exit/signal, compile and runtime failures, mismatches and raw nanosecond samples. Only successful byte-for-byte matches to CRuby are paired. Each launch is checked again; changing output invalidates the timing. The runner reports Blood-only exit-1 diagnostics as compatibility gaps, except for Shipping which must pass. A failed reference, build, required run, crash or output difference fails the run.
+
+Launch medians include startup, output capture and all work, excluding compilation. Ruby/hgb above 1 favors hgb. Framework launches include five initial requests then 100 checked requests; µs/request is the median time for the latter batch divided by 100, not the launch time. Order rotates each round. Defaults: three warmups and 15 measured launches per engine. For a quick smoke run only, prefix the last command with `HGB_PROJECT_WARMUPS=0 HGB_PROJECT_RUNS=1`.
+
 ## Ruby applications
 
 With CRuby 4, Blood and Hyperfine 2 on `PATH`, choose a fresh directory and run from the repository root:

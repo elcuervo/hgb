@@ -1,0 +1,9 @@
+source 'https://rubygems.org'
+
+gem 'fiddle'
+gem 'rack', '3.2.9'
+gem 'hanami', '3.1.0'
+gem 'hanami-action', '3.1.0'
+gem 'hanami-router', '3.1.0'
+gem 'sinatra', '4.2.2'
+gem 'railties', '8.1.4.1'
