@@ -50,6 +50,19 @@ end
 def ratio(top, bottom)
   top / bottom
 end
+class Params
+  def initialize(data)
+    @data = data
+  end
+  def [](key)
+    @data[key]
+  end
+end
+REPORT = lambda do |query|
+  next [404, ['missing']] unless query[:enabled] && query['data']
+  text = rendered(query['data'][:count], query['divisor'])
+  [text ? 200 : 422, [text || 'invalid']]
+end
 RUBY
 cat > "$entry" <<'RUBY'
 require_relative 'definitions'
@@ -68,6 +81,10 @@ puts m.cold(1)
 puts m.scaled(-19, 2, 3)
 puts rendered('40', '3')
 puts rendered('6', '2')
+puts REPORT.call({enabled: true, 'data' => {count: '9'}, 'divisor' => '2'}).inspect
+puts REPORT.call({}).inspect
+puts Params.new({id: 'A'})[:id]
+puts Params.new({id: 'B'})[:id]
 RUBY
 
 PATH='' "$hgb" run "$entry" --runtime blood --profile-out "$profile" > "$work/training"
@@ -86,6 +103,7 @@ test ! -s "$work/build"
 PATH='' "$exe" --trace > "$work/out" 2> "$work/log"
 diff -u "$work/training" "$work/out"
 for method in sum saved add rem scale rendered ratio; do grep -q "^native $method " "$work/log"; done
+test "$(grep -c '^native <block> ' "$work/log")" = 2
 grep -q '^interpret cold ' "$work/log"
 test "$(grep -c '^interpret observe ' "$work/log")" = 4
 
@@ -171,6 +189,33 @@ test "$(grep -c '^native rendered ' "$work/log")" = 8
 test "$(grep -c '^interpret rendered ' "$work/log")" = 1
 test "$(grep -c '^native ratio ' "$work/log")" = 2
 grep -q '^interpret ratio ' "$work/log"
+
+# A native block reads current inputs and respects live [] overrides.
+cat > "$entry" <<'RUBY'
+require_relative 'definitions'
+class Missing
+  def [](key)
+    puts key
+    false
+  end
+end
+puts REPORT.call(Missing.new).inspect
+puts Params.new({id: 'request'})[:id]
+puts Params.new({'id' => 'string'})['id']
+class Params
+  def [](key)
+    'overridden'
+  end
+end
+puts Params.new({id: 'old'})[:id]
+puts REPORT.call({enabled: true, 'data' => {count: 'oops'}, 'divisor' => '0'}).inspect
+puts REPORT.call({enabled: true, 'data' => {count: '35'}, 'divisor' => '7'}).inspect
+RUBY
+compare
+test "$(grep -c '^native <block> ' "$work/log")" = 3
+test "$(grep -c '^native \[\] ' "$work/log")" = 1
+test "$(grep -c '^interpret \[\] ' "$work/log")" = 3
+test "$(grep -c '^native ratio ' "$work/log")" = 1
 
 # Arguments belong to this invocation, not to training or code generation.
 cat > "$entry" <<'RUBY'

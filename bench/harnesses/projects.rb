@@ -46,7 +46,7 @@ def median(values)
 end
 
 # Profile the unmodified entry. Require native coverage of every observed call
-# to both application methods, not just successful compilation of a binary.
+# to the route and both helpers, not just successful compilation of a binary.
 def build_profile(dir, blood, output, name)
   path = File.join(output, "#{name}.json")
   exe = File.join(output, "#{name}-profiled")
@@ -55,15 +55,25 @@ def build_profile(dir, blood, output, name)
   return report unless training[:exit] == 0
 
   data = JSON.parse(File.read(path))
-  report[:workers] = { quote: 'quote.rb', maturity: 'deposit.rb' }.to_h do |method, file|
-    source = File.join(output, 'projects', file)
-    index = data.fetch('definitions').index { |d| d['file'] == source && d['name'] == method.to_s }
+  route = name == :hanami ? ['handle', 'hanami/app/actions/deposits/show.rb'] : ['<block>', "#{name}_app.rb"]
+  targets = { route:, quote: ['quote', 'quote.rb'], maturity: ['maturity', 'deposit.rb'] }
+  if name == :sinatra
+    targets[:params] = ['[]', '/sinatra/indifferent_hash.rb']
+    targets[:key] = ['convert_key', '/sinatra/indifferent_hash.rb']
+  elsif name == :hanami
+    targets[:params] = ['[]', '/hanami/action/params.rb']
+  end
+  definitions = data.fetch('definitions')
+  report[:workers] = targets.to_h do |label, (method, file)|
+    index = definitions.index do |d|
+      d['name'] == method && (file.start_with?('/') ? d['file'].end_with?(file) : d['file'] == File.join(output, 'projects', file))
+    end
     return report unless index
 
     calls = data.fetch('observations').sum { |row| row['definition'] == index ? row['calls'] : 0 }
     return report unless calls.positive?
 
-    [method, { version: data['definitions'][index]['version'], file: source, calls: }]
+    [label, { version: definitions[index]['version'], file: definitions[index]['file'], method:, calls: }]
   end
   report[:build], = execute(dir, [*blood, '--profile-in', path, '-o', exe])
   report[:command] = [exe] if report[:build][:exit] == 0

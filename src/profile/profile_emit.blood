@@ -145,21 +145,25 @@ priv fn profile_quote(value: str) -> str {
     quoted.replace("$", "\\x24")
 }
 
-priv fn profile_target(mut out: str, body: ProfileBody, call: ProfileCall, index: u64, arity: u64, depth: u64) {
+priv fn profile_target(mut out: str, body: ProfileBody, call: ProfileCall, index: u64, arity: u64, worker: ProfileEmitter) {
     let kind = if call.instance { "Object" } else { "Space" }
     out.push("targets.push(NativeTarget { version: ${body.version}, owner: ${body.owner}, name: ${profile_quote(body.name)},\n")
     out.push("file: ${profile_quote(body.file)}, start: ${body.start}, lines: [")
     for line in body.lines { out.push(profile_quote(line)); out.push(",") }
     out.push("], message: ${profile_quote(call.message)}, receiver: .$kind(${call.receiver}), klass: ${call.klass},\n")
-    out.push("class_name: ${profile_quote(call.class_name)}, depth: $depth, arity: $arity, worker: worker_$index })\n")
+    let entry = if worker.argument is "Object" | "Symbol" { ".Route($index, ${worker.argument == "Symbol"})" } else { ".Pure(worker_$index)" }
+    out.push("class_name: ${profile_quote(call.class_name)}, depth: ${worker.depth}, arity: $arity, worker: $entry })\n")
 }
 
 priv fn profile_compile(body: ProfileBody, index: u64) -> (ProfileEmitter, u64) fails { CompileError } {
+    if (body.name is "<block>" | "handle") || profile_accessor(body.name) {
+        if (try profile_route(body, index)) is .Ok(route) { return move route }
+    }
     let program = profile_program(body) catch { CompileError { .. } => return profile_wrapper(body, index)? }
     (profile_worker(body, program, index)?, program.functions[0].params.len())
 }
 
-priv fn profile_emit(data: RubyProfile) -> str needs { std.sys.Stdio } {
+priv fn profile_emit(data: RubyProfile, mut cases: str) -> str needs { std.sys.Stdio } {
     let code = "namespace hgb\n\n"
     let targets = ""
     let count: u64 = 0
@@ -168,7 +172,8 @@ priv fn profile_emit(data: RubyProfile) -> str needs { std.sys.Stdio } {
         let call = data.observations[i]
         if call.definition >= hot.len() || call.calls == 0 { continue }
         // Per-request instances can each visit a hot top-level method just once.
-        if call.calls >= 2 || call.backedges > 0 || (call.instance && data.definitions[call.definition].owner == 0) {
+        let body = data.definitions[call.definition]
+        if call.calls >= 2 || call.backedges > 0 || (call.instance && profile_shared(body.owner, body.name)) {
             hot[call.definition].push(i)
         }
     }
@@ -188,13 +193,14 @@ priv fn profile_emit(data: RubyProfile) -> str needs { std.sys.Stdio } {
         for j in hot[i] {
             let call = data.observations[j]
             if call.shape != shape { continue }
-            if body.owner == 0 && call.instance && !classes.insert("${call.klass}:${call.message}") { continue }
+            if profile_shared(body.owner, body.name) && call.instance && !classes.insert("${call.klass}:${call.message}") { continue }
             if !compiled {
+                if worker.argument is "Object" | "Symbol" { cases.push("$i => route_$i(mut vm, receiver, args)?,\n") }
                 code.push(worker.code)
                 count += 1
                 compiled = true
             }
-            profile_target(mut targets, body, call, i, arity, worker.depth)
+            profile_target(mut targets, body, call, i, arity, worker)
         }
     }
     std.sys.Stdio.eprintln("hgb profile: $count native region(s), ${data.backedges} observed back-edges")

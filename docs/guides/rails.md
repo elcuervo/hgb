@@ -81,7 +81,9 @@ Training executes the program and records body source, receiver identities, argu
 
 A worker can also convert string arguments with `Integer(value, 10, exception: false)`, return `nil` unless each result passes `&.between?` with nonnegative integer bounds, and return `helper(...).to_s`. The helper is looked up on the live receiver, so overrides still apply. Other argument shapes or unsupported statements use the interpreter.
 
-After Ruby dispatch, a top-level worker can serve fresh request objects of the same class. Instance methods still require the recorded receiver. Run `HGB_NATIVE_STATS=1 ./app` to report `HGB_NATIVE_CALLS=VERSION COUNT` on stderr for successful worker calls. Match the version to `definitions[].version` in the profile. Unlike `--trace`, this keeps the optimized Rack path enabled.
+The compiler also supports indexed `handle` methods and multiline route blocks without captured locals. It compiles parameter reads, conditional exits and response construction, while retaining Ruby lookup for `params`, `[]`, helper calls and setters. Unsupported handlers stay interpreted.
+
+After Ruby dispatch, a top-level worker, closed block or compiled parameter accessor (`[]` and `convert_key` with symbol keys) can serve fresh request objects of the same class. Other instance methods still require the recorded receiver. Run `HGB_NATIVE_STATS=1 ./app` to report `HGB_NATIVE_CALLS=VERSION COUNT` on stderr. Counts include native route entries that exit via `halt`. Match the version to `definitions[].version` in the profile. Unlike `--trace`, this keeps the optimized Rack path enabled.
 
 ## JRuby (without CRuby)
 

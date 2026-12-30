@@ -1,0 +1,230 @@
+namespace hgb
+
+// Closed handlers use native Value temporaries. Keep Ruby dispatch at each
+// send, including []: Sinatra's indifferent hash is not a plain Hash.
+priv struct RouteEmitter {
+    code: str = ""
+    locals: Map<str, u64> = Map.new()
+    next: u64 = 0
+    indexed: bool = false
+}
+
+priv fn RouteEmitter.value(mut e: RouteEmitter, expr: str) -> u64 {
+    let id = e.next
+    e.next += 1
+    e.code.push("let v$id: Value = $expr\n")
+    id
+}
+
+priv fn RouteEmitter.items(mut e: RouteEmitter, mut p: RubyCursor, body: ProfileBody, close: Kind) -> str fails { CompileError } {
+    let items = ""
+    if !ruby_take(mut p, close) {
+        loop {
+            let id = e.expr(mut p, body)?
+            items.push("v$id,")
+            if ruby_take(mut p, close) { break }
+            let _ = ruby_expect(mut p, .Comma, "expected argument separator")?
+        }
+    }
+    "[$items]"
+}
+
+priv fn RouteEmitter.atom(mut e: RouteEmitter, mut p: RubyCursor, body: ProfileBody) -> u64 fails { CompileError } {
+    let at = ruby_peek(p)
+    let site = profile_site(body, at)
+    if at.kind == .Number { return e.value(".Int(${profile_bound(mut p)?})") }
+    if ruby_take(mut p, .String) {
+        let text = p.source[at.start + 1..at.end - 1].clone()
+        if text.contains("#{") { fail diagnostic(at, "interpolation") }
+        return e.value("ruby_text(mut vm, ${profile_quote(text)})")
+    }
+    if ruby_take(mut p, .Regex) {
+        let literal = ruby_word(p, at)
+        if literal.contains("#{") { fail diagnostic(at, "interpolation") }
+        return e.value("ruby_pattern(mut vm, ${profile_quote(literal)}, RubyScope {}, $site)?")
+    }
+    if ruby_take(mut p, .Colon) {
+        let key = profile_name(mut p)?
+        return e.value("ruby_symbol(mut vm, ${profile_quote(key)})")
+    }
+    if ruby_take(mut p, .LeftBracket) {
+        let items = e.items(mut p, body, .RightBracket)?
+        return e.value("ruby_array(mut vm, $items)")
+    }
+    if ruby_take(mut p, .LeftBrace) {
+        let map = "fields${e.next}"
+        e.code.push("let $map = Map.new<str, Value>()\n")
+        while !ruby_take(mut p, .RightBrace) {
+            let key = ruby_expect(mut p, .String, "expected literal header")?
+            let text = p.source[key.start + 1..key.end - 1].clone()
+            if text.contains("#{") { fail diagnostic(key, "interpolation") }
+            let _ = ruby_expect(mut p, .Rocket, "expected hash pair")?
+            let value = e.expr(mut p, body)?
+            e.code.push("$map.insert(${profile_quote("s:$text")}, v$value)\n")
+            if !ruby_take(mut p, .Comma) {
+                let _ = ruby_expect(mut p, .RightBrace, "expected end of hash")?
+                break
+            }
+        }
+        return e.value("ruby_hash(mut vm, move $map, $site)?")
+    }
+    if ruby_take(mut p, .Instance) {
+        let field = profile_name(mut p)?
+        return e.value("ruby_field(vm, receiver, ${profile_quote(field)}) ?? .Nil")
+    }
+    if at.kind == .Name && ruby_word(p, at) == "super" && body.name == "[]" {
+        profile_tokens(mut p, ["super", "("])?
+        let items = e.items(mut p, body, .Close)?
+        return e.value("ruby_super(mut vm, RubyScope { owner: ${body.owner}, method: .Some(${body.version}), receiver }, $items, $site)?")
+    }
+    if at.kind == .Constant {
+        // Use the runtime's lexical constant lookup and autoload rules, with
+        // the path tokenized here rather than on every request.
+        let tokens = ""
+        loop {
+            let t = ruby_expect(mut p, .Constant, "expected constant")?
+            tokens.push("Token { kind: .Constant, start: ${t.start - at.start}, end: ${t.end - at.start}, line: ${body.start + t.line - 1}, column: ${t.column} },")
+            if !ruby_take(mut p, .Scope) { break }
+            tokens.push("Token { kind: .Scope, start: 0, end: 0, line: 0, column: 0 },")
+        }
+        let path = p.source[at.start..p.tokens[p.pos - 1].end].clone()
+        let cursor = "path${e.next}"
+        e.code.push("let $cursor = RubyCursor { source: ${profile_quote(path)}, tokens: [${tokens}Token { kind: .Eof, start: 0, end: 0, line: 0, column: 0 }] }\n")
+        return e.value("ruby_constant(mut vm, mut $cursor, ${body.owner}, false)?")
+    }
+    let name = profile_name(mut p)?
+    if name is "require" | "require_relative" | "warn" | "next" | "lambda" { fail diagnostic(at, "special form") }
+    let args = if ruby_take(mut p, .Open) { e.items(mut p, body, .Close)? }
+        else if e.locals.lookup(name) is .Some(id) { return id }
+        else if ruby_peek(p).kind == .String {
+            let arg = e.atom(mut p, body)?
+            if ruby_peek(p).kind != .Newline { fail diagnostic(at, "unsupported command") }
+            "[v$arg]"
+        } else if name == "params" { "[]" }
+        else { fail diagnostic(at, "unknown local") }
+    e.value("ruby_implicit_send(mut vm, receiver, ${profile_quote(name)}, $args, $site)?")
+}
+
+priv fn RouteEmitter.expr(mut e: RouteEmitter, mut p: RubyCursor, body: ProfileBody) -> u64 fails { CompileError } {
+    let id = e.atom(mut p, body)?
+    loop {
+        if ruby_take(mut p, .LeftBracket) {
+            let at = ruby_peek(p)
+            let key = e.atom(mut p, body)?
+            let _ = ruby_expect(mut p, .RightBracket, "expected index")?
+            e.indexed = true
+            id = e.value("ruby_send(mut vm, v$id, \"[]\", [v$key], ${profile_site(body, at)}, .None)?")
+            continue
+        }
+        if !ruby_take(mut p, .Dot) { break }
+        let at = ruby_peek(p)
+        let name = ruby_message(mut p)?
+        let site = profile_site(body, at)
+        if ruby_take(mut p, .Assign) {
+            let rhs = e.expr(mut p, body)?
+            e.code.push("let _ = ruby_send(mut vm, v$id, ${profile_quote("$name=")}, [v$rhs], $site, .None)?\n")
+            return rhs
+        }
+        let quoted = profile_quote(name)
+        let check = "check${e.next}"
+        e.code.push("let $check = ruby_explicit_target(mut vm, v$id, $quoted, $site)?\n")
+        let args = if ruby_take(mut p, .Open) { e.items(mut p, body, .Close)? } else { "[]" }
+        id = e.value("ruby_send(mut vm, v$id, $quoted, $args, $site, $check)?")
+    }
+    let op = ruby_peek(p).kind
+    if op is .Predicate | .Or | .And {
+        if op != .Predicate {
+            for i in p.pos + 1..p.tokens.len() {
+                if p.tokens[i].kind is .Newline | .RightBracket | .Close | .Comma { break }
+                if p.tokens[i].kind is .And | .Or | .Predicate { fail diagnostic(p.tokens[i], "compound guard") }
+            }
+        }
+        p.pos += 1
+        let dst = e.next
+        e.next += 1
+        let negate = if op == .Or { "!" } else { "" }
+        e.code.push("let v$dst: Value = if ${negate}ruby_truthy(v$id) {\n")
+        let yes = e.expr(mut p, body)?
+        e.code.push("v$yes\n} else {\n")
+        if op == .Predicate {
+            let _ = ruby_expect(mut p, .Colon, "expected alternative")?
+            id = e.expr(mut p, body)?
+        }
+        e.code.push("v$id\n}\n")
+        return dst
+    }
+    id
+}
+
+priv fn profile_route(body: ProfileBody, index: u64) -> (ProfileEmitter, u64) fails { CompileError } {
+    let source = profile_source(body)?
+    let tokens = lex_tokens(source, true)?
+    let p = RubyCursor { source: move source, tokens: move tokens }
+    let e = RouteEmitter {}
+    let block = body.name == "<block>"
+    let close = if block { Kind.Pipe } else { Kind.Close }
+    if block {
+        while ruby_peek(p).kind != .Do {
+            if ruby_peek(p).kind is .Newline | .Eof { fail diagnostic(ruby_peek(p), "expected block") }
+            p.pos += 1
+        }
+        p.pos += 1
+    } else if body.name == "[]" { profile_tokens(mut p, ["def", "[", "]", "("])? }
+    else { profile_tokens(mut p, ["def", body.name.clone(), "("])? }
+    if !block || ruby_take(mut p, .Pipe) {
+        loop {
+            let name = profile_name(mut p)?
+            let slot = e.locals.len()
+            if e.locals.contains(name) { fail diagnostic(ruby_peek(p), "duplicate parameter") }
+            let id = e.value("args[$slot]")
+            e.locals.insert(move name, id)
+            if ruby_take(mut p, close) { break }
+            let _ = ruby_expect(mut p, .Comma, "expected parameter separator")?
+        }
+    }
+    let arity = e.locals.len()
+    let _ = ruby_expect(mut p, .Newline, "expected handler body")?
+    let last: Option<u64> = .None
+    loop {
+        while ruby_take(mut p, .Newline) {}
+        if ruby_take(mut p, .End) { break }
+        let at = ruby_peek(p)
+        e.code.push("vm.line = ${body.start + at.line - 1}\n")
+        if block && at.kind == .Name && ruby_word(p, at) == "next" {
+            let saved = p.pos + 1
+            while ruby_peek(p).kind != .Newline && ruby_peek(p).kind != .Eof && !ruby_postfix_guard(p, ruby_peek(p)) { p.pos += 1 }
+            let guard = ruby_peek(p)
+            if !ruby_postfix_guard(p, guard) { fail diagnostic(at, "expected conditional exit") }
+            let stop = p.pos
+            p.pos += 1
+            let condition = e.expr(mut p, body)?
+            let end = p.pos
+            let negate = if guard.kind == .If { "" } else { "!" }
+            let kind = if guard.kind == .If { ".If" } else { ".Name" }
+            e.code.push("let taken = ${negate}ruby_truthy(v$condition)\n")
+            e.code.push("if vm.features.trace { observe_branch(mut vm.files[vm.file], Token { kind: $kind, start: 0, end: 0, line: vm.line, column: ${guard.column} }, taken, false) }\n")
+            e.code.push("if taken {\n")
+            p.pos = saved
+            let value = e.expr(mut p, body)?
+            if p.pos != stop { fail diagnostic(at, "unsupported exit") }
+            p.pos = end
+            e.code.push("return v$value\n}\n")
+            last = .None
+        } else if at.kind == .Name && p.tokens[p.pos + 1].kind == .Assign {
+            let name = profile_name(mut p)?
+            p.pos += 1
+            let id = e.expr(mut p, body)?
+            e.locals.insert(move name, id)
+            last = .Some(id)
+        } else { last = .Some(e.expr(mut p, body)?) }
+        let _ = ruby_expect(mut p, .Newline, "expected end of statement")?
+    }
+    let .Some(result) = last else { fail diagnostic(ruby_peek(p), "missing route result") }
+    let accessor = profile_accessor(body.name)
+    if (if accessor { arity != 1 } else { !e.indexed }) || ruby_peek(p).kind != .Eof {
+        fail diagnostic(ruby_peek(p), "not an indexed handler")
+    }
+    let code = "priv fn route_$index(mut vm: RubyVm, receiver: Value, args: Vec<Value>) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {\n${e.code}v$result\n}\n"
+    let argument = if accessor { "Symbol" } else { "Object" }
+    (ProfileEmitter { start: body.start, argument: move argument, code: move code }, arity)
+}

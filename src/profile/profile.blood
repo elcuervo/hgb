@@ -94,6 +94,18 @@ priv enum NativeResult {
     StringCall { name: str, args: Vec<Value>, at: Token, format: Token },
     Trap { error: CompileError, loops: Vec<u64> },
 }
+@derive(Copy)
+priv enum NativeWorker {
+    Pure(fn(Vec<Value>, Vec<str>, mut NativeResult) -> ()),
+    Route(u64, bool),
+}
+
+priv fn profile_accessor(name: str) -> bool { name is "[]" | "convert_key" }
+
+priv fn profile_shared(owner: u64, name: str) -> bool {
+    owner == 0 || name == "<block>" || profile_accessor(name)
+}
+
 priv struct NativeTarget {
     version: u64
     owner: u64
@@ -107,7 +119,7 @@ priv struct NativeTarget {
     class_name: str
     depth: u64
     arity: u64
-    worker: fn(Vec<Value>, Vec<str>, mut NativeResult) -> ()
+    worker: NativeWorker
     calls: u64 = 0
 }
 
@@ -136,11 +148,32 @@ priv fn profile_enter(mut vm: RubyVm, method: u64, message: str, receiver: Value
         let i = vm.bodies[method].targets[j]
         let target = vm.targets[i]
         if target.message != message || target.arity != args.len() || vm.stack.len() + target.depth >= 128 { continue }
-        // Top-level workers have no captured receiver. Sends use the live one.
-        if target.receiver != receiver && !(target.owner == 0 && target.receiver is .Object(_) && receiver is .Object(_)) { continue }
+        // Shared workers read fields and send messages on the live receiver.
+        if target.receiver != receiver && !(profile_shared(target.owner, target.name) && target.receiver is .Object(_) && receiver is .Object(_)) { continue }
         let klass = match receiver { .Object(id) => vm.objects[id].klass, .Space(id) => id, _ => continue }
         if klass != target.klass || vm.spaces[klass].name != target.class_name { continue }
-        let run = target.worker
+        if target.worker is .Route(index, symbols) {
+            let matches = for arg in args {
+                if symbols { if !(arg is .Symbol(_)) { break false } }
+                else if !(arg is .Object(_)) { break false }
+            } else { true }
+            if !matches { continue }
+            let caller = RubyFrame { file: vm.file, line: vm.line }
+            vm.stack.push(caller)
+            vm.file = vm.bodies[method].file
+            if vm.features.trace { std.sys.Stdio.eprintln("native $message version=$method") }
+            // Count entry, including a Sinatra halt that exits through catch.
+            vm.targets[i].calls += 1
+            let value: Value = match index {
+                // Generated route cases
+                _ => fail CompileError { line: vm.line, column: 1, message: "unbound native route" },
+            }
+            let _ = vm.stack.try_pop()
+            vm.file = caller.file
+            vm.line = caller.line
+            return .Some(value)
+        }
+        let .Pure(run) = target.worker else { continue }
         let result: NativeResult = .ShapeMiss
         run(args, vm.strings, mut result)
         if vm.features.trace && !(result is .ShapeMiss) { std.sys.Stdio.eprintln("native $message version=$method") }

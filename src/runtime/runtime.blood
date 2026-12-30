@@ -24,6 +24,7 @@ priv struct RubyObject { klass: u64, fields: Map<str, Value> = Map.new(), frozen
 priv struct RubyBindings { locals: Map<str, Value>, parent: Option<u64> }
 priv struct RubyLambda {
     file: u64
+    profile: Option<u64> = .None
     handler: Option<u64> = .None
     expression: str = ""
     start: u64
@@ -763,8 +764,13 @@ priv fn ruby_responds(vm: RubyVm, receiver: Value, args: Vec<Value>, at: Token) 
 }
 
 priv fn ruby_call_lambda(mut vm: RubyVm, id: u64, receiver: Value, args: Vec<Value>, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    if args.len() != vm.lambdas[id].params.len() { fail diagnostic(at, "wrong number of arguments to lambda") }
+    if vm.lambdas[id].profile is .Some(slot) && vm.lambdas[id].handler.is_none() {
+        if vm.recorder.active {
+            let _ = profile_observe(mut vm, slot, "<block>", receiver, args)
+        } else if profile_enter(mut vm, slot, "<block>", receiver, args)? is .Some(value) { return value }
+    }
     let body = vm.lambdas[id]
-    if args.len() != body.params.len() { fail diagnostic(at, "wrong number of arguments to lambda") }
     let scope = RubyScope { owner: body.owner, receiver, captured: body.captured, in_lambda: true }
     for i in 0..args.len() {
         if args[i] is .Keyword(_) { fail diagnostic(at, "unsupported lambda keyword argument") }

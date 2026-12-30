@@ -101,7 +101,19 @@ priv fn ruby_lambda(mut vm: RubyVm, mut p: RubyCursor, mut scope: RubyScope, sta
         vm.bindings.push(RubyBindings { locals: move locals, parent: scope.captured })
         scope.captured = .Some(vm.bindings.len() - 1)
     }
-    vm.lambdas.push(RubyLambda { file: vm.file, start, end, params: move params, owner: scope.owner, receiver: scope.receiver, captured: scope.captured, expression: move expression })
+    // A closed block can use the same version and source guards as a method.
+    // Never install its slot in Ruby's method lookup table.
+    let profile: Option<u64> = .None
+    if !inline && scope.captured.is_none() && (vm.recorder.active || !vm.targets.is_empty()) {
+        let slot = vm.bodies.len()
+        vm.bodies.push(RubyMethod {
+            owner: scope.owner, name: "<block>", file: vm.file, start, end, params: params.clone(),
+            optional: params.len(), defaults: [], named: [], rest: "", block: "", hidden: true,
+        })
+        if !vm.targets.is_empty() { profile_bind(mut vm, slot) }
+        profile = .Some(slot)
+    }
+    vm.lambdas.push(RubyLambda { file: vm.file, start, end, profile, params: move params, owner: scope.owner, receiver: scope.receiver, captured: scope.captured, expression: move expression })
     id
 }
 
