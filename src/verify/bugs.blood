@@ -1,30 +1,74 @@
 namespace hgb
 
-// Postorder expression IR shared by the AOT parser and the Prism adapter.
+// Postorder expression IR shared by the compiler, static reader and Prism.
 // Zero is absent, not a Ruby nil literal. Unknown nodes are effect barriers.
 @derive(std.Json)
 priv struct BugNode { kind: str, name: str = "", line: u64 = 0, column: u64 = 0, args: Vec<u64> = [] }
 
 @derive(std.Json)
+priv struct BugDefault { name: str, value: i64 }
+
+// Simple bindings and a trailing literal or instance-variable default.
+@derive(std.Json)
+priv struct BugSignature {
+    positional: u64 = 0, fallback: str = "", default_field: str = "", rest_only: bool = false
+    true_keywords: Vec<str> = [], false_keywords: Vec<str> = []
+}
+
+@derive(std.Json)
 priv struct BugMethod {
     file: str, scope: str = "", method: str, line: u64 = 1, params: Vec<str> = [], nodes: Vec<BugNode>, root: u64
-    interactor: bool = false
+    interactor: bool = false, defaults: Vec<BugDefault> = []
+    interactor_line: u64 = 0
+    signature: BugSignature = BugSignature {}
+    reader_calls: Vec<u64> = []
 }
 
 @derive(std.Json)
 priv struct BugIndex { table: str, model: str, columns: Vec<str>, line: u64 }
 
 @derive(std.Json)
+priv struct BugTable {
+    name: str, model: str, columns: Vec<str>, line: u64
+    required: Vec<str> = [], mandatory: Vec<str> = [], strings: Vec<str> = [], keys: Vec<SchemaKey> = []
+}
+
+@derive(std.Json)
+priv struct BugMapping { name: str, target: str, file: str, line: u64 }
+
+@derive(std.Json)
+priv struct BugLinks {
+    parents: Vec<BugMapping> = [], delegates: Vec<BugMapping> = []
+    includes: Vec<BugMapping> = [], hooks: Vec<BugMapping> = []
+    ranges: Vec<BugMapping> = [], booleans: Vec<BugMapping> = []
+    scopes: Vec<BugMapping> = [], collections: Vec<SchemaAssociation> = []
+    stages: Vec<BugMapping> = []
+    validations: Vec<BugMapping> = [], generators: Vec<BugMapping> = [], dispatches: Vec<BugMapping> = []
+    defaults: Vec<BugMapping> = [], arrays: Vec<BugMapping> = [], forwarders: Vec<BugMapping> = []
+    constants: Map<str, bool> = Map.new()
+    factories: Vec<BugMapping> = [], contexts: Vec<BugMapping> = [], copies: Vec<BugMapping> = []
+    custom_new: Vec<str> = []
+    transports: Vec<BugMapping> = []
+}
+
+@derive(std.Json)
 priv struct BugInput {
     base: str, files: u64, single: bool, methods: Vec<BugMethod> = [], partitions: Vec<PartitionInput> = []
     writes: Vec<WriteSite> = [], skipped: Vec<str> = [], issues: Vec<str> = []
     indexes: Vec<BugIndex> = []
+    plain_tables: Vec<BugTable> = [], table_names: Vec<BugMapping> = [], associations: Vec<SchemaAssociation> = []
+    belongs_to: Vec<BugMapping> = [], enum_scopes: Vec<BugMapping> = []
+    singleton_mixins: Vec<BugMapping> = []
+    links: BugLinks = BugLinks {}
+    tags: Map<str, u64> = Map.new()
+    handlers: Vec<BugMethod> = []
 }
 
 @derive(std.Json)
 priv struct BugFinding {
     file: str, scope: str, method: str, line: u64, column: u64, kind: str, verdict: str = "REVIEW", detail: str
     trace: Vec<str> = [], inputs: Vec<i64> = [], replay: str = "", revision: str = "current", evidence: str = ""
+    proof_scope: str = ""
 }
 
 @derive(std.Json)

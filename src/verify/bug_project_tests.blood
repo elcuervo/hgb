@@ -1,0 +1,48 @@
+namespace hgb
+
+priv fn bp_analyze_example(move source: str) -> BugReport {
+    let data = BugInput { base: "case.rb", files: 1, single: true }
+    bug_project_source(move source, "case.rb", mut data)
+    bug_analyze(move data)
+}
+
+test "native projection preserves guard versions and locations through modifier returns" {
+    let r = bp_analyze_example("module Sales\n  class Rate\n    def label(n)\n      return 'low' if n <= 12\n      return 'middle' if n <= 50\n      'high' if n > 50\n    end\n    def fresh(n)\n      return if n <= 50\n      n = input\n      'high' if n > 50\n    end\n  end\nend\n")
+    assert r.skipped.is_empty() && r.findings.len() == 1
+    let f = r.findings[0]
+    assert f.kind == "unreachable-guard" && f.verdict == "PROVED" && f.scope == "Sales::Rate"
+    assert f.method == "label" && f.line == 6 && f.column == 19 && f.detail.contains("falsy")
+}
+
+test "native projection distinguishes guarded, safe and unsafe split endpoints" {
+    let r = bp_analyze_example("def unsafe(text)\n  tail = text.split('/').last\n  tail.strip\nend\ndef safe(text)\n  text.split('/').last&.strip\n  part = text.split('/').last\n  return unless part\n  part.strip\nend\n")
+    assert r.skipped.is_empty() && r.findings.len() == 1
+    assert r.findings[0].kind == "empty-split" && r.findings[0].method == "unsafe" && r.findings[0].line == 3
+}
+
+test "separator-only inputs survive a blank guard but an endpoint guard stops them" {
+    let r = bp_analyze_example("def clean(input)\n  return if input.blank?\n  input.split('/').last.delete('@')\nend\ndef checked(input)\n  field = input.split('/').last\n  field.strip if field\nend\n")
+    assert r.findings.len() == 1 && r.findings[0].verdict == "REVIEW"
+    assert r.findings[0].method == "clean" && r.findings[0].detail.contains("only the separator")
+}
+
+test "keyword methods, endless indexing and compound conditional assignments preserve following scopes" {
+    let r = bp_analyze_example("class Rows\n  def for(key)\n    n = 1\n    n += if key\n      2\n    else\n      3\n    end\n  end\n  def self.[](text) = text.split(':').last.strip\nend\n")
+    assert r.issues.is_empty() && r.methods == 2 && r.findings.len() == 1
+    assert r.findings[0].method == "self.[]" && r.findings[0].line == 10
+}
+
+test "an index setter owns its end before the following method" {
+    let r = bp_analyze_example("class Store\n  def []=(key, value)\n    put(key, value)\n  end\n  def [](key) = key.split('/').first.strip\nend\n")
+    assert r.issues.is_empty() && r.methods == 2 && r.findings.len() == 1
+    assert r.findings[0].method == "[]" && r.findings[0].scope == "Store"
+}
+
+test "native projection resolves ensure and fallback writes only in the same scope" {
+    let r = bp_analyze_example("class Billing\n  def store\n    lookup || make\n  end\n  def lookup\n    rows = Catalog.search\n  ensure\n    return rows&.first\n  end\n  def make\n    Catalog.create!\n  end\nend\nclass Other\n  def store\n    lookup || make\n  end\nend\n")
+    assert r.skipped.is_empty() && r.findings.len() == 1
+    let f = r.findings[0]
+    assert f.kind == "masked-fallback" && f.scope == "Billing" && f.detail.contains("Catalog.create!")
+    assert f.verdict == "COUNTEREXAMPLE" && f.trace[1].contains("Catalog.search")
+    assert f.trace[2].contains("rows unassigned") && f.trace[3].contains("L8")
+}

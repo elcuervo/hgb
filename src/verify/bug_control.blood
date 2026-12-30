@@ -1,0 +1,221 @@
+namespace hgb
+
+priv fn bp_unknown(p: BugSyntax, mut b: BugProjection, at: u64) -> u64 {
+    bug_node(mut b.builder, p.tokens[at], "unknown", "", [])
+}
+
+priv fn bp_seq(p: BugSyntax, mut b: BugProjection, first: u64, end: u64, depth: u64) -> u64 {
+    bp_sequence(p, mut b, first, end, depth, 0)
+}
+
+priv fn bp_sequence(p: BugSyntax, mut b: BugProjection, first: u64, end: u64, depth: u64, block: u64) -> u64 {
+    let body: Vec<u64> = []
+    let start = bp_start(p, first, end)
+    if start >= end { return 0 }
+    let i = start
+    while i < end {
+        let stop = bp_line_end(p, i, end)
+        // Only complete, direct declarations belong to this block. An endless
+        // def pairs with its '=' and owns the rest of the logical line.
+        if block != 0 && (p.words[i] is "def" | "class" | "module") && p.close[i] > i &&
+            (bp_next(p, i) == stop || (p.words[p.close[i]] == "=" && bp_next(p, i) < stop)) {
+            let count = b.nested.len()
+            if count > 0 && b.nested[count - 1].block == block && bp_start(p, b.nested[count - 1].end, i) == i {
+                b.nested[count - 1].end = stop
+            } else { b.nested.push(BugDeclaration { block, start: i, end: stop }) }
+            body.push(bug_node(mut b.builder, p.tokens[i], "declaration", p.words[i], []))
+        } else { body.push(bp_expr(p, mut b, i, stop, depth + 1)) }
+        i = bp_start(p, stop + 1, end)
+    }
+    bug_node(mut b.builder, p.tokens[start], "seq", "", move body)
+}
+
+// Method-level and explicit begin/rescue have the same exception edges.
+// Walk only the top level; clauses inside nested blocks belong to that block.
+priv fn bp_begin(p: BugSyntax, mut b: BugProjection, first: u64, end: u64, depth: u64, block: u64) -> u64 {
+    if first >= end { return 0 }
+    let clauses: Vec<u64> = []
+    let i = first
+    while i < end {
+        if p.words[i] is "rescue" | "ensure" | "else" { clauses.push(i) }
+        i = bp_start(p, bp_line_end(p, i, end) + 1, end)
+    }
+    if clauses.is_empty() { return bp_sequence(p, mut b, first, end, depth, block) }
+    if clauses.len() > 64 { return bp_unknown(p, mut b, first) }
+    let body = bp_sequence(p, mut b, first, clauses[0], depth, block)
+    let handler = 0u64
+    let otherwise = 0u64
+    let cleanup = 0u64
+    let stop = end
+    while clauses.try_pop() is .Some(at) {
+        if p.words[at] == "rescue" {
+            let head = bp_line_end(p, at + 1, stop)
+            let names = ""
+            let j = at + 1
+            while j < head && p.words[j] != "=>" && p.words[j] != "then" { names.push(p.words[j]); j += 1 }
+            if j + 1 < head && p.words[j] == "=>" { b.locals.push(p.words[j + 1].clone()) }
+            let start = if j < head && p.words[j] == "then" { j + 1 } else { head }
+            let arm = bp_seq(p, mut b, start, stop, depth)
+            handler = bug_node(mut b.builder, p.tokens[at], "rescue", names, [arm, handler])
+        } else {
+            let arm = bp_seq(p, mut b, at + 1, stop, depth)
+            if p.words[at] == "ensure" { cleanup = arm } else { otherwise = arm }
+        }
+        stop = at
+    }
+    bug_node(mut b.builder, p.tokens[first], "begin", "", [body, handler, otherwise, cleanup])
+}
+
+priv fn bp_branch(p: BugSyntax, mut b: BugProjection, at: u64, end: u64, depth: u64) -> u64 {
+    if depth >= 80 { return bp_unknown(p, mut b, at) }
+    let head = at + 1
+    while head < end && !bp_separator(p, head) && !(p.words[head] is "then" | "do") { head = bp_next(p, head) }
+    if head >= end || head == at + 1 { return bp_unknown(p, mut b, at) }
+    let condition = bp_expr(p, mut b, at + 1, head, depth + 1)
+    let split = head + 1
+    while split < end {
+        if (p.words[split] is "else" | "elsif") && !bp_label(p, split) { break }
+        split = bp_next(p, split)
+    }
+    let yes = bp_seq(p, mut b, head + 1, split, depth + 1)
+    if p.words[at] is "while" | "until" {
+        return bug_node(mut b.builder, p.tokens[at], p.words[at], "", [condition, yes])
+    }
+    let no = if split >= end { 0u64 } else if p.words[split] == "elsif" { bp_branch(p, mut b, split, end, depth + 1) }
+        else { bp_seq(p, mut b, split + 1, end, depth + 1) }
+    let arms: Vec<u64> = if p.words[at] == "unless" { [condition, no, yes] } else { [condition, yes, no] }
+    bug_node(mut b.builder, p.tokens[at], "if", "", move arms)
+}
+
+// No captures, guards or alternative patterns: those introduce bindings
+// that must only exist on a successful match. A key test may call
+// deconstruct_keys; it is not a pure hash lookup.
+priv fn bp_pattern(p: BugSyntax, first: u64, end: u64) -> bool {
+    if p.words[first] == "{" && bp_next(p, first) == end {
+        let i = bp_start(p, first + 1, end - 1)
+        while i < end - 1 {
+            if i + 2 >= end - 1 || !bp_name(p, i) || p.words[i + 1] != ":" { return false }
+            i += 2
+            if i + 2 < end - 1 && p.tokens[i].kind == .Number && (p.words[i + 1] is ".." | "...") && p.tokens[i + 2].kind == .Number {
+                i += 3
+            } else if p.tokens[i].kind is .Number | .String { i += 1 }
+            else if p.words[i] == ":" && i + 1 < end - 1 && bp_name(p, i + 1) { i += 2 }
+            else { return false }
+            i = bp_start(p, i, end - 1)
+            if i == end - 1 { break }
+            if p.words[i] != "," { return false }
+            i = bp_start(p, i + 1, end - 1)
+        }
+        return true
+    }
+    let i = first
+    if p.words[i] == "::" { i += 1 }
+    while i < end && p.tokens[i].kind == .Constant {
+        if i + 1 == end { return true }
+        if p.words[i + 1] != "::" { return false }
+        i += 2
+    }
+    false
+}
+
+priv fn bp_when(p: BugSyntax, mut b: BugProjection, at: u64, end: u64, subject: str, depth: u64) -> u64 {
+    let first = bp_start(p, at + 1, end)
+    let condition = 0u64
+    let head = first
+    let alternatives = 0u64
+    let pattern = p.words[at] == "in"
+    loop {
+        alternatives += 1
+        if depth + alternatives >= 80 { return bp_unknown(p, mut b, at) }
+        while head < end && !bp_separator(p, head) && p.words[head] != "," &&
+            !(p.words[head] == "then" && !bp_label(p, head)) { head = bp_next(p, head) }
+        if head == first { return bp_unknown(p, mut b, at) }
+        if pattern && (!bp_pattern(p, first, head) || p.words[head] == ",") { return bp_unknown(p, mut b, at) }
+        let t = p.tokens[first]
+        let value = bp_expr(p, mut b, first, head, depth + 1)
+        let saved = if subject.is_empty() { 0u64 } else { bug_node(mut b.builder, t, "read", subject, []) }
+        if pattern && p.words[first] == "{" {
+            value = bug_node(mut b.builder, t, "call", "<match-keys>", [saved, value])
+        } else if b.builder.nodes[value].kind == "splat" {
+            // Ruby tests each element, not the splatted array itself.
+            let args: Vec<u64> = [0, value]
+            if saved != 0 { args.push(saved) }
+            value = bug_node(mut b.builder, t, "call", "<when-splat>", move args)
+        } else if saved != 0 { value = bug_node(mut b.builder, t, "call", "===", [value, saved]) }
+        condition = if condition == 0 { value } else { bug_node(mut b.builder, t, "or", "", [condition, value]) }
+        if head >= end || p.words[head] != "," { break }
+        head += 1
+        first = head
+    }
+    let split = head + 1
+    while split < end {
+        if (p.words[split] == p.words[at] || p.words[split] == "else") && !bp_label(p, split) { break }
+        split = bp_next(p, split)
+    }
+    let yes = bp_seq(p, mut b, head + 1, split, depth + 1)
+    let no = if split >= end && pattern {
+            let error = bug_node(mut b.builder, p.tokens[at], "const", "NoMatchingPatternError", [])
+            bug_node(mut b.builder, p.tokens[at], "call", "raise", [0, error])
+        } else if split >= end { 0u64 }
+        else if p.words[split] == p.words[at] { bp_when(p, mut b, split, end, subject, depth + 1) }
+        else { bp_seq(p, mut b, split + 1, end, depth + 1) }
+    bug_node(mut b.builder, p.tokens[at], "if", "", [condition, yes, no])
+}
+
+priv fn bp_case(p: BugSyntax, mut b: BugProjection, at: u64, end: u64, depth: u64) -> u64 {
+    let first = bp_start(p, at + 1, end)
+    let arm = first
+    while arm < end && !bp_separator(p, arm) && !((p.words[arm] is "when" | "in") && !bp_label(p, arm)) { arm = bp_next(p, arm) }
+    arm = bp_start(p, arm, end)
+    if arm >= end || !(p.words[arm] is "when" | "in") || (first == arm && p.words[arm] == "in") {
+        return bp_unknown(p, mut b, at)
+    }
+    if first == arm { return bp_when(p, mut b, arm, end, "", depth) }
+    // Save the subject before any pattern can reassign it or repeat its effects.
+    let value = bp_expr(p, mut b, first, arm, depth + 1)
+    let subject = bp_capture(mut b, p.tokens[first], value)
+    let name = b.builder.nodes[subject].name.clone()
+    let branch = bp_when(p, mut b, arm, end, name, depth + 1)
+    bug_node(mut b.builder, p.tokens[at], "seq", "", [subject, branch])
+}
+
+priv fn bp_lambda(p: BugSyntax, mut b: BugProjection, start: u64, block: u64, depth: u64) -> u64 {
+    let saved = b.locals.len()
+    let args = start + 1
+    let parens = args < block && p.words[args] == "(" && bp_next(p, args) == block
+    let defaults: Vec<BugDefault> = []
+    let signature = BugSignature {}
+    if !bp_params(p, if parens { args + 1 } else { args }, if parens { block - 1 } else { block }, mut b.locals, mut defaults, mut signature) {
+        b.locals.truncate(saved)
+        return bp_unknown(p, mut b, start)
+    }
+    let body = bp_begin(p, mut b, bp_start(p, block + 1, p.close[block]), p.close[block], depth + 1, 0)
+    b.locals.truncate(saved)
+    bug_node(mut b.builder, p.tokens[start], "lambda", "", [body])
+}
+
+priv fn bp_block(p: BugSyntax, mut b: BugProjection, at: u64, depth: u64) -> u64 {
+    let end = p.close[at]
+    let i = bp_start(p, at + 1, end)
+    let names = ""
+    let saved = b.locals.len()
+    if i < end && p.words[i] == "|" {
+        i += 1
+        while i < end && p.words[i] != "|" {
+            if bp_name(p, i) { b.locals.push(p.words[i].clone()) }
+            else if p.words[i] == "=" && i + 2 < end && p.words[i + 1] == "{" && p.words[i + 2] == "}" {
+                names.push("={}")
+                i += 3
+                continue
+            } else if p.words[i] == ":" && i + 1 < end && (p.words[i + 1] is "," | "|") { names.push(":"); i += 1; continue }
+            else if !(p.words[i] is "," | "(" | ")" | "*" | "**" | "&" | ";") { break }
+            names.push(p.words[i])
+            i += 1
+        }
+        if i >= end || p.words[i] != "|" { b.locals.truncate(saved); return bp_unknown(p, mut b, at) }
+        i += 1
+    }
+    let body = bp_begin(p, mut b, bp_start(p, i, end), end, depth + 1, at)
+    b.locals.truncate(saved)
+    bug_node(mut b.builder, p.tokens[at], "block", names, [body])
+}

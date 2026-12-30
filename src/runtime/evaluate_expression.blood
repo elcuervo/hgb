@@ -289,7 +289,7 @@ priv fn ruby_expr(mut vm: RubyVm, mut p: Parser, scope: RubyScope, min: u64) -> 
             // Evaluate the receiver and key once. An update reads before the
             // RHS, which may itself mutate the receiver or grow the heap.
             let old: Value = if assign.kind == .Assign { .Nil }
-                else if value is .List(id) && key is .Int(n) { ruby_array_load(vm, id, n) }
+                else if value is .List(id) && key is .Int(n) { ruby_array_load(vm.arrays[id], n) }
                 else { ruby_send(mut vm, value, "[]", [key], index, .None)? }
             if assign.kind is .Assign | .Update(_) {
                 p.pos += 1

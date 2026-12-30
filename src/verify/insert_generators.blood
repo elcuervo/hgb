@@ -1,0 +1,99 @@
+namespace hgb
+
+// Only unconditional callbacks in the concern's own included block. Keep
+// non-literal registrations as barriers to resolving a unique callback.
+priv fn schema_validation(p: BugSyntax, file: str, scope: str, start: u64, end: u64, mut links: BugLinks) {
+    if start + 2 >= end || p.words[start + 1] != "do" || bp_next(p, start + 1) != end { return }
+    let prev = start
+    while prev > 0 && bp_separator(p, prev - 1) { prev -= 1 }
+    if prev < 5 || !bp_separator(p, prev - 5) || p.words[prev - 4] != "extend" || p.words[prev - 3] != "ActiveSupport" ||
+        p.words[prev - 2] != "::" || p.words[prev - 1] != "Concern" { return }
+    let i = bp_start(p, start + 2, end - 1)
+    while i < end - 1 {
+        let stop = bp_line_end(p, i, end - 1)
+        if p.words[i] == "before_validation" {
+            let name = if stop == i + 3 && p.words[i + 1] == ":" && site_field(p.words[i + 2]) { p.words[i + 2].clone() } else { "" }
+            links.validations.push(BugMapping { name: scope.clone(), target: move name, file: file.clone(), line: p.tokens[i].line })
+        }
+        i = bp_start(p, stop + 1, end - 1)
+    }
+}
+
+// A wrapper must return a nonempty encoding of at least one random byte.
+// Record redefinitions too: an ambiguous wrapper provides no witness.
+priv fn schema_generator_links(m: BugMethod, mut links: BugLinks) {
+    if !m.method.starts_with("self.") || m.scope.is_empty() { return }
+    let call = m.nodes[col_expr(m, m.root)]
+    let target = ""
+    if m.params.is_empty() && call.kind == "call" && call.name == "urlsafe_base64" && call.args.len() == 2 {
+        let recv = m.nodes[call.args[0]]
+        if recv.kind == "const" && recv.name == "SecureRandom" && bug_integer(m, call.args[1]) is .Some(size) && size > 0 && size <= 64 {
+            target = "SecureRandom.urlsafe_base64($size)"
+        }
+    }
+    links.generators.push(BugMapping { name: "${m.scope}.${m.method[5..m.method.len()]}", target: move target, file: m.file.clone(), line: m.line })
+}
+
+// Follow the zero-iteration path through a collision check. No assumption
+// that random values never collide: choose two particular unused outputs.
+priv fn schema_generator_body(m: BugMethod) -> u64 {
+    let body = m.nodes[m.root]
+    if !m.params.is_empty() || body.kind != "seq" || body.args.len() != 4 { return 0 }
+    let guard = m.nodes[body.args[0]]
+    let local = m.nodes[body.args[1]]
+    let retry = m.nodes[body.args[2]]
+    let write = m.nodes[body.args[3]]
+    if guard.kind != "if" || guard.args[2] != 0 || m.nodes[col_expr(m, guard.args[1])].kind != "return" ||
+        local.kind != "set" || retry.kind != "while" || !resource_same(m, body.args[1], col_expr(m, retry.args[1])) ||
+        write.kind != "call" || write.args.len() != 2 || m.nodes[write.args[0]].kind != "self" { return 0 }
+    let present = m.nodes[guard.args[0]]
+    let field = m.nodes[bug_arg(m, guard.args[0], 0)]
+    let value = m.nodes[write.args[1]]
+    if present.kind != "call" || present.name != "present?" || present.args.len() != 1 || field.kind != "call" ||
+        field.args.len() != 1 || field.args[0] != 0 || write.name != "${field.name}=" || value.kind != "read" || value.name != local.name { return 0 }
+    let collision = m.nodes[retry.args[0]]
+    if collision.kind != "call" || collision.name != "exists?" || collision.args.len() != 2 || m.nodes[collision.args[1]].args.len() != 1 ||
+        !resource_same(m, write.args[1], resource_key(m, collision.args[1], field.name)) { return 0 }
+    let scope = m.nodes[collision.args[0]]
+    let model = m.nodes[bug_arg(m, collision.args[0], 0)]
+    if scope.kind != "call" || scope.name != "unscoped" || scope.args.len() != 1 || model.kind != "call" ||
+        model.name != "class" || model.args.len() != 1 || m.nodes[model.args[0]].kind != "self" { return 0 }
+    let call = m.nodes[local.args[0]]
+    if call.kind == "call" && call.args.len() == 1 && m.nodes[call.args[0]].kind == "const" { local.args[0] } else { 0 }
+}
+
+priv fn schema_generator_files(data: BugInput, mut files: Map<str, bool>) {
+    if data.links.validations.is_empty() { return }
+    for m in data.methods {
+        let id = schema_generator_body(m)
+        if id == 0 { continue }
+        let .Some(i) = bug_unique(data.links.validations, m.scope) else { continue }
+        if data.links.validations[i].target != m.method { continue }
+        let file = bug_library_file(m.nodes[m.nodes[id].args[0]].name)
+        if !file.is_empty() { files.insert(move file, true) }
+    }
+}
+
+priv fn schema_generated_key(data: BugInput, table: BugTable, model: str, mut tuple: SchemaTuple, mut f: BugFinding) {
+    let .Some(inc) = bug_unique(data.links.includes, model) else { return }
+    let link = data.links.includes[inc]
+    let .Some(v) = bug_unique(data.links.validations, link.target) else { return }
+    let hook = data.links.validations[v]
+    for method in data.methods { if method.method == hook.target && method.scope == model { return } }
+    let .Some(index) = schema_method(data, hook.name, hook.target) else { return }
+    let m = data.methods[index]
+    let id = schema_generator_body(m)
+    if id == 0 { return }
+    let call = m.nodes[id]
+    let name = "${m.nodes[call.args[0]].name}.${call.name}"
+    let .Some(g) = bug_unique(data.links.generators, name) else { return }
+    let generator = data.links.generators[g]
+    let write = m.nodes[m.nodes[m.root].args[3]]
+    let col = write.name[0..write.name.len() - 1]
+    if !table.strings.contains(col) || !table.mandatory.contains(col) || tuple.fixed.contains(col) || tuple.assigned.contains(col) { return }
+    tuple.assigned.push(col.clone())
+    tuple.independent.push(col.clone())
+    f.trace.push("${link.file}:${link.line} $model includes ${link.target}; ${hook.file}:${hook.line} before_validation :${hook.target}")
+    f.trace.push("${generator.file}:${generator.line} $name returns ${generator.target}; choose unused outputs from all-zero and all-one bytes")
+    f.trace.push("${m.file}:${write.line} initially blank $col: neither value exists, so both skip the retry loop and assign distinct strings before validation")
+}

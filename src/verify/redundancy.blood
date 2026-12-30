@@ -184,6 +184,40 @@ priv fn redundancy_visit(mut s: Redundancy, m: BugMethod, id: u64, discarded: bo
     }
 }
 
+// Equal value numbers in one epoch give equal operand versions, not pure
+// dispatch. Only admit the projections below and their intervening reads.
+priv fn redundancy_project(m: BugMethod, prior: u64, id: u64, mut f: BugFinding) {
+    let n = m.nodes[id]
+    if !(n.name is "split" | "fetch") || !resource_same(m, prior, id) { return }
+    let recv = m.nodes[n.args[0]]
+    let split = n.name == "split"
+    if split {
+        if n.args.len() != 1 && !(n.args.len() == 2 && m.nodes[n.args[1]].kind == "str") { return }
+        if recv.kind != "read" && !(recv.kind == "call" && recv.name == "[]" && recv.args.len() == 2 &&
+            m.nodes[recv.args[0]].kind == "read" && (m.nodes[recv.args[1]].kind is "str" | "sym")) { return }
+    } else if recv.kind != "read" || n.args.len() != 2 || m.nodes[n.args[1]].kind != "sym" { return }
+    for i in (prior + 1)..id {
+        let op = m.nodes[i]
+        if op.kind is "read" | "int" | "str" | "sym" | "const" | "pair" | "set" { continue }
+        if op.kind != "call" { return }
+        if i == n.args[0] { continue }
+        if op.args[0] != prior { return }
+        if split && op.name == "first" && op.args.len() == 1 { continue }
+        if op.name == "[]" && op.args.len() == 2 && (m.nodes[op.args[1]].kind is "int" | "sym" | "const") { continue }
+        return
+    }
+    f.verdict = "PROVED"
+    let result = if split { "equal field contents" } else { "the same Hash entry" }
+    f.detail = "Both ${n.name} calls yield $result on normal return. This does not establish that sharing results is safe."
+    f.trace.push("Same operand versions and only local stores or read-only projections between calls → $result")
+    f.evidence = if split {
+        "Assumes String#split with a fixed separator (default whitespace if omitted), stable text and pure indexing. Array and String identity are not compared."
+    } else {
+        "Assumes Hash#fetch with a literal Symbol key, stable entries and pure indexing. A missing key raises; this compares normal results only."
+    }
+    f.evidence.push(" Assumes no constant lookup effects, callbacks or concurrent changes.")
+}
+
 priv fn bug_redundancy(m: BugMethod, mut out: Vec<BugFinding>) {
     let stores: u64 = 0
     let calls: u64 = 0
@@ -208,6 +242,7 @@ priv fn bug_redundancy(m: BugMethod, mut out: Vec<BugFinding>) {
         }
         let finding = bug_finding(m, id, kind, detail)
         finding.trace = ["L${m.nodes[prior].line} evaluate ${n.name}", "L${n.line} repeat ${n.name} with matching inputs"]
+        if !query { redundancy_project(m, prior, id, mut finding) }
         out.push(move finding)
     }
 }

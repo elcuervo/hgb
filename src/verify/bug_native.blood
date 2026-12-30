@@ -5,13 +5,13 @@ namespace hgb
 priv struct BugBuilder {
     nodes: Vec<BugNode> = [BugNode { kind: "none" }]
     strings: Map<str, u64> = Map.new()
-    opaque: bool = false
+    opaque: u64 = 0
     pos: u64 = 0
 }
 
 priv fn bug_node(mut b: BugBuilder, at: Token, kind: str, name: str, move args: Vec<u64>) -> u64 {
     let id = b.nodes.len()
-    if kind == "unknown" { b.opaque = true }
+    if kind == "unknown" && b.opaque == 0 { b.opaque = id }
     b.nodes.push(BugNode { kind: kind.clone(), name: name.clone(), line: at.line, column: at.column, args: move args })
     id
 }
@@ -171,7 +171,7 @@ priv fn native_bug_input(move source: str, path: str) -> BugInput fails { Compil
             root = native_bug_seq(mut b, v, p, f.statements, tail)
         }
         let line = b.nodes[root].line
-        if b.opaque { data.skipped.push("$file:$line $method: opaque native expressions") }
+        if b.opaque != 0 { data.skipped.push("$file:$line $method: opaque native expressions") }
         data.methods.push(BugMethod { file: file.clone(), scope: move scope, method: move method, params: move params,
             line, nodes: move b.nodes, root })
     }

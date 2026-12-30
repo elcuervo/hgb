@@ -1,0 +1,35 @@
+namespace hgb
+
+test "case evaluates the subject once and isolates writes across when arms" {
+    let r = bp_analyze_example("def choose\n  n = 0\n  case lookup(n += 1)\n  when :when, :then then n = 4\n  when Special\n    8 / (n - 1)\n  else\n    9 / n\n  end\nend")
+    assert r.issues.is_empty() && r.skipped.is_empty() && r.findings.len() == 1
+    let f = r.findings[0]
+    assert f.kind == "zero-divisor" && f.line == 6 && f.inputs[0] == 8 && f.inputs[1] == 0
+}
+
+test "subjectless when alternatives exclude subsequent guards and short circuit" {
+    let r = bp_analyze_example("def check(n)\n  case\n  when n.nil?, n == false then return\n  when n.nil? then 1 / 0\n  else\n    case when n, 2 / 0 then 3 / 0 end\n  end\nend")
+    assert r.issues.is_empty() && r.skipped.is_empty() && r.findings.len() == 2
+    let first = r.findings[0]
+    let second = r.findings[1]
+    assert first.kind == "unreachable-guard" && first.line == 4 && first.detail.contains("truthy")
+    assert second.kind == "zero-divisor" && second.line == 6 && second.inputs[0] == 3
+}
+
+test "an unknown splatted when can fall through to else" {
+    let r = bp_analyze_example("def fallback(choices)\n  case\n  when *choices then return\n  else 5 / 0\n  end\nend")
+    assert r.skipped.is_empty() && r.findings.len() == 1
+    assert r.findings[0].kind == "zero-divisor" && r.findings[0].line == 4
+}
+
+test "constant and hash patterns keep branch effects, unmatched in raises instead of yielding nil" {
+    let r = bp_analyze_example("def apply(x)\n case x\n in { status: 200..299 } then return\n in Errors::Missing then 4 / 0\n end\n 6 / 0\nend")
+    assert r.skipped.is_empty() && r.issues.is_empty() && r.findings.len() == 1
+    assert r.findings[0].kind == "zero-divisor" && r.findings[0].line == 4 && r.findings[0].inputs[0] == 4
+}
+
+test "case pattern captures stay partial without swallowing the next method" {
+    let r = bp_analyze_example("def match(x)\n  case x\n  in [a] then 1 / 0\n  end\nend\ndef ratio; 7 / 0; end")
+    assert r.issues.is_empty() && r.skipped.len() == 1 && r.skipped[0].contains("match:")
+    assert r.findings.len() == 1 && r.findings[0].method == "ratio" && r.findings[0].kind == "zero-divisor"
+}

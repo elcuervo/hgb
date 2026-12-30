@@ -141,7 +141,13 @@ Dir.mktmpdir('hgb-redundancy') do |root|
     'ledger' => 'repeated-query', 'relation' => 'repeated-query', 'by_reference' => 'repeated-query'
   }
   raise findings.inspect unless findings.map { |f| f.values_at('method', 'kind') }.sort == expected.sort
-  raise findings.inspect unless findings.all? { |f| f.fetch('verdict') == 'REVIEW' }
+  findings.each do |f|
+    if %w[endpoint scores].include?(f.fetch('method'))
+      raise f.inspect unless f.fetch('verdict') == 'PROVED' && f.fetch('detail').include?('normal return') && !f.fetch('evidence').empty?
+    else
+      raise f.inspect unless f.fetch('verdict') == 'REVIEW'
+    end
+  end
   by_method = findings.to_h { |f| [f.fetch('method'), f] }
   quote = by_method.fetch('quote')
   raise quote.inspect unless quote.fetch('line') == 4 && quote.fetch('trace').last.include?('L5') && quote.fetch('detail').include?('side effects')

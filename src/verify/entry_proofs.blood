@@ -1,0 +1,91 @@
+namespace hgb
+
+// This is a proof about propagation, not a claim that the lookup hits.
+// A fallback must be unconditional and incapable of raising or rethrowing.
+priv fn summary_caught_lookup(methods: Vec<BugMethod>, g: SummaryGraph, callers: Vec<Vec<u64>>, mut f: BugFinding) {
+    let helper = g.index.lookup("${f.scope}\0${f.method}") ?? methods.len()
+    if helper == methods.len() || methods[helper].file != f.file || !methods[helper].params.is_empty() { return }
+    let start = f.trace.len()
+    for i in callers[helper] {
+        let m = methods[i]
+        for id in 1..m.nodes.len() {
+            if g.targets[i][id] != helper { continue }
+            let body = m.nodes[summary_single(m, m.root)]
+            if body.kind != "begin" || body.args[2] != 0 || body.args[3] != 0 { f.trace.truncate(start); return }
+            let call = summary_single(m, body.args[0])
+            if m.nodes[call].kind == "or" { call = summary_single(m, m.nodes[call].args[1]) }
+            let rescue = m.nodes[body.args[1]]
+            if call != id || m.nodes[id].args.len() != 1 || rescue.kind != "rescue" ||
+                !summary_rescues(rescue.name, "NoMethodError") { f.trace.truncate(start); return }
+            let value = summary_single(m, rescue.args[0])
+            let fallback = lookup_literal(m.nodes[value])
+            if fallback.is_empty() { f.trace.truncate(start); return }
+            f.trace.push("${summary_location(m, id)} calls ${f.method}; NoMethodError selects the literal fallback $fallback at L${m.nodes[value].line}")
+        }
+    }
+    if f.trace.len() == start { return }
+    f.verdict = "PROVED"
+    f.proof_scope = "rescued-callers"
+    f.detail = "A nil dispatch inside ${f.method} cannot propagate NoMethodError through the resolved callers. The lookup may still miss."
+    f.evidence = "Only the listed calls under ordinary Ruby rescue and exception classes. Does not establish a lookup hit, successful direct entry or the behavior of dynamic calls."
+}
+
+priv fn stage_same_fields(a: BugMethod, x: u64, b: BugMethod, y: u64) -> bool {
+    let left = a.nodes[x]
+    let right = b.nodes[y]
+    if left.kind != right.kind || left.name != right.name { return false }
+    if left.kind != "or" { return true }
+    stage_same_fields(a, left.args[0], b, right.args[0]) && stage_same_fields(a, left.args[1], b, right.args[1])
+}
+
+// Replay the empty-context hypothesis in the preceding stage. A nil field
+// that prevents normal completion there cannot supply the later nil exit.
+priv fn stage_excludes_empty(methods: Vec<BugMethod>, g: SummaryGraph, caller: BugMethod, alternatives: u64,
+    field: str, stage: BugMapping, mut f: BugFinding) -> bool {
+    let .Some(provider) = context_provider(g.links, caller.scope) else { return false }
+    let .Some(prior) = context_provider(g.links, stage.target) else { return false }
+    if provider != prior || bug_unique(g.links.stages, caller.scope).is_none() ||
+        g.index.contains("${stage.target}\0context") || g.index.contains("${caller.scope}\0context") ||
+        g.index.contains("NilClass\0[]") { return false }
+    let organizer = "${g.links.copies[provider].name}::Organizer"
+    let registered = for link in g.links.includes {
+        if link.target == organizer && caller.scope.starts_with("${link.name}::") && stage.target.starts_with("${link.name}::") { break true }
+    } else { false }
+    if !registered { return false }
+    let owner = g.index.lookup("${stage.target}\0call") ?? methods.len()
+    let entry = g.index.lookup("${caller.scope}\0call") ?? methods.len()
+    let use = g.index.lookup("${caller.scope}\0${caller.method}") ?? methods.len()
+    if owner == methods.len() || entry == methods.len() || use == methods.len() ||
+        hook_reaches(methods, g, entry, use) != .Some(true) { return false }
+    let m = methods[owner]
+    let body = m.nodes[m.root]
+    if !m.params.is_empty() || body.kind != "seq" || body.args.len() < 3 { return false }
+    let guard = m.nodes[body.args[0]]
+    if guard.kind != "if" || guard.args[2] != 0 || !missing_context(m, guard.args[0]) ||
+        !stage_same_fields(m, guard.args[0], caller, alternatives) { return false }
+    let store = m.nodes[body.args[1]]
+    if store.kind != "set" || !missing_context(m, store.args[0]) || m.nodes[store.args[0]].name != field { return false }
+    let next = body.args[2]
+    let read = if m.nodes[next].kind == "set" { bug_arg(m, next, 0) } else { next }
+    if m.nodes[read].kind == "call" && m.nodes[read].name != "[]" {
+        let recv = m.nodes[bug_arg(m, read, 0)]
+        if recv.kind != "call" || recv.args.len() != 1 || m.nodes[recv.args[0]].kind != "const" { return false }
+        read = bug_arg(m, read, 1)
+    }
+    let index = m.nodes[read]
+    if index.kind != "call" || index.name != "[]" || index.args.len() != 2 ||
+        !col_element(m, index.args[0], store.name) || !(m.nodes[index.args[1]].kind is "str" | "sym") { return false }
+    let scope = SummaryScope { owner, emit: false }
+    summary_bind(m, mut scope, body.args[1], SummaryValue { bits: 1 })
+    let discard: Vec<BugFinding> = []
+    let result = summary_eval(methods, g, mut scope, read, mut discard)
+    if result.value.bits != 0 || result.fault.id != read { return false }
+    f.verdict = "PROVED"
+    f.proof_scope = "organizer"
+    f.detail = "An empty context cannot reach ${caller.method} through the organizer: ${stage.target} already requires context.$field."
+    f.trace.push("${stage.file}:L${stage.line} ${stage.target} precedes ${caller.scope} on the same context")
+    f.trace.push("${summary_location(m, guard.args[0])} the same empty alternatives bypass the early exit")
+    f.trace.push("${summary_location(m, read)} ${store.name} = nil; nil.[] prevents normal completion")
+    f.evidence = "Only the empty-context exit. Assumes ordinary organizer order, stable fields, no exception recovery between stages and standard nil dispatch. A present Hash with a missing inner key and direct calls are not covered."
+    true
+}

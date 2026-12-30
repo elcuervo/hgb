@@ -1,0 +1,280 @@
+namespace hgb
+
+// Unlike their non-bang counterparts, these Array operations return nil
+// when no element changes. An empty mutable array is a common witness.
+priv fn col_mutator(name: str) -> bool {
+    name is "reject!" | "select!" | "filter!" | "compact!" | "uniq!" | "flatten!"
+}
+
+// The collection length is the model input at the receiver. A push after
+// the last clear rules out the empty witness, even through a local alias.
+priv fn col_empty_input(m: BugMethod, path: ColPath, array: u64, before: u64) -> bool {
+    let size = 0u64
+    for id in path.bindings {
+        if id >= before { continue }
+        let n = m.nodes[id]
+        if n.kind != "call" || !col_same(m, path, n.args[0], array) { continue }
+        if n.name == "clear" { size = 0 }
+        if n.name is "push" | "<<" | "unshift" { size += n.args.len() - 1 }
+    }
+    size == 0
+}
+
+priv fn col_depends(m: BugMethod, path: ColPath, root: u64, source: u64) -> bool {
+    let id = col_origin(m, path, root)
+    if col_same(m, path, id, source) || resource_same(m, id, source) { return true }
+    for child in m.nodes[id].args {
+        if child != 0 && col_depends(m, path, child, source) { return true }
+    }
+    false
+}
+
+// A value obtained from the same producer may require a nonempty
+// collection (e.g. catalog.entries.detect { |e| matches(e, catalog.pick) }).
+priv fn col_independent_response(m: BugMethod, path: ColPath, source: u64, collection: u64) -> bool {
+    let block = col_block(m, source)
+    for fact in path.tests {
+        let kind = m.nodes[fact.id].kind
+        if (fact.yes && (kind is "nil" | "false")) || (!fact.yes && kind == "true") { return false }
+        if block != 0 && col_depends(m, path, fact.id, collection) { return false }
+    }
+    if block == 0 { return true }
+    let origin = col_origin(m, path, collection)
+    let owner = bug_arg(m, origin, 0)
+    if m.nodes[origin].kind == "call" && owner != 0 && col_depends(m, path, block, owner) { return false }
+    true
+}
+
+// A singleton containing "" cannot match a nonempty literal substring.
+// Unlike the empty case this exercises the projected predicate once.
+priv fn col_kept_frame(m: BugMethod, source: u64) -> bool {
+    let block = col_block(m, source)
+    if m.nodes[source].name != "reject!" || block == 0 { return false }
+    let predicate = m.nodes[col_expr(m, bug_arg(m, block, 0))]
+    if predicate.kind != "call" || predicate.name != "include?" || predicate.args.len() != 2 ||
+        !col_element(m, predicate.args[0], m.nodes[block].name) { return false }
+    let needle = m.nodes[predicate.args[1]]
+    needle.kind == "str" && needle.name.starts_with("#nonblank:")
+}
+
+priv fn col_empty_mutation(m: BugMethod, path: ColPath, array: u64, source: u64, send: u64) -> bool {
+    let input = m.nodes[array]
+    let trace = input.kind == "call" && input.name == "backtrace" && input.args.len() == 1 &&
+        m.nodes[input.args[0]].kind == "read" && m.method == "<rescue_from block>" &&
+        m.nodes[m.nodes.len() - 1].name == m.nodes[input.args[0]].name
+    if !trace && input.kind != "array" { return false }
+    if !col_direct_use(m, source, send) { return false }
+    if !col_empty_input(m, path, array, source) || !contract_stable(m, path, bug_arg(m, source, 0), false) ||
+        !contract_stable(m, path, bug_arg(m, send, 0), false) { return false }
+    for fact in path.tests {
+        let kind = m.nodes[fact.id].kind
+        if (fact.yes && (kind is "nil" | "false")) || (!fact.yes && kind == "true") { return false }
+        if col_depends(m, path, fact.id, source) || col_depends(m, path, fact.id, array) { return false }
+    }
+    let call = m.nodes[source]
+    if call.name is "reject!" | "select!" | "filter!" {
+        if call.args.len() != 2 || (col_block(m, source) == 0 &&
+            m.nodes[bug_arg(m, call.args[1], 0)].kind != "sym") { return false }
+    } else if call.args.len() != 1 { return false }
+    // Each supported operation changes an array only by visiting an
+    // element. With no visits even a break in the block cannot override nil.
+    let visits = if trace { 0u64 } else { input.args.len() }
+    visits == 0 && (m.nodes[send].name is "join" | "first" | "last" | "size" | "length" | "each" | "map")
+}
+
+priv fn col_unchanged(m: BugMethod, path: ColPath, source: u64, send: u64, mut out: Vec<BugFinding>) {
+    let call = m.nodes[source]
+    let recv = bug_arg(m, source, 0)
+    if recv == 0 || m.nodes[send].kind != "call" || col_excluded(m, path, source, false) { return }
+    if call.name is "reject!" | "select!" | "filter!" {
+        if col_block(m, source) == 0 && m.nodes[bug_arg(m, source, 1)].kind != "blockarg" { return }
+    }
+    let array = col_origin(m, path, recv)
+    if col_excluded(m, path, array, true) || (m.nodes[array].kind == "array" && !m.nodes[array].args.is_empty()) { return }
+    let target = m.nodes[send]
+    let f = bug_finding(m, send, "unchanged-array", "Array#${call.name} returns nil when nothing changes. Calling .${target.name} on that result can raise NoMethodError.")
+    let confirmed = col_empty_mutation(m, path, array, source, send)
+    let handler = confirmed && m.nodes[array].kind == "call"
+    let singleton = handler && col_kept_frame(m, source)
+    if confirmed {
+        f.verdict = "COUNTEREXAMPLE"
+        f.inputs = [if singleton { 1 } else { 0 }]
+    }
+    if singleton {
+        f.trace.push("L${call.line}: the only frame lacks the literal → include? is false → reject! removes nothing and returns nil")
+        f.evidence = "Input is the backtrace length. For a mutable Array containing one empty String, the nonempty substring cannot match. The same result holds for any backtrace with no matching frame. Assumes the handler reaches this branch and standard String, Array and nil dispatch."
+    } else {
+        f.trace.push("L${call.line}: an empty mutable array needs no changes → ${call.name} returns nil")
+        f.evidence = "Reduced model: empty mutable Array at this call, standard Array and NilClass dispatch, arguments evaluate normally. No block iterations. Use the non-mutating method or call the next method on the original array."
+        if handler { f.evidence.push(" Assumes the handler reaches this branch and the exception has an explicitly empty backtrace.") }
+    }
+    f.trace.push("L${target.line}: nil.${target.name} instead of a call on the array")
+    out.push(move f)
+}
+
+priv fn col_zero_blocked(m: BugMethod, fact: ColTest) -> bool {
+    let n = m.nodes[fact.id]
+    if n.name == "zero?" { return !fact.yes }
+    if n.name is "positive?" | "negative?" | "nonzero?" { return fact.yes }
+    let .Some(limit) = bug_integer(m, bug_arg(m, fact.id, 1)) else { return false }
+    col_compare(0, n.name, limit) == .Some(!fact.yes)
+}
+
+priv fn col_empty_endpoint(m: BugMethod, path: ColPath, endpoint: u64) -> bool {
+    let item = m.nodes[endpoint]
+    if item.kind != "call" || !(item.name is "first" | "last") || item.args.len() != 1 || item.args[0] == 0 { return false }
+    if col_excluded(m, path, endpoint, false) || col_excluded(m, path, item.args[0], true) { return false }
+    let array = m.nodes[col_origin(m, path, item.args[0])]
+    array.kind != "array" || array.args.is_empty() || col_cleared(m, path, item.args[0], 0)
+}
+
+// The query can miss even for nonempty input. Only strengthen the generic
+// miss to a concrete witness if an empty list can supply the primary key.
+priv fn col_lookup_input(m: BugMethod, path: ColPath, source: u64, send: u64, mut f: BugFinding) {
+    let query = m.nodes[source]
+    if query.name != "find_by" || query.args.len() != 2 || query.args[0] == 0 { return }
+    let attrs = m.nodes[query.args[1]]
+    if attrs.kind != "hash" || attrs.args.len() != 1 { return }
+    let key = resource_key(m, query.args[1], "id")
+    let endpoint = col_origin(m, path, key)
+    if !col_empty_endpoint(m, path, endpoint) || !contract_stable(m, path, key, false) { return }
+    let item = m.nodes[endpoint]
+    let list = col_origin(m, path, item.args[0])
+    let input = m.nodes[list]
+    if !(input.kind is "array" | "ivar") && !(input.kind == "read" && m.params.contains(input.name)) &&
+        !(input.kind == "call" && input.name == "ids" && input.args.len() == 1 && input.args[0] != 0) { return }
+    let model = query.args[0]
+    while contract_scope(m, model) { model = bug_arg(m, model, 0) }
+    if m.nodes[model].kind != "const" || !contract_stable(m, path, item.args[0], false) ||
+        !col_empty_input(m, path, list, endpoint) || !col_direct_use(m, source, send) { return }
+    for fact in path.tests {
+        if col_depends(m, path, fact.id, list) || col_depends(m, path, fact.id, source) { return }
+    }
+    if ruby_array_load([], if item.name == "last" { -1 } else { 0 }) != .Nil { return }
+    f.verdict = "COUNTEREXAMPLE"
+    f.detail = "An empty ID list gives find_by(id: nil); the missing record receives .${m.nodes[send].name}."
+    f.inputs = [0]
+    f.trace.push("L${item.line}: [].${item.name} → nil")
+    f.trace.push("L${query.line}: find_by(id: nil) cannot match a non-null primary key")
+    f.evidence = "Input is the list length at the endpoint. Assumes this list can be empty, independent guards and arguments complete normally, standard Array and nil dispatch, and relation-preserving Active Record scopes with a non-null primary key."
+}
+
+// One projected endpoint field: None is an empty list; Some(n) is a
+// singleton with integer field n. A skipped &.to_i is not a zero.
+priv fn col_id_result(field: Option<i64>, safe_field: bool, safe_conversion: bool) -> Option<i64> {
+    if field.is_some() { return field }
+    if !safe_field || safe_conversion { return .None }
+    .Some(RUBY_NIL_TO_I)
+}
+
+priv fn col_id_path(m: BugMethod, path: ColPath, number: u64, value: i64) -> bool {
+    for fact in path.tests {
+        let n = m.nodes[fact.id]
+        if n.kind != "call" || !col_same(m, path, bug_arg(m, fact.id, 0), number) { return false }
+        let op = constraint_operator(n.name)
+        if op == 0 { return false }
+        if n.args.len() != (if n.name.ends_with("?") { 1u64 } else { 2u64 }) { return false }
+        let bound: Option<i64> = if n.name.ends_with("?") { .Some(0) }
+            else { bug_integer(m, bug_arg(m, fact.id, 1)) }
+        let .Some(limit) = bound else { return false }
+        let order = if value < limit { 1u8 } else if value == limit { 2u8 } else { 4u8 }
+        if ((op & order) != 0) != fact.yes { return false }
+    }
+    true
+}
+
+priv fn col_id_input(m: BugMethod, path: ColPath, list: u64) -> bool {
+    let n = m.nodes[list]
+    if n.kind == "read" { return m.params.contains(n.name) }
+    if !contract_scope(m, list) { return false }
+    let owner = m.nodes[n.args[0]]
+    if owner.kind != "read" { return false }
+    for id in path.bindings {
+        let names = m.nodes[col_block(m, id)].name
+        if names == owner.name || names.starts_with("${owner.name},") { return true }
+    }
+    false
+}
+
+// One row slot for a fixed key. An existing row wins over insertion defaults.
+priv fn col_find_or_create(row: Option<i64>, value: i64) -> i64 {
+    if row is .Some(found) { return found }
+    value
+}
+
+priv fn col_stale_id(m: BugMethod, path: ColPath, attrs: u64, list: u64, number: u64) -> bool {
+    let keys = m.nodes[attrs]
+    if keys.args.len() != 1 || !col_id_input(m, path, list) || col_cleared(m, path, list, 0) { return false }
+    let pair = keys.args[0]
+    if m.nodes[bug_arg(m, pair, 0)].kind != "sym" { return false }
+    let key = col_origin(m, path, bug_arg(m, pair, 1))
+    let n = m.nodes[key]
+    if !(n.kind is "sym" | "str" | "int" | "read") && !(n.kind == "call" && n.args[0] != 0 &&
+        m.nodes[n.args[0]].kind == "read" && (contract_scope(m, key) || (n.name == "[]" && n.args.len() == 2))) { return false }
+    if col_depends(m, path, key, list) { return false }
+    let row: Option<i64> = .None
+    for selected in [1i64, 2i64] {
+        let .Some(value) = col_id_result(.Some(selected), false, false) else { return false }
+        if !col_id_path(m, path, number, value) { return false }
+        row = .Some(col_find_or_create(row, value))
+    }
+    row == .Some(1)
+}
+
+// Check the empty-result path separately from the existing-record path.
+// An explicit positive-ID guard rules out only the former. create_with is
+// a set of insertion defaults, not an update of a row found by another key.
+priv fn col_write_id(m: BugMethod, path: ColPath, send: u64, mut out: Vec<BugFinding>) {
+    let op = m.nodes[send]
+    let lookup = op.name is "find_or_create_by" | "find_or_create_by!"
+    let write = if lookup { bug_arg(m, send, 0) } else { send }
+    let call = m.nodes[write]
+    if lookup && (call.kind != "call" || call.name != "create_with" || op.args.len() != 2 ||
+        m.nodes[op.args[1]].kind != "hash" || m.nodes[op.args[1]].args.is_empty()) { return }
+    if call.args.len() != 2 || call.args[0] == 0 || m.nodes[call.args[1]].kind != "hash" { return }
+    for pair in m.nodes[call.args[1]].args {
+        let key = m.nodes[bug_arg(m, pair, 0)]
+        if key.kind != "sym" || !(key.name == "id" || key.name.ends_with("_id")) { continue }
+        if lookup && resource_key(m, op.args[1], key.name) != 0 { continue }
+        let number = col_origin(m, path, bug_arg(m, pair, 1))
+        let convert = m.nodes[number]
+        if !(convert.kind is "call" | "safe") || convert.name != "to_i" || convert.args.len() != 1 { continue }
+        let accessor = col_origin(m, path, convert.args[0])
+        let field = m.nodes[accessor]
+        if !(field.kind is "safe" | "call") || field.args.len() != 1 { continue }
+        let endpoint = col_origin(m, path, field.args[0])
+        let item = m.nodes[endpoint]
+        if item.kind != "call" || !(item.name is "first" | "last") || item.args.len() != 1 || item.args[0] == 0 { continue }
+        let list = col_origin(m, path, item.args[0])
+        let exact = m.nodes[call.args[0]].kind == "const" && m.nodes[call.args[1]].args.len() == 1 &&
+            !(field.name is "send" | "public_send" | "__send__" | "call") &&
+            contract_stable(m, path, bug_arg(m, pair, 1), false) && contract_stable(m, path, convert.args[0], false) &&
+            contract_stable(m, path, field.args[0], false) && contract_stable(m, path, item.args[0], false)
+        if lookup {
+            let f = bug_finding(m, send, "create-only", "${call.name} supplies ${key.name} only on insert. ${op.name} cannot refresh it when the lookup matches an existing row.")
+            if exact && col_stale_id(m, path, op.args[1], list, number) { f.verdict = "COUNTEREXAMPLE" }
+            f.inputs = [1, 2]
+            f.trace = ["L${item.line}: suppose the selected ID changes from 1 to 2 between calls",
+                "L${call.line}: ${key.name} = 2 is an insertion default, not a lookup key",
+                "L${op.line}: the existing row is returned with ${key.name} = 1"]
+            f.evidence = "Two-call model: singleton lists with integer fields 1 then 2, one fixed independent lookup key, initially absent. Assumes standard Active Record, successful insert, no callbacks changing the ID and no other writer."
+            out.push(move f)
+        }
+        if col_excluded(m, path, accessor, false) || !col_empty_endpoint(m, path, endpoint) { continue }
+        let guarded = for fact in path.tests {
+            if col_same(m, path, bug_arg(m, fact.id, 0), number) && col_zero_blocked(m, fact) { break true }
+        } else { false }
+        if guarded { continue }
+        let .Some(zero) = col_id_result(.None, field.kind == "safe", convert.kind == "safe") else { continue }
+        let f = bug_finding(m, write, "missing-id", "An empty result becomes ${key.name} = $zero. Safe navigation skips ${field.name}, not the following .to_i.")
+        if exact && (col_id_input(m, path, list) || m.nodes[list].kind == "array") &&
+            col_empty_input(m, path, list, endpoint) && col_id_path(m, path, number, zero) {
+            f.verdict = "COUNTEREXAMPLE"
+        }
+        f.inputs = [zero]
+        f.trace = ["L${item.line}: [].${item.name} → nil", "L${field.line}: nil&.${field.name} → nil",
+            "L${convert.line}: nil.to_i → $zero", "L${call.line}: ${call.name} receives ${key.name} = $zero"]
+        f.evidence = "Reduced model: empty Array at the endpoint, standard NilClass#to_i and normal argument evaluation. Zero reaches the write API; persistence, validation and foreign keys are not modeled."
+        out.push(move f)
+    }
+}

@@ -181,7 +181,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
     let .Some(cmd) = compiler_args(args) else {
         std.sys.Stdio.eprintln("usage: hgb FILE.rb [--target wasi|wasm|cdylib] [-o PATH] [--passes all|none|LIST] [--limit N] | hgb --version | hgb hirb | hgb --check FILE.rb | hgb --proof FILE.rb [--dot] | hgb --proof PATH --flow [--json|--dot] | hgb --inspect FILE.rb [--optimizations|--ownership|--effects] | hgb --semantic-diff BEFORE.rb AFTER.rb | hgb --diff [FILE.rb [--bisect DIR] [-- ARGS...]] | hgb run ENTRY [OPTIONS] | hgb run ENTRY.rb|DIR --proof [--excluded|--summary] | hgb rails ROOT [OPTIONS] | hgb verify PATH [OPTIONS]")
         std.sys.Stdio.eprintln("       hgb audit FILE.rb|DIR [--json|--sarif]")
-        std.sys.Stdio.eprintln("       hgb verify PATH --bugs [--against BEFORE] [--replay] [--json|--html]")
+        std.sys.Stdio.eprintln("       hgb verify PATH --bugs [--runtime blood|--replay] [--against BEFORE] [--json|--html]")
         return 2
     }
     let model = args.len() == 1 && args[0] == "--diff"

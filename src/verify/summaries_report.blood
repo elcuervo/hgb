@@ -56,6 +56,48 @@ priv fn summary_replay(caller: BugMethod, lhs: u64, m: BugMethod, site: SummaryS
         m.nodes[tail].args.len() == 1 && m.nodes[bug_arg(m, tail, 0)].kind == "nil"
 }
 
+// Inject an unhandled IOError on the RHS of a fresh local assignment.
+// The store never ran. Re-evaluate ensure with that local bound to nil
+// rather than combining a possible fault with an unrelated return.
+priv fn summary_failed_assignment(methods: Vec<BugMethod>, g: SummaryGraph, masked: SummarySite, fault: SummarySite,
+    mut f: BugFinding) {
+    let m = methods[masked.owner]
+    let root = summary_single(m, m.root)
+    if m.nodes[root].kind != "begin" || fault.rank != 3 || fault.owner != masked.owner || fault.via != 0 { return }
+    let handler = bug_arg(m, root, 1)
+    while handler != 0 {
+        let names = m.nodes[handler].name
+        if summary_rescues(names, "IOError") || names.contains("::") || names.contains("*") ||
+            summary_rescues(names, "Object") || summary_rescues(names, "BasicObject") { return }
+        handler = bug_arg(m, handler, 1)
+    }
+    let tail = summary_single(m, bug_arg(m, root, 3))
+    if tail != masked.id || m.nodes[tail].kind != "return" { return }
+    let body = m.nodes[bug_arg(m, root, 0)]
+    if body.kind != "seq" { return }
+    for id in body.args {
+        let store = m.nodes[id]
+        if store.kind != "set" { continue }
+        let expr = store.args[0]
+        while expr != fault.id && m.nodes[expr].kind == "call" { expr = bug_arg(m, expr, 0) }
+        if expr != fault.id { continue }
+        if m.params.contains(store.name) { return }
+        for i in 1..id {
+            let n = m.nodes[i]
+            if n.kind == "unknown" || (n.kind == "set" && n.name == store.name) { return }
+        }
+        let scope = SummaryScope { owner: masked.owner, emit: false }
+        summary_bind(m, mut scope, id, SummaryValue { bits: 1 })
+        let discard: Vec<BugFinding> = []
+        let cleanup = summary_eval(methods, g, mut scope, tail, mut discard)
+        if cleanup.returned.bits != 1 || cleanup.raised.id != 0 { return }
+        f.verdict = "COUNTEREXAMPLE"
+        f.evidence = "Inject IOError at ${summary_label(m, fault.id)} before assignment. Assuming no matching rescue and standard nil handling, ensure returns nil and || selects the fallback. The write need not succeed."
+        f.trace.push("${summary_location(m, id)} IOError leaves ${store.name} unassigned (nil)")
+        return
+    }
+}
+
 priv fn summary_fallback(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, id: u64,
     condition: SummaryValue, write: SummarySite, mut out: Vec<BugFinding>) {
     let caller = methods[owner]
@@ -72,6 +114,10 @@ priv fn summary_fallback(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, i
     let cause = if explicit { "raises ${summary_exception(methods, condition.pending)}" }
         else { "${summary_label(pending, condition.pending.id)} may raise" }
     finding.trace.push("${summary_location(pending, condition.pending.id)} $cause")
+    if condition.masked_nil && g.targets[owner][condition.masked.via] == condition.masked.owner &&
+        summary_single(caller, bug_arg(caller, id, 0)) == condition.masked.via {
+        summary_failed_assignment(methods, g, condition.masked, condition.pending, mut finding)
+    }
     finding.trace.push("${summary_location(masked, condition.masked.id)} ensure can return $result, suppressing the error")
     finding.trace.push("${summary_location(caller, id)} || selects the fallback")
     summary_route(methods, g, owner, write, .Write, mut finding.trace)
@@ -109,6 +155,97 @@ priv fn summary_cache(m: BugMethod) -> u64 {
     if read.kind == "ivar" && write.kind == "iset" && read.name == write.name { root } else { 0 }
 }
 
+// A successful truthy read of @x ||= ... leaves @x truthy. Require the
+// very next receiver evaluation, with no intervening calls or writes.
+priv fn summary_cache_guard(m: BugMethod, via: u64, getter: BugMethod, cached: u64) -> u64 {
+    let body = m.nodes[m.root]
+    let call = m.nodes[via]
+    if body.kind != "seq" || call.args.len() != 1 || call.args[0] != 0 || summary_single(getter, getter.root) != cached { return 0 }
+    for i in 1..body.args.len() {
+        let guard = m.nodes[body.args[i - 1]]
+        if guard.kind != "if" { continue }
+        let check = guard.args[0]
+        let negated = m.nodes[check].kind == "call" && m.nodes[check].name == "!" && m.nodes[check].args.len() == 1
+        if negated { check = m.nodes[check].args[0] }
+        if !resource_same(m, check, via) { continue }
+        let exit = if negated { 1u64 } else { 2u64 }
+        if guard.args[3 - exit] != 0 || m.nodes[summary_single(m, guard.args[exit])].kind != "return" { continue }
+        let recv = body.args[i]
+        while recv != via && m.nodes[recv].kind == "call" { recv = bug_arg(m, recv, 0) }
+        if recv != via { continue }
+        // A nonlocal return in the initializer could bypass the store.
+        for node in getter.nodes { if node.kind is "return" | "unknown" | "begin" { return 0 } }
+        return check
+    }
+    0
+}
+
+// A missing value passed straight into a predicate can fail *inside*
+// that predicate, before either branch dereferences the saved value.
+priv fn summary_earlier_fault(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, id: u64, via: u64,
+    mut f: BugFinding) -> bool {
+    let m = methods[owner]
+    let root = summary_single(m, m.root)
+    if m.nodes[root].kind == "begin" { root = bug_arg(m, root, 0) }
+    let seq = m.nodes[root]
+    if seq.kind != "seq" || seq.args.len() < 2 { return false }
+    let store = m.nodes[seq.args[0]]
+    if store.kind != "set" || store.args[0] != via || !col_element(m, bug_arg(m, id, 0), store.name) { return false }
+    let branch = m.nodes[seq.args[1]]
+    if branch.kind != "if" || id > root { return false }
+    let call = branch.args[0]
+    let predicate = m.nodes[call]
+    let target = g.targets[owner][call]
+    if target == methods.len() || predicate.kind != "call" || predicate.args.len() != 2 || predicate.args[0] != 0 ||
+        !col_element(m, predicate.args[1], store.name) || id <= call { return false }
+    let helper = methods[target]
+    if helper.signature.positional != 1 || helper.params.len() != 1 { return false }
+    for i in (call + 1)..id {
+        let n = m.nodes[i]
+        if (n.kind is "block" | "lambda" | "unknown" | "rescue") || (n.kind == "set" && n.name == store.name) { return false }
+    }
+    let param = 0u64
+    for i in 1..helper.nodes.len() {
+        if col_element(helper, i, helper.params[0]) { param = i; break }
+    }
+    if param == 0 { return false }
+    let scope = SummaryScope { owner: target, emit: false }
+    summary_bind(helper, mut scope, param, SummaryValue { bits: 1 })
+    let discard: Vec<BugFinding> = []
+    let result = summary_eval(methods, g, mut scope, helper.root, mut discard)
+    let fault = result.fault
+    if result.value.bits != 0 || result.returned.bits != 0 || result.raised.id != 0 || fault.id == 0 ||
+        fault.owner != target || bug_arg(helper, fault.id, 0) != param { return false }
+    let send = helper.nodes[fault.id]
+    if send.kind != "call" || send.args.len() != 1 || !flow_review_receiver(send.name) { return false }
+    let first = summary_single(helper, helper.root)
+    while helper.nodes[first].kind is "and" | "or" { first = bug_arg(helper, first, 0) }
+    if first != fault.id {
+        let check = helper.nodes[first]
+        if check.kind != "call" || check.args.len() != 2 || check.args[1] != fault.id ||
+            helper.nodes[check.args[0]].kind != "array" { return false }
+        for item in helper.nodes[check.args[0]].args {
+            if !(helper.nodes[item].kind is "sym" | "str" | "int") { return false }
+        }
+    }
+    f.verdict = "PROVED"
+    f.detail = "A nil ${store.name} fails earlier at ${helper.method} → .${send.name}, before .${m.nodes[id].name}. Guard the missing value before calling ${helper.method}."
+    f.trace.push("${summary_location(m, call)} passes ${store.name} = nil to ${helper.method}")
+    f.trace.push("${summary_location(helper, fault.id)} nil.${send.name} has no normal return")
+    f.evidence = "Only the later nil dispatch is excluded. Assumes the resolved helper, ordinary NilClass dispatch and no reflective local writes."
+    true
+}
+
+priv fn summary_protected_use(m: BugMethod, id: u64, scope: str) -> str {
+    let reason = match scope {
+        "cache-miss" => "on a successful cache miss the initializer guard cannot supply nil",
+        "guarded-entries" => "the missing-input exit is excluded through the guarded calls",
+        "organizer" => "the empty context cannot reach this stage through the organizer",
+        _ => "nil excluded",
+    }
+    "${summary_location(m, id)}:${m.nodes[id].column} $reason before .${m.nodes[id].name}"
+}
+
 priv fn summary_nil_send(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, id: u64,
     source: SummarySite, mut out: Vec<BugFinding>) {
     let caller = methods[owner]
@@ -117,12 +254,46 @@ priv fn summary_nil_send(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, i
     let target = g.targets[owner][source.via]
     let getter = methods[target]
     let cached = summary_cache(getter)
+    let guard = if cached != 0 && bug_arg(caller, id, 0) == source.via {
+        let direct = summary_cache_guard(caller, source.via, getter, cached)
+        if direct != 0 { direct } else { cache_extended_guard(methods, g, owner, source.via, target, cached) }
+    } else { 0u64 }
+    let hook = if cached != 0 && guard == 0 && bug_arg(caller, id, 0) == source.via {
+        context_cache_guard(methods, g, owner, source.via, target, cached)
+    } else { 0u64 }
     let use = "${summary_location(caller, id)}:${caller.nodes[id].column} dispatches .$name on that result"
+    if guard != 0 { use.push(" after ${caller.nodes[guard].name} at L${caller.nodes[guard].line} requires a cache hit; nil excluded") }
+    if hook != 0 {
+        let callback = g.links.hooks[hook - 1]
+        use.push(" on hooked execution only: ${callback.file}:L${callback.line} before ${callback.target} calls context.fail! on a miss; nil excluded")
+    }
     let finding = if cached != 0 {
         for i in 0..out.len() {
             let prior = out[i]
             if prior.kind == "nil-cache" && prior.file == getter.file && prior.scope == getter.scope &&
                 prior.method == getter.method && prior.line == getter.nodes[cached].line {
+                // A producer proof applies to every consumer. An entry
+                // guard applies only to the use whose callers were checked.
+                if prior.proof_scope == "cache-miss" {
+                    use = summary_protected_use(caller, id, prior.proof_scope)
+                } else if guard == 0 && hook == 0 && prior.verdict != "COUNTEREXAMPLE" {
+                    let unresolved = prior.verdict == "REVIEW"
+                    if !unresolved {
+                        out[i].verdict = "REVIEW"
+                        out[i].proof_scope = ""
+                        out[i].detail = "${getter.method} can return nil on a cache miss. Check the unguarded uses."
+                        out[i].evidence = ""
+                    }
+                    cache_witness(methods, g, owner, id, source, cached, mut out[i])
+                    if out[i].verdict == "PROVED" {
+                        use = summary_protected_use(caller, id, out[i].proof_scope)
+                        if unresolved && out[i].proof_scope != "cache-miss" {
+                            out[i].verdict = "REVIEW"
+                            out[i].proof_scope = ""
+                            out[i].detail = "The guard covers this use of ${getter.method}, not every listed use."
+                        }
+                    }
+                }
                 out[i].trace.push(move use)
                 return
             }
@@ -142,7 +313,44 @@ priv fn summary_nil_send(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, i
     let reason = if n.kind == "safe" { "&.${n.name} can short-circuit to nil" }
         else if n.kind == "call" { "${n.name} can miss" }
         else if n.kind == "if" { "missing branch yields nil" } else { "returns nil" }
-    finding.trace.push("${summary_location(origin, source.id)} $reason")
+    if guard != 0 || hook != 0 {
+        finding.verdict = "PROVED"
+        finding.detail = "The guard requires a truthy ${getter.method} result before each listed use."
+        finding.evidence = "A truthy ||= result is already cached or has just been stored. Assumes ordinary dispatch and no cache mutation by unrelated calls, reflection or concurrent writes."
+        if hook != 0 {
+            finding.evidence.push(" Assumes the registered Interactor before hook runs on the same instance and context.fail! raises. Direct calls bypassing the hook are not covered.")
+        } else if getter.nodes[summary_single(getter, getter.root)].kind == "begin" {
+            finding.evidence.push(" URI.parse returns a truthy URI on success; a rescued nil exits the validator.")
+        } else if caller.nodes[guard].name != caller.nodes[source.via].name {
+            finding.evidence.push(" Every truthy arm of the predicate needs the same safe receiver. Assumes find_by yields a record or nil and predicates preserve the cache.")
+        }
+    } else if cached != 0 {
+        cache_witness(methods, g, owner, id, source, cached, mut finding)
+        if finding.verdict == "PROVED" { use = summary_protected_use(caller, id, finding.proof_scope) }
+    } else if target == source.owner {
+        let earlier = summary_earlier_fault(methods, g, owner, id, source.via, mut finding)
+        if !earlier && !missing_scope(caller, owner, id, g, source, getter, mut finding) &&
+            !summary_toggle(methods, g, caller, id, source, mut finding) &&
+            !repeated_guard(methods, g, owner, id, source, mut finding) &&
+            !input_path(methods, g, owner, id, source, mut finding) &&
+            !query_result(g.links, caller, id, getter, source, mut finding) {
+            lookup_summary(methods, g, caller, id, source, cached, mut finding)
+            if finding.verdict == "COUNTEREXAMPLE" && getter.method == "self.<=>" {
+                lookup_comparison(caller, id, source, getter, g, mut out)
+            }
+            if finding.verdict == "COUNTEREXAMPLE" && (n.name is "first" | "last" | "find" | "detect" | "find_by") {
+                earlier = lookup_prefix(methods, g, owner, id, source, mut finding)
+            }
+        }
+        if earlier {
+            use = "${summary_location(caller, id)}:${caller.nodes[id].column} cannot dispatch .$name on that nil"
+        } else if finding.verdict == "PROVED" {
+            use = summary_protected_use(caller, id, finding.proof_scope)
+        } else if finding.verdict == "REVIEW" && !finding.evidence.is_empty() {
+            use = "${summary_location(caller, id)}:${caller.nodes[id].column} would dispatch .$name if reached"
+        }
+    }
+    if finding.verdict == "REVIEW" { finding.trace.push("${summary_location(origin, source.id)} $reason") }
     finding.trace.push(move use)
     out.push(move finding)
 }

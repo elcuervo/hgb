@@ -1,0 +1,176 @@
+namespace hgb
+
+// A plain positive class consumes one character and contributes no captures.
+// Keep just that fact, not the regexp or the character used by the caller.
+priv fn split_character_class(text: str) -> bool {
+    if text.len() < 5 || !text.starts_with("/[") || !text.ends_with("]/") { return false }
+    let i = 2u64
+    while i < text.len() - 2 {
+        let c = text.byte(i)
+        if c == '\\' {
+            i += 1
+            if i >= text.len() - 2 || !(text.byte(i) is '/' | '\\') { return false }
+        } else if c <= 32 || c >= 127 || (c is '[' | ']' | '^' | '-' | '&') { return false }
+        i += 1
+    }
+    true
+}
+
+// Follow the first evaluation only: in particular, no preceding guard,
+// interpolation or argument can short-circuit the projected send.
+priv fn split_first(m: BugMethod, root: u64, send: u64) -> bool {
+    let id = root
+    while id != send {
+        if m.nodes[id].kind is "hash" | "pair" {
+            for child in m.nodes[id].args {
+                if child >= send { return split_first(m, child, send) }
+                if !split_data(m, child) { return false }
+            }
+            return false
+        }
+        if !(m.nodes[id].kind is "seq" | "set" | "return" | "call" | "if" | "dstr") { return false }
+        id = bug_arg(m, id, 0)
+    }
+    true
+}
+
+priv fn split_data(m: BugMethod, id: u64) -> bool {
+    let n = m.nodes[id]
+    if n.kind is "hash" | "pair" {
+        for child in n.args { if !split_data(m, child) { return false } }
+        return true
+    }
+    n.args.is_empty() && (n.kind is "const" | "sym" | "str" | "regexp" | "int" | "true" | "false" | "nil" | "read")
+}
+
+// A branch-local assignment must be its arm's last statement to survive
+// the join. Only independent data stores may separate it from the use.
+priv fn col_direct_use(m: BugMethod, source: u64, send: u64) -> bool {
+    let use = m.nodes[send]
+    for i in 1..use.args.len() { if !split_data(m, use.args[i]) { return false } }
+    let recv = use.args[0]
+    if recv == source { return true }
+    let store = source + 1
+    let binding = m.nodes[store]
+    if binding.kind != "set" || binding.args[0] != source || !col_element(m, recv, binding.name) { return false }
+    for seq in m.nodes {
+        if seq.kind != "seq" { continue }
+        for i in 1..seq.args.len() {
+            if !split_first(m, seq.args[i], send) { continue }
+            let j = i
+            while j > 0 {
+                j -= 1
+                let stmt = seq.args[j]
+                if stmt == store { return true }
+                let n = m.nodes[stmt]
+                if n.kind == "if" {
+                    for arm in 1..3 {
+                        let body = m.nodes[n.args[arm]]
+                        if body.kind == "seq" && !body.args.is_empty() && body.args[body.args.len() - 1] == store { return true }
+                    }
+                }
+                if n.kind != "set" || n.name == binding.name || !split_data(m, n.args[0]) { break }
+            }
+        }
+    }
+    false
+}
+
+// The input equals one nonempty separator. With no limit or captures,
+// both fields are trailing empties, so the Ruby array has zero elements.
+priv fn split_miss(m: BugMethod, id: u64, split: u64, local: str) -> bool {
+    let n = m.nodes[id]
+    if n.kind != "call" { return false }
+    if local.is_empty() {
+        if n.args[0] != split { return false }
+    } else if !col_element(m, n.args[0], local) { return false }
+    if (n.name is "first" | "last") && n.args.len() == 1 {
+        return ruby_array_load([], if n.name == "last" { -1 } else { 0 }) == .Nil
+    }
+    if n.name != "[]" || n.args.len() != 2 { return false }
+    let .Some(index) = bug_integer(m, n.args[1]) else { return false }
+    ruby_array_load([], index) == .Nil
+}
+
+// Model only literal key/index chains rooted in caller data. A slice,
+// dynamic index or lookup on a constructed value need not yield a String.
+priv fn split_input(m: BugMethod, path: ColPath, root: u64) -> bool {
+    let id = root
+    while id != 0 {
+        if !contract_stable(m, path, id, false) { return false }
+        id = col_origin(m, path, id)
+        let n = m.nodes[id]
+        if n.kind == "read" { return m.params.contains(n.name) }
+        if n.kind == "ivar" { return true }
+        if n.kind != "call" { return false }
+        if id != root && n.args.len() == 1 && n.args[0] == 0 { return true }
+        if n.name != "[]" || n.args.len() != 2 || !(m.nodes[n.args[1]].kind is "sym" | "str" | "int") { return false }
+        id = n.args[0]
+    }
+    false
+}
+
+priv fn split_capture(m: BugMethod, via: u64, name: str) -> bool {
+    for seq in m.nodes {
+        if seq.kind != "seq" { continue }
+        for i in 1..seq.args.len() {
+            let store = m.nodes[seq.args[i]]
+            if store.kind != "set" || store.args[0] != via { continue }
+            let input = m.nodes[seq.args[i - 1]]
+            if input.kind != "set" || input.name != name { return false }
+            let capture = m.nodes[input.args[0]]
+            if capture.kind != "call" || capture.name != "[]" || capture.args.len() != 3 ||
+                m.nodes[capture.args[0]].kind != "read" || bug_integer(m, capture.args[2]) != .Some(1) { return false }
+            let pattern = m.nodes[capture.args[1]]
+            return pattern.kind == "regexp" && pattern.args.is_empty()
+        }
+    }
+    false
+}
+
+priv fn split_summary(caller: BugMethod, send: u64, source: SummarySite, getter: BugMethod, mut f: BugFinding) -> bool {
+    let endpoint = getter.nodes[source.id]
+    if endpoint.kind != "call" || !(endpoint.name is "first" | "last") || endpoint.args.len() != 1 ||
+        getter.signature.positional != 1 || getter.params.len() != 1 { return false }
+    let call = caller.nodes[source.via]
+    if call.kind != "call" || call.args.len() != 2 || call.args[0] != 0 { return false }
+    let arg = caller.nodes[call.args[1]]
+    if arg.kind != "read" { return false }
+    let body = summary_single(getter, getter.root)
+    let split = endpoint.args[0]
+    let branched = body != source.id
+    if branched {
+        let seq = getter.nodes[body]
+        if seq.kind != "seq" || seq.args.len() != 2 { return false }
+        let store = getter.nodes[seq.args[0]]
+        let branch = getter.nodes[seq.args[1]]
+        if store.kind != "set" || branch.kind != "if" { return false }
+        split = store.args[0]
+        let check = getter.nodes[branch.args[0]]
+        if check.kind != "call" || check.name != "include?" || check.args.len() != 2 || getter.nodes[check.args[0]].kind != "const" ||
+            !split_miss(getter, check.args[1], split, store.name) { return false }
+        let yes = summary_single(getter, branch.args[1])
+        let no = summary_single(getter, branch.args[2])
+        if (yes != source.id && no != source.id) || !split_miss(getter, yes, split, store.name) ||
+            !split_miss(getter, no, split, store.name) { return false }
+    } else if !split_miss(getter, source.id, split, "") { return false }
+    let op = getter.nodes[split]
+    if op.kind != "call" || op.name != "split" || op.args.len() != 2 || !col_element(getter, op.args[0], getter.params[0]) { return false }
+    let separator = getter.nodes[op.args[1]]
+    let literal = separator.kind == "str" && separator.name.starts_with("#nonblank:")
+    let pattern = separator.kind == "regexp" && separator.name.starts_with("#class:")
+    if (!literal && !pattern) || !col_direct_use(caller, source.via, send) { return false }
+    let param = caller.params.contains(arg.name) && caller.params.len() == caller.signature.positional && split_first(caller, caller.root, source.via)
+    if !param && !split_capture(caller, source.via, arg.name) { return false }
+    let input = if literal { "one copy of the nonblank separator" } else { "one character matched by the separator class" }
+    let result = if branched { "both branches index [] and return nil" } else { "[].${endpoint.name} returns nil" }
+    f.trace.push("${summary_location(getter, split)} ${getter.params[0]} = $input → split drops both empty fields → []")
+    f.trace.push("${summary_location(getter, source.id)} $result")
+    f.evidence = if param { "Caller parameter ${arg.name} is $input." } else {
+        "Model starts on the capture branch. Assumes the first regexp capture supplies ${arg.name} = $input; header parsing and branch reachability are not proved."
+    }
+    f.evidence.push(" Assumes ordinary String and Array dispatch, successful constant resolution and no reflective writes.")
+    if branched { f.evidence.push(" Assumes a nonmutating membership test that returns normally.") }
+    f.verdict = "COUNTEREXAMPLE"
+    true
+}

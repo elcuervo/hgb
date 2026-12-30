@@ -27,7 +27,7 @@ priv fn col_lookup_key(m: BugMethod, call: u64) -> u64 {
     for i in 0..2 {
         let row = body.args[i]
         let key = body.args[1 - i]
-        if (col_element(m, row, name) || col_row_key(m, row, name)) && !col_element(m, key, name) { return key }
+        if col_row_key(m, row, name) && !col_element(m, key, name) { return key }
     }
     0
 }
@@ -153,13 +153,38 @@ priv fn col_length(m: BugMethod, path: ColPath, pair: ColPair, id: u64, size: i6
 
 priv fn col_candidate(m: BugMethod, path: ColPath, pair: ColPair, size: i64, repeated: bool) -> bool {
     for fact in path.tests {
+        if col_included(m, path, pair, fact) {
+            if !repeated { return false }
+            continue
+        }
         let n = m.nodes[fact.id]
-        if n.kind != "call" || n.args.len() != 2 { continue }
-        let .Some(a) = col_length(m, path, pair, n.args[0], size, repeated) else { continue }
-        let .Some(b) = col_length(m, path, pair, n.args[1], size, repeated) else { continue }
-        if col_compare(a, n.name, b) == .Some(!fact.yes) { return false }
+        if n.kind != "call" || n.args.len() != 2 { return false }
+        let a = n.args[0]
+        let b = n.args[1]
+        if col_length(m, path, pair, a, size, repeated) is .Some(left) &&
+            col_length(m, path, pair, b, size, repeated) is .Some(right) {
+            if col_compare(left, n.name, right) != .Some(fact.yes) { return false }
+            continue
+        }
+        let x = col_side(m, path, pair, a)
+        let y = col_side(m, path, pair, b)
+        if !((x == .Requests && y == .Unique) || (y == .Requests && x == .Unique)) ||
+            !(n.name is "==" | "!=") || (fact.yes == (n.name == "==")) == repeated { return false }
     }
     true
+}
+
+// Replay the very vector exposed in the report against rows 1..N.
+// The miss must be the last lookup; the duplicate must never miss.
+priv fn col_replay(inputs: Vec<i64>, repeated: bool) -> bool {
+    if inputs.is_empty() || inputs[0] != inputs.len().to_i64() - 1 { return false }
+    let duplicate = false
+    for i in 1..inputs.len() {
+        let id = inputs[i]
+        if id < 1 || id > inputs[0] { return !repeated && !duplicate && i + 1 == inputs.len() }
+        for j in 1..i { if inputs[j] == id { duplicate = true } }
+    }
+    repeated && duplicate
 }
 
 priv fn col_emit(m: BugMethod, guard: u64, size: i64, lookup: u64, send: u64, repeated: bool, mut out: Vec<BugFinding>) {
@@ -175,6 +200,9 @@ priv fn col_emit(m: BugMethod, guard: u64, size: i64, lookup: u64, send: u64, re
     let last = if repeated { 1i64 } else { size + 1 }
     f.inputs.push(last)
     ids.push("$last]")
+    if !col_replay(f.inputs, repeated) { return }
+    f.evidence = "Inputs are the row count followed by the requested IDs. Assumes distinct, stable row IDs 1..$size, ordinary ID equality and lookup, and iteration in request order without early exits or mutation of the IDs."
+    if repeated { f.evidence.push(" Repeated selection violates a permutation requirement; persisted changes are not modeled.") }
     f.trace.push("Assume distinct row IDs 1..$size and requested IDs $ids")
     f.trace.push("L${m.nodes[guard].line}: both sizes = $size")
     if repeated { f.trace.push("L${m.nodes[lookup].line}: ID 1 occurs twice; ID $size is absent") }
@@ -203,8 +231,12 @@ priv fn col_permutation(m: BugMethod, path: ColPath, source: u64, send: u64, gua
     let pair = ColPair { rows, ids: input, key, distinct: !shape.repeat }
     for fact in path.tests { col_restrict(m, path, pair, fact, mut shape) }
     if shape.size == 0 { return !shape.miss && !guarded }
+    if !contract_stable(m, path, rows, false) || !contract_stable(m, path, ids, false) ||
+        !col_empty_input(m, path, rows, source) || !col_empty_input(m, path, input, source) ||
+        col_cleared(m, path, rows, 0) || col_cleared(m, path, input, 0) { return false }
+    let immediate = col_direct_use(m, source, send)
     for size in 1..9 {
-        if shape.miss && col_candidate(m, path, pair, size.to_i64(), false) {
+        if shape.miss && immediate && col_candidate(m, path, pair, size.to_i64(), false) {
             col_emit(m, shape.size, size.to_i64(), source, send, false, mut out)
             shape.miss = false
         }
@@ -214,5 +246,6 @@ priv fn col_permutation(m: BugMethod, path: ColPath, source: u64, send: u64, gua
         }
         if !shape.miss && !shape.repeat { break }
     }
-    true
+    // Unsupported guards or a bound without a witness do not exclude a miss.
+    !shape.miss
 }

@@ -347,7 +347,7 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
             p.pos += 1
             let condition = ruby_expr(mut vm, mut p, scope, 1)?
             let branch = ruby_block(vm.files[file], i, end, at)?
-            let taken = !(condition is .Nil | .Bool(false)) == (at.kind == .If)
+            let taken = ruby_truthy(condition) == (at.kind == .If)
             if vm.features.trace { observe_branch(mut vm.files[file], at, taken, branch.alternate < branch.last) }
             if taken {
                 result = ruby_execute(mut vm, file, i, branch.alternate, mut scope)?

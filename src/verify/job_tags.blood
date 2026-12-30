@@ -1,0 +1,152 @@
+namespace hgb
+
+// Only multi-argument jobs are considered. The single-argument shortcut
+// in a batch mapper cannot unwrap a tuple with at least two fields.
+priv fn job_tuple_method(m: BugMethod) -> bool {
+    if m.params.len() != 1 { return false }
+    let param = m.params[0]
+    let root = summary_single(m, m.root)
+    let n = m.nodes[root]
+    if m.method == "perform" {
+        if m.signature.positional != 1 || n.kind != "call" || n.name != "reduce" || n.args.len() != 2 || n.args[0] != 0 { return false }
+        let each = m.nodes[n.args[1]]
+        if each.kind != "call" || each.name != "map" || each.args.len() != 2 || !col_element(m, each.args[0], param) { return false }
+        let block = m.nodes[col_block(m, n.args[1])]
+        if !site_field(block.name) { return false }
+        let apply = m.nodes[summary_single(m, block.args[0])]
+        if apply.kind != "call" || apply.name != "map" || apply.args.len() != 2 || apply.args[0] != 0 { return false }
+        let splat = m.nodes[apply.args[1]]
+        return splat.kind == "splat" && col_element(m, splat.args[0], block.name)
+    }
+    if !m.signature.rest_only { return false }
+    if m.method == "map" {
+        if col_element(m, root, param) { return true }
+        if n.kind != "seq" || n.args.len() != 2 || !col_element(m, n.args[1], param) { return false }
+        let cond = m.nodes[n.args[0]]
+        if cond.kind != "if" || cond.args[2] != 0 { return false }
+        let eq = m.nodes[cond.args[0]]
+        if eq.kind != "call" || eq.name != "==" || eq.args.len() != 2 || bug_integer(m, eq.args[1]) != .Some(1) { return false }
+        let size = m.nodes[eq.args[0]]
+        return size.kind == "call" && (size.name is "size" | "length") && size.args.len() == 1 && col_element(m, size.args[0], param)
+    }
+    if m.method != "self.perform_later" || n.kind != "call" || n.name != "perform_async" || n.args.len() != 2 || n.args[0] != 0 { return false }
+    let splat = m.nodes[n.args[1]]
+    if splat.kind != "splat" { return false }
+    if col_element(m, splat.args[0], param) { return true }
+    let load = m.nodes[splat.args[0]]
+    if load.kind != "call" || load.name != "load" || load.args.len() != 2 { return false }
+    let dump = m.nodes[load.args[1]]
+    if dump.kind != "call" || dump.name != "dump" || dump.args.len() != 2 || !col_element(m, dump.args[1], param) { return false }
+    let codec = m.nodes[load.args[0]]
+    codec.kind == "const" && m.nodes[dump.args[0]].kind == "const" && m.nodes[dump.args[0]].name == codec.name
+}
+
+// Require a straight-line handoff of the yielded tuple, not just a call
+// somewhere in a reducer. A changed binding or reordered payload breaks it.
+priv fn job_forward(m: BugMethod, send: u64, arity: u64) -> bool {
+    if m.method != "reduce" || m.signature.positional != 1 || m.params.len() != 1 || m.nodes[m.root].kind != "seq" { return false }
+    let first = bug_arg(m, m.root, 0)
+    let each = m.nodes[first]
+    if each.kind != "call" || each.name != "each" || each.args.len() != 2 || !col_element(m, each.args[0], m.params[0]) { return false }
+    let block = col_block(m, first)
+    if summary_single(m, bug_arg(m, block, 0)) != send { return false }
+    let args = m.nodes[send].args
+    let names = std.text.split(m.nodes[block].name, ",")
+    if names.len() != arity || args.len() != arity + 1 { return false }
+    for i in 0..arity {
+        if !site_field(names[i]) || !col_element(m, args[i + 1], names[i]) { return false }
+        for j in 0..i { if names[j] == names[i] { return false } }
+    }
+    true
+}
+
+// input_case_prefix already checked that the case compares this saved
+// parameter with literals. Follow the first matching arm, never a later one.
+priv fn job_record_arm(m: BugMethod, g: SummaryGraph, body: u64, tag: BugNode) -> u64 {
+    if tag.kind != "str" || !tag.name.starts_with("#nonblank:tag:") { return 0 }
+    let branch = bug_arg(m, body, 1)
+    while branch != 0 {
+        let arm = m.nodes[branch]
+        let condition = m.nodes[arm.args[0]]
+        if condition.kind != "call" { return 0 }
+        let label = m.nodes[condition.args[0]]
+        if label.kind != "str" || !label.name.starts_with("#nonblank:tag:") { return 0 }
+        if label.name == tag.name {
+            let id = summary_single(m, arm.args[1])
+            let finder = m.nodes[id]
+            if finder.kind != "call" || finder.name != "find" || finder.args.len() != 2 || m.nodes[finder.args[1]].kind != "read" { return 0 }
+            let model = m.nodes[finder.args[0]]
+            if model.kind != "const" || !input_record(g, model.name) || !input_external(g, model.name, "self.find") { return 0 }
+            return id
+        }
+        branch = arm.args[2]
+    }
+    0
+}
+
+priv fn job_tag_guard(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, tag: u64, lookup: BugMethod,
+    body: u64, send: u64, mut f: BugFinding) -> bool {
+    let job = methods[owner]
+    let arity = job.params.len()
+    if job.method != "perform" || arity < 2 || g.index.lookup("${job.scope}\0perform") != .Some(owner) { return false }
+    let .Some(base) = bug_unique(g.links.parents, job.scope) else { return false }
+    let parent = g.links.parents[base].target
+    if parent != "ActiveJob::Base" {
+        let .Some(superclass) = bug_unique(g.links.parents, parent) else { return false }
+        if g.links.parents[superclass].target != "ActiveJob::Base" { return false }
+    }
+    if schema_resolve(g.links.transports, "${job.scope}\0self.perform_now").is_some() ||
+        schema_resolve(g.links.transports, "$parent\0self.perform_now").is_some() { return false }
+    let slot = 0u64
+    for i in 0..arity { if col_element(job, tag, job.params[i]) { slot = i + 1 } }
+    if slot == 0 { return false }
+    let reducer = methods.len()
+    let forward = 0u64
+    for i in 0..methods.len() {
+        let m = methods[i]
+        for id in 1..m.nodes.len() {
+            let n = m.nodes[id]
+            if !(n.kind is "call" | "safe") || !(n.name is "perform_now" | "perform_later" | "perform_async") { continue }
+            let recv = m.nodes[n.args[0]]
+            if recv.kind != "const" || recv.name != job.scope { continue }
+            if reducer != methods.len() || n.kind != "call" || n.name != "perform_now" || !job_forward(m, id, arity) { return false }
+            reducer = i
+            forward = id
+        }
+    }
+    if reducer == methods.len() { return false }
+    let group = methods[reducer]
+    if g.index.lookup("${group.scope}\0reduce") != .Some(reducer) { return false }
+    let .Some(link) = bug_unique(g.links.parents, group.scope) else { return false }
+    let transport = g.links.parents[link].target
+    let route: Vec<str> = []
+    for method in ["self.perform_later", "perform", "map"] {
+        if g.index.contains("${group.scope}\0$method") { return false }
+        let .Some(i) = bug_unique(g.links.transports, "$transport\0$method") else { return false }
+        let path = g.links.transports[i]
+        route.push("${path.file}:L${path.line} $transport $method preserves tuple slot $slot")
+    }
+    let sites: Vec<str> = []
+    for m in methods {
+        for id in 1..m.nodes.len() {
+            let n = m.nodes[id]
+            if !(n.kind is "call" | "safe") || !(n.name is "perform_later" | "perform_now" | "perform_async") { continue }
+            let recv = m.nodes[n.args[0]]
+            if recv.kind != "const" || recv.name != group.scope { continue }
+            if n.kind != "call" || n.name != "perform_later" || n.args.len() != arity + 1 { return false }
+            for arg in n.args { if m.nodes[arg].kind is "splat" | "kwsplat" | "blockarg" | "block" | "forward" { return false } }
+            let arm = job_record_arm(lookup, g, body, m.nodes[n.args[slot]])
+            if arm == 0 { return false }
+            let model = lookup.nodes[bug_arg(lookup, arm, 0)].name
+            sites.push("${summary_location(m, id)} literal argument $slot selects ${summary_location(lookup, arm)} $model.find (non-nil or raises)")
+        }
+    }
+    if sites.is_empty() { return false }
+    for site in move sites { f.trace.push(move site) }
+    for step in move route { f.trace.push(move step) }
+    f.trace.push("${summary_location(group, forward)} forwards each tuple unchanged to ${job.scope}.perform_now")
+    f.verdict = "PROVED"
+    f.detail = "On the listed enqueue paths, ${job.nodes[tag].name} always selects a record lookup. No nil receiver reaches .${job.nodes[send].name} on those paths."
+    f.evidence = "Only the listed producers are covered. Assumes tuple-preserving serialization and batch delivery, declared dispatch, ordinary String matching and Active Job and Active Record contracts. Direct calls or other payloads can still miss every arm."
+    true
+}

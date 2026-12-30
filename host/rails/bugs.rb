@@ -50,7 +50,9 @@ module Hgb
         end
         name = singleton || node.receiver ? "self.#{node.name}" : node.name.to_s
         params = node.parameters&.compact_child_nodes&.filter_map { |p| p.name.to_s if p.respond_to?(:name) && p.name } || []
-        project_body(name, scope, node.body, params, node.location.start_line, interactor && !singleton && !node.receiver)
+        required = node.parameters&.requireds || []
+        positional = required.size == params.size && required.all? { |p| p.is_a?(Prism::RequiredParameterNode) } ? required.size : 0
+        project_body(name, scope, node.body, params, node.location.start_line, interactor && !singleton && !node.receiver, positional)
       when Prism::ClassNode, Prism::ModuleNode
         path = constant(node.constant_path)
         return @skipped << "#{@file}:#{node.location.start_line} dynamic scope" unless path
@@ -79,14 +81,14 @@ module Hgb
       end
     end
 
-    def project_body(method, scope, body, params, line, interactor = false)
+    def project_body(method, scope, body, params, line, interactor = false, positional = 0)
       @scope = scope
       @method = method
       @nodes = [{ kind: 'none', name: '', line: 0, column: 0, args: [] }]
       @strings = {}
       @opaque = {}
       root = emit(body)
-      @methods << { file: @file, scope:, method:, line:, params:, nodes: @nodes, root:, interactor: }
+      @methods << { file: @file, scope:, method:, line:, params:, signature: { positional: }, nodes: @nodes, root:, interactor: }
       unless @opaque.empty?
         @skipped << "#{@file}:#{line} #{method}: opaque #{@opaque.keys.join(', ')}"
       end

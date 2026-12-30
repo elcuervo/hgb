@@ -1,0 +1,215 @@
+namespace hgb
+
+// An external symbol-keyed input with no entry. Never substitute an
+// empty Hash for a reader with a known implementation in this scope.
+priv fn missing_key(m: BugMethod, g: SummaryGraph, owner: u64, id: u64) -> str {
+    let n = m.nodes[id]
+    if n.kind != "call" || n.name != "[]" || n.args.len() != 2 { return "" }
+    let key = m.nodes[n.args[1]]
+    let object = m.nodes[n.args[0]]
+    if key.kind != "sym" || !site_field(key.name) || object.kind != "call" || object.args.len() != 1 ||
+        object.args[0] != 0 || g.targets[owner][n.args[0]] != g.facts.len() { return "" }
+    let prefix = if m.method.starts_with("self.") { "self." } else { "" }
+    if g.index.contains("${m.scope}\0$prefix${object.name}") { return "" }
+    "${object.name}[:${key.name}]"
+}
+
+priv fn missing_context(m: BugMethod, id: u64) -> bool {
+    let n = m.nodes[id]
+    if n.kind == "or" { return missing_context(m, n.args[0]) && missing_context(m, n.args[1]) }
+    if n.kind != "call" || n.args.len() != 1 || !site_field(n.name) || !flow_review_receiver(n.name) { return false }
+    let context = m.nodes[n.args[0]]
+    context.kind == "call" && context.name == "context" && context.args.len() == 1 && context.args[0] == 0
+}
+
+priv fn lookup_missing_input(methods: Vec<BugMethod>, caller: BugMethod, send: u64, source: SummarySite, m: BugMethod, g: SummaryGraph,
+    mut f: BugFinding) -> bool {
+    let call = caller.nodes[source.via]
+    if !m.params.is_empty() || call.kind != "call" || call.args.len() != 1 || call.args[0] != 0 ||
+        bug_arg(caller, send, 0) != source.via || caller.nodes[send].args.len() != 1 { return false }
+    let body = m.root
+    if m.nodes[body].kind == "begin" {
+        if bug_arg(m, body, 3) != 0 { return false }
+        body = bug_arg(m, body, 0)
+    }
+    let branch = bug_arg(m, body, 0)
+    if m.nodes[body].kind != "seq" || m.nodes[branch].kind != "if" { return false }
+    let condition = bug_arg(m, branch, 0)
+    let root = summary_single(caller, caller.root)
+    let key = missing_key(m, g, source.owner, condition)
+    if !key.is_empty() {
+        if root != send || m.nodes[branch].args[1] != 0 { return false }
+        let exit = summary_single(m, m.nodes[branch].args[2])
+        if exit != source.id || m.nodes[exit].kind != "return" || !m.nodes[exit].args.is_empty() { return false }
+        let helper = g.index.lookup("${caller.scope}\0${caller.method}") ?? methods.len()
+        if helper < methods.len() && missing_guarded_entry(methods, g, helper, source.owner, key, mut f) { return true }
+        f.trace.push("${summary_location(m, condition)} $key is absent; the unless guard returns nil")
+        f.evidence = "Input is an empty parameter Hash with no default. Assumes ordinary Hash lookup and nil dispatch."
+    } else {
+        let test_node = m.nodes[condition]
+        if test_node.name != "nil?" || test_node.args.len() != 1 || !missing_context(m, test_node.args[0]) ||
+            !lookup_guard(m, branch, source.id, "nil") || m.nodes[branch].args[1] == 0 { return false }
+        let fallback = caller.nodes[root]
+        if fallback.kind != "or" || fallback.args[1] != send || !missing_context(caller, fallback.args[0]) { return false }
+        f.trace.push("${summary_location(caller, root)} all preceding context fields are nil; || evaluates ${call.name}")
+        f.trace.push("${summary_location(m, condition)} context.${m.nodes[test_node.args[0]].name} is nil; the guard returns nil")
+        for stage in g.links.stages {
+            if stage.name != caller.scope { continue }
+            if stage_excludes_empty(methods, g, caller, fallback.args[0], m.nodes[test_node.args[0]].name, stage, mut f) { return true }
+            f.trace.push("${stage.file}:L${stage.line} ${stage.target} runs before this stage in the organizer")
+            f.evidence = "Direct entry with an empty context fails, but no such context has been established after the preceding stage."
+            return true
+        }
+        f.evidence = "Input is an empty context whose missing fields return nil. Assumes ordinary nil? and nil dispatch. Check required fields upstream."
+    }
+    f.inputs = [0]
+    f.verdict = "COUNTEREXAMPLE"
+    true
+}
+
+// A parameter saved on the receiver can feed an omitted default. Check
+// both the empty case and the normal continuation of an earlier count.
+priv fn missing_scope(caller: BugMethod, owner: u64, send: u64, g: SummaryGraph, source: SummarySite,
+    getter: BugMethod, mut f: BugFinding) -> bool {
+    let field = getter.signature.default_field
+    let body = caller.nodes[caller.root]
+    let via = caller.nodes[source.via]
+    if field.is_empty() || getter.params.len() != 1 || body.kind != "seq" || body.args.len() < 2 ||
+        via.kind != "call" || via.args.len() != 1 || via.args[0] != 0 || bug_arg(caller, send, 0) != source.via { return false }
+    let input = caller.nodes[body.args[0]]
+    if input.kind != "iset" || input.name != field { return false }
+    let key = missing_key(caller, g, owner, input.args[0])
+    if key.is_empty() { return false }
+    let seq = getter.nodes[getter.root]
+    if seq.kind != "seq" || !(seq.args.len() is 1 | 2) { return false }
+    if seq.args.len() == 2 {
+        let setup = getter.nodes[seq.args[0]]
+        if setup.kind != "set" || setup.name == getter.params[0] { return false }
+        for i in 1..seq.args[0] {
+            let n = getter.nodes[i]
+            if n.kind != "call" || n.args[0] != 0 || n.name.ends_with("!") { return false }
+        }
+    }
+    let cache = getter.nodes[seq.args[seq.args.len() - 1]]
+    if cache.kind != "or" { return false }
+    let slot = getter.nodes[cache.args[0]]
+    let store = getter.nodes[cache.args[1]]
+    if slot.kind != "ivar" || slot.name == field || store.kind != "iset" || store.name != slot.name { return false }
+    let expr = getter.nodes[store.args[0]]
+    if expr.kind != "seq" || expr.args.len() != 2 || getter.nodes[expr.args[0]].kind != "set" ||
+        !col_element(getter, bug_arg(getter, expr.args[0], 0), getter.params[0]) ||
+        !lookup_case(getter, store.args[0], source.id, "nil") { return false }
+    let first = caller.nodes[body.args[1]]
+    if first.kind != "iset" || first.name == slot.name { return false }
+    let count = caller.nodes[first.args[0]]
+    if count.kind != "call" || count.name != "count" || count.args.len() != 1 ||
+        !resource_same(caller, count.args[0], source.via) { return false }
+    if first.args[0] == send {
+        f.inputs = [0]
+        f.verdict = "COUNTEREXAMPLE"
+        f.trace.push("${summary_location(caller, body.args[0])} missing $key sets $field = nil")
+        f.trace.push("${summary_location(getter, source.id)} default ${getter.params[0]} = $field misses every literal case arm → nil")
+        f.evidence = "Input is an empty Hash without a default. Assumes ${slot.name} starts unset, normal setup without cache changes, and standard literal comparisons."
+    } else {
+        if body.args.len() < 3 || caller.nodes[body.args[2]].kind != "iset" || bug_arg(caller, body.args[2], 0) != send { return false }
+        for n in getter.nodes { if n.kind is "unknown" | "return" | "begin" | "block" { return false } }
+        f.verdict = "PROVED"
+        f.detail = "A nil ${getter.method} fails at .count first. A normal count requires a truthy cached receiver before .${caller.nodes[send].name}."
+        f.trace.push("${summary_location(caller, first.args[0])} neither nil nor false responds to count; success requires a cached hit")
+        f.evidence = "Assumes standard nil and false dispatch and no cache changes by count, setup, reflection or concurrent writes."
+    }
+    true
+}
+
+// Fixture boundary is the parameter reader. Only independent boolean
+// readers may precede the use in a short-circuit conjunction.
+priv fn missing_conjunct(m: BugMethod, root: u64, send: u64, slot: str) -> bool {
+    let n = m.nodes[root]
+    if n.kind == "and" {
+        if send != 0 && send <= n.args[0] { return missing_conjunct(m, n.args[0], send, slot) }
+        return missing_conjunct(m, n.args[0], 0, slot) && missing_conjunct(m, n.args[1], send, slot)
+    }
+    if send != 0 { return root == send }
+    if n.kind != "call" || n.args.len() != 1 || !flow_review_receiver(n.name) { return false }
+    let receiver = m.nodes[n.args[0]]
+    receiver.kind == "const" || (receiver.kind == "ivar" && receiver.name != slot)
+}
+
+// A helper's standalone miss is not an input to a caller which already
+// tested the input. Visibility and dynamic entries are unknown.
+priv fn missing_guarded_entry(methods: Vec<BugMethod>, g: SummaryGraph, helper: u64, getter: u64, key: str, mut f: BugFinding) -> bool {
+    let steps: Vec<str> = []
+    let condition = if key.is_empty() { methods[getter].method } else { key }
+    for i in 0..methods.len() {
+        let m = methods[i]
+        if m.scope != methods[helper].scope { continue }
+        for id in 1..m.nodes.len() {
+            if g.targets[i][id] != helper { continue }
+            let call = m.nodes[id]
+            if call.kind != "call" || call.args.len() != 1 || call.args[0] != 0 { return false }
+            let hit = 0u64
+            for branch in m.nodes {
+                if !(branch.kind is "if" | "and") { continue }
+                let guard = branch.args[0]
+                if !key.is_empty() {
+                    if missing_key(m, g, i, guard) != key { continue }
+                    let arm = branch.args[1]
+                    while arm != id && m.nodes[arm].kind == "seq" { arm = bug_arg(m, arm, 0) }
+                    let setter = m.nodes[arm]
+                    if arm == id || (setter.kind == "call" && setter.name == "[]=" && setter.args.len() == 3 &&
+                        m.nodes[setter.args[0]].kind == "read" && m.nodes[setter.args[1]].kind == "sym" &&
+                        m.nodes[setter.args[2]].kind == "set" && bug_arg(m, setter.args[2], 0) == id) {
+                        hit = guard
+                        break
+                    }
+                    continue
+                }
+                if !split_first(m, branch.args[1], id) { continue }
+                while m.nodes[guard].kind == "and" { guard = bug_arg(m, guard, 1) }
+                let read = m.nodes[guard]
+                if g.targets[i][guard] == getter && read.kind == "call" && read.args.len() == 1 && read.args[0] == 0 {
+                    hit = guard
+                    break
+                }
+            }
+            if hit == 0 { return false }
+            steps.push("${summary_location(m, hit)} requires a truthy $condition before ${methods[helper].method}")
+        }
+    }
+    if steps.is_empty() { return false }
+    for step in move steps { f.trace.push(move step) }
+    f.verdict = "PROVED"
+    f.proof_scope = "guarded-entries"
+    f.detail = if key.is_empty() { "On the guarded calls, $condition must already be truthy and cached before ${methods[helper].method}." }
+        else { "On the guarded calls, a missing $key cannot reach ${methods[helper].method}." }
+    f.evidence = "Only the missing-input path through resolved callers. Assumes standard Hash lookup, ordinary dispatch and no intervening mutation. Independent calls, dynamic entries and other nil exits are not covered."
+    true
+}
+
+priv fn cache_missing_key(methods: Vec<BugMethod>, helper: u64, send: u64, via: u64, g: SummaryGraph, owner: u64,
+    cached: u64, mut f: BugFinding) -> bool {
+    let getter = methods[owner]
+    let caller = methods[helper]
+    let body = getter.nodes[bug_arg(getter, bug_arg(getter, cached, 1), 0)]
+    if body.kind != "seq" || body.args.len() != 2 || caller.nodes[send].args.len() != 1 ||
+        bug_arg(caller, send, 0) != via || caller.nodes[via].args.len() != 1 || bug_arg(caller, via, 0) != 0 ||
+        !missing_conjunct(caller, summary_single(caller, caller.root), send, getter.nodes[bug_arg(getter, cached, 0)].name) { return false }
+    let subject = getter.nodes[body.args[0]]
+    if subject.kind != "set" { return false }
+    let key = missing_key(getter, g, owner, subject.args[0])
+    if key.is_empty() { return false }
+    let branch = body.args[1]
+    while getter.nodes[branch].kind == "if" {
+        let arm = getter.nodes[branch]
+        if !lookup_rejects(getter, arm.args[0], subject.name, "nil") { return false }
+        branch = arm.args[2]
+    }
+    if branch != 0 && getter.nodes[summary_single(getter, branch)].kind != "nil" { return false }
+    if missing_guarded_entry(methods, g, helper, owner, "", mut f) { return true }
+    f.verdict = "COUNTEREXAMPLE"
+    f.inputs = [0]
+    f.detail = "With ${getter.method} uncached and $key missing, ${caller.method} can send .${caller.nodes[send].name} to nil."
+    f.trace.push("${summary_location(getter, body.args[0])} $key = nil misses every literal case arm; ||= stores nil")
+    f.evidence = "Input is an empty parameter Hash with no default. Assumes the cache starts empty, preceding independent conditions are truthy and ordinary Ruby dispatch. Later conditions cannot guard this send."
+    true
+}

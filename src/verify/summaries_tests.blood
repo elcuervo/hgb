@@ -16,10 +16,10 @@ test "recursive summaries need a concrete exit before a caller inherits a miss" 
         ] }
     ]
     let out: Vec<BugFinding> = []
-    bug_summaries(methods, mut out)
+    bug_summaries(methods, [], BugLinks {}, [], mut out)
     assert out.is_empty()
     methods[2].root = 4
-    bug_summaries(methods, mut out)
+    bug_summaries(methods, [], BugLinks {}, [], mut out)
     assert out.len() == 1 && out[0].kind == "nil-return" && out[0].line == 3
     assert out[0].trace[1].contains("calls next_step") && out[0].trace[2].contains("steps.rb:L7")
 }
@@ -32,4 +32,111 @@ test "nil guard drops a masked nil but keeps a masked false on its non-nil edge"
     v.masked_nil = false
     assert summary_filter(v, 6).masked.id == 1
     assert summary_filter(v, 4).masked.id == 0
+}
+
+test "every fallback must miss and an unknown alternative leaves no partial witness" {
+    let r = bp_analyze_example("def selected\n feed.items.find { |x| x.primary? } || feed.items.detect { |x| x.secondary? }\nend\ndef show\n selected.title\nend\ndef uncertain\n feed.items.first || defaults.first\nend\ndef defaults\n [1]\nend\ndef other\n uncertain.title\nend")
+    assert r.findings.len() == 2
+    let f = r.findings[0]
+    assert f.method == "show" && f.verdict == "COUNTEREXAMPLE" && f.inputs.len() == 2
+    assert f.trace[1].contains("find returns nil") && f.trace[2].contains("detect returns nil")
+    let other = r.findings[1]
+    assert other.method == "other" && other.verdict == "REVIEW" && other.inputs.is_empty()
+    for step in other.trace { assert !step.contains("empty Array") }
+}
+
+test "case counterexample rejects a matching literal, a known argument and nonliteral patterns" {
+    for pattern in [":weekly", "0", "Integer"] {
+        let r = bp_analyze_example("def labels(kind)\n case kind\n when :daily then [1]\n when $pattern then [2]\n end\nend\ndef select(kind)\n labels(kind).reverse\nend\ndef fixed\n labels(:daily).reverse\nend")
+        assert r.findings.len() == 2
+        assert (r.findings[0].verdict == "COUNTEREXAMPLE") == (pattern == ":weekly")
+        assert r.findings[1].verdict == "REVIEW"
+    }
+}
+
+test "case misses reach the initial receiver of a chain but not a later argument" {
+    let r = bp_analyze_example("def rows(kind)\n case kind\n when :small then [1]\n when :large then [2]\n end\nend\ndef pick(kind, limit)\n rows(kind).reverse.detect { |x| x <= limit }\nend\ndef later(kind)\n publish(rows(kind).reverse)\nend")
+    assert r.findings.len() == 2 && r.findings[0].method == "pick"
+    assert r.findings[0].verdict == "COUNTEREXAMPLE" && r.findings[0].inputs[0] == 0
+    assert r.findings[1].verdict == "REVIEW"
+}
+
+test "an earlier helper fault excludes only the later nil dispatch on the same local" {
+    for predicate in ["[:ready].include?(item.status) && item.active?", "item&.status", "item.nil? || item.status"] {
+        let r = bp_analyze_example("def choose(records)\n records.items.first\nend\ndef ready?(item)\n $predicate\nend\ndef run(records)\n row = choose(records)\n unless ready?(row)\n return row.reason\n end\n row.title\nrescue ArgumentError\n false\nend")
+        assert r.findings.len() == 2
+        for f in r.findings {
+            assert f.kind == "nil-return"
+            assert (f.verdict == "PROVED") == predicate.starts_with("[")
+            if f.verdict == "PROVED" { assert f.detail.contains("ready? → .status") }
+        }
+    }
+}
+
+test "a second lookup may require a field of the missing first row" {
+    let r = bp_analyze_example("def resolve(token)\n row = Grant.find_by(token: token)\n User.find_by(id: row.owner_id)\nend\ndef later(token)\n row = Grant.find_by(token: token)\n User.find_by(team: prepare, id: row.owner_id)\nend")
+    assert r.findings.len() == 2 && r.findings[0].verdict == "COUNTEREXAMPLE"
+    assert r.findings[0].trace[1].contains("nil.owner_id") && r.findings[1].verdict == "REVIEW"
+}
+
+test "an adjacent saved lookup is the first receiver of a chain, not a nested argument" {
+    let r = bp_analyze_example("def chain\n row = Row.find_by(id: 2)\n row.children.each { |x| x.save }\nend\ndef nested\n row = Row.find_by(id: 2)\n publish(row.children)\nend")
+    assert r.findings.len() == 2
+    let chain = r.findings[0]
+    assert chain.kind == "nil-lookup" && chain.verdict == "COUNTEREXAMPLE" && chain.trace[1].contains("nil.children")
+    assert r.findings[1].verdict == "REVIEW"
+}
+
+test "nil guard witnesses follow a fresh input through parenthesized comparison and saved calls" {
+    let r = bp_analyze_example("def <=>(other)\n return if !other.is_a?(Class)\n 1\nend\ndef smaller(other)\n (self <=> other) <= 0\nend\ndef choose(flag)\n return nil unless flag\n [1]\nend\ndef show(active)\n rows = choose(active)\n rows.reverse\nend")
+    assert r.findings.len() == 2
+    let cmp = r.findings[0]
+    assert cmp.kind == "nil-return" && cmp.line == 6 && cmp.verdict == "COUNTEREXAMPLE"
+    assert cmp.inputs.len() == 1 && cmp.inputs[0] == 0 && cmp.trace[1].contains("L2")
+    let saved = r.findings[1]
+    assert saved.verdict == "COUNTEREXAMPLE" && saved.trace[1].contains("flag = nil")
+}
+
+test "only the actual binding selects a literal case miss" {
+    let r = bp_analyze_example("def labels(id, kind = :other)\n case kind\n when :new, :old then [id]\n end\nend\ndef omitted(id)\n labels(id).reverse\nend\ndef supplied(id, type)\n labels(id, type).reverse\nend\ndef matched(id)\n labels(id, :new).reverse\nend")
+    assert r.findings.len() == 3
+    assert r.findings[0].verdict == "COUNTEREXAMPLE" && r.findings[0].trace[1].contains("default: kind = :other")
+    assert r.findings[1].verdict == "COUNTEREXAMPLE" && r.findings[1].trace[1].contains("type: kind = 0")
+    assert r.findings[2].verdict == "REVIEW"
+}
+
+test "unknown defaults, prior checks and argument effects block a nil guard witness" {
+    for call in ["choose", "choose(load)", "return if x.nil?\n choose(x)", "choose(x).reverse\n choose(x)"] {
+        let r = bp_analyze_example("def choose(x = @current)\n return if x.nil?\n [1]\nend\ndef show(x)\n $call.reverse\nend")
+        let last = r.findings[r.findings.len() - 1]
+        assert last.verdict == "REVIEW" && last.inputs.is_empty() && last.evidence.is_empty()
+    }
+    for param in ["*x", "x:", "&x"] {
+        let r = bp_analyze_example("def choose($param)\n return if x.nil?\n [1]\nend\ndef show(x)\n choose(x).reverse\nend")
+        assert r.findings.len() == 1 && r.findings[0].verdict == "REVIEW"
+    }
+}
+
+test "a successful memoized read protects only the next receiver and not a different use" {
+    let getter = "def current\n @current ||= feed.items.first\nend\n"
+    let guarded = "def show\n return if !current\n current.title.upcase\nend\n"
+    let unguarded = "def edit\n current.title\nend\n"
+    let r = bp_analyze_example("$getter$guarded")
+    assert r.findings.len() == 1 && r.findings[0].verdict == "PROVED"
+    for body in ["$guarded$unguarded", "$unguarded$guarded"] {
+        let mixed = bp_analyze_example("$getter$body")
+        assert mixed.findings.len() == 1 && mixed.findings[0].verdict == "COUNTEREXAMPLE"
+        assert mixed.findings[0].inputs.len() == 1
+    }
+    let reset = bp_analyze_example("${getter}def show\n return unless current\n @current = nil\n current.title\nend")
+    assert reset.findings.len() == 1 && reset.findings[0].verdict == "REVIEW"
+}
+
+test "failure before a store cannot assume nil after an earlier assignment or matching rescue" {
+    for init in ["rows = prior", ""] {
+        let rescue = if init.is_empty() { "IOError" } else { "NotFound" }
+        let r = bp_analyze_example("def save\n load_rows || Catalog.create!\nend\ndef load_rows\n $init\n rows = Catalog.search.to_a\nrescue $rescue\n rows = backup\nensure\n return rows&.first\nend")
+        assert r.findings.len() == 1 && r.findings[0].kind == "masked-fallback"
+        assert r.findings[0].verdict == "REVIEW"
+    }
 }

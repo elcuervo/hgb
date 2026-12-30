@@ -1,0 +1,132 @@
+namespace hgb
+
+// return lookup(arg) if FLAG; otherwise fresh(arg). Neither the spelling
+// of FLAG nor a replica label says whether a database accepts writes.
+priv fn schema_mode_entry(m: BugMethod) -> u64 {
+    let body = m.nodes[m.root]
+    if body.kind != "seq" || body.args.len() != 2 || !m.method.starts_with("self.") || m.params.len() != 1 { return 0 }
+    let guard = m.nodes[body.args[0]]
+    if guard.kind != "if" || guard.args[2] != 0 || m.nodes[guard.args[0]].kind != "const" { return 0 }
+    let ret = m.nodes[col_expr(m, guard.args[1])]
+    if ret.kind != "return" || ret.args.len() != 1 { return 0 }
+    let call = m.nodes[ret.args[0]]
+    let fallback = m.nodes[body.args[1]]
+    if call.kind != "call" || call.args.len() != 2 || call.args[0] != 0 || fallback.kind != "call" || fallback.args.len() != 2 ||
+        fallback.args[0] != 0 || call.name == fallback.name || !resource_same(m, call.args[1], fallback.args[1]) { return 0 }
+    let arg = m.nodes[call.args[1]]
+    if arg.kind == "read" && arg.name == m.params[0] { ret.args[0] } else { 0 }
+}
+
+// Follow only literal references from the conventional constants initializer.
+// Defaults are facts about the no-override scenario, not deployed settings.
+priv fn schema_mode_aliases(source: str, file: str, flags: Map<str, bool>, mut links: BugLinks, mut providers: Map<str, bool>) {
+    let tags = Map.new<str, u64>()
+    let .Ok(p) = try bp_syntax(source, mut tags) else { return }
+    let i = bp_start(p, 0, p.end)
+    while i < p.end {
+        let stop = bp_line_end(p, i, p.end)
+        if flags.contains(p.words[i]) {
+            let target = ""
+            if stop == i + 5 && p.words[i + 1] == "=" && p.tokens[i + 2].kind == .Constant && p.words[i + 3] == "." &&
+                bp_name(p, i + 4) && p.words[i + 4].ends_with("?") {
+                providers.insert(p.words[i + 2].clone(), true)
+                target = "${p.words[i + 2]}.${p.words[i + 4]}"
+            }
+            links.defaults.push(BugMapping { name: p.words[i].clone(), target: move target, file: file.clone(), line: p.tokens[i].line })
+        }
+        i = bp_start(p, stop + 1, p.end)
+    }
+}
+
+priv fn schema_mode_values(source: str, file: str, provider: str, mut links: BugLinks) {
+    let tags = Map.new<str, u64>()
+    let .Ok(p) = try bp_syntax(source, mut tags) else { return }
+    let i = bp_start(p, 0, p.end)
+    while i < p.end {
+        let end = bp_line_end(p, i, p.end)
+        if i + 10 < end && p.words[i] == provider && p.words[i + 1] == "." && p.words[i + 2] == "define" &&
+            p.words[i + 3] == "(" && p.tokens[i + 4].kind == .String && p.words[i + 5] == ")" && p.words[i + 6] == "do" &&
+            bp_next(p, i + 6) == end && p.words[i + 7] == "|" && bp_name(p, i + 8) && p.words[i + 9] == "|" {
+            let j = bp_start(p, i + 10, end - 1)
+            while j < end - 1 {
+                let stop = bp_line_end(p, j, end - 1)
+                if j + 4 < stop && p.words[j] == p.words[i + 8] && p.words[j + 1] == "." && p.words[j + 3] == ":" && bp_name(p, j + 4) {
+                    let key = "$provider.${p.words[j + 4]}?"
+                    let used = for link in links.defaults { if link.target == key { break true } } else { false }
+                    if used {
+                        let target = if stop == j + 7 && p.words[j + 2] == "boolean" && p.words[j + 5] == "," && p.words[j + 6] == "false" { "false" } else { "" }
+                        links.defaults.push(BugMapping { name: move key, target, file: file.clone(), line: p.tokens[j].line })
+                    }
+                }
+                j = bp_start(p, stop + 1, end - 1)
+            }
+        }
+        i = bp_start(p, end + 1, p.end)
+    }
+}
+
+priv fn schema_config_defaults(root: str, mut remaining: u64, mut data: BugInput) needs { std.sys.Fs } {
+    if data.plain_tables.is_empty() { return }
+    let flags = Map.new<str, bool>()
+    for m in data.methods {
+        if schema_mode_entry(m) != 0 {
+            let guard = m.nodes[m.nodes[m.root].args[0]]
+            flags.insert(m.nodes[guard.args[0]].name.clone(), true)
+        }
+    }
+    if flags.is_empty() || flags.len() > 64 { return }
+    let init = "config/initializers/constants.rb"
+    let .Some(source) = bug_dependency_source(root, init, mut remaining) else { return }
+    let providers = Map.new<str, bool>()
+    schema_mode_aliases(source, init, flags, mut data.links, mut providers)
+    for provider in providers.keys() {
+        let path = bug_library_file(provider)
+        if path.is_empty() { continue }
+        let file = "config/${path[4..path.len()]}"
+        let .Some(text) = bug_dependency_source(root, file, mut remaining) else { continue }
+        schema_mode_values(text, file, provider, mut data.links)
+    }
+}
+
+priv fn schema_mode_exclusion(m: BugMethod, data: BugInput, read: u64, mut f: BugFinding) {
+    if data.links.defaults.is_empty() || !m.method.starts_with("self.") || m.scope.is_empty() { return }
+    let receiver = m.nodes[bug_arg(m, read, 0)]
+    if receiver.kind != "const" { return }
+    let entry: Option<u64> = .None
+    for i in 0..data.methods.len() {
+        let caller = data.methods[i]
+        if caller.scope != m.scope || !caller.method.starts_with("self.") { continue }
+        for id in 1..caller.nodes.len() {
+            let n = caller.nodes[id]
+            if !(n.kind is "call" | "safe") || n.name != m.method[5..m.method.len()] { continue }
+            if entry.is_some() || schema_mode_entry(caller) != id { return }
+            entry = .Some(i)
+        }
+    }
+    let .Some(i) = entry else { return }
+    let caller = data.methods[i]
+    let guard = caller.nodes[caller.nodes[caller.root].args[0]]
+    let flag = caller.nodes[guard.args[0]].name
+    if data.links.constants.contains(flag) || !bug_local_constant(data.links.constants, caller.scope, flag).is_empty() { return }
+    let .Some(a) = bug_unique(data.links.defaults, flag) else { return }
+    let alias = data.links.defaults[a]
+    let .Some(d) = bug_unique(data.links.defaults, alias.target) else { return }
+    let value = data.links.defaults[d]
+    let other = caller.nodes[caller.nodes[caller.root].args[1]]
+    let fallback = "self.${other.name}"
+    if value.target != "false" || !schema_method(data, m.scope, caller.method).is_some() || !schema_method(data, m.scope, m.method).is_some() { return }
+    let .Some(index) = schema_method(data, m.scope, fallback) else { return }
+    let peer = data.methods[index]
+    let body = peer.nodes[peer.root]
+    if body.kind != "seq" || body.args.is_empty() { return }
+    let insert = peer.nodes[body.args[body.args.len() - 1]]
+    if insert.kind != "call" || insert.name != "create!" || peer.nodes[insert.args[0]].kind != "const" || peer.nodes[insert.args[0]].name != receiver.name { return }
+    f.verdict = "PROVED"
+    f.proof_scope = "declared-default"
+    f.detail = "With the declared default, ${caller.method} bypasses ${m.method}. This excludes only the check-then-insert route, not duplicate creates."
+    f.trace.clear()
+    f.trace.push("${value.file}:${value.line} ${alias.target} defaults to false; ${alias.file}:${alias.line} sets $flag from that reader")
+    f.trace.push("${caller.file}:${guard.line} false skips the return through ${m.method}; ${caller.file}:${other.line} calls $fallback instead")
+    f.trace.push("${peer.file}:${insert.line} $fallback has a separate ${receiver.name}.create! site, not the lookup at L${f.line}")
+    f.evidence = "Only direct dispatch from ${caller.method} with the declared boolean default, no override, rebinding or indirect re-entry. If $flag is true the lookup can run; write rejection is not established."
+}

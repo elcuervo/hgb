@@ -1,0 +1,197 @@
+namespace hgb
+
+test "native tuple partitions distinguish nested payloads from a whole grouping slot" {
+    // rows.uniq { |r| [r[0][:id], r[1]] }.group_by { |owner, _| owner }
+    let methods: Vec<BugMethod> = [BugMethod { file: "batch.rb", method: "groups", root: 15, nodes: [
+        BugNode { kind: "none" }, BugNode { kind: "read", name: "r" },
+        BugNode { kind: "int", name: "0" }, BugNode { kind: "call", name: "[]", args: [1, 2] },
+        BugNode { kind: "sym", name: "id" }, BugNode { kind: "call", name: "[]", args: [3, 4] },
+        BugNode { kind: "int", name: "1" }, BugNode { kind: "call", name: "[]", args: [1, 6] },
+        BugNode { kind: "array", args: [5, 7] }, BugNode { kind: "seq", args: [8] },
+        BugNode { kind: "block", name: "r", args: [9] }, BugNode { kind: "call", name: "uniq", args: [0, 10] },
+        BugNode { kind: "read", name: "owner" }, BugNode { kind: "seq", args: [12] },
+        BugNode { kind: "block", name: "owner,_", args: [13] }, BugNode { kind: "call", name: "group_by", args: [11, 14] },
+    ] }]
+    let writes: Vec<WriteSite> = []
+    let sites: Vec<PartitionInput> = []
+    bug_native_sites(methods, 0, mut writes, mut sites)
+    methods[0].nodes[8].args[0] = 3
+    bug_native_sites(methods, 0, mut writes, mut sites)
+    methods[0].nodes[8].args[0] = 4
+    bug_native_sites(methods, 0, mut writes, mut sites)
+    assert sites.len() == 2
+    assert partition_result(sites[0].clone()).verdict == "UNKNOWN"
+    assert partition_result(sites[1].clone()).verdict == "PROVED"
+}
+
+priv fn site_lease_example(guard: str, op: str, condition: str) -> BugReport {
+    let claim = "def take(id)\n row = Item.find_by(id: id)\n row.with_lock do\n  raise Busy if $guard\n  raise Busy if row.working? && row.held_at && row.held_at $op LIMIT.ago\n  row.update!(state: :working, held_at: Time.current)\n end\n row\nrescue Busy\n nil\nend\n"
+    let run = "def run(id)\n row = take(id)\n return unless row\n begin\n  result = deliver(id)\n  if $condition\n   if result[:fatal]\n    row.update!(state: :stopped, held_at: nil)\n   else\n    row.update!(state: :ready, held_at: nil)\n    raise Retry\n   end\n  else\n   row.update!(state: :done, finished_at: Time.current, held_at: nil)\n  end\n rescue UnknownKind\n  row.update!(state: :stopped, held_at: nil)\n rescue StandardError\n  row.update!(state: :ready, held_at: nil)\n  raise\n end\nend\n"
+    bp_analyze_example("$run$claim")
+}
+
+test "only the independent exception yields a replayable stale lease schedule" {
+    let r = site_lease_example("row.done? || row.stopped?", ">", "result.respond_to?(:failed?) && result.failed?")
+    assert r.skipped.is_empty() && r.issues.is_empty()
+    let seen = 0u64
+    for f in r.findings {
+        if f.kind != "write-lease" { continue }
+        seen += 1
+        if f.line == 19 {
+            assert f.verdict == "COUNTEREXAMPLE" && f.inputs[2] == 1 && f.trace[4].contains("over B")
+            assert f.evidence.contains("remains live") && f.evidence.contains("deadlines")
+        } else {
+            assert f.verdict == "REVIEW" && f.inputs.is_empty() && f.trace.is_empty()
+            if f.line == 17 { assert f.detail.contains("UnknownKind") }
+            else { assert (f.line == 8 || f.line == 10) && f.detail.contains("opposite result branches") }
+        }
+    }
+    assert seen == 4
+    let inclusive = site_lease_example("row.done?", ">=", "result.failed?")
+    let later = false
+    for f in inclusive.findings {
+        if f.kind == "write-lease" && f.line == 19 {
+            later = f.verdict == "COUNTEREXAMPLE" && f.inputs[2] == 2 && f.trace[2].contains("Timeout passed")
+        }
+    }
+    assert later
+}
+
+priv fn lease_case(table: str, lookup: str, handler: str) -> BugReport {
+    let claim = "def take(job)\n row = Item.find_by(id: job.id)\n row.with_lock do\n  raise Busy if row.held_at > LIMIT.ago\n  row.update!(state: :running, held_at: Time.current)\n end\n row\nend\n"
+    let run = "def run(job)\n row = take(job)\n begin\n  answer = time(job.kind) do\n   choose(job.kind).call(job: job)\n  end\n  if answer.respond_to?(:failure?) && answer.failure?\n   if answer[:stop]\n    row.update!(state: :halted, held_at: nil)\n   else\n    row.update!(state: :ready, held_at: nil)\n   end\n  else\n   row.update!(state: :done, finished_at: Time.current, held_at: nil)\n  end\n rescue Unhandled\n  row.update!(state: :halted, held_at: nil)\n end\nend\n"
+    bp_analyze_example("class Runner\n ROUTES = $table\n def time(key, &work)\n  Clock.measure(key, &work)\n end\n def choose(key)\n  $lookup or raise Unhandled.new(key), 'unknown kind'\n end\n$claim$run\nend\n$handler")
+}
+
+test "only the frozen fixed-key lookup excludes a mixed dispatch miss and completion" {
+    for table in ["{'one' => Perform}.freeze", "{'one' => Perform}"] {
+        for lookup in ["ROUTES[key]", "ROUTES[next_key]"] {
+            let report = lease_case(table, lookup, "")
+            let seen = 0u64
+            for f in report.findings {
+                if f.kind != "write-lease" { continue }
+                seen += 1
+                if f.detail.contains("Unhandled") && table.ends_with(".freeze") && lookup == "ROUTES[key]" {
+                    assert f.verdict == "PROVED" && f.proof_scope == "fixed-dispatch-key"
+                    assert f.evidence.contains("Other sources") && f.trace[0].contains("ROUTES")
+                } else { assert f.verdict == "REVIEW" && f.trace.is_empty() }
+            }
+            assert seen == 3
+        }
+    }
+}
+
+priv fn lease_arms(query: str, gate: str, declarations: str, difference: str) -> u64 {
+    let fetch = "def fetch\n row = $query\n raise Absent unless row\n context.entry = row\nrescue Absent => e\n reject(e, final: true)\nend\n"
+    let reject = "def reject(error, fatal: true, final: false)\n return if !fatal\n context[:stop] = final\n context.fail!(message: error.message)\nend\n"
+    let run = "def call\n if relevant?\n  fetch\n  publish if changed?\n  raise Stale if mismatch?\n end\nrescue Stale => e\n reject(e)\nend\n"
+    let handler = "class Perform\n include Interactor\n$declarations\n$fetch$reject$run\n def relevant?\n  $gate\n end\n def changed?\n  $difference\n end\n def mismatch?\n  changed? || other_change?\n end\nend"
+    let report = lease_case("{'one' => Perform}.freeze", "ROUTES[key]", handler)
+    let arms = 0u64
+    let seen = 0u64
+    for f in report.findings {
+        if f.kind != "write-lease" || f.verdict == "PROVED" { continue }
+        seen += 1
+        if f.verdict == "COUNTEREXAMPLE" {
+            assert f.inputs[4] == 2 && f.trace[2].contains("fail!")
+            assert f.evidence.contains("exact equality") && f.evidence.contains("relevant? true with :code")
+            arms += if f.inputs[3] == 0 { 1u64 } else { 2u64 }
+        } else { assert f.verdict == "REVIEW" && f.inputs.is_empty() && f.trace.is_empty() }
+    }
+    assert seen == 2
+    arms
+}
+
+test "all lookup predicates must admit the old and new row values" {
+    let gate = "job.keys.intersect?(FIELDS)"
+    let fields = "FIELDS = [:code].freeze"
+    let diff = "job.code != entry.code"
+    let by_id = "Entry.find_by(id: job.id)"
+    assert lease_arms(by_id, gate, fields, diff) == 3
+    assert lease_arms(by_id, gate, fields, "job.code != entry.other") == 0
+    assert lease_arms("Entry.find_by(active: true, id: job.id)", gate, fields, diff) == 3
+    // The first read can miss, but it cannot return a different code.
+    for query in ["Entry.find_by(code: job.code)", "Entry.find_by(id: job.id, code: job.code)",
+        "$by_id || Backup.find_by(code: job.code)", "Entry.find_by(code: job.code) || Backup.find_by(id: job.id)"] {
+        assert lease_arms(query, gate, fields, diff) == 1
+    }
+    for query in ["Entry.find_by(id: job.id, **filters)", "Entry.find_by(column => job.id)",
+        "Entry.find_by(code: unknown)", "Entry.find_by(id: [])", "Entry.find_by(code: job.other)",
+        "$by_id || Backup.find_by(**filters)", "Entry.find_by(code: job.code, code: 1)"] {
+        assert lease_arms(query, gate, fields, diff) == 0
+    }
+}
+
+test "an intersection requires a shared symbol or a supplied event key" {
+    let query = "Entry.find_by(id: job.id)"
+    let fields = "FIELDS = [:code].freeze"
+    let diff = "job.code != entry.code"
+    assert lease_arms(query, "[:other, :code].intersect?(FIELDS)", fields, diff) == 3
+    assert lease_arms(query, "job.keys.intersect?(FIELDS)", "$fields\n def job = {}", diff) == 0
+    assert lease_arms(query, "names.intersect?(FIELDS)", "$fields\n def names = {}.keys", diff) == 0
+    for gate in ["job.keys.intersect?([])", "[].intersect?(FIELDS)", "[:other].intersect?(FIELDS)",
+        "job.keys.intersect?(UNKNOWN)", "unknown.keys.intersect?(FIELDS)", "names.intersect?(FIELDS)",
+        "job.keys.intersect?(names)", "job.keys.intersect?(job.data.keys)"] {
+        assert lease_arms(query, gate, "$fields\n def names\n  []\n end", diff) == 0
+    }
+    for values in ["[].freeze", "%i().freeze", "[:code]", "other_fields", "[:code].freeze\n FIELDS = [].freeze"] {
+        assert lease_arms(query, "job.keys.intersect?(FIELDS)", "FIELDS = $values", diff) == 0
+    }
+    let helpers = "FIELDS = %i(code name).freeze\n def names\n  job.data.changes.keys\n end\n def payload\n  job.data.item\n end"
+    let selector = "def selected_id\n key = job.data.item.type == 'part' ? job.data.item.id : job.data.item.parent\n raise NoKey if !key\n key\nrescue NoKey => e\n reject(e, final: true)\nend"
+    let either = "Entry.find_by(ref: selected_id) || Backup.find_by(ref: selected_id)"
+    assert lease_arms(either, "names.intersect?(FIELDS)", "$helpers\n$selector", "payload.code != entry.code") == 3
+    assert lease_arms(either, "names.intersect?(FIELDS)", "$helpers\n def selected_id\n  []\n end", diff) == 0
+}
+
+test "a permanent exclusion of the claimed state blocks reclamation" {
+    let r = site_lease_example("row.working? || row.done?", ">", "result.failed?")
+    for f in r.findings { assert f.kind != "write-lease" }
+    let impossible = site_lease_example("row.done?", ">", "true")
+    for f in impossible.findings { if f.kind == "write-lease" { assert f.verdict == "REVIEW" } }
+}
+
+test "snapshot witnesses respect local guards, rebinding and transaction locks" {
+    let write = "row.update!(total: row.total + n)"
+    for prefix in ["return if n == 1", "n = 0"] {
+        let r = bp_analyze_example("def add(row, n)\n $prefix\n $write\nend")
+        let f = r.findings[0]
+        assert f.kind == "write-snapshot" && f.verdict == "REVIEW" && f.inputs.is_empty() && f.trace.is_empty()
+    }
+    let locked = bp_analyze_example("def add(row, n)\n Item.transaction do\n  row.lock!\n  old = row.total\n  $write\n end\nend")
+    assert locked.skipped.is_empty() && locked.findings.is_empty()
+    let other = bp_analyze_example("def add(row, n)\n Item.transaction do\n  row.lock!\n  row = Item.find(2)\n  $write\n end\nend")
+    assert other.findings[0].kind == "write-snapshot" && other.findings[0].verdict == "COUNTEREXAMPLE"
+}
+
+test "a single group supplies a unit increment only for the actual count projection" {
+    let update = "def add(rows)\n counts(rows).each do |key, n|\n  row = Item.find(key)\n  old = row.total\n  row.update(total: row.total + n)\n end\nend\n"
+    for amount in ["items.size", "items.size + 1"] {
+        let groups = "def counts(rows)\n rows.uniq { |r| r[1][:code] }.group_by { |key, _| key }.map { |k, items| [k, $amount] }\nend"
+        let r = bp_analyze_example("$update$groups")
+        let f = r.findings[0]
+        assert f.kind == "write-snapshot" && r.skipped.is_empty()
+        if amount == "items.size" {
+            assert f.verdict == "COUNTEREXAMPLE" && f.trace[3].contains("writes 1") && f.inputs[1] == 1
+        } else { assert f.verdict == "REVIEW" && f.inputs.is_empty() }
+    }
+}
+
+test "native snapshots require a lock on the updated row, not just a transaction" {
+    let methods: Vec<BugMethod> = [BugMethod { file: "batch.rb", method: "bump", root: 13, nodes: [
+        BugNode { kind: "none" }, BugNode { kind: "read", name: "other" },
+        BugNode { kind: "call", name: "lock!", args: [1] }, BugNode { kind: "read", name: "row" },
+        BugNode { kind: "sym", name: "total" }, BugNode { kind: "call", name: "total", args: [3] },
+        BugNode { kind: "read", name: "count" }, BugNode { kind: "call", name: "+", args: [5, 6] },
+        BugNode { kind: "pair", args: [4, 7] }, BugNode { kind: "hash", args: [8] },
+        BugNode { kind: "call", name: "update!", line: 7, args: [3, 9] }, BugNode { kind: "seq", args: [2, 10] },
+        BugNode { kind: "block", args: [11] }, BugNode { kind: "call", name: "transaction", args: [0, 12] },
+    ] }]
+    let writes: Vec<WriteSite> = []
+    let sites: Vec<PartitionInput> = []
+    bug_native_sites(methods, 0, mut writes, mut sites)
+    assert writes.len() == 1 && writes[0].field == "total" && writes[0].line == 7
+    methods[0].nodes[1].name = "row"
+    bug_native_sites(methods, 0, mut writes, mut sites)
+    assert writes.len() == 1
+}

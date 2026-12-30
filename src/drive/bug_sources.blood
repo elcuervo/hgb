@@ -1,0 +1,86 @@
+namespace hgb
+
+priv fn bug_read_source(path: str, file: str, mut data: BugInput) needs { std.sys.Fs } {
+    data.files += 1
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 8 * 1024 * 1024) catch {
+        std.sys.IoError { .. } => {
+            data.issues.push("$file: cannot read regular file within 8 MiB limit; links are not followed")
+            return
+        },
+    }
+    let source = std.bytes.Bytes.into_str(move bytes) catch {
+        std.Malformed { .. } => { data.issues.push("$file: expected UTF-8 source"); return },
+    }
+    bug_project_source(move source, file, mut data)
+}
+
+// Use paths relative to the selected tree on both sides of --against. Like
+// the host's **/*.rb glob, omit hidden entries and never descend into links.
+priv fn bug_source_files(base: str, mut issues: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let pending: Vec<str> = [""]
+    while pending.try_pop() is .Some(dir) {
+        let .Ok(entries) = try std.sys.Fs.list(std.path.join(base, dir)) else {
+            let label = if dir.is_empty() { base } else { dir }
+            issues.push("$label: cannot list directory")
+            continue
+        }
+        for entry in move entries {
+            if entry.name.starts_with(".") || (entry.kind != .Dir && !entry.name.ends_with(".rb")) { continue }
+            let file = if dir.is_empty() { move entry.name } else { std.path.join(dir, entry.name) }
+            if entry.kind == .Dir { pending.push(move file) }
+            else if entry.kind == .File { files.push(move file) }
+            else { issues.push("$file: expected a regular file; links are not followed") }
+        }
+    }
+    issues.sort_by(|a, b| std.Ord.cmp(a, b))
+    files.sort_by(|a, b| std.Ord.cmp(a, b))
+    move files
+}
+
+priv fn blood_bug_schema(mut data: BugInput) needs { std.sys.Fs } {
+    let base = std.path.normalize(data.base)
+    if (std.path.file_name_in(std.path.host_flavor(), base) ?? "") != "app" { return }
+    let db = std.path.join(parent_dir(base), "db")
+    let .Ok(dir) = try std.sys.Fs.stat(db) else { return }
+    if dir.kind != .Dir { data.skipped.push("db: not a directory; unique indexes not modeled"); return }
+    let path = std.path.join(db, "schema.rb")
+    let .Ok(_) = try std.sys.Fs.stat(path) else { return }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path, 8 * 1024 * 1024) else {
+        data.skipped.push("db/schema.rb: cannot read regular file within 8 MiB limit; unique indexes not modeled")
+        return
+    }
+    let .Ok(source) = try std.bytes.Bytes.into_str(move bytes) else {
+        data.skipped.push("db/schema.rb: expected UTF-8; unique indexes not modeled")
+        return
+    }
+    bug_schema(source, mut data)
+}
+
+priv fn blood_bug_input(path: str) -> BugInput needs { std.sys.Fs } {
+    let data = BugInput { base: path.clone(), files: 0, single: false }
+    let .Ok(info) = try std.sys.Fs.stat(path) else {
+        data.issues.push("$path: cannot inspect path")
+        return data
+    }
+    if info.kind != .Dir {
+        data.single = true
+        if info.kind != .File || !path.ends_with(".rb") {
+            data.issues.push("$path: expected a regular .rb file or directory; links are not followed")
+        } else {
+            let file = std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
+            bug_read_source(path, file, mut data)
+        }
+        return data
+    }
+    let app = std.path.join(path, "app")
+    if (try std.sys.Fs.stat(app)) is .Ok(child) && child.kind == .Dir { data.base = move app }
+    blood_bug_schema(mut data)
+    let files = bug_source_files(data.base, mut data.issues)
+    for file in files {
+        let full = std.path.join(data.base, file)
+        bug_read_source(full, file, mut data)
+    }
+    blood_bug_dependencies(mut data)
+    move data
+}

@@ -1,0 +1,153 @@
+namespace hgb
+
+// A where chain is evidence for a relation, not a type proof. Look through
+// scopes and conditional narrowing (rows = rows.active if enabled), but not
+// arbitrary rebindings. Never propagate a framework assumption to other guards.
+priv fn contract_query(m: BugMethod, root: u64) -> u64 {
+    let id = col_expr(m, root)
+    while m.nodes[id].kind == "call" {
+        let call = m.nodes[id]
+        if call.name == "where" && call.args.len() >= 2 && call.args[0] != 0 { return id }
+        if call.args.len() != 1 { break }
+        id = call.args[0]
+    }
+    0
+}
+
+priv fn contract_relation(m: BugMethod, path: ColPath, recv: u64) -> u64 {
+    let origin = col_origin(m, path, recv)
+    if m.nodes[origin].kind != "if" { return contract_query(m, origin) }
+    // Both arms must select the same relation or narrow it with where.
+    let a = col_expr(m, bug_arg(m, origin, 1))
+    let b = col_expr(m, bug_arg(m, origin, 2))
+    let left = contract_query(m, a)
+    let right = contract_query(m, b)
+    if left != 0 && right != 0 { return left }
+    if right != 0 && resource_same(m, a, bug_arg(m, right, 0)) { return right }
+    if left != 0 && resource_same(m, b, bug_arg(m, left, 0)) { return left }
+    0
+}
+
+// Split the entire normal-return domain, not just a representative zero.
+// Constraint masks 8 and 16 are Integer and other truthy objects.
+priv fn contract_truthy(id: u64, mask: u8) -> bool {
+    let yes = ConstraintState {}
+    let no = constraint_truth(mut yes, ConstraintValue { mask }, 28, id)
+    yes.live && !no.live
+}
+
+priv fn contract_scope(m: BugMethod, id: u64) -> bool {
+    let n = m.nodes[id]
+    n.kind == "call" && n.args.len() == 1 && n.args[0] != 0 &&
+        !(n.name is "first" | "last" | "take" | "to_a" | "to_ary" | "size" | "count" | "length" |
+            "new" | "build" | "send" | "public_send" | "__send__" | "call") &&
+        !n.name.ends_with("?") && !n.name.ends_with("!")
+}
+
+priv fn contract_where(m: BugMethod, origin: u64) -> bool {
+    let id = origin
+    while contract_scope(m, id) { id = bug_arg(m, id, 0) }
+    let n = m.nodes[id]
+    n.kind == "call" && n.name == "where" && n.args.len() == 2 && m.nodes[n.args[1]].kind == "hash"
+}
+
+priv fn contract_model(m: BugMethod, origin: u64) -> bool {
+    contract_where(m, origin) && m.nodes[bug_arg(m, contract_query(m, origin), 0)].kind == "const"
+}
+
+// A conditional store isn't on the dominating stack. Only a narrowing
+// assignment on the same relation may preserve its previous contract.
+priv fn contract_stable(m: BugMethod, path: ColPath, recv: u64, relation: bool) -> bool {
+    let id = col_expr(m, recv)
+    while m.nodes[id].kind is "read" | "ivar" {
+        let i = id
+        while i > 0 {
+            i -= 1
+            let n = m.nodes[i]
+            if !(n.kind is "set" | "iset") || n.name != m.nodes[id].name { continue }
+            let rhs = col_expr(m, bug_arg(m, i, 0))
+            if path.bindings.contains(i) { id = rhs; break }
+            if !relation || !contract_scope(m, rhs) || !resource_same(m, id, bug_arg(m, rhs, 0)) { return false }
+        }
+        if i == 0 { break }
+    }
+    true
+}
+
+priv fn contract_relation_known(m: BugMethod, path: ColPath, recv: u64, query: u64) -> bool {
+    if !contract_stable(m, path, recv, true) { return false }
+    let origin = col_origin(m, path, recv)
+    if m.nodes[origin].kind != "if" { return contract_model(m, origin) }
+    let a = col_expr(m, bug_arg(m, origin, 1))
+    let b = col_expr(m, bug_arg(m, origin, 2))
+    if contract_model(m, a) && contract_model(m, b) { return true }
+    let base = bug_arg(m, query, 0)
+    contract_where(m, query) && contract_scope(m, base) && contract_scope(m, bug_arg(m, base, 0)) &&
+        ((a == query && resource_same(m, base, b)) || (b == query && resource_same(m, base, a)))
+}
+
+priv fn contract_write_guard(m: BugMethod, path: ColPath, branch: u64, mut out: Vec<BugFinding>) {
+    let id = col_expr(m, bug_arg(m, branch, 0))
+    let negated = false
+    while m.nodes[id].kind == "call" && m.nodes[id].name == "!" && m.nodes[id].args.len() == 1 {
+        negated = !negated
+        id = col_expr(m, bug_arg(m, id, 0))
+    }
+    let op = m.nodes[id]
+    if op.kind != "call" || !((op.name == "update_all" && op.args.len() == 2) ||
+        (op.name == "delete_all" && op.args.len() == 1)) { return }
+    let query = contract_relation(m, path, op.args[0])
+    if query == 0 { return }
+    if !contract_truthy(id, 8) { return }
+    let excluded = if negated { 1u64 } else { 2u64 }
+    let arm = m.nodes[bug_arg(m, branch, excluded)]
+    let edge = if excluded == 2 { "falsy" } else { "truthy" }
+    let f = bug_finding(m, id, "row-count-guard", "Active Record ${op.name} returns an Integer, including 0. The $edge branch cannot run on normal return.")
+    f.inputs = [0]
+    f.trace = ["L${m.nodes[query].line}: where suggests an Active Record relation",
+        "L${op.line}: zero matched rows → 0 is truthy; exceptions do not return false"]
+    if arm.line != 0 { f.trace.push("L${arm.line}: excluded under the relation contract") }
+    if (op.name == "delete_all" || m.nodes[op.args[1]].kind == "hash") && contract_relation_known(m, path, op.args[0], query) {
+        f.verdict = "PROVED"
+    }
+    f.evidence = "Assumes Active Record where, relation-preserving scopes and standard ${op.name} dispatch. Every normally returned Integer excludes nil and false. Compare the count explicitly if no matches are an error."
+    out.push(move f)
+}
+
+priv fn contract_param(m: BugMethod, root: u64) -> bool {
+    let id = root
+    while m.nodes[id].kind == "call" && m.nodes[id].name == "[]" && m.nodes[id].args.len() == 2 &&
+        (m.nodes[bug_arg(m, id, 1)].kind is "sym" | "str") { id = bug_arg(m, id, 0) }
+    let n = m.nodes[id]
+    id != root && n.kind == "call" && n.name == "params" && n.args.len() == 1 && n.args[0] == 0
+}
+
+// These are contracts of the normal return, not guarantees that a send
+// succeeds. In particular &. can short circuit *the conversion itself*.
+priv fn contract_fallback(m: BugMethod, root: u64, mut out: Vec<BugFinding>) {
+    let id = col_expr(m, bug_arg(m, root, 0))
+    let op = m.nodes[id]
+    if op.kind != "call" || bug_arg(m, id, 0) == 0 { return }
+    let reason = ""
+    let mask = 31u8
+    let recv = op.args[0]
+    if op.name == "to_i" && op.args.len() == 1 {
+        reason = "built-in to_i returns an Integer; even 0 is truthy"
+        if (m.nodes[recv].kind is "nil" | "int" | "float" | "str") || contract_param(m, recv) { mask = 8 }
+    } else if op.name == "count" && op.args.len() == 1 && contract_query(m, recv) != 0 {
+        if contract_model(m, recv) { mask = 8 | 16 }
+        reason = "Active Record count returns an Integer or a grouped Hash; neither is falsy"
+    } else if op.name == "map" && op.args.len() == 2 && m.nodes[op.args[1]].kind == "blockarg" &&
+        m.nodes[bug_arg(m, op.args[1], 0)].kind == "sym" && m.nodes[op.args[0]].kind == "call" && m.nodes[op.args[0]].name == "split" {
+        reason = "String#split followed by Array#map returns an Array; even [] is truthy"
+        let text = bug_arg(m, recv, 0)
+        let split = m.nodes[recv]
+        if (m.nodes[text].kind == "str" || contract_param(m, text)) &&
+            (split.args.len() == 1 || (split.args.len() == 2 && m.nodes[split.args[1]].kind == "str")) { mask = 16 }
+    } else { return }
+    let f = bug_finding(m, root, "unreachable-default", "The || fallback is unreachable: $reason.")
+    f.trace = ["L${op.line}: $reason", "L${m.nodes[bug_arg(m, root, 1)].line}: default skipped"]
+    if contract_truthy(id, mask) { f.verdict = "PROVED" }
+    f.evidence = "Assumes standard dispatch, scalar request parameters and relation-preserving Active Record scopes where applicable. Only nil and false select ||; exceptions bypass it."
+    out.push(move f)
+}

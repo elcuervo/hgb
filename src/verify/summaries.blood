@@ -26,7 +26,10 @@ priv struct SummaryFlow {
     raised: SummarySite = SummarySite {}, fault: SummarySite = SummarySite {}, write: SummarySite = SummarySite {}
 }
 
-priv struct SummaryGraph { targets: Vec<Vec<u64>> = [], facts: Vec<SummaryFlow> }
+priv struct SummaryGraph {
+    targets: Vec<Vec<u64>> = [], facts: Vec<SummaryFlow>
+    index: Map<str, u64>, mixins: Vec<BugMapping>, links: BugLinks
+}
 
 priv struct SummaryLocal { id: u64, value: SummaryValue }
 
@@ -497,7 +500,8 @@ priv fn summary_target(m: BugMethod, id: u64, index: Map<str, u64>, missing: u64
     index.lookup("${m.scope}\0$prefix${n.name}") ?? missing
 }
 
-priv fn bug_summaries(methods: Vec<BugMethod>, mut out: Vec<BugFinding>) {
+priv fn bug_summaries(methods: Vec<BugMethod>, move mixins: Vec<BugMapping>, move links: BugLinks, writes: Vec<WriteSite>,
+    mut out: Vec<BugFinding>) {
     let count = methods.len()
     let index = Map.new<str, u64>()
     for i in 0..count {
@@ -505,18 +509,22 @@ priv fn bug_summaries(methods: Vec<BugMethod>, mut out: Vec<BugFinding>) {
         let target = if index.lookup(key) is .Some(_) { count } else { i }
         index.insert(move key, target)
     }
-    let g = SummaryGraph { facts: Vec.filled(count, SummaryFlow {}) }
+    let g = SummaryGraph { facts: Vec.filled(count, SummaryFlow {}), index: move index, mixins: move mixins, links: move links }
     let callers: Vec<Vec<u64>> = Vec.filled(count, [])
     let work: Vec<u64> = []
     let emit: Vec<u64> = []
     let queued = Vec.filled(count, false)
     for i in 0..count {
         let m = methods[i]
+        input_range(m, g, mut out)
         let targets = Vec.filled(m.nodes.len(), count)
         let linked = false
         for id in 1..m.nodes.len() {
-            let target = summary_target(m, id, index, count)
+            let node = m.nodes[id]
+            if node.kind == "if" { batch_result(methods, m, id, g.index, mut out) }
+            let target = summary_target(m, id, g.index, count)
             if target == count { continue }
+            if node.kind == "call" && col_block(m, id) != 0 { batch_count(m, id, methods[target], mut out) }
             targets[id] = target
             linked = true
             if !queued[target] { work.push(target); queued[target] = true }
@@ -546,6 +554,12 @@ priv fn bug_summaries(methods: Vec<BugMethod>, mut out: Vec<BugFinding>) {
         if g.facts[i] == prior { continue }
         for caller in callers[i] {
             if !queued[caller] && !callers[caller].is_empty() { work.push(caller); queued[caller] = true }
+        }
+    }
+    lease_outcomes(methods, g, writes, mut out)
+    for i in 0..out.len() {
+        if out[i].kind == "nil-lookup" && out[i].verdict == "REVIEW" {
+            summary_caught_lookup(methods, g, callers, mut out[i])
         }
     }
     // Emit only after convergence; partial summaries could otherwise report

@@ -1,0 +1,173 @@
+namespace hgb
+
+priv fn bp_constant(p: BugSyntax, start: u64, end: u64) -> str {
+    let i = start
+    if i < end && p.words[i] == "::" { i += 1 }
+    let name = ""
+    while i < end {
+        if p.tokens[i].kind != .Constant { return "" }
+        name.push(p.words[i])
+        i += 1
+        if i == end { return move name }
+        if p.words[i] != "::" { return "" }
+        name.push("::")
+        i += 1
+    }
+    ""
+}
+
+// Resolve only after every source has contributed its declarations. A
+// nearer binding of the first component also shadows a qualified path.
+priv fn bug_local_constant(constants: Map<str, bool>, scope: str, name: str) -> str {
+    let end = scope.len()
+    while end != 0 {
+        let key = "${scope[0..end]}::$name"
+        if constants.contains(key) { return move key }
+        let .Ok(parts) = try std.text.rsplit_once(scope[0..end], "::") else { break }
+        end = parts.before.len()
+    }
+    ""
+}
+
+priv fn bug_resolve_includes(mut links: BugLinks) {
+    for i in 0..links.includes.len() {
+        let link = links.includes[i]
+        let name = link.target
+        if name.starts_with("::") {
+            links.includes[i].target = name[2..name.len()].clone()
+            continue
+        }
+        let first = if (try std.text.split_once(name, "::")) is .Ok(parts) { parts.before } else { name }
+        let local = bug_local_constant(links.constants, link.name, first)
+        if local.is_empty() { continue }
+        // Compact class paths don't imply lexical nesting. Don't choose
+        // between two visible candidates or follow a constant alias.
+        if links.constants.contains(first) || links.constants.lookup(local) != .Some(true) {
+            links.includes[i].target = ""
+        } else { links.includes[i].target = "$local${name[first.len()..name.len()]}" }
+    }
+}
+
+// Record non-matches too: a second definition must invalidate a contract.
+priv fn bug_link_method(m: BugMethod, mut links: BugLinks) {
+    schema_generator_links(m, mut links)
+    schema_forwarder(m, mut links.forwarders)
+    if m.method is "self.perform_later" | "perform" | "map" | "self.perform_now" {
+        let target = if job_tuple_method(m) { "tuple" } else { "" }
+        links.transports.push(BugMapping { name: "${m.scope}\0${m.method}", target, file: m.file.clone(), line: m.line })
+    }
+    if m.method == "self.new" { links.custom_new.push(m.scope.clone()) }
+    if m.method == "self.find" {
+        let body = m.nodes[summary_single(m, m.root)]
+        let target = ""
+        if body.kind == "call" && body.name == "new" && m.nodes[body.args[0]].kind == "const" && col_block(m, summary_single(m, m.root)) == 0 {
+            target = m.nodes[body.args[0]].name.clone()
+            for n in m.nodes {
+                if n.kind is "return" | "unknown" | "block" | "begin" | "yield" { target = ""; break }
+            }
+        }
+        links.factories.push(BugMapping { name: m.scope.clone(), target: move target, file: m.file.clone(), line: m.line })
+    }
+    if !m.scope.ends_with("::Context") || !m.method.ends_with("!") { return }
+    let body = m.nodes[m.root]
+    let target = ""
+    if body.kind == "seq" && !body.args.is_empty() {
+        let tail = m.nodes[body.args[body.args.len() - 1]]
+        if tail.kind == "call" && tail.name == "raise" && tail.args.len() == 2 && tail.args[0] == 0 && m.nodes[tail.args[1]].kind == "const" {
+            target = m.nodes[tail.args[1]].name.clone()
+            for n in m.nodes { if n.kind is "return" | "begin" | "unknown" | "block" { target = ""; break } }
+        }
+    }
+    links.contexts.push(BugMapping { name: "${m.scope}#${m.method}", target: move target, file: m.file.clone(), line: m.line })
+}
+
+priv fn bug_unique(links: Vec<BugMapping>, name: str) -> Option<u64> {
+    let .Some(i) = schema_resolve(links, name) else { return .None }
+    if i == links.len() || links[i].target.is_empty() { return .None }
+    .Some(i)
+}
+
+priv fn bug_factory(links: BugLinks, name: str) -> Option<u64> {
+    let owner = name.clone()
+    if !schema_resolve(links.factories, name).is_some() {
+        let .Some(parent) = bug_unique(links.parents, name) else { return .None }
+        owner = links.parents[parent].target.clone()
+    }
+    let .Some(i) = bug_unique(links.factories, owner) else { return .None }
+    if links.custom_new.contains(links.factories[i].target) { return .None }
+    .Some(i)
+}
+
+// A class method wrapping a constructor is not Enumerable#find. This
+// proves only the result on normal return, not that the block will run.
+priv fn factory_result(links: BugLinks, m: BugMethod, source: u64, mut f: BugFinding) -> bool {
+    let call = m.nodes[source]
+    if call.kind != "call" || call.name != "find" || call.args.len() != 2 || col_block(m, source) == 0 { return false }
+    let recv = m.nodes[call.args[0]]
+    if recv.kind != "const" { return false }
+    let .Some(i) = bug_factory(links, recv.name) else { return false }
+    for n in m.nodes { if n.kind is "break" | "unknown" { return false } }
+    let method = links.factories[i]
+    if method.name != recv.name {
+        let .Some(parent) = bug_unique(links.parents, recv.name) else { return false }
+        let base = links.parents[parent]
+        f.trace.push("${base.file}:L${base.line} ${recv.name} inherits ${method.name}.find")
+    }
+    f.trace.push("${method.file}:L${method.line} ${method.name}.find returns ${method.target}.new, not an Enumerable match")
+    f.trace.push("${summary_location(m, source)} ${recv.name}.find returns a non-nil builder on normal completion")
+    f.verdict = "PROVED"
+    f.detail = "${recv.name}.find constructs ${method.target}. Empty search results cannot make this builder nil."
+    f.evidence = "Assumes the declared constant and method lookup, ordinary Class#new, no overrides or reflective rebinding. Does not establish that the query succeeds or yields records."
+    true
+}
+
+// Conversely, .first is applied to the result collection, not to the
+// builder's constructor. Keep an empty response as a separate model input.
+priv fn query_result(links: BugLinks, caller: BugMethod, send: u64, getter: BugMethod, source: SummarySite, mut f: BugFinding) -> bool {
+    if summary_single(getter, getter.root) != source.id { return false }
+    let recv = bug_arg(caller, send, 0)
+    if recv == source.via { return factory_result(links, getter, source.id, mut f) }
+    let head = getter.nodes[source.id]
+    if head.kind != "call" || head.name != "first" || head.args.len() != 1 { return false }
+    let filter = getter.nodes[head.args[0]]
+    if filter.kind != "call" || filter.name != "with" || filter.args.len() != 2 || getter.nodes[filter.args[1]].kind != "hash" { return false }
+    let builder = getter.nodes[filter.args[0]]
+    if builder.kind != "call" || builder.name != "find" || builder.args.len() != 1 { return false }
+    let index = getter.nodes[builder.args[0]]
+    if index.kind != "const" { return false }
+    let .Some(i) = bug_factory(links, index.name) else { return false }
+    let body = caller.nodes[caller.root]
+    if body.kind != "seq" || body.args.len() < 2 || caller.nodes[send].args.len() != 1 { return false }
+    let store = caller.nodes[body.args[0]]
+    if store.kind != "set" || store.args[0] != source.via || !col_element(caller, recv, store.name) { return false }
+    // Only a straight-line prefix of independent local stores and hash
+    // values. A prior use, conditional or reassignment invalidates the miss.
+    for id in (body.args[0] + 1)..recv {
+        let n = caller.nodes[id]
+        if n.kind is "read" | "set" {
+            if n.name == store.name { return false }
+        } else if n.kind == "call" {
+            if n.name.ends_with("!") || (n.name is "raise" | "fail" | "exit" | "throw" | "eval" | "binding") { return false }
+        } else if !(n.kind is "hash" | "pair" | "sym" | "str" | "const" | "int") { return false }
+    }
+    // Postorder puts a conditional *after* its operands. Require an
+    // unbroken chain of hash values back to the enclosing statement.
+    let value = send
+    for id in (send + 1)..caller.root {
+        let parent = caller.nodes[id]
+        if !parent.args.contains(value) { continue }
+        if parent.kind == "pair" && parent.args[1] == value { value = id }
+        else if parent.kind == "hash" { value = id }
+        else { return false }
+    }
+    if caller.nodes[value].kind != "hash" || !body.args.contains(value) { return false }
+    if ruby_array_load([], 0) != .Nil { return false }
+    let method = links.factories[i]
+    f.inputs = [0]
+    f.trace.push("${method.file}:L${method.line} ${index.name}.find constructs ${method.target}")
+    f.trace.push("${summary_location(getter, source.id)} empty filtered results → first returns nil")
+    f.trace.push("${summary_location(caller, body.args[0])} ${store.name} retains nil until the hash value is evaluated")
+    f.evidence = "Input is the filtered result count. Assumes the stated factory, an Enumerable response to with, ordinary first and nil dispatch, and normal completion of independent reads. The backend is not queried."
+    f.verdict = "COUNTEREXAMPLE"
+    true
+}

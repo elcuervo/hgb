@@ -1,0 +1,231 @@
+namespace hgb
+
+// Recognize only a complete, literal two-bind predicate. Retain the column
+// identifier for comparison with SELECT DISTINCT, never the SQL text.
+priv fn bp_batch_predicate(text: str) -> str {
+    if text.len() < 17 || !text.contains("?") { return "" }
+    let parts = std.text.split_whitespace(text[1..text.len() - 1])
+    if parts.len() < 5 || !site_field(parts[0]) || parts[2] != "?" || !(parts[3] is "AND" | "and") { return "" }
+    if parts.len() == 5 && (parts[1] is "BETWEEN" | "between") && parts[4] == "?" { return "between:${parts[0]}" }
+    if parts.len() == 7 && parts[1] == ">=" && parts[4] == parts[0] && parts[5] == "<" && parts[6] == "?" {
+        return "half:${parts[0]}"
+    }
+    ""
+}
+
+priv struct CountWindow {
+    first: i64, next: i64, last: i64, step: i64, line: u64, trim: i64, exclusive: bool
+    limit: Option<i64>, argument: u64
+}
+
+priv fn batch_argument(caller: BugMethod, call: u64, helper: BugMethod, param: u64) -> Option<i64> {
+    if helper.nodes[param].kind == "int" { return bug_integer(helper, param) }
+    let name = helper.nodes[param].name
+    if helper.nodes[param].kind != "read" || !helper.params.contains(name) { return .None }
+    let arg = resource_key(caller, bug_arg(caller, call, 1), name)
+    if arg != 0 {
+        let value = col_expr(caller, arg)
+        if caller.nodes[value].kind == "call" && caller.nodes[value].name == "-@" {
+            if bug_integer(caller, bug_arg(caller, value, 0)) is .Some(n) && n >= 0 { return .Some(-n) }
+        }
+        return bug_integer(caller, value)
+    }
+    for d in helper.defaults { if d.name == name { return .Some(d.value) } }
+    .None
+}
+
+// Follow (start...limit).step(width).sum { |x| yield(x, x + width) }.
+// Only permit a direct limit.to_i conversion before the loop. A different
+// step, reassignment or a transformed block result breaks the correspondence.
+priv fn batch_windows(caller: BugMethod, call: u64, m: BugMethod) -> Option<CountWindow> {
+    let body = m.nodes[m.root]
+    if body.kind != "seq" || body.args.is_empty() || body.args.len() > 2 { return .None }
+    let sum = body.args[body.args.len() - 1]
+    let step = bug_arg(m, sum, 0)
+    let range = col_expr(m, bug_arg(m, step, 0))
+    if m.nodes[sum].kind != "call" || m.nodes[sum].name != "sum" || m.nodes[sum].args.len() != 2 ||
+        m.nodes[step].kind != "call" || m.nodes[step].name != "step" || m.nodes[step].args.len() != 2 ||
+        m.nodes[range].kind != "range" || !(m.nodes[range].name is ".." | "...") { return .None }
+    let high = bug_arg(m, range, 1)
+    let width = bug_arg(m, step, 1)
+    if body.args.len() == 2 {
+        let store = m.nodes[body.args[0]]
+        let convert = m.nodes[bug_arg(m, body.args[0], 0)]
+        if store.kind != "set" || !col_element(m, high, store.name) || convert.kind != "call" || convert.name != "to_i" ||
+            convert.args.len() != 1 || !col_element(m, convert.args[0], store.name) { return .None }
+    }
+    let block = col_block(m, sum)
+    let name = m.nodes[block].name
+    let send = col_expr(m, bug_arg(m, block, 0))
+    if name.is_empty() || name.contains(",") || m.nodes[send].kind != "call" || m.nodes[send].name != "<yield>" ||
+        m.nodes[send].args.len() != 3 || !col_element(m, bug_arg(m, send, 1), name) { return .None }
+    let bound = bug_arg(m, send, 2)
+    let trim = 0i64
+    if m.nodes[bound].kind == "call" && m.nodes[bound].name == "-" && m.nodes[bound].args.len() == 2 &&
+        bug_integer(m, bug_arg(m, bound, 1)) == .Some(1) {
+        trim = 1
+        bound = bug_arg(m, bound, 0)
+    }
+    let delta = bug_arg(m, bound, 1)
+    if m.nodes[bound].kind != "call" || m.nodes[bound].name != "+" || m.nodes[bound].args.len() != 2 ||
+        !col_element(m, bug_arg(m, bound, 0), name) ||
+        m.nodes[delta].kind != m.nodes[width].kind || m.nodes[delta].name != m.nodes[width].name || m.nodes[width].name == name { return .None }
+    let .Some(first) = bug_integer(m, bug_arg(m, range, 0)) else { return .None }
+    let .Some(stride) = batch_argument(caller, call, m, width) else { return .None }
+    if stride <= 0 { return .None }
+    // Evaluate two adjacent iterations with the interpreter's checked Integer
+    // semantics. Neither the helper nor the application's block is executed.
+    let at = Token { kind: .Op(.Plus), line: m.nodes[send].line, column: m.nodes[send].column, start: 0, end: 0 }
+    let .Ok(next) = try ruby_integer_op(first, stride, .Plus, at) else { return .None }
+    let .Ok(last) = try ruby_integer_op(next, stride, .Plus, at) else { return .None }
+    let exclusive = m.nodes[range].name == "..."
+    // Extra parameters could evaluate arbitrary defaults or caller expressions.
+    for param in m.params {
+        if !col_element(m, high, param) && !col_element(m, width, param) { return .None }
+    }
+    let bound_value = batch_argument(caller, call, m, high)
+    let argument = resource_key(caller, bug_arg(caller, call, 1), m.nodes[high].name)
+    if bound_value is .Some(limit) {
+        if limit < next || (exclusive && limit == next) { return .None }
+    } else if m.nodes[high].kind != "read" || !m.params.contains(m.nodes[high].name) || m.nodes[high].name == m.nodes[width].name ||
+        argument == 0 { return .None }
+    .Some(CountWindow { first, next, last, step: stride, line: at.line, trim, exclusive, limit: bound_value, argument })
+}
+
+// Don't choose a high-water mark for an arbitrary expression or another
+// table. Named, argument-free scopes are modeled as filters on the same rows.
+priv fn batch_source(m: BugMethod, call: u64, helper: BugMethod, relation: u64, column: str, w: CountWindow) -> u64 {
+    let root = col_expr(m, m.root)
+    if root != call {
+        let wrapper = m.nodes[root]
+        let block = col_block(m, root)
+        if wrapper.kind != "call" || wrapper.args.len() != 3 || m.nodes[wrapper.args[0]].kind != "const" ||
+            m.nodes[wrapper.args[1]].kind != "sym" || !m.nodes[block].name.is_empty() ||
+            col_expr(m, bug_arg(m, block, 0)) != call { return 0 }
+    }
+    let hash = bug_arg(m, call, 1)
+    if m.nodes[hash].kind == "hash" {
+        for pair in m.nodes[hash].args {
+            let key = m.nodes[bug_arg(m, pair, 0)]
+            if m.nodes[pair].kind != "pair" || key.kind != "sym" || !helper.params.contains(key.name) ||
+                resource_key(m, hash, key.name) != bug_arg(m, pair, 1) { return 0 }
+        }
+    }
+    let base = relation
+    while m.nodes[base].kind == "call" {
+        let scope = m.nodes[base]
+        if scope.args.len() != 1 || !site_field(scope.name) || (scope.name is "none" | "select" | "distinct" | "first" | "last" | "take") { return 0 }
+        base = scope.args[0]
+    }
+    if m.nodes[base].kind != "const" { return 0 }
+    if w.limit.is_some() { return base }
+    let id = m.nodes[col_expr(m, w.argument)]
+    if column != "id" || id.kind != "safe" || id.name != "id" || id.args.len() != 1 { return 0 }
+    let last = m.nodes[id.args[0]]
+    if last.kind != "call" || last.name != "last" || last.args.len() != 1 { return 0 }
+    let model = m.nodes[last.args[0]]
+    if model.kind != "const" { return 0 }
+    let table = m.nodes[base].name
+    if model.name == table || (model.name.starts_with("::") && model.name[2..] == table) ||
+        (table.starts_with("::") && table[2..] == model.name) { return last.args[0] }
+    0
+}
+
+// Two qualifying IDs, or one row when a == b. For the distinct-key
+// counterexample both have the same non-null projected value.
+priv fn batch_cardinality(lo: i64, hi: i64, a: i64, b: i64, same_key: bool) -> i64 {
+    let left = lo <= a && a <= hi
+    let right = lo <= b && b <= hi
+    if left && right && a != b && !same_key { 2 } else if left || right { 1 } else { 0 }
+}
+
+priv fn batch_witness(m: BugMethod, call: u64, model: u64, w: CountWindow, repeated: bool, mut f: BugFinding) {
+    if model == 0 { return }
+    // Include the row that supplies .last, even when it isn't the shared
+    // endpoint. All additions are bounded by the checked next + step.
+    let a = if repeated { w.first + 1 } else { w.next }
+    let b = if repeated || (w.limit.is_none() && w.exclusive) { w.next + 1 } else { w.next }
+    let limit = w.limit ?? b
+    if limit < w.next || (w.exclusive && limit == w.next) { return }
+    let trim = w.trim
+    let left = batch_cardinality(w.first, w.next - trim, a, b, repeated)
+    let right = batch_cardinality(w.next, w.last - trim, a, b, repeated)
+    let total = batch_cardinality(w.first, w.last - trim, a, b, repeated)
+    if left + right <= total { return }
+    let source = if w.limit.is_some() { "supplied limit" } else { "sample ${m.nodes[model].name}.last&.id" }
+    let op = if w.exclusive { "..." } else { ".." }
+    let rows = if a == b { "[$a]" } else { "[$a, $b]" }
+    f.verdict = "COUNTEREXAMPLE"
+    f.trace.push("L${m.nodes[call].line}: $source = $limit; ${w.first}$op$limit admits ${w.first} and ${w.next}")
+    f.trace.push("Qualifying rows $rows: [${w.first}, ${w.next - trim}] counts $left, [${w.next}, ${w.last - trim}] counts $right; sum ${left + right} vs global $total")
+    f.evidence = "Reduced model only; no database queried. Assume the call runs with the named bindings, ordinary Range#step and Active Record counts, and an unpaginated relation with exactly these qualifying rows."
+    if w.limit.is_none() { f.evidence.push(" Assume the same model and last ordered by increasing id.") }
+    if repeated { f.evidence.push(" Both rows may have the same non-null selected value.") }
+    else if a != b { f.evidence.push(" Any projected values are distinct and non-null.") }
+}
+
+// The row supplying .last is itself in the target population. At an exact
+// boundary, correcting just the SQL overlap can leave that row uncovered.
+priv fn batch_gap(m: BugMethod, call: u64, query: u64, model: u64, helper: BugMethod, w: CountWindow, mut out: Vec<BugFinding>) {
+    if model == 0 || w.limit.is_some() { return }
+    let high = w.next - w.trim
+    let limit = if w.trim == 1 { w.next } else { w.next - 1 }
+    if limit <= w.first || (!w.exclusive && limit == w.next) { return }
+    let counted = batch_cardinality(w.first, high, limit, limit, false)
+    if counted != 0 { return }
+    let op = if w.exclusive { "..." } else { ".." }
+    let f = bug_finding(m, query, "batch-gap", "The final id can fall outside every batch. Include the last range start and use disjoint bounds.")
+    f.verdict = "COUNTEREXAMPLE"
+    f.inputs = [w.first, high, limit]
+    f.trace = ["L${m.nodes[call].line}: sample ${m.nodes[model].name}.last&.id = $limit",
+        "${helper.file}:L${w.line}: (${w.first}$op$limit).step(${w.step}) yields only ${w.first}",
+        "L${m.nodes[query].line}: [$limit] contributes $counted to [${w.first}, $high]; sum $counted vs global 1"]
+    f.evidence = "Reduced model only; no database queried. Assume increasing id order, a single qualifying row with a non-null selected value, and ordinary Range#step and Active Record counts on the same table."
+    out.push(move f)
+}
+
+priv fn batch_count(m: BugMethod, call: u64, helper: BugMethod, mut out: Vec<BugFinding>) {
+    let args = m.nodes[call].args
+    if args.len() != 2 && !(args.len() == 3 && m.nodes[args[1]].kind == "hash") { return }
+    let block = col_block(m, call)
+    let count = col_expr(m, bug_arg(m, block, 0))
+    if m.nodes[count].kind != "call" || m.nodes[count].name != "count" || m.nodes[count].args.len() != 1 { return }
+    let query = bug_arg(m, count, 0)
+    let filter = m.nodes[query]
+    if filter.kind != "call" || filter.name != "where" || filter.args.len() != 4 { return }
+    let sql = m.nodes[filter.args[1]]
+    if sql.kind != "str" { return }
+    let half = sql.name.contains(":half:")
+    let separator = if half { ":half:" } else { ":between:" }
+    let .Ok(parts) = try std.text.rsplit_once(sql.name, separator) else { return }
+    let params = std.text.split(m.nodes[block].name, ",")
+    if params.len() != 2 || params[0] == params[1] || !col_element(m, filter.args[2], params[0]) ||
+        !col_element(m, filter.args[3], params[1]) { return }
+    let .Some(w) = batch_windows(m, call, helper) else { return }
+    if half { w.trim += 1 }
+    let distinct = filter.args[0]
+    let select = bug_arg(m, distinct, 0)
+    let key = m.nodes[bug_arg(m, select, 1)]
+    let projected = m.nodes[distinct].kind == "call" && m.nodes[distinct].name == "distinct" && m.nodes[distinct].args.len() == 1 &&
+        m.nodes[select].kind == "call" && m.nodes[select].name == "select" && m.nodes[select].args.len() == 2 && key.kind == "sym"
+    let relation = if projected { bug_arg(m, select, 0) } else { distinct }
+    let model = batch_source(m, call, helper, relation, parts.after, w)
+    let origin = "${helper.file}:L${w.line} ${helper.method} yields adjacent batches with step ${w.step}"
+    if w.trim == 0 {
+        let f = bug_finding(m, query, "batch-overlap", "Inclusive BETWEEN counts ${parts.after} = ${w.next} in both batches. Use disjoint bounds and include the final row.")
+        f.inputs = [w.first, w.next, w.last]
+        f.trace = [origin.clone(), "L${filter.line}: [${w.first}, ${w.next}] and [${w.next}, ${w.last}] share ${w.next}",
+            "L${m.nodes[count].line}: one qualifying boundary row contributes 2 instead of 1"]
+        batch_witness(m, call, model, w, false, mut f)
+        if f.verdict == "REVIEW" { f.evidence = "Check that the call admits a second iteration and a qualifying row exists at the shared endpoint. No database queried." }
+        out.push(move f)
+    } else { batch_gap(m, call, query, model, helper, w, mut out) }
+    if w.step < 2 || w.step <= w.trim || !projected || key.name == parts.after { return }
+    let f = bug_finding(m, distinct, "batch-distinct", "Summing distinct ${key.name} counts per ${parts.after} batch can count the same value twice, even with disjoint bounds.")
+    f.inputs = [w.first + 1, w.next + 1]
+    f.trace = [move origin, "L${filter.line}: rows ${w.first + 1} and ${w.next + 1} can share one ${key.name}",
+        "L${m.nodes[count].line}: each batch counts 1, but the global distinct count is 1"]
+    if parts.after == "id" && site_field(key.name) { batch_witness(m, call, model, w, true, mut f) }
+    if f.verdict == "REVIEW" { f.evidence = "Check whether the selected key may occur in different batches. No uniqueness or population assumption was verified." }
+    out.push(move f)
+}

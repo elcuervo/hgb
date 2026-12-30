@@ -1,0 +1,404 @@
+namespace hgb
+
+// A single parameter is the row; with destructuring each parameter is
+// already a slot. Indexing further into that slot loses whole-slot equality.
+priv fn site_selector(m: BugMethod, names: Vec<str>, root: u64) -> Option<TupleField> {
+    let id = root
+    let index = 0u64
+    let nested = false
+    while m.nodes[id].kind == "call" && m.nodes[id].name == "[]" {
+        let n = m.nodes[id]
+        if n.args.len() != 2 || !(m.nodes[n.args[1]].kind is "int" | "str" | "sym") { return .None }
+        nested = index != 0
+        index = n.args[1]
+        id = n.args[0]
+    }
+    if names.len() == 1 {
+        if !col_element(m, id, names[0]) { return .None }
+        let .Some(slot) = bug_integer(m, index) else { return .None }
+        if slot < 0 || slot > 65535 { return .None }
+        return .Some(TupleField { slot: slot.to_u64(), whole: !nested })
+    }
+    for i in 0..names.len() {
+        if col_element(m, id, names[i]) { return .Some(TupleField { slot: i, whole: index == 0 }) }
+    }
+    .None
+}
+
+priv fn site_selectors(m: BugMethod, call: u64) -> Vec<TupleField> {
+    let block = col_block(m, call)
+    if block == 0 || m.nodes[call].args.len() != 2 || m.nodes[block].name.is_empty() { return [] }
+    let names = std.text.split(m.nodes[block].name, ",")
+    for i in 0..names.len() {
+        if names[i].is_empty() { return [] }
+        // Nested destructuring, rest targets and block locals are not
+        // individual top-level tuple slots.
+        for j in 0..names[i].len() { if !bug_lex_name_byte(names[i].byte(j)) { return [] } }
+        for j in 0..i { if names[i] == names[j] { return [] } }
+    }
+    let body = col_expr(m, bug_arg(m, block, 0))
+    if m.nodes[body].kind != "array" {
+        let .Some(field) = site_selector(m, names, body) else { return [] }
+        return [field]
+    }
+    let fields: Vec<TupleField> = []
+    for part in m.nodes[body].args {
+        let .Some(field) = site_selector(m, names, part) else { return [] }
+        fields.push(field)
+    }
+    move fields
+}
+
+priv fn site_partition(m: BugMethod, id: u64, mut partitions: Vec<PartitionInput>) {
+    let uniq = bug_arg(m, id, 0)
+    if m.nodes[uniq].kind != "call" || m.nodes[uniq].name != "uniq" { return }
+    let group = site_selectors(m, id)
+    if group.len() != 1 || !group[0].whole { return }
+    let key = site_selectors(m, uniq)
+    if key.is_empty() { return }
+    partitions.push(PartitionInput { file: m.file.clone(), scope: m.scope.clone(), method: m.method.clone(),
+        line: m.nodes[uniq].line, group_line: m.nodes[id].line, key: move key, group: group[0].slot })
+}
+
+// Only literal keyword updates on a known row. A splat could replace
+// either the status or the timestamp, so it invalidates the entire hash.
+priv fn site_keywords(m: BugMethod, id: u64) -> u64 {
+    let n = m.nodes[id]
+    if n.kind != "call" || n.args.len() != 2 || !(n.name is "update" | "update!" | "update_columns") { return 0 }
+    let hash = n.args[1]
+    if m.nodes[hash].kind != "hash" { return 0 }
+    for pair in m.nodes[hash].args {
+        let key = m.nodes[bug_arg(m, pair, 0)]
+        if m.nodes[pair].kind != "pair" || key.kind != "sym" || resource_key(m, hash, key.name) != bug_arg(m, pair, 1) { return 0 }
+    }
+    hash
+}
+
+priv fn site_field(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '_' || (c >= 'a' && c <= 'z') { continue }
+        if i == 0 || (!std.text.is_ascii_alpha(c) && !std.text.is_ascii_digit(c)) { return false }
+    }
+    true
+}
+
+priv fn site_clock(m: BugMethod, id: u64) -> bool {
+    let n = m.nodes[id]
+    if n.kind != "call" || !(n.name is "now" | "current") || n.args.len() != 1 { return false }
+    let clock = m.nodes[n.args[0]]
+    clock.kind == "const" && clock.name == "Time"
+}
+
+@derive(Copy)
+priv struct SiteClaim { stamp: u64, read: u64, guard: u64 }
+
+// A preceding rejection of the claimed state would also reject B, even
+// after the timestamp expires. Permit only tests for other enum states.
+priv fn site_other_state(m: BugMethod, id: u64, row: str, attrs: u64) -> bool {
+    let n = m.nodes[id]
+    if n.kind == "or" { return site_other_state(m, n.args[0], row, attrs) && site_other_state(m, n.args[1], row, attrs) }
+    if n.kind != "call" || !n.name.ends_with("?") || n.args.len() != 1 || !col_element(m, n.args[0], row) { return false }
+    for pair in m.nodes[attrs].args {
+        let value = m.nodes[bug_arg(m, pair, 1)]
+        if (value.kind == "sym" && n.name == "${value.name}?") || n.name == "${m.nodes[bug_arg(m, pair, 0)].name}?" { return false }
+    }
+    true
+}
+
+// The helper must return the same local it locked and stamped. The
+// comparison operator determines whether reclamation at equality is legal.
+priv fn site_claim(m: BugMethod) -> Option<SiteClaim> {
+    let root = col_expr(m, m.root)
+    let body = if m.nodes[root].kind == "begin" { bug_arg(m, root, 0) } else { m.root }
+    let seq = m.nodes[body]
+    if seq.kind != "seq" || seq.args.len() < 2 { return .None }
+    let lock = seq.args[seq.args.len() - 2]
+    let row = m.nodes[seq.args[seq.args.len() - 1]]
+    if row.kind != "read" || m.nodes[lock].kind != "call" || m.nodes[lock].name != "with_lock" ||
+        !col_element(m, bug_arg(m, lock, 0), row.name) { return .None }
+    let block = col_block(m, lock)
+    let actions = m.nodes[bug_arg(m, block, 0)]
+    if !m.nodes[block].name.is_empty() || actions.kind != "seq" || actions.args.len() < 2 { return .None }
+    let claim = actions.args[actions.args.len() - 1]
+    if !col_element(m, bug_arg(m, claim, 0), row.name) { return .None }
+    let attrs = site_keywords(m, claim)
+    let guard = 0u64
+    for i in 0..actions.args.len() - 1 {
+        let branch = actions.args[i]
+        let first = m.nodes[col_expr(m, bug_arg(m, branch, 1))]
+        if m.nodes[branch].kind != "if" || bug_arg(m, branch, 2) != 0 || first.kind != "call" || first.name != "raise" { return .None }
+        guard = bug_arg(m, branch, 0)
+        if i + 2 < actions.args.len() && !site_other_state(m, guard, row.name, attrs) { return .None }
+    }
+    if m.nodes[guard].kind == "and" { guard = bug_arg(m, guard, 1) }
+    let cmp = m.nodes[guard]
+    if cmp.kind != "call" || !(cmp.name is ">" | ">=") || cmp.args.len() != 2 { return .None }
+    let field = m.nodes[cmp.args[0]]
+    let cutoff = m.nodes[cmp.args[1]]
+    if field.kind != "call" || field.args.len() != 1 || !col_element(m, field.args[0], row.name) ||
+        cutoff.kind != "call" || cutoff.name != "ago" || cutoff.args.len() != 1 ||
+        !site_clock(m, resource_key(m, attrs, field.name)) { return .None }
+    .Some(SiteClaim { stamp: cmp.args[0], read: m.nodes[claim].line, guard })
+}
+
+priv fn site_rebound(m: BugMethod, id: u64, row: str) -> bool {
+    let n = m.nodes[id]
+    if n.kind == "set" && n.name == row { return true }
+    if n.kind == "block" && !n.name.is_empty() {
+        for param in std.text.split(n.name, ",") { if param == row { return true } }
+    }
+    for child in n.args { if site_rebound(m, child, row) { return true } }
+    false
+}
+
+priv fn site_clears(m: BugMethod, id: u64, row: str, stamp: str) -> u64 {
+    if !col_element(m, bug_arg(m, id, 0), row) { return 0 }
+    let attrs = site_keywords(m, id)
+    if m.nodes[resource_key(m, attrs, stamp)].kind == "nil" { attrs } else { 0 }
+}
+
+priv fn site_completion(m: BugMethod, id: u64, row: str, stamp: str) -> bool {
+    for pair in m.nodes[site_clears(m, id, row, stamp)].args {
+        if site_clock(m, bug_arg(m, pair, 1)) { return true }
+    }
+    false
+}
+
+priv fn site_failure(m: BugMethod, arm: u64, row: str, stamp: str, success: u64, site: WriteSite, mut writes: Vec<WriteSite>) {
+    let failure = if m.nodes[arm].kind == "seq" { bug_arg(m, arm, 0) } else { arm }
+    if m.nodes[failure].kind == "if" {
+        for i in 1..3 { site_failure(m, bug_arg(m, failure, i), row, stamp, success, site, mut writes) }
+        return
+    }
+    let attrs = site_clears(m, failure, row, stamp)
+    if attrs == 0 { return }
+    for pair in m.nodes[bug_arg(m, success, 1)].args {
+        let field = m.nodes[bug_arg(m, pair, 0)].name
+        let done = m.nodes[bug_arg(m, pair, 1)]
+        let failed = m.nodes[resource_key(m, attrs, field)]
+        if done.kind != "sym" || failed.kind != "sym" || done.name == failed.name || !site_field(field) { continue }
+        let result = site.clone()
+        result.field = field.clone()
+        result.line = m.nodes[failure].line
+        result.settlement = failure
+        writes.push(move result)
+    }
+}
+
+priv fn site_result_test(m: BugMethod, id: u64, result: str) -> bool {
+    let n = m.nodes[id]
+    if n.kind == "and" { return site_result_test(m, n.args[0], result) && site_result_test(m, n.args[1], result) }
+    if n.kind != "call" || !col_element(m, bug_arg(m, id, 0), result) { return false }
+    (n.name.ends_with("?") && n.args.len() == 1) ||
+        (n.name == "respond_to?" && n.args.len() == 2 && m.nodes[n.args[1]].kind == "sym")
+}
+
+priv fn site_settlements(m: BugMethod, block: u64, row: str, helper: BugMethod, claim: SiteClaim, mut writes: Vec<WriteSite>) {
+    let stamp = helper.nodes[claim.stamp].name
+    let guard = helper.nodes[claim.guard]
+    let body = m.nodes[bug_arg(m, block, 0)]
+    if body.kind != "seq" || body.args.is_empty() || bug_arg(m, block, 2) != 0 || bug_arg(m, block, 3) != 0 { return }
+    let last = body.args[body.args.len() - 1]
+    let success = last
+    let alternate = 0u64
+    if m.nodes[last].kind == "if" {
+        success = col_expr(m, bug_arg(m, last, 2))
+        alternate = bug_arg(m, last, 1)
+        if !site_completion(m, success, row, stamp) {
+            success = col_expr(m, alternate)
+            alternate = bug_arg(m, last, 2)
+        }
+    }
+    if !site_completion(m, success, row, stamp) { return }
+    let site = WriteSite { file: m.file.clone(), scope: m.scope.clone(), method: m.method.clone(),
+        kind: "lease", field: "", line: 0, read: claim.read, guard: guard.line, success: m.nodes[success].line, strict: guard.name == ">" }
+    if alternate != 0 {
+        site.review = "Check stale settlement: can two attempts on the same work take opposite result branches after expiry?"
+        site_failure(m, alternate, row, stamp, success, site, mut writes)
+    }
+    let work = body.args[0]
+    let result = m.nodes[work]
+    if result.kind == "set" { work = bug_arg(m, work, 0) }
+    let independent = body.args.len() == 2 && m.nodes[work].kind == "call" && (last == success ||
+        (result.kind == "set" && site_result_test(m, bug_arg(m, last, 0), result.name)))
+    let clause = bug_arg(m, block, 1)
+    while m.nodes[clause].kind == "rescue" {
+        let errors = m.nodes[clause].name
+        site.review = ""
+        if !(errors is "" | "StandardError" | "::StandardError") {
+            site.review = "Check stale settlement: can one attempt raise $errors while another completes the same work? A typed rescue alone does not establish both outcomes."
+        } else if !independent || m.nodes[bug_arg(m, bug_arg(m, clause, 0), 0)].kind == "if" {
+            site.review = "Check whether a fault before completion can reach an unguarded failure write after expiry."
+        }
+        site_failure(m, bug_arg(m, clause, 0), row, stamp, success, site, mut writes)
+        if errors is "" | "StandardError" | "::StandardError" | "Exception" | "::Exception" { break }
+        clause = bug_arg(m, clause, 1)
+    }
+}
+
+@derive(Copy)
+priv struct SiteScope { first: u64, owner: u64, transaction: u64 = 0, locked: bool = false }
+
+// Only resolve candidates in this file, preserving singleton dispatch.
+priv fn site_target(methods: Vec<BugMethod>, scope: SiteScope, call: BugNode) -> u64 {
+    let m = methods[scope.owner]
+    let prefix = if m.method.starts_with("self.") { "self." } else { "" }
+    let name = "$prefix${call.name}"
+    let target = methods.len()
+    for i in scope.first..methods.len() {
+        if methods[i].method != name || methods[i].scope != m.scope { continue }
+        if target != methods.len() { return methods.len() }
+        target = i
+    }
+    target
+}
+
+priv fn site_lease(methods: Vec<BugMethod>, scope: SiteScope, id: u64, mut writes: Vec<WriteSite>) {
+    let m = methods[scope.owner]
+    let body = m.nodes[id].args
+    if id != m.root || body.len() < 2 || body.len() > 3 { return }
+    let block = body[body.len() - 1]
+    if m.nodes[block].kind != "begin" || bug_arg(m, block, 1) == 0 { return }
+    let row = m.nodes[body[0]]
+    if row.kind != "set" { return }
+    if body.len() == 3 {
+        let branch = m.nodes[body[1]]
+        if branch.kind != "if" || !col_element(m, branch.args[0], row.name) || branch.args[1] != 0 ||
+            m.nodes[col_expr(m, branch.args[2])].kind != "return" { return }
+    }
+    let call = m.nodes[bug_arg(m, body[0], 0)]
+    if call.kind != "call" || call.args.is_empty() || call.args[0] != 0 { return }
+    let target = site_target(methods, scope, call)
+    if target == methods.len() { return }
+    let helper = methods[target]
+    let .Some(claim) = site_claim(helper) else { return }
+    for i in 1..body.len() { if site_rebound(m, body[i], row.name) { return } }
+    site_settlements(m, block, row.name, helper, claim, mut writes)
+}
+
+priv fn site_same_row(m: BugMethod, a: u64, b: u64) -> bool {
+    if m.nodes[a].kind == "read" { return col_element(m, b, m.nodes[a].name) }
+    (a == 0 || m.nodes[a].kind == "self") && (b == 0 || m.nodes[b].kind == "self")
+}
+
+// A singleton input survives uniq, forms one group, and maps to count 1.
+// Verify the selector and the yielded slot, not just a variable named count.
+priv fn site_group_unit(methods: Vec<BugMethod>, scope: SiteScope, each: u64, amount: str) -> bool {
+    let m = methods[scope.owner]
+    let names = std.text.split(m.nodes[col_block(m, each)].name, ",")
+    if names.len() != 2 || names[1] != amount { return false }
+    let call = m.nodes[bug_arg(m, each, 0)]
+    if call.kind == "read" { return m.params.contains(call.name) }
+    if call.kind != "call" || call.args.len() != 2 || call.args[0] != 0 ||
+        m.nodes[call.args[1]].kind != "read" || !m.params.contains(m.nodes[call.args[1]].name) { return false }
+    let target = site_target(methods, scope, call)
+    if target == methods.len() { return false }
+    let helper = methods[target]
+    let map = col_expr(helper, helper.root)
+    if helper.signature.positional != 1 || helper.params.len() != 1 || helper.nodes[map].name != "map" { return false }
+    let block = col_block(helper, map)
+    let params = std.text.split(helper.nodes[block].name, ",")
+    let pair = helper.nodes[col_expr(helper, bug_arg(helper, block, 0))]
+    if params.len() != 2 || pair.kind != "array" || pair.args.len() != 2 || !col_element(helper, pair.args[0], params[0]) { return false }
+    let count = helper.nodes[pair.args[1]]
+    if count.kind != "call" || !(count.name is "count" | "size" | "length") || count.args.len() != 1 ||
+        !col_element(helper, count.args[0], params[1]) { return false }
+    let parts: Vec<PartitionInput> = []
+    site_partition(helper, bug_arg(helper, map, 0), mut parts)
+    parts.len() == 1 && partition_sample(parts[0], methods)
+}
+
+priv fn site_unit(methods: Vec<BugMethod>, scope: SiteScope, id: u64, delta: u64) -> bool {
+    let m = methods[scope.owner]
+    let amount = m.nodes[delta]
+    let unit = bug_integer(m, delta) == .Some(1) || (amount.kind == "read" && m.params.contains(amount.name))
+    let body = m.root
+    let root = col_expr(m, body)
+    let n = m.nodes[root]
+    if n.kind == "call" && (n.name is "transaction" | "each") {
+        if n.name == "transaction" && resource_serial(m, root) { return false }
+        if n.name == "each" {
+            let rows = m.nodes[n.args[0]]
+            unit = if amount.kind == "read" { site_group_unit(methods, scope, root, amount.name) }
+                else { rows.kind == "read" && m.params.contains(rows.name) }
+        }
+        body = bug_arg(m, col_block(m, root), 0)
+    }
+    if !unit || m.nodes[body].kind != "seq" { return false }
+    for statement in m.nodes[body].args {
+        if statement == id { return true }
+        let prior = m.nodes[statement]
+        if prior.kind == "call" && prior.name == "lock!" { continue }
+        if prior.kind != "set" || prior.name == amount.name { return false }
+    }
+    false
+}
+
+priv fn site_snapshot(methods: Vec<BugMethod>, scope: SiteScope, id: u64, mut writes: Vec<WriteSite>) {
+    let m = methods[scope.owner]
+    let attrs = site_keywords(m, id)
+    for pair in m.nodes[attrs].args {
+        let add = m.nodes[bug_arg(m, pair, 1)]
+        if add.kind != "call" || add.name != "+" || add.args.len() != 2 { continue }
+        if m.nodes[add.args[1]].kind != "read" && bug_integer(m, add.args[1]) != .Some(1) { continue }
+        let field = m.nodes[bug_arg(m, pair, 0)].name
+        let read = m.nodes[add.args[0]]
+        if read.kind != "call" || read.name != field || read.args.len() != 1 ||
+            !site_same_row(m, read.args[0], bug_arg(m, id, 0)) || !site_field(field) { continue }
+        let site = WriteSite { file: m.file.clone(), scope: m.scope.clone(), method: m.method.clone(),
+            kind: "snapshot", field: field.clone(), line: m.nodes[id].line, read: m.nodes[id].line }
+        if !site_unit(methods, scope, id, add.args[1]) {
+            site.review = "Check for a lost update. Two overlapping unit increments are not established on this path."
+        }
+        writes.push(move site)
+    }
+}
+
+// The lock survives intervening reads, not a reassignment of the row.
+priv fn site_locked(m: BugMethod, seq: BugNode, index: u64) -> bool {
+    let id = seq.args[index]
+    let write = m.nodes[id]
+    if write.kind != "call" || !(write.name is "update" | "update!" | "update_columns") { return false }
+    let row = bug_arg(m, id, 0)
+    let i = index
+    while i > 0 {
+        i -= 1
+        let previous = seq.args[i]
+        let claim = m.nodes[previous]
+        if claim.kind != "set" {
+            return claim.kind == "call" && claim.name == "lock!" && claim.args.len() == 1 && site_same_row(m, claim.args[0], row)
+        }
+        if col_element(m, row, claim.name) { return resource_lock_query(m, bug_arg(m, previous, 0)) }
+        if site_rebound(m, previous, m.nodes[row].name) { return false }
+    }
+    false
+}
+
+priv fn site_visit(methods: Vec<BugMethod>, scope: SiteScope, id: u64, mut writes: Vec<WriteSite>, mut partitions: Vec<PartitionInput>) {
+    if id == 0 { return }
+    let m = methods[scope.owner]
+    let n = m.nodes[id]
+    let next = scope
+    if n.kind == "call" && n.name == "group_by" { site_partition(m, id, mut partitions) }
+    if !scope.locked {
+        if n.kind == "lambda" || ((n.kind is "call" | "safe") && n.name == "with_lock") { next.locked = true }
+        else if n.kind == "seq" { site_lease(methods, scope, id, mut writes) }
+        else if n.kind == "call" {
+            if n.name == "transaction" { next.transaction = bug_arg(m, col_block(m, id), 0) }
+            else if n.name is "update" | "update!" | "update_columns" { site_snapshot(methods, scope, id, mut writes) }
+        }
+    }
+    for i in 0..n.args.len() {
+        let child = next
+        if id == next.transaction && i > 0 && site_locked(m, n, i) { child.locked = true }
+        site_visit(methods, child, n.args[i], mut writes, mut partitions)
+    }
+}
+
+priv fn bug_native_sites(methods: Vec<BugMethod>, first: u64, mut writes: Vec<WriteSite>, mut partitions: Vec<PartitionInput>) {
+    for owner in first..methods.len() {
+        site_visit(methods, SiteScope { first, owner }, methods[owner].root, mut writes, mut partitions)
+    }
+}

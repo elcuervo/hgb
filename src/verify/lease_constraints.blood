@@ -1,0 +1,132 @@
+namespace hgb
+
+// Identifier symbols give a lossless set representation. Empty and opaque
+// arrays both fail to supply a witness, including on a second declaration.
+priv fn lease_symbols(nodes: Vec<BugNode>, id: u64) -> str {
+    if nodes[id].kind != "array" { return "" }
+    let names = ""
+    for item in nodes[id].args {
+        let n = nodes[item]
+        if n.kind != "sym" || !site_field(n.name) { return "" }
+        if !names.is_empty() { names.push(",") }
+        names.push(n.name)
+    }
+    move names
+}
+
+priv fn lease_array(p: BugSyntax, file: str, scope: str, i: u64, stop: u64, mut arrays: Vec<BugMapping>) {
+    if i + 2 >= stop || p.tokens[i].kind != .Constant || p.words[i + 1] != "=" { return }
+    let target = ""
+    if (p.words[i + 2] == "[" || p.tokens[i + 2].kind == .Words) && bp_next(p, i + 2) + 2 == stop &&
+        p.words[stop - 2] == "." && p.words[stop - 1] == "freeze" {
+        let b = BugProjection {}
+        let id = bp_expr(p, mut b, i + 2, stop - 2, 0)
+        target = lease_symbols(b.builder.nodes, id)
+    }
+    arrays.push(BugMapping { name: "${scope}::${p.words[i]}", target: move target, file: file.clone(), line: p.tokens[i].line })
+}
+
+// Follow ordinary attribute reads only from the argument actually forwarded
+// by the dispatcher. An arbitrary local collection is not an input.
+priv fn lease_event(m: BugMethod, id: u64, event: str) -> bool {
+    let at = id
+    while at != 0 {
+        let n = m.nodes[at]
+        if n.kind != "call" || n.args.len() != 1 || !site_field(n.name) { return false }
+        if n.args[0] == 0 { return n.name == event }
+        at = n.args[0]
+    }
+    false
+}
+
+priv fn lease_operand(methods: Vec<BugMethod>, g: SummaryGraph, m: BugMethod, id: u64, event: str, follow: bool) -> str {
+    let n = m.nodes[id]
+    if n.kind == "const" {
+        let .Some(i) = bug_unique(g.links.arrays, "${m.scope}::${n.name}") else { return "" }
+        return g.links.arrays[i].target.clone()
+    }
+    if n.kind == "call" && n.args.len() == 1 {
+        if n.name == "keys" && lease_event(m, n.args[0], event) { return "*" }
+        if n.name == "freeze" { return lease_symbols(m.nodes, n.args[0]) }
+        if follow && n.args[0] == 0 {
+            let owner = hook_method(g, m.scope, n.name) ?? methods.len()
+            if owner == methods.len() || !methods[owner].params.is_empty() { return "" }
+            let helper = methods[owner]
+            return lease_operand(methods, g, helper, col_expr(helper, helper.root), event, false)
+        }
+    }
+    lease_symbols(m.nodes, id)
+}
+
+priv fn lease_gate(methods: Vec<BugMethod>, g: SummaryGraph, m: BugMethod, event: str) -> str {
+    let n = m.nodes[col_expr(m, m.root)]
+    if !m.params.is_empty() || n.kind != "call" || n.name != "intersect?" || n.args.len() != 2 { return "" }
+    let a = lease_operand(methods, g, m, n.args[0], event, true)
+    let b = lease_operand(methods, g, m, n.args[1], event, true)
+    if a.is_empty() || b.is_empty() || (a == "*" && b == "*") { return "" }
+    if a == "*" || b == "*" {
+        let fields = std.text.split(if a == "*" { b } else { a }, ",")
+        return "${m.method} true with :${fields[0]} in the event keys"
+    }
+    let fields = std.text.split(b, ",")
+    for name in std.text.split(a, ",") {
+        if fields.contains(name) { return "${m.method} true with :$name in both arrays" }
+    }
+    ""
+}
+
+// A scalar lookup helper can select an event attribute and reject a missing
+// value. Use its normal, present-value path, never the rescue's return value.
+priv fn lease_selector(m: BugMethod, event: str) -> bool {
+    if !m.params.is_empty() { return false }
+    let id = col_expr(m, m.root)
+    if m.nodes[id].kind == "begin" {
+        if m.nodes[id].args[2] != 0 || m.nodes[id].args[3] != 0 { return false }
+        id = col_expr(m, m.nodes[id].args[0])
+    }
+    let body = m.nodes[id]
+    if body.kind == "seq" && body.args.len() == 3 {
+        let set = m.nodes[body.args[0]]
+        let guard = m.nodes[body.args[1]]
+        if set.kind != "set" || !col_element(m, body.args[2], set.name) || guard.kind != "if" || guard.args[2] != 0 { return false }
+        let neg = m.nodes[guard.args[0]]
+        if neg.kind != "call" || neg.name != "!" || neg.args.len() != 1 || !col_element(m, neg.args[0], set.name) { return false }
+        id = set.args[0]
+    }
+    let value = m.nodes[id]
+    if value.kind != "if" { return !lease_local(value) && lease_event(m, id, event) }
+    let check = m.nodes[value.args[0]]
+    check.kind == "call" && check.name == "==" && check.args.len() == 2 && m.nodes[check.args[1]].kind == "str" &&
+        lease_event(m, check.args[0], event) && lease_event(m, value.args[1], event) && lease_event(m, value.args[2], event)
+}
+
+// All alternatives must admit the same replay. A predicate on the compared
+// column pins it to the event value; a different or opaque binding is unknown.
+priv fn lease_lookup(methods: Vec<BugMethod>, g: SummaryGraph, scope: str, m: BugMethod, id: u64,
+    event: str, input: str, field: str, mut fixed: bool) -> bool {
+    let n = m.nodes[col_expr(m, id)]
+    if n.kind == "or" {
+        return lease_lookup(methods, g, scope, m, n.args[0], event, input, field, mut fixed) &&
+            lease_lookup(methods, g, scope, m, n.args[1], event, input, field, mut fixed)
+    }
+    if n.kind != "call" || n.name != "find_by" || n.args.len() != 2 || m.nodes[n.args[0]].kind != "const" { return false }
+    let hash = m.nodes[n.args[1]]
+    if hash.kind != "hash" || hash.args.is_empty() { return false }
+    for item in hash.args {
+        let pair = m.nodes[item]
+        if pair.kind != "pair" { return false }
+        let key = m.nodes[pair.args[0]]
+        if key.kind != "sym" || !site_field(key.name) || resource_key(m, n.args[1], key.name) != pair.args[1] { return false }
+        let value = m.nodes[pair.args[1]]
+        if key.name == field {
+            if value.kind != "call" || value.name != field || value.args.len() != 1 { return false }
+            let recv = m.nodes[value.args[0]]
+            if !lease_local(recv) || recv.name != input { return false }
+            fixed = true
+        } else if lease_local(value) {
+            let owner = hook_method(g, scope, value.name) ?? methods.len()
+            if owner == methods.len() || !lease_selector(methods[owner], event) { return false }
+        } else if !(value.kind is "int" | "str" | "sym" | "true" | "false" | "nil") && !lease_event(m, pair.args[1], event) { return false }
+    }
+    true
+}

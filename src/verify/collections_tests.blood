@@ -31,7 +31,7 @@ priv fn col_reorder_example() -> BugMethod {
 
 test "size equality admits independent smallest miss and repeated valid key" {
     let findings: Vec<BugFinding> = []
-    bug_collections(col_reorder_example(), mut findings)
+    bug_collections(col_reorder_example(), BugInput { base: ".", files: 1, single: true }, mut findings)
     assert findings.len() == 2
     let miss = findings[0]
     let duplicate = findings[1]
@@ -41,11 +41,30 @@ test "size equality admits independent smallest miss and repeated valid key" {
     assert duplicate.inputs.len() == 3 && duplicate.inputs[0] == 2 && duplicate.inputs[1] == 1 && duplicate.inputs[2] == 1
 }
 
+test "projected permutation witnesses respect uniqueness, membership and versioned inputs" {
+    let r = bp_analyze_example("def reorder(rows, keys)\n return unless keys.size == rows.size && keys.length > 2\n keys.each.with_index(1) do |key, index|\n  entry = rows.detect { |item| item.id == key }\n  next if entry.rank == index\n  entry.rank = index\n end\nend\ndef distinct(rows, keys)\n return unless keys.size == rows.size && keys.uniq.size == keys.size\n keys.each { |key| rows.find { |item| item.id == key }.rank }\nend\ndef valid(rows, keys)\n return unless keys.size == rows.size\n return unless keys.all? { |key| rows.map(&:id).include?(key) }\n keys.each { |key| rows.find { |item| item.id == key }.rank }\nend\ndef fixed(rows, keys)\n return unless keys.size == rows.size && keys.sort == rows.map(&:id).sort\n keys.each { |key| rows.find { |item| item.id == key }.rank }\nend\ndef constrained(rows, keys)\n return unless keys.size == rows.size && keys == [1]\n keys.each { |key| rows.find { |item| item.id == key }.rank }\nend\ndef changed(rows, keys)\n return unless keys.size == rows.size\n keys.clear\n keys.each { |key| rows.find { |item| item.id == key }.rank }\nend")
+    assert r.skipped.is_empty()
+    let hits = 0u64
+    for f in r.findings {
+        if !(f.kind is "collection-membership" | "collection-duplicates") { continue }
+        let repeated = f.kind == "collection-duplicates"
+        assert f.verdict == "COUNTEREXAMPLE" && !f.evidence.is_empty()
+        if f.method == "reorder" {
+            assert f.inputs.len() == 4 && f.inputs[0] == 3 && f.inputs[1] == 1 && f.inputs[2] == 2
+            assert f.inputs[3] == (if repeated { 1 } else { 4 })
+        } else { assert f.method == (if repeated { "valid" } else { "distinct" }) }
+        hits += 1
+    }
+    assert hits == 4
+    assert !col_replay([2, 2, 1], true) && !col_replay([2, 3, 3], true)
+    assert !col_replay([2, 1, 1], false) && !col_replay([2, 3], false)
+}
+
 test "a non-dominating comparison cannot justify an equal-size replay" {
     let m = col_reorder_example()
     m.nodes[7].args[2] = 0
     let findings: Vec<BugFinding> = []
-    bug_collections(m, mut findings)
+    bug_collections(m, BugInput { base: ".", files: 1, single: true }, mut findings)
     assert findings.len() == 1 && findings[0].kind == "nil-lookup" && findings[0].replay.is_empty()
 }
 
@@ -56,15 +75,44 @@ test "split endpoint replay requires a scalar endpoint and an unsafe send" {
         BugNode { kind: "call", name: "strip", line: 4, args: [4] },
     ] }
     let findings: Vec<BugFinding> = []
-    bug_collections(m, mut findings)
+    bug_collections(m, BugInput { base: ".", files: 1, single: true }, mut findings)
     assert findings.len() == 1 && findings[0].replay == "split" && findings[0].line == 4
     let safe: Vec<BugFinding> = []
     m.nodes[5].kind = "safe"
-    bug_collections(m, mut safe)
+    bug_collections(m, BugInput { base: ".", files: 1, single: true }, mut safe)
     m.nodes[5].kind = "call"
     m.nodes[2].kind = "int"
     m.nodes[3].args = [1]
     m.nodes[4].args.push(2)
-    bug_collections(m, mut safe)
+    bug_collections(m, BugInput { base: ".", files: 1, single: true }, mut safe)
     assert safe.is_empty()
+}
+
+test "Interactor failure excludes only a miss on the same binding in an instance method" {
+    let r = bp_analyze_example("class Task\n include ::Interactor\n def jump\n row = Row.find_by(id: 1)\n context.fail! unless row\n row.name\n end\n def shadow(context)\n row = Row.find_by(id: 1)\n context.fail! unless row\n row.name\n end\n def self.singleton\n row = Row.find_by(id: 1)\n context.fail! if row.nil?\n row.name\n end\n class Other\n def nested\n row = Row.find_by(id: 1)\n context.fail! unless row\n row.name\n end\n end\nend")
+    assert r.findings.len() == 4
+    for f in r.findings {
+        assert f.kind == "nil-lookup" && (f.verdict == "PROVED") == (f.method == "jump")
+    }
+    let after = bp_analyze_example("class Task\n include Interactor\n def call\n row = Row.find_by(id: 1)\n context.fail! if row.nil?\n row = Row.find_by(id: 2)\n row.name\n end\nend")
+    assert after.findings.len() == 1 && after.findings[0].verdict == "COUNTEREXAMPLE"
+}
+
+test "an empty response is not independent of a selection from its own producer" {
+    let r = bp_analyze_example("def correlated(catalog)\n picked = catalog.pick\n row = catalog.entries.detect { |item| item.key == picked.key }\n row.label\nend\ndef separate(catalog, key)\n row = catalog.entries.detect { |item| item.key == key }\n row.label\nend")
+    assert r.findings.len() == 2
+    for f in r.findings {
+        assert f.kind == "nil-lookup"
+        if f.method == "correlated" { assert f.verdict == "REVIEW" && f.inputs.is_empty() }
+        else { assert f.verdict == "COUNTEREXAMPLE" && f.inputs[0] == 0 }
+    }
+}
+
+test "direct misses exclude custom find, mutated inputs, intervening control and safe sends" {
+    let r = bp_analyze_example("def direct\n Row.find_by(id: 1).title\nend\ndef adjacent\n row = Row.find_by(id: 2)\n row.title\nend\ndef custom\n Index.find { query }.title\nend\ndef changed\n rows = feed.items\n rows << item\n rows.detect { |x| true }.title\nend\ndef controlled\n row = Row.find_by(id: 2)\n report unless row\n row.title\nend\ndef safe\n Row.find_by(id: 3)&.title\nend")
+    assert r.findings.len() == 5
+    for f in r.findings {
+        assert f.kind == "nil-lookup"
+        assert (f.verdict == "COUNTEREXAMPLE") == (f.method == "direct" || f.method == "adjacent")
+    }
 }

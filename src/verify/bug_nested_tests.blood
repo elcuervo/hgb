@@ -1,0 +1,36 @@
+namespace hgb
+
+test "mixed factories project singleton and instance methods once and retain following callbacks" {
+    let r = bp_analyze_example("Point = Data.define(:x) do\n class << self\n  def [](n) = 6 / 0\n end\n def ratio = 7 / 0\n register { 8 / 0 }\nend.instance")
+    assert r.issues.is_empty() && r.skipped.is_empty() && r.methods == 3 && r.findings.len() == 3
+    assert r.findings[0].method == "self.[]" && r.findings[0].scope.starts_with("<Point@")
+    assert r.findings[1].method == "ratio" && r.findings[1].scope == r.findings[0].scope
+    assert r.findings[2].method == "<main>" && r.findings[2].line == 6
+}
+
+test "nested factory methods neither capture builder locals nor resolve against the enclosing class" {
+    let data = BugInput { base: "factory.rb", files: 1, single: true }
+    bug_project_source("class Factory\n def lookup\n  rows = Catalog.search\n ensure\n  return rows&.first\n end\n def make = Catalog.create!\n def build(keys)\n  cache.fetch(keys) do\n   Data.define(*keys) do\n    def [](key) = keys[key]\n    def method_missing(*) = nil\n    def store = lookup || make\n   end\n  end\n end\nend", "factory.rb", mut data)
+    assert data.issues.is_empty() && data.skipped.is_empty() && data.methods.len() == 6
+    let index = data.methods[2]
+    assert index.method == "[]" && index.scope.starts_with("Factory::<") && index.params == ["key"]
+    let access = index.nodes[index.nodes[index.root].args[0]]
+    assert access.name == "[]" && index.nodes[access.args[0]].kind == "call" && index.nodes[access.args[0]].name == "keys"
+    assert bug_analyze(move data).findings.is_empty()
+}
+
+test "handler and DSL callback declarations retain separate bodies and following executable expressions" {
+    let r = bp_analyze_example("class API\n get :items do\n  module Plugin\n   module Methods\n    def price = 2 / 0\n   end\n  end\n  configure { |session| session.use(3 / 0) }\n end\nend\ndescribe 'helpers' do\n def fetch\n  query.then { 4 / 0 }\n end\n it { 5 / 0 }\nend")
+    assert r.issues.is_empty() && r.skipped.is_empty() && r.methods == 3 && r.findings.len() == 4
+    assert r.findings[0].method == "price" && r.findings[0].scope.ends_with("::Plugin::Methods")
+    assert r.findings[1].method == "fetch" && r.findings[1].line == 13
+    assert r.findings[2].method == "<main>" && r.findings[2].line == 15
+    assert r.findings[3].method == "<get block>" && r.findings[3].line == 8
+}
+
+test "unsupported receivers, conditional declarations and opaque nested bodies remain partial" {
+    let r = bp_analyze_example("register do\n class << target\n  def remote = nil\n end\n if enabled\n  def conditional = nil\n end\n def body\n  for item in items do\n   process(item)\n  end\n end\nend")
+    assert r.issues.is_empty() && r.methods == 2 && r.skipped.len() == 3
+    assert r.skipped[0].contains("dynamic singleton scope") && r.skipped[1].contains("body: opaque Ruby expression")
+    assert r.skipped[2].contains("<main>: opaque Ruby expression at 6:")
+}

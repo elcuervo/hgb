@@ -1,0 +1,128 @@
+namespace hgb
+
+// Permit literal assignments and interpolated SQL over the yielded values,
+// not calls or control transfers that can change what the iterator returns.
+priv fn batch_update_value(m: BugMethod, root: u64, params: Vec<str>) -> bool {
+    let n = m.nodes[summary_single(m, root)]
+    if n.kind is "int" | "str" | "sym" | "true" | "false" | "nil" { return true }
+    if n.kind == "read" { return params.contains(n.name) }
+    if n.kind == "call" {
+        if !(n.name == "to_s" && n.args.len() == 1) && !(n.name == "+" && n.args.len() == 2) { return false }
+    } else if !(n.kind is "hash" | "pair" | "dstr") || n.args.is_empty() { return false }
+    for arg in n.args { if !batch_update_value(m, arg, params) { return false } }
+    true
+}
+
+// A committed transaction returns the iterator result. Each returns the
+// input; map returns affected-row counts, including truthy integer zeroes.
+priv fn batch_update_loop(m: BugMethod) -> u64 {
+    if m.params.len() != 1 || m.signature.positional != 1 { return 0 }
+    let call = summary_single(m, m.root)
+    if m.nodes[call].kind == "call" && m.nodes[call].name == "transaction" && bug_arg(m, call, 0) == 0 {
+        let transaction = col_block(m, call)
+        if m.nodes[call].args.len() != 2 || !m.nodes[transaction].name.is_empty() { return 0 }
+        call = summary_single(m, bug_arg(m, transaction, 0))
+    }
+    let loop_node = m.nodes[call]
+    if loop_node.kind != "call" || !(loop_node.name is "each" | "each_with_index" | "map") || loop_node.args.len() != 2 ||
+        !col_element(m, loop_node.args[0], m.params[0]) { return 0 }
+    let block = col_block(m, call)
+    let update = summary_single(m, bug_arg(m, block, 0))
+    let query = bug_arg(m, update, 0)
+    if m.nodes[update].kind != "call" || m.nodes[update].name != "update_all" || m.nodes[update].args.len() != 2 ||
+        m.nodes[query].kind != "call" || m.nodes[query].name != "where" || m.nodes[query].args.len() != 2 { return 0 }
+    let params = std.text.split(m.nodes[block].name, ",")
+    let filter = bug_arg(m, query, 1)
+    let id = resource_key(m, filter, "id")
+    let assignment = bug_arg(m, update, 1)
+    if params.is_empty() || params.len() > 2 || (params.len() == 2 && loop_node.name != "each_with_index") ||
+        !col_element(m, id, params[0]) || bug_arg(m, query, 0) != 0 || m.nodes[filter].args.len() != 1 ||
+        !(m.nodes[assignment].kind is "hash" | "str" | "dstr") || !batch_update_value(m, assignment, params) { return 0 }
+    call
+}
+
+// Choose a singleton only at a method input or a direct params lookup.
+// An arbitrary receiver (even a literal []) need not admit that sample.
+priv fn batch_mapped_input(m: BugMethod, map: u64) -> bool {
+    let source = m.nodes[bug_arg(m, map, 0)]
+    if source.kind == "read" { return m.params.contains(source.name) }
+    if source.kind != "call" || source.name != "[]" || source.args.len() != 2 ||
+        !(m.nodes[source.args[1]].kind is "str" | "sym") { return false }
+    let params = m.nodes[source.args[0]]
+    params.kind == "call" && params.name == "params" && params.args.len() == 1 && params.args[0] == 0
+}
+
+priv fn batch_result(methods: Vec<BugMethod>, m: BugMethod, branch: u64, index: Map<str, u64>, mut out: Vec<BugFinding>) {
+    let condition = bug_arg(m, branch, 0)
+    let check = m.nodes[condition]
+    if !(check.kind is "call" | "safe") || check.name != "any?" || check.args.len() != 1 { return }
+    let recv = m.nodes[check.args[0]]
+    if recv.kind != "read" { return }
+    // Adjacent statements in the same list only. A rebind, branch, or even
+    // an intervening call can change which collection is being tested.
+    for seq_id in 1..m.nodes.len() {
+        let seq = m.nodes[seq_id]
+        if seq.kind != "seq" { continue }
+        for i in 1..seq.args.len() {
+            let direct = seq_id == m.root && i == 2
+            if seq.args[i] != branch {
+                // The first statement of a yielded block also sees the outer
+                // binding, unless a block parameter shadows it.
+                let invocation = m.nodes[seq.args[i]]
+                if invocation.kind != "call" || invocation.args.len() != 2 || invocation.args[0] != 0 { continue }
+                let block = invocation.args[1]
+                let body = bug_arg(m, block, 0)
+                if m.nodes[block].kind != "block" || m.nodes[body].kind != "seq" || bug_arg(m, body, 0) != branch { continue }
+                let names = m.nodes[block].name
+                if std.text.split(names, ",").contains(recv.name) { return }
+                if !names.is_empty() && !site_field(names) { direct = false }
+            }
+            let store = seq.args[i - 1]
+            let call = m.nodes[bug_arg(m, store, 0)]
+            if m.nodes[store].kind != "set" || m.nodes[store].name != recv.name || call.kind != "call" || call.args.len() != 2 { return }
+            let receiver = m.nodes[call.args[0]]
+            if receiver.kind != "const" || i < 2 { return }
+            let input = seq.args[i - 2]
+            if m.nodes[input].kind != "set" || !col_element(m, call.args[1], m.nodes[input].name) { return }
+            let map = bug_arg(m, input, 0)
+            let conversion = bug_arg(m, map, 1)
+            let symbol = m.nodes[bug_arg(m, conversion, 0)]
+            if m.nodes[map].kind != "call" || m.nodes[map].name != "map" || m.nodes[map].args.len() != 2 ||
+                m.nodes[conversion].kind != "blockarg" || symbol.kind != "sym" || symbol.name != "to_i" { return }
+            let .Some(target) = index.lookup("${receiver.name}\0self.${call.name}") else { return }
+            if target == methods.len() { return }
+            let helper = methods[target]
+            let iterator = batch_update_loop(helper)
+            if iterator == 0 { return }
+            let update = summary_single(helper, bug_arg(helper, col_block(helper, iterator), 0))
+            let mapped = helper.nodes[iterator].name == "map"
+            let result = if mapped { "an array of affected row counts; even 0 is truthy" } else { "the input collection, not the affected row count" }
+            let f = bug_finding(m, condition, "batch-result", "${receiver.name}.${call.name} returns $result. any? can report success with zero updates.")
+            let at = m.nodes[map]
+            let location = "${helper.file}:L${helper.nodes[update].line}"
+            if direct && batch_mapped_input(m, map) {
+                let token = Token { kind: .String, line: at.line, column: at.column, start: 0, end: 0 }
+                let value = if mapped { "2" } else { "0" }
+                let .Ok(.Int(id)) = try ruby_decimal(value, token) else { return }
+                let stored = 1i64
+                let affected = if id == stored { 1i64 } else { 0i64 }
+                let returned = if mapped { affected } else { id }
+                let accepted = ruby_array_any([.Int(returned)])
+                if affected != 0 || !accepted { return }
+                f.verdict = "COUNTEREXAMPLE"
+                f.inputs = [id, affected]
+                let action = if mapped { "map collects it" } else { "the iterator discards it" }
+                f.trace = ["L${at.line}: sample [\"$value\"].map(&:to_i) = [$id]; table IDs [$stored]",
+                    "$location where(id: $id).update_all returns $affected; $action and returns [$returned]",
+                    "L${check.line}: [$returned].any? is $accepted despite $affected matched rows"]
+                f.evidence = "Reduced model only; no database queried. Assume the sample array, named class method, ordinary Array iteration, valid Active Record update, successful commit and control reaching the test."
+            } else {
+                f.trace = ["L${at.line}: map(&:to_i)", "$location the iterator returns $result",
+                    "L${check.line}: any? tests the returned collection"]
+                f.evidence = "Check that a nonempty integer array can reach this test after a normal return with no matching rows."
+            }
+            out.push(move f)
+            return
+        }
+    }
+}

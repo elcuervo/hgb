@@ -1,47 +1,82 @@
 namespace hgb
 
-// The batch and two-worker models also power --flow. Keep the same verdict
-// and source trace, and attach witnesses only for the modeled dimensions.
-priv fn bug_batch(move writes: Vec<WriteSite>, move partitions: Vec<PartitionInput>, mut report: BugReport) {
+// --flow reports leads. Only a replayed violation or a checked pair of
+// tuples supplies a counterexample for --bugs.
+priv fn bug_batch(move writes: Vec<WriteSite>, move partitions: Vec<PartitionInput>, methods: Vec<BugMethod>, mut report: BugReport) -> Vec<WriteSite> {
+    let deferred: Vec<WriteSite> = []
     for site in move writes {
+        if site.kind == "lease" && !site.review.is_empty() && site.settlement != 0 {
+            deferred.push(move site)
+            continue
+        }
         let scope = site.scope.clone()
-        let (w, _) = verify_writes(move site, .{ name: "overlapping writes", max_states: .Some(256) })
+        let strict = site.strict
+        let (w, _, failure) = checked_writes(move site, .{ name: "overlapping writes", max_states: .Some(256) })
         if w.verdict == "UNKNOWN" { report.issues.push("${w.file}:${w.line} ${w.detail}"); continue }
         let f = BugFinding { file: w.file.clone(), scope: move scope, method: w.method.clone(), line: w.line, column: 1,
             kind: "write-${w.kind}", detail: "${w.field}: ${w.detail}", verdict: w.verdict.clone() }
         for step in w.trace { f.trace.push("L${step.line} ${step.action}") }
-        if w.kind == "snapshot" && w.verdict == "REVIEW" {
-            f.inputs = [0, 1, 1]
-            f.replay = "snapshot"
+        if failure is .Some(state) {
+            f.verdict = "COUNTEREXAMPLE"
+            if w.kind == "snapshot" {
+                f.inputs = [0, 1, 1]
+                f.replay = "snapshot"
+                f.detail.push(" Assume both unit increments commit on the same row without a lock or version check.")
+                f.evidence = "Two-worker model: ${w.field} starts at 0 and ends at ${state.total}, not 2."
+            } else {
+                let reclaim = if state.age == .Boundary { 1i64 } else { 2i64 }
+                let guard = if strict { ">" } else { ">=" }
+                f.inputs = [0, 1, reclaim]
+                f.evidence = "Two-worker model: A claims an available row at t=0, timeout=1. At t=$reclaim, claim time $guard cutoff is false. Assume A remains live past expiry, B reclaims and completes the same work, and A independently raises a rescued error and commits failure without an ownership check. Final ${w.field}: failure, not completion. Worker deadlines are not modeled."
+            }
+        } else if w.verdict == "PROVED" {
+            f.evidence = "Assumes two successful atomic unit increments on one row, starting at 0."
         }
         report.findings.push(move f)
     }
     for site in move partitions {
         let scope = site.scope.clone()
         let method = site.method.clone()
+        let inputs = partition_witness(site, methods)
         let p = partition_result(move site)
         let f = BugFinding { file: p.file.clone(), scope: move scope, method: move method, line: p.line, column: 1,
             kind: "partition", detail: p.detail.clone(), verdict: p.verdict.clone(), trace: ["L${p.line} uniq", "L${p.group_line} group_by slot ${p.group}"] }
-        if p.verdict == "REVIEW" && p.group < 32 {
+        if p.verdict == "REVIEW" && !inputs.is_empty() {
+            f.verdict = "COUNTEREXAMPLE"
             f.replay = "partition"
-            f.inputs = [p.group.to_i64(), 1, 2]
+            f.inputs = move inputs
+            f.detail.push(". Assume two plain arrays with group IDs 1 and 2 and Hash.new(7) in every other slot.")
+            f.evidence = "Tuple model: every uniq key component matches. Groups [1, 2] become [1] after uniq keeps the first row."
+        } else if p.verdict == "PROVED" {
+            f.evidence = "Assumes plain tuples and ordinary Ruby equality: equal uniq keys imply equal values of the whole group slot."
+        } else if p.verdict == "REVIEW" {
+            f.evidence = "No collision validated on the 32-slot tuples with at most one payload lookup per selector."
         }
         report.findings.push(move f)
     }
+    move deferred
+}
+
+priv fn bug_body(m: BugMethod, data: BugInput, mut out: Vec<BugFinding>) {
+    if m.root == 0 { return }
+    bug_constraints(m, mut out)
+    bug_collections(m, data, mut out)
+    bug_resources(m, data, mut out)
+    bug_redundancy(m, mut out)
 }
 
 priv fn bug_analyze(move data: BugInput) -> BugReport {
     let report = BugReport { base: data.base.clone(), files: data.files, methods: data.methods.len() }
     if data.files == 0 { report.issues.push("no Ruby files") }
-    bug_batch(move data.writes, move data.partitions, mut report)
-    for m in data.methods {
-        if m.root == 0 { continue }
-        bug_constraints(m, mut report.findings)
-        bug_collections(m, mut report.findings)
-        bug_resources(m, data.indexes, mut report.findings)
-        bug_redundancy(m, mut report.findings)
-    }
-    bug_summaries(data.methods, mut report.findings)
+    let writes = std.mem.replace(mut data.writes, [])
+    let partitions = std.mem.replace(mut data.partitions, [])
+    let leases = bug_batch(move writes, move partitions, data.methods, mut report)
+    bug_resolve_includes(mut data.links)
+    for m in data.methods { bug_body(m, data, mut report.findings) }
+    // A handler is an isolated lexical body, never a callable Ruby method.
+    for m in data.handlers { bug_body(m, data, mut report.findings) }
+    data.links.collections = std.mem.replace(mut data.associations, [])
+    bug_summaries(data.methods, move data.singleton_mixins, move data.links, leases, mut report.findings)
     report.skipped = move data.skipped
     for issue in move data.issues { report.issues.push(move issue) }
     move report

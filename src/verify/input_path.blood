@@ -1,0 +1,236 @@
+namespace hgb
+
+priv fn input_record(g: SummaryGraph, scope: str) -> bool {
+    let .Some(i) = bug_unique(g.links.parents, scope) else { return false }
+    g.links.parents[i].target is "ApplicationRecord" | "ActiveRecord::Base"
+}
+
+// Unresolved dispatch can also mean duplicate definitions. Do not treat a
+// method implemented on the model or its base as an independent input.
+priv fn input_external(g: SummaryGraph, scope: str, name: str) -> bool {
+    !g.index.contains("$scope\0$name") && !g.index.contains("ApplicationRecord\0$name") &&
+        !g.index.contains("ActiveRecord::Base\0$name")
+}
+
+priv fn input_reader(g: SummaryGraph, scope: str, name: str) -> bool {
+    site_field(name) && flow_review_receiver(name) && input_external(g, scope, name)
+}
+
+priv fn input_clock(m: BugMethod, g: SummaryGraph, id: u64) -> bool {
+    let clock = m.nodes[id]
+    clock.kind == "call" && clock.args.len() == 1 && clock.name == "current" &&
+        m.nodes[clock.args[0]].kind == "const" && m.nodes[clock.args[0]].name == "Date" &&
+        !g.index.contains("Date\0self.current") && !g.index.contains("${m.scope}::Date\0self.current")
+}
+
+// NOT NULL and presence validation apply too late for a fresh record.
+// Require independent schema columns, not just two unresolved method names.
+priv fn input_range(m: BugMethod, g: SummaryGraph, mut out: Vec<BugFinding>) {
+    let body = m.nodes[summary_single(m, m.root)]
+    if body.kind != "and" || g.links.ranges.is_empty() || m.method.starts_with("self.") || !m.params.is_empty() { return }
+    let id = body.args[1]
+    let use = m.nodes[id]
+    if use.kind != "call" || use.name != "cover?" || use.args.len() != 2 || !input_clock(m, g, use.args[1]) { return }
+    let field = m.nodes[use.args[0]]
+    let check = m.nodes[body.args[0]]
+    let negated = check.kind == "call" && check.name == "!" && check.args.len() == 1
+    let gate = m.nodes[if negated { check.args[0] } else { body.args[0] }]
+    if gate.kind != "call" || gate.args.len() != 1 || gate.args[0] != 0 ||
+        field.kind != "call" || field.args.len() != 1 || field.args[0] != 0 ||
+        !input_record(g, m.scope) || !input_reader(g, m.scope, gate.name) || !input_reader(g, m.scope, field.name) ||
+        g.links.custom_new.contains(m.scope) || g.index.contains("${m.scope}\0initialize") ||
+        g.index.contains("${m.scope}\0self.table_name") || g.index.contains("NilClass\0cover?") { return }
+    let flag = for b in g.links.booleans { if b.name == m.scope && b.target == gate.name { break true } } else { false }
+    if !flag { return }
+    for column in g.links.ranges {
+        if column.name != m.scope || column.target != field.name { continue }
+        let enabled = !negated
+        let f = bug_finding(m, id, "nil-return", "Before validation, ${m.method} sends .cover? to an unset ${field.name}.")
+        f.inputs = [if enabled { 1i64 } else { 0i64 }, 0]
+        f.verdict = "COUNTEREXAMPLE"
+        f.trace.push("${column.file}:L${column.line} ${field.name} has no default on a new ${m.scope}")
+        f.trace.push("${summary_location(m, body.args[0])} ${gate.name} = $enabled selects the right side of &&")
+        f.trace.push("${summary_location(m, id)} Date.current returns normally; nil.cover? raises NoMethodError")
+        f.evidence = "Inputs are the boolean and range presence, before validation or save. Assumes conventional table mapping, generated readers, no initializer callback filling the field, and standard Date.current and nil dispatch."
+        out.push(move f)
+        return
+    }
+}
+
+priv fn input_initializer(m: BugMethod) -> u64 {
+    let cached = summary_cache(m)
+    if cached == 0 || cached != summary_single(m, m.root) || !m.nodes[bug_arg(m, cached, 0)].name.starts_with("@") { return 0 }
+    bug_arg(m, bug_arg(m, cached, 1), 0)
+}
+
+// A memoized wrapper is not itself an Array. Follow its constructor and
+// the exact delegation target through to a relation on the parent record.
+priv fn input_collection(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, gate: u64, source: SummarySite,
+    mut f: BugFinding) -> bool {
+    let getter = methods[source.owner]
+    let first = getter.nodes[source.id]
+    let recv = first.args[0]
+    let factory = g.targets[source.owner][recv]
+    if factory == methods.len() || getter.nodes[recv].kind != "call" || getter.nodes[recv].args.len() != 1 ||
+        bug_arg(getter, recv, 0) != 0 { return false }
+    let wrapper = methods[factory]
+    let create = input_initializer(wrapper)
+    let call = wrapper.nodes[create]
+    if call.kind != "call" || call.name != "new" || call.args.len() != 2 || wrapper.nodes[call.args[1]].kind != "self" { return false }
+    let klass = wrapper.nodes[call.args[0]]
+    if klass.kind != "const" || klass.name.contains("::") { return false }
+    let scope = "${getter.scope}::${klass.name}"
+    let .Some(link) = bug_unique(g.links.delegates, scope) else { return false }
+    if schema_resolve(g.links.parents, scope).is_some() ||
+        g.index.contains("$scope\0self.new") || g.index.contains("$scope\0method_missing") ||
+        g.index.contains("$scope\0${first.name}") { return false }
+    let target = g.links.delegates[link]
+    let init = g.index.lookup("$scope\0initialize") ?? methods.len()
+    let reader = g.index.lookup("$scope\0${target.target}") ?? methods.len()
+    if init == methods.len() || reader == methods.len() { return false }
+    let constructor = methods[init]
+    let store = constructor.nodes[summary_single(constructor, constructor.root)]
+    if constructor.signature.positional != 1 || constructor.params.len() != 1 || store.kind != "iset" ||
+        !store.name.starts_with("@") || !col_element(constructor, store.args[0], constructor.params[0]) { return false }
+    let list = methods[reader]
+    let query = input_initializer(list)
+    let where = list.nodes[query]
+    if where.kind != "call" || where.name != "where" || !contract_model(list, query) ||
+        list.nodes[bug_arg(list, summary_cache(list), 0)].name == store.name { return false }
+    let model = list.nodes[where.args[0]].name
+    if !input_record(g, model) || !input_external(g, model, "self.where") { return false }
+    let hash = list.nodes[where.args[1]]
+    if hash.args.len() != 1 { return false }
+    let pair = list.nodes[hash.args[0]]
+    if pair.kind != "pair" || list.nodes[pair.args[0]].kind != "sym" || list.nodes[pair.args[0]].name != "id" { return false }
+    let ids = list.nodes[pair.args[1]]
+    if ids.kind != "call" || ids.args.len() != 1 || list.nodes[ids.args[0]].kind != "ivar" ||
+        list.nodes[ids.args[0]].name != store.name || !ids.name.ends_with("_ids") || !input_reader(g, getter.scope, ids.name) { return false }
+    let caller = methods[owner]
+    f.trace.push("${summary_location(caller, gate)} ${caller.nodes[gate].name} = false admits the right operand of &&")
+    f.trace.push("${summary_location(wrapper, create)} constructs $scope with the record as ${store.name}")
+    f.trace.push("${target.file}:L${target.line} delegate_missing_to :${target.target} forwards .${first.name}")
+    f.trace.push("${summary_location(list, query)} ${ids.name} = [] → $model.where(id: []) has no rows")
+    f.trace.push("${summary_location(getter, source.id)} .${first.name} on the empty relation returns nil")
+    f.evidence = "Inputs are the predicate result and ID count at the right operand of &&. Assumes independent generated readers, empty caches, ordinary Rails delegation, Active Record relation and nil dispatch. No save or validation is required."
+    true
+}
+
+// Only a class pattern known not to match nil can be skipped. An arbitrary
+// constant may be NilClass, Object, a matcher, or have a custom ===.
+priv fn input_class_miss(m: BugMethod, g: SummaryGraph) -> u64 {
+    let body = m.nodes[summary_single(m, m.root)]
+    if body.kind != "seq" || body.args.len() != 2 { return 0 }
+    let saved = m.nodes[body.args[0]]
+    if saved.kind != "set" || !col_element(m, saved.args[0], m.params[0]) { return 0 }
+    let id = body.args[1]
+    while m.nodes[id].kind == "if" {
+        let arm = m.nodes[id]
+        let test_node = m.nodes[arm.args[0]]
+        if test_node.kind != "call" || test_node.name != "===" || test_node.args.len() != 2 ||
+            !col_element(m, test_node.args[1], saved.name) { return 0 }
+        let klass = m.nodes[test_node.args[0]]
+        if klass.kind != "const" || !input_record(g, klass.name) || !input_external(g, klass.name, "self.===") { return 0 }
+        if arm.args[2] == 0 { return id }
+        id = arm.args[2]
+    }
+    0
+}
+
+// A checked prefix is not evidence that a service accepts nil or returns.
+// Stop at the local helper's entry and leave the downstream use for review.
+priv fn input_case_prefix(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, send: u64, source: SummarySite,
+    mut f: BugFinding) -> bool {
+    let m = methods[owner]
+    let seq = m.nodes[m.root]
+    let size = seq.args.len()
+    if seq.kind != "seq" || size < 4 || seq.args[size - 1] != send || m.signature.positional != m.params.len() { return false }
+    for i in 0..(size - 4) {
+        let n = m.nodes[seq.args[i]]
+        let rhs = m.nodes[bug_arg(m, seq.args[i], 0)]
+        if n.kind != "iset" || !n.name.starts_with("@") || rhs.kind != "read" || !m.params.contains(rhs.name) { return false }
+    }
+    let item = m.nodes[seq.args[size - 4]]
+    if item.kind != "set" || item.args[0] != source.via || !col_element(m, bug_arg(m, send, 0), item.name) { return false }
+    let lookup = methods[source.owner]
+    let call = m.nodes[source.via]
+    if call.kind != "call" || call.args[0] != 0 || call.args.len() != lookup.params.len() + 1 ||
+        lookup.signature.positional != lookup.params.len() { return false }
+    let body = summary_single(lookup, lookup.root)
+    let saved = lookup.nodes[bug_arg(lookup, body, 0)]
+    if lookup.nodes[body].kind != "seq" || saved.kind != "set" || !lookup_case(lookup, body, source.id, "0") { return false }
+    let tag = 0u64
+    for i in 0..lookup.params.len() {
+        let arg = m.nodes[call.args[i + 1]]
+        if arg.kind != "read" || !m.params.contains(arg.name) { return false }
+        if col_element(lookup, saved.args[0], lookup.params[i]) { tag = call.args[i + 1] }
+    }
+    if tag == 0 { return false }
+    for i in (size - 3)..(size - 1) {
+        let store = m.nodes[seq.args[i]]
+        if store.kind != "set" || store.name == item.name { return false }
+        let id = store.args[0]
+        let helper = m.nodes[id]
+        let target = g.targets[owner][id]
+        if helper.kind != "call" || helper.args.len() != 2 || helper.args[0] != 0 || target == methods.len() ||
+            methods[target].signature.positional != 1 || methods[target].params.len() != 1 ||
+            !col_element(m, helper.args[1], m.nodes[seq.args[i - 1]].name) { return false }
+    }
+    let value = m.nodes[seq.args[size - 3]]
+    let mapper = methods[g.targets[owner][value.args[0]]]
+    let miss = input_class_miss(mapper, g)
+    if miss == 0 { return false }
+    let consumer = bug_arg(m, seq.args[size - 2], 0)
+    let name = m.nodes[consumer].name
+    if job_tag_guard(methods, g, owner, tag, lookup, body, send, mut f) {
+        f.trace.push("${summary_location(m, consumer)} outside those paths, ${m.nodes[tag].name} = 0 still passes nil to $name; its return is unknown")
+        return true
+    }
+    f.inputs = [0]
+    f.trace.push("${summary_location(lookup, source.id)} ${m.nodes[tag].name} = 0 misses every literal arm → ${item.name} = nil")
+    f.trace.push("${summary_location(mapper, miss)} nil matches no record class → ${value.name} = nil")
+    f.trace.push("${summary_location(m, consumer)} passes nil to $name; normal return is unverified")
+    f.detail = "An unmatched tag passes nil to $name. Check whether it returns before ${item.name}.${m.nodes[send].name}."
+    f.evidence = "Input is the caller's tag. Assumes ordinary literal and record class ===. Only the nil argument is established, not a later nil dispatch."
+    true
+}
+
+priv fn input_path(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, send: u64, source: SummarySite,
+    mut f: BugFinding) -> bool {
+    let m = methods[owner]
+    let getter = methods[source.owner]
+    let origin = getter.nodes[source.id]
+    if origin.kind == "if" { return input_case_prefix(methods, g, owner, send, source, mut f) }
+    let use = m.nodes[send]
+    let via = m.nodes[source.via]
+    let body = m.nodes[summary_single(m, m.root)]
+    if body.kind != "and" || body.args[1] != send || use.args[0] != source.via || via.kind != "call" ||
+        via.args.len() != 1 || via.args[0] != 0 || m.method.starts_with("self.") || !getter.params.is_empty() ||
+        summary_single(getter, getter.root) != source.id || !(origin.name is "first" | "last") ||
+        origin.args.len() != 1 || !input_record(g, m.scope) { return false }
+    let gate = m.nodes[body.args[0]]
+    if gate.kind != "call" || gate.args.len() != 1 { return false }
+    if origin.kind == "safe" {
+        let field = getter.nodes[origin.args[0]]
+        if gate.args[0] != 0 || !input_reader(g, m.scope, gate.name) || field.kind != "call" || field.args.len() != 1 ||
+            field.args[0] != 0 || field.name == gate.name || !input_reader(g, m.scope, field.name) ||
+            !(use.name is "<" | ">" | "<=" | ">=") || use.args.len() != 2 { return false }
+        if !input_clock(m, g, use.args[1]) { return false }
+        f.inputs = [1, 0]
+        f.detail = "On an unsaved record, ${getter.method} can return nil and ${m.method} sends .${use.name} to nil."
+        f.trace.push("${summary_location(m, body.args[0])} ${gate.name} = true on an unsaved record")
+        f.trace.push("${summary_location(getter, source.id)} ${field.name} = nil → &.${origin.name} short-circuits to nil")
+        f.trace.push("${summary_location(m, use.args[1])} Date.current supplies the comparison argument")
+        f.evidence = "Inputs encode the flag and field presence. Assumes independent generated attribute readers and standard Date.current and nil dispatch. Validations and database NOT NULL constraints do not protect an unsaved record."
+    } else {
+        let predicate = m.nodes[gate.args[0]]
+        if origin.kind != "call" || use.args.len() != 1 || gate.name != "!" || predicate.kind != "call" ||
+            predicate.args.len() != 1 || predicate.args[0] != 0 || !predicate.name.ends_with("?") ||
+            !flow_review_receiver(predicate.name) || !input_external(g, m.scope, predicate.name) ||
+            !input_collection(methods, g, owner, gate.args[0], source, mut f) { return false }
+        f.inputs = [0, 0]
+        f.detail = "With no matching records, ${getter.method} returns nil and ${m.method} sends .${use.name} to nil."
+    }
+    f.verdict = "COUNTEREXAMPLE"
+    true
+}

@@ -1,0 +1,125 @@
+namespace hgb
+
+// A final expression describes all normal returns only without alternate exits.
+priv fn cache_falls_through(m: BugMethod, guard: u64) -> bool {
+    for i in 1..m.nodes.len() {
+        if i != guard && (m.nodes[i].kind is "return" | "break" | "next" | "unknown" | "begin" | "declaration") { return false }
+    }
+    true
+}
+
+priv fn cache_tail(m: BugMethod, root: u64) -> u64 {
+    let n = m.nodes[root]
+    if n.kind == "seq" && !n.args.is_empty() { n.args[n.args.len() - 1] } else { root }
+}
+
+priv fn cache_block_tail(m: BugMethod, call: u64) -> u64 {
+    cache_tail(m, bug_arg(m, col_block(m, call), 0))
+}
+
+priv fn cache_mixin(g: SummaryGraph, scope: str, name: str) -> u64 {
+    if g.index.contains("$scope\0$name") { return g.facts.len() }
+    hook_method(g, scope, name) ?? g.facts.len()
+}
+
+priv fn cache_codec(m: BugMethod, g: SummaryGraph) -> bool {
+    let load = m.nodes[summary_single(m, m.root)]
+    if load.kind != "call" || load.name != "load" || load.args.len() != 2 { return false }
+    let dump = m.nodes[load.args[1]]
+    if dump.kind != "call" || dump.name != "dump" || dump.args.len() != 2 { return false }
+    for recv in [load.args[0], dump.args[0]] {
+        if m.nodes[recv].kind != "const" || m.nodes[recv].name != "MessagePack" { return false }
+    }
+    let input = m.nodes[dump.args[1]]
+    input.kind == "call" && input.name == "<yield>" && input.args.len() == 1 &&
+        !g.index.contains("MessagePack\0self.load") && !g.index.contains("MessagePack\0self.dump")
+}
+
+// Follow the actual assignment and final read. A truthy argument alone
+// doesn't prove that the initializer returns it, or even a non-nil value.
+priv fn cache_hash_result(m: BugMethod, guard: u64, slot: str) -> bool {
+    if m.signature.positional != 1 || !cache_falls_through(m, guard) { return false }
+    let param = m.params[0]
+    let store = 0u64
+    for i in 1..m.nodes.len() {
+        let n = m.nodes[i]
+        if n.kind == "set" && n.name == param {
+            let rhs = m.nodes[n.args[0]]
+            if rhs.kind != "call" || rhs.name != "symbolize_keys" || rhs.args.len() != 1 || !col_element(m, rhs.args[0], param) { return false }
+        }
+        if n.kind != "iset" || n.name != slot { continue }
+        if store != 0 || !m.nodes[m.root].args.contains(i) { return false }
+        store = i
+        let value = n.args[0]
+        if m.nodes[value].kind == "call" && m.nodes[value].name == "merge" { value = bug_arg(m, value, 0) }
+        let slice = m.nodes[value]
+        if slice.kind != "call" || slice.name != "slice" || !col_element(m, slice.args[0], param) { return false }
+    }
+    let last = cache_tail(m, m.root)
+    store != 0 && (last == store || (m.nodes[last].kind == "ivar" && m.nodes[last].name == slot))
+}
+
+priv fn cache_miss_proof(methods: Vec<BugMethod>, g: SummaryGraph, inner: u64, rhs: u64, getter: BugMethod,
+    origin: BugMethod, guard: u64, mut f: BugFinding) -> bool {
+    let supplier = methods[inner]
+    let scope = supplier.scope
+    if supplier.method.starts_with("self.") || !cache_falls_through(supplier, 0) || hook_method(g, scope, "block_given?").is_some() ||
+        g.index.contains("Hash\0slice") || g.index.contains("Hash\0merge") || g.index.contains("Hash\0symbolize_keys") ||
+        g.index.contains("Hash\0tap") || g.index.contains("Object\0tap") { return false }
+    let wrapper = cache_mixin(g, scope, "fetch")
+    if wrapper == methods.len() { return false }
+    let builder = inner
+    let value = cache_block_tail(supplier, rhs)
+    let block = supplier.nodes[value]
+    if block.kind == "call" && block.args.len() == 1 && block.args[0] == 0 {
+        builder = g.targets[inner][value]
+        if builder == methods.len() || !methods[builder].params.is_empty() || !cache_falls_through(methods[builder], 0) { return false }
+        value = cache_tail(methods[builder], methods[builder].root)
+    }
+    if methods[builder].nodes[value].kind != "hash" { return false }
+
+    let m = methods[wrapper]
+    if !cache_falls_through(m, 0) { return false }
+    let call = cache_tail(m, m.root)
+    let envelope = m.nodes[call]
+    let assumption = ""
+    if envelope.kind == "call" && envelope.name == "[]" && col_block(m, call) != 0 {
+        let recv = m.nodes[envelope.args[0]]
+        if recv.kind != "const" || g.index.contains("${recv.name}\0self.[]") || g.index.contains("${recv.name}\0[]") { return false }
+        assumption = " Requires external ${recv.name}.[] to yield once and return the block result."
+        call = cache_block_tail(m, call)
+    }
+    let fetch = m.nodes[call]
+    if fetch.kind != "call" || fetch.name != "fetch" || fetch.args.len() < 3 || col_block(m, call) == 0 { return false }
+    let cache = m.nodes[fetch.args[0]]
+    if cache.kind != "call" || cache.name != "cache" || cache.args.len() != 1 || m.nodes[cache.args[0]].kind != "const" ||
+        m.nodes[cache.args[0]].name != "Rails" || g.index.contains("Rails\0self.cache") { return false }
+    let result = cache_block_tail(m, call)
+    let branch = m.nodes[result]
+    if branch.kind == "if" {
+        let condition = m.nodes[branch.args[0]]
+        if condition.kind != "call" || condition.name != "block_given?" || condition.args.len() != 1 || condition.args[0] != 0 { return false }
+        result = summary_single(m, branch.args[1])
+    }
+    let tap = m.nodes[result]
+    if tap.kind == "call" && tap.name == "tap" && tap.args.len() == 2 && col_block(m, result) != 0 { result = tap.args[0] }
+    let convert = m.nodes[result]
+    if convert.kind != "call" || convert.args.len() != 2 || convert.args[0] != 0 || col_block(m, result) == 0 { return false }
+    let forwarded = m.nodes[summary_single(m, bug_arg(m, col_block(m, result), 0))]
+    if forwarded.kind != "call" || forwarded.name != "<yield>" || forwarded.args.len() != 1 { return false }
+    let codec = cache_mixin(g, scope, convert.name)
+    if codec == methods.len() || !cache_codec(methods[codec], g) { return false }
+    let slot = getter.nodes[bug_arg(getter, summary_cache(getter), 0)].name
+    if !cache_hash_result(origin, guard, slot) { return false }
+
+    f.verdict = "PROVED"
+    f.proof_scope = "cache-miss"
+    f.detail = "On a successful cache miss, ${supplier.method} supplies a Hash and ${getter.method} returns a Hash. Cache hits are not covered."
+    f.trace.push("${summary_location(supplier, rhs)} calls ${m.scope}.fetch with a block")
+    f.trace.push("${summary_location(m, call)} Rails.cache.fetch runs its block on a miss")
+    f.trace.push("${summary_location(methods[builder], value)} the supplied block produces a Hash")
+    f.trace.push("${summary_location(methods[codec], methods[codec].root)} MessagePack round trip preserves the top-level Hash")
+    f.trace.push("${summary_location(origin, guard)} Hash is truthy; the nil exit is skipped and $slot receives a Hash")
+    f.evidence = "Both memoized fields start unset. Assumes standard Rails cache miss, MessagePack, Hash and block dispatch, normal completion, no dynamic overrides or unrelated field writes.$assumption Stored values, including possible nil hits, are unknown."
+    true
+}

@@ -1,0 +1,158 @@
+namespace hgb
+
+// Synthetic locals cannot collide with Ruby local names. Never duplicate a
+// receiver or re-evaluate an index while lowering a read-modify-write.
+priv fn bp_capture(mut b: BugProjection, t: Token, value: u64) -> u64 {
+    let name = "@<${b.builder.nodes.len()}>"
+    bug_node(mut b.builder, t, "set", name, [value])
+}
+
+priv fn bp_saved(mut b: BugProjection, t: Token, slot: u64) -> u64 {
+    let name = b.builder.nodes[slot].name.clone()
+    bug_node(mut b.builder, t, "read", name, [])
+}
+
+priv fn bp_rhs_values(p: BugSyntax, mut b: BugProjection, first: u64, scanned: u64, end: u64, depth: u64) -> u64 {
+    let values: Vec<u64> = []
+    let i = first
+    let stop = scanned
+    while i < end {
+        while stop < end && p.words[stop] != "," { stop = bp_next(p, stop) }
+        // A splat converts the whole operand, not just its first term.
+        let spread = p.words[i] == "*"
+        let value = bp_expr(p, mut b, if spread { i + 1 } else { i }, stop, depth + 1)
+        if spread { value = bug_node(mut b.builder, p.tokens[i], "splat", "*", [value]) }
+        values.push(value)
+        i = bp_start(p, stop + 1, end)
+        stop = i
+    }
+    bug_node(mut b.builder, p.tokens[first], "array", "packed", move values)
+}
+
+priv fn bp_compound_store(p: BugSyntax, mut b: BugProjection, start: u64, op: u64, end: u64, depth: u64) -> u64 {
+    let indexed = p.words[op - 1] == "]"
+    let index = if indexed { start } else { op - 2 }
+    if indexed {
+        while index < op && bp_next(p, index) < op { index = bp_next(p, index) }
+        if index == start || p.words[index] != "[" || bp_next(p, index) != op { return bp_unknown(p, mut b, start) }
+    }
+    let name = if indexed { "[]" } else { p.words[op - 1] }
+    let t = p.tokens[index]
+    let recv = bp_expr(p, mut b, start, index, depth + 1)
+    let args: Vec<u64> = [recv]
+    if indexed { bp_args(p, mut b, index + 1, op - 1, depth, mut args) }
+    let operation = p.words[op]
+    let steps: Vec<u64> = []
+    let previous = 0u64
+    if operation != "=" {
+        for i in 0..args.len() {
+            if i > 0 && (b.builder.nodes[args[i]].kind is "splat" | "hash" | "forward") { return bp_unknown(p, mut b, index) }
+            let slot = bp_capture(mut b, t, args[i])
+            steps.push(slot)
+            args[i] = bp_saved(mut b, t, slot)
+        }
+        previous = bug_node(mut b.builder, t, "call", name, move args)
+        args = []
+        for slot in steps { args.push(bp_saved(mut b, t, slot)) }
+    }
+    let value = bp_expr_context(p, mut b, op + 1, end, depth + 1, operation == "=")
+    if !(operation is "=" | "||=" | "&&=") {
+        value = bug_node(mut b.builder, p.tokens[op], "call", operation[0..operation.len() - 1].clone(), [previous, value])
+    }
+    // Ruby returns the assigned value regardless of what []= returns.
+    let result = bp_capture(mut b, t, value)
+    args.push(result)
+    let setter = bug_node(mut b.builder, t, "call", "$name=", move args)
+    let read = bp_saved(mut b, t, result)
+    let update = bug_node(mut b.builder, t, "seq", "", [setter, read])
+    if operation is "||=" | "&&=" {
+        update = bug_node(mut b.builder, t, if operation == "||=" { "or" } else { "and" }, "", [previous, update])
+    }
+    if steps.is_empty() { return update }
+    steps.push(update)
+    bug_node(mut b.builder, t, "seq", "", move steps)
+}
+
+priv fn bp_multi(p: BugSyntax, mut b: BugProjection, start: u64, op: u64, end: u64, depth: u64) -> u64 {
+    let t = p.tokens[start]
+    let grouped = p.words[start] == "(" && bp_next(p, start) == op
+    let limit = if grouped { op - 1 } else { op }
+    let i = if grouped { start + 1 } else { start }
+    let targets: Vec<u64> = []
+    let receivers: Vec<u64> = []
+    let steps: Vec<u64> = []
+    let rest = op
+    // Evaluate attribute receivers before any right-hand side or write.
+    while i < limit {
+        let first = i
+        if p.words[i] == "*" {
+            if rest != op { return bp_unknown(p, mut b, i) }
+            rest = targets.len()
+            i += 1
+        }
+        if i >= limit { return bp_unknown(p, mut b, first) }
+        let receiver = 0u64
+        if i + 2 < limit && p.words[i + 1] == "." && bp_name(p, i + 2) && i == first {
+            let value = bp_expr(p, mut b, i, i + 1, depth + 1)
+            receiver = bp_capture(mut b, p.tokens[i], value)
+            steps.push(receiver)
+            i += 2
+        } else if p.tokens[i].kind == .Name {
+            if !b.locals.contains(p.words[i]) { b.locals.push(p.words[i].clone()) }
+        } else if p.tokens[i].kind != .Instance { return bp_unknown(p, mut b, i) }
+        if i + 1 < limit && p.words[i + 1] != "," { return bp_unknown(p, mut b, i) }
+        targets.push(i)
+        receivers.push(receiver)
+        i += 2
+    }
+    let first = op + 1
+    let array = p.words[first] == "[" && bp_next(p, first) == end
+    let values: Vec<u64> = []
+    bp_args(p, mut b, if array { first + 1 } else { first }, if array { end - 1 } else { end }, depth, mut values)
+    let fixed = rest == op && (array || values.len() > 1)
+    for value in values { if b.builder.nodes[value].kind == "splat" { fixed = false } }
+    let offset = steps.len()
+    let original = 0u64
+    let tuple = 0u64
+    if fixed {
+        let items: Vec<u64> = []
+        for value in values {
+            let slot = bp_capture(mut b, t, value)
+            steps.push(slot)
+            items.push(bp_saved(mut b, t, slot))
+        }
+        original = bug_node(mut b.builder, t, "array", "", move items)
+    } else {
+        // Unknown to_ary conversion: keep effects and assignment, not shape.
+        let rhs = if !array && values.len() == 1 && b.builder.nodes[values[0]].kind != "splat" { values[0] }
+            else { bug_node(mut b.builder, t, "array", "", move values) }
+        let saved = bp_capture(mut b, t, rhs)
+        steps.push(saved)
+        original = bp_saved(mut b, t, saved)
+        let input = bp_saved(mut b, t, saved)
+        let converted = bug_node(mut b.builder, t, "call", "<destructure>", [0, input])
+        tuple = bp_capture(mut b, t, converted)
+        steps.push(tuple)
+    }
+    let slots = steps.len() - offset
+    for pos in 0..targets.len() {
+        let at = targets[pos]
+        let target = p.tokens[at]
+        let value = if !fixed {
+            let recv = bp_saved(mut b, target, tuple)
+            let key = bug_node(mut b.builder, target, "int", "$pos", [])
+            // Rest and trailing positions depend on padding, not on [] with
+            // a negative index (a short tuple must not reuse leading slots).
+            let name = if pos < rest { "[]" } else if pos == rest { "<rest>" } else { "<trailing>" }
+            bug_node(mut b.builder, target, "call", name, [recv, key])
+        } else if pos < slots { bp_saved(mut b, target, steps[offset + pos]) } else { bug_node(mut b.builder, target, "nil", "", []) }
+        if receivers[pos] != 0 {
+            let recv = bp_saved(mut b, target, receivers[pos])
+            steps.push(bug_node(mut b.builder, target, "call", "${p.words[at]}=", [recv, value]))
+        } else {
+            steps.push(bug_node(mut b.builder, target, if target.kind == .Name { "set" } else { "iset" }, p.words[at], [value]))
+        }
+    }
+    steps.push(original)
+    bug_node(mut b.builder, t, "seq", "", move steps)
+}

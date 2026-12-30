@@ -81,6 +81,14 @@ priv fn constraint_condition(m: BugMethod, id: u64, mut s: ConstraintState, mut 
             }
             return s.clone()
         }
+        // Only singleton patterns and known Integer operands can use
+        // equality here. Classes, regexps and other === sends dispatch.
+        if node.name == "===" && node.args.len() == 2 && (m.nodes[left].kind is "nil" | "false" | "true" | "int") {
+            let pattern = constraint_eval(m, left, mut s, mut out)
+            let value = constraint_eval(m, right, mut s, mut out)
+            if pattern.mask == 8 && value.mask != 8 { return s.clone() }
+            return constraint_split(mut s, pattern, value, 2, id)
+        }
         let mask = constraint_operator(node.name)
         let unary = node.name.ends_with("?")
         if mask != 0 && ((unary && node.args.len() == 1) || (!unary && node.args.len() == 2)) {
@@ -131,6 +139,7 @@ priv fn constraint_logical(m: BugMethod, id: u64, mut s: ConstraintState, mut ou
     let right = bug_arg(m, id, 1)
     let no = constraint_condition(m, left, mut s, mut out)
     let both = m.nodes[id].kind == "and"
+    if !both && s.live { contract_fallback(m, id, mut out) }
     let skipped = ConstraintValue { mask: if both { 3 } else { 28 } }
     let value = if both { constraint_eval(m, right, mut s, mut out) } else { constraint_eval(m, right, mut no, mut out) }
     let v = if s.live && no.live { constraint_union(skipped, value, id) }
@@ -164,6 +173,7 @@ priv fn constraint_call(m: BugMethod, id: u64, mut s: ConstraintState, mut out: 
         if (node.name == "size" || node.name == "length") && a.length is .Some(n) { return constraint_int(n) }
         if node.name == "-@" && a.mask == 8 { return constraint_math(constraint_int(0), a, "-") }
         if node.name == "to_i" && a.mask == 8 { return a }
+        if node.name == "to_i" && a.mask == 1 { return constraint_int(RUBY_NIL_TO_I) }
     }
     if node.args.len() == 2 && receiver != 0 {
         match node.name {
@@ -191,6 +201,23 @@ priv fn constraint_call(m: BugMethod, id: u64, mut s: ConstraintState, mut out: 
     ConstraintValue {}
 }
 
+// Distinguish `ok = false, id = value` from an explicit array or two
+// assignment targets. The second store runs before the outer one.
+priv fn constraint_packed_flag(m: BugMethod, id: u64, mut out: Vec<BugFinding>) {
+    let store = m.nodes[id]
+    let rhs = m.nodes[store.args[0]]
+    if rhs.kind != "array" || rhs.name != "packed" || rhs.args.len() != 2 { return }
+    let flag = m.nodes[rhs.args[0]].kind
+    let inner = m.nodes[rhs.args[1]]
+    if !(flag is "true" | "false") || !(inner.kind is "set" | "iset") { return }
+    let f = bug_finding(m, id, "packed-boolean", "${store.name} receives a truthy Array, not $flag. Use separate statements if you intended two assignments.")
+    f.verdict = "PROVED"
+    f.trace = ["L${inner.line} assign ${inner.name} and retain the assigned value",
+        "L${store.line} assign [$flag, value] to ${store.name}"]
+    f.evidence = "On normal completion Ruby packs both values into an Array, even if the second is nil. This does not establish the intended type."
+    out.push(move f)
+}
+
 priv fn constraint_eval(m: BugMethod, id: u64, mut s: ConstraintState, mut out: Vec<BugFinding>) -> ConstraintValue {
     if !s.live { return ConstraintValue {} }
     let node = m.nodes[id]
@@ -208,6 +235,7 @@ priv fn constraint_eval(m: BugMethod, id: u64, mut s: ConstraintState, mut out: 
         "read" => return constraint_read(m, mut s, id),
         "set" | "iset" => {
             let v = constraint_eval(m, bug_arg(m, id, 0), mut s, mut out)
+            if s.live && v.length == .Some(2) { constraint_packed_flag(m, id, mut out) }
             if node.kind == "iset" { return v }
             return constraint_store(m, mut s, id, v)
         },

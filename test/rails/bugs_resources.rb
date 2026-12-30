@@ -3,6 +3,11 @@
 require 'tmpdir'
 require 'json'
 require 'open3'
+require 'rubygems' # CSV ships as a bundled gem on Ruby 4.
+require 'csv'
+require 'stringio'
+require 'tempfile'
+require 'open-uri'
 
 Dir.mktmpdir('hgb-resources') do |root|
   Dir.mkdir("#{root}/app")
@@ -143,6 +148,96 @@ Dir.mktmpdir('hgb-resources') do |root|
         Tempfile.new(path)
       end
 
+      def reader(path)
+        io = URI.open(path)
+        CSV.new(io, headers: true)
+      end
+
+      def table(path)
+        CSV.parse(File.open(path), headers: true)
+      end
+
+      def bytes(path)
+        URI.open(path).read
+      end
+
+      def filter(path)
+        CSV.new(URI.open(path), headers: true).select { |row| raise 'unexpected row' }
+      end
+
+      def parse_rows(path)
+        io = URI.open(path)
+        CSV.parse(io, headers: true) { |row| io.close }
+      end
+
+      def generated(path)
+        io = URI.open(path)
+        csv = CSV.new(io, headers: true)
+        Enumerator.new do |y|
+          csv.each { |row| y << row }
+        end
+      end
+
+      def batched(path)
+        io = URI.open(path)
+        MaintenanceTasks::BatchCsvCollectionBuilder::BatchCsv.new(
+          csv: CSV.new(io, headers: true),
+          batch_size: 1
+        )
+      end
+
+      def counted(path)
+        io = URI.open(path, 'Accept' => 'application/json')
+        Oj.load(io).count
+      rescue IOError
+        0
+      end
+
+      def cached(source)
+        @file ||= Tempfile.new('out').tap do |f|
+          f.write(source.read)
+          f.close
+        end
+      end
+
+      def copied(source)
+        dest = Tempfile.open('out')
+        IO.copy_stream(source, dest)
+        dest.close
+        dest
+      end
+
+      def encoded(query)
+        url = BASE + URI.encode(query)
+        io = URI.open(url)
+        Oj.load(io).count
+      rescue OpenURI::HTTPError
+        0
+      end
+
+      def send_file(file)
+        key = file[:name]
+        client = Aws::S3::Client.new
+        client.put_object key: key, body: File.open(file[:path]), bucket: Settings.bucket
+        "#{Settings.bucket}/#{key}"
+      end
+
+      def save_response(response, dir)
+        enc = response.body.encoding
+        dest = Tempfile.open('out', dir, encoding: enc)
+        response.copy_to(dest)
+        dest.close
+        dest
+      end
+
+      def arguments(client, path)
+        client.put_object(body: File.open(path), bucket: Kernel.raise)
+      end
+
+      def wrapped_reader(path)
+        Batch.new(csv: CSV.new(URI.open(path)))
+      end
+
       def create_once(key)
         Receipt.transaction do
           return if Receipt.exists?(token: key)
@@ -250,13 +345,15 @@ Dir.mktmpdir('hgb-resources') do |root|
       end
     end
   RUBY
-  output, err, status = Open3.capture3(ARGV.fetch(0), 'verify', root, '--bugs', '--json')
+  output, err, status = Open3.capture3({ 'PATH' => '' }, File.expand_path(ARGV.fetch(0)), 'verify', root, '--bugs', '--json', '--runtime', 'blood')
   raise "#{output}\n#{err}" unless status.success?
   report = JSON.parse(output)
   raise report.inspect unless report.fetch('issues').empty?
   by_kind = report.fetch('findings').group_by { |f| f.fetch('kind') }
   expected = {
-    'resource-lifetime' => %w[upload early exceptional locked named_lock rescue_handle overwritten wrong_pool conditional rescued],
+    'resource-lifetime' => %w[upload early exceptional locked named_lock rescue_handle overwritten wrong_pool conditional rescued
+                              reader table bytes filter parse_rows wrapped_reader generated batched counted cached copied arguments
+                              encoded send_file save_response],
     'check-then-insert' => %w[create_once create_on_miss initialize_save convenience],
     'stale-write' => %w[stale released late_guard]
   }
@@ -266,7 +363,141 @@ Dir.mktmpdir('hgb-resources') do |root|
     raise 'exposed private data' if findings.to_json.include?('private')
   end
   resources = by_kind['resource-lifetime'].to_h { |f| [f.fetch('method'), f] }
-  raise resources.inspect unless resources.values.all? { |f| f.fetch('verdict') == 'REVIEW' }
+  # Compare the reduced stream model with CSV itself, never the application.
+  %w[bytes filter parse_rows generated].each do |name|
+    finding = resources.fetch(name)
+    raise finding.inspect unless finding.fetch('verdict') == 'COUNTEREXAMPLE'
+    buffer = OpenURI::Buffer.new
+    buffer << ('x' * (finding.fetch('inputs').first - 1) + "\n")
+    io = buffer.io
+    io.rewind
+    raise finding.inspect unless io.is_a?(Tempfile)
+    if name == 'bytes'
+      raise finding.inspect unless io.read.bytesize == finding.fetch('inputs').first
+    elsif name == 'filter'
+      rows = CSV.new(io, headers: true).select { raise 'unexpected row' }
+      raise finding.inspect unless rows == []
+    elsif name == 'generated'
+      csv = CSV.new(io, headers: true)
+      rows = Enumerator.new { |y| csv.each { |row| y << row } }.to_a
+      raise finding.inspect unless rows == []
+    else
+      CSV.parse(io, headers: true) { io.close }
+    end
+    raise finding.inspect if io.closed?
+    io.close!
+  end
+  io = StringIO.new("key\nvalue\n")
+  reader = CSV.new(io, headers: true)
+  raise resources.inspect unless resources.fetch('reader')['verdict'] == 'PROVED' && !io.closed?
+  reader.close
+  raise resources.inspect unless io.closed?
+  io = StringIO.new("key\nvalue\n")
+  CSV.parse(io, headers: true)
+  raise resources.inspect unless resources.fetch('table')['verdict'] == 'PROVED' && io.closed?
+  # The maintenance_tasks 2.17.0 value type, independent of Rails.
+  batch = Struct.new(:csv, :batch_size, keyword_init: true)
+  io = StringIO.new("key\nvalue\n")
+  result = batch.new(csv: CSV.new(io, headers: true), batch_size: 1)
+  raise resources.inspect unless resources.fetch('batched')['verdict'] == 'PROVED' && !io.closed?
+  result.csv.close
+  raise resources.inspect unless io.closed?
+
+  # Exercise the borrowed-input protocol with the standard JSON reader.
+  counted = resources.fetch('counted')
+  io = StringIO.new('[]')
+  raise counted.inspect unless counted.values_at('verdict', 'inputs') == ['COUNTEREXAMPLE', [io.size]]
+  raise counted.inspect unless JSON.load(io).count.zero? && !io.closed?
+  io.close
+
+  encoded = resources.fetch('encoded')
+  raise encoded.inspect unless encoded['verdict'] == 'PROVED'
+  # The installed URI determines which prefix is runnable. Never fetch a URL.
+  begin
+    url = 'prefix/' + URI.encode('item')
+    raise encoded.inspect unless url == 'prefix/item'
+  rescue NoMethodError => e
+    raise unless e.receiver == URI && e.name == :encode && encoded.fetch('trace').first.include?('NoMethodError')
+  end
+
+  # Reduce the parameter converter to its File branch. Check both an
+  # already-open input and a file the converter actually has to reopen.
+  upload = resources.fetch('send_file')
+  raise upload.inspect unless upload['verdict'] == 'COUNTEREXAMPLE'
+  path = File.join(root, 'body')
+  File.binwrite(path, 'x' * upload.fetch('inputs').first)
+  file = File.open(path)
+  [false, true].each do |closed|
+    file.close if closed
+    opened = []
+    body = file.closed? ? File.open(file.path, 'rb').tap { |io| opened << io } : file
+    IO.copy_stream(body, StringIO.new)
+    opened.each(&:close)
+    raise upload.inspect unless body.closed? == closed
+  end
+
+  # Exercise the memory-buffer branch of response copy_to. The file size
+  # limit and signal disposition must not affect other checks.
+  copy = resources.fetch('save_response')
+  raise copy.inspect unless copy['verdict'] == 'COUNTEREXAMPLE'
+  _, err, status = Open3.capture3(RbConfig.ruby, '-rtempfile', '-rstringio', '-e', <<~'RUBY', *copy.fetch('inputs').map(&:to_s))
+    bytes, limit = ARGV.map(&:to_i)
+    source = StringIO.new('x'.b * bytes)
+    dest = Tempfile.open('out', encoding: source.external_encoding)
+    bounds = Process.getrlimit(:FSIZE)
+    Signal.trap('XFSZ', 'IGNORE')
+    Process.setrlimit(:FSIZE, limit, bounds.last)
+    begin
+      begin
+        IO.copy_stream(source, dest)
+      ensure
+        source.close
+      end
+    rescue Errno::EFBIG
+      raise unless source.closed? && !dest.closed? && dest.stat.size.zero?
+    else
+      raise 'copy completed despite file size limit'
+    ensure
+      Process.setrlimit(:FSIZE, *bounds)
+      dest.close!
+    end
+  RUBY
+  raise "#{copy.inspect}\n#{err}" unless status.success?
+
+  %w[cached copied].each do |name|
+    finding = resources.fetch(name)
+    source = StringIO.new('x')
+    source.close
+    dest = name == 'cached' ? Tempfile.new('out') : Tempfile.open('out')
+    begin
+      if name == 'cached'
+        dest.tap { |f| f.write(source.read); f.close }
+      else
+        IO.copy_stream(source, dest)
+        dest.close
+      end
+      raise 'expected a read failure'
+    rescue IOError
+      raise finding.inspect if dest.closed? || finding.values_at('verdict', 'inputs') != ['COUNTEREXAMPLE', [dest.size]]
+    ensure
+      dest.close!
+    end
+  end
+
+  finding = resources.fetch('arguments')
+  calls = 0
+  consume = ->(**) { calls += 1 }
+  begin
+    consume.call(body: (io = File.open(__FILE__)), bucket: Kernel.raise)
+  rescue RuntimeError
+    raise finding.inspect if io.closed? || calls != 0 || finding.values_at('verdict', 'inputs') != ['COUNTEREXAMPLE', [calls]]
+  ensure
+    io.close
+  end
+
+  reviews = resources.except('reader', 'table', 'bytes', 'filter', 'parse_rows', 'generated', 'batched', 'counted',
+                             'cached', 'copied', 'arguments', 'encoded', 'send_file', 'save_response')
+  raise reviews.inspect unless reviews.values.all? { |f| f.fetch('verdict') == 'REVIEW' }
   { 'upload' => 'normal exit', 'early' => 'early return', 'exceptional' => 'exceptional exit',
     'locked' => 'unlock', 'wrong_pool' => 'checkin', 'rescued' => 'early return' }.each do |name, reason|
     raise resources.fetch(name).inspect unless resources.fetch(name).fetch('detail').include?(reason)
@@ -318,12 +549,23 @@ Dir.mktmpdir('hgb-resources') do |root|
       Other.find_or_create_by!(code: key, tenant: 1)
     end
   RUBY
-  output, err, status = Open3.capture3(ARGV.fetch(0), 'verify', "#{root}/app", '--bugs', '--json')
-  raise "#{output}\n#{err}" unless status.success?
-  keys = JSON.parse(output).fetch('findings').select { |f| f['file'] == 'keys.rb' }
-  unique, suspect = keys.partition { |f| f['verdict'] == 'PROVED' && f['kind'] == 'unique-index' }
-  raise keys.inspect unless unique.map { |f| f['method'] }.sort == %w[association indexed]
-  raise unique.inspect unless unique.all? { |f| f['trace'].join.include?('db/schema.rb:7') }
-  raise keys.inspect unless suspect.map { |f| f['method'] }.sort == %w[different_table nullable partial_key]
-  raise suspect.inspect unless suspect.all? { |f| f['kind'] == 'check-then-insert' }
+  scan = lambda do |path, *args|
+    env = args.empty? ? {} : { 'PATH' => '', 'HGB_RAILS_RUBY' => '/no/ruby' }
+    output, err, status = Open3.capture3(env, File.expand_path(ARGV.fetch(0)), 'verify', path, '--bugs', '--json', *args)
+    raise "#{output}\n#{err}" unless status.success?
+    JSON.parse(output)
+  end
+  [scan.call("#{root}/app"), scan.call(root, '--runtime', 'blood'), scan.call("#{root}/app/", '--runtime', 'blood')].each do |result|
+    keys = result.fetch('findings').select { |f| f['file'] == 'keys.rb' }
+    unique, suspect = keys.partition { |f| f['verdict'] == 'PROVED' && f['kind'] == 'unique-index' }
+    raise keys.inspect unless unique.map { |f| f['method'] }.sort == %w[association indexed]
+    raise unique.inspect unless unique.all? { |f| f['trace'].join.include?('db/schema.rb:7') }
+    raise keys.inspect unless suspect.map { |f| f['method'] }.sort == %w[different_table nullable partial_key]
+    raise suspect.inspect unless suspect.all? { |f| f['kind'] == 'check-then-insert' }
+  end
+  File.rename("#{root}/db/schema.rb", "#{root}/db/other.rb")
+  File.symlink('other.rb', "#{root}/db/schema.rb")
+  linked = scan.call(root, '--runtime', 'blood')
+  raise linked.inspect unless linked['skipped'].any? { |s| s.start_with?('db/schema.rb:') } &&
+                              linked['findings'].none? { |f| f['kind'] == 'unique-index' }
 end

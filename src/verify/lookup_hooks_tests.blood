@@ -1,0 +1,39 @@
+namespace hgb
+
+test "an earlier select guard excludes only the empty response and only if its rescue aborts" {
+    for change in ["none", "order", "indirect", "mixin", "nested", "ambiguous", "local", "super", "source", "default", "keyword", "return", "rescue", "override", "duplicate", "context", "ensure"] {
+        let hooks = if change == "order" { "before :inspect_row\n before :validate" } else { "before :validate\n before :inspect_row" }
+        let earlier = match change {
+            "indirect" => "inspect_row",
+            "mixin" | "nested" | "ambiguous" | "local" | "super" => "warmup",
+            _ => "nil",
+        }
+        let preparation = if change == "nested" { "include Preparation" } else { "def warmup = self.inspect_row" }
+        let rows = if change == "source" { "others" } else { "rows" }
+        let default = if change == "default" { "false" } else { "true" }
+        let args = if change == "keyword" { "stop: false" } else { "fatal: true" }
+        let prefix = if change == "return" { "return if skip?" } else { "log(error)" }
+        let handler = if change == "rescue" { "nil" } else { "report(e, $args)" }
+        let cleanup = if change == "ensure" { "ensure\n return" } else { "" }
+        let extra = match change {
+            "override" => "def report(*) = nil",
+            "context" => "def context = other",
+            "duplicate" => "def validate = nil",
+            "ambiguous" => "include Other",
+            "local" => "def warmup = nil",
+            "super" => "def warmup = super",
+            _ => "",
+        }
+        let mixins = "module Preparation\n def warmup = inspect_row\n end\n module Other\n def warmup = nil\n end\n"
+        let result = bp_analyze_example("Task = Interactor.dup\nmodule Jobs\n $mixins module Reporting\n $preparation\n def report(error, message: error.message, stop: $default, fatal: false, &block)\n $prefix\n return if !stop\n context[:fatal] = fatal\n context.fail!(message: message)\n end\n end\n class Check\n include Task\n include Reporting\n before :prepare\n $hooks\n def prepare = $earlier\n def call = display\n def display = chosen.title\n def inspect_row = chosen.code\n def chosen\n feed.rows.find { |r| r.live? } || feed.rows.find { |r| r.old? }\n end\n def active\n kinds = %w[first last]\n feed.$rows.select { |r| kinds.include?(r.kind) }\n end\n def validate\n raise Invalid unless ready?\n list = active\n raise Invalid, 'missing' if list.empty?\n list.each { |row| check(row) }\n rescue Invalid => e\n $handler\n $cleanup\n end\n $extra\n end\nend")
+        let count = 0u64
+        for f in result.findings {
+            if f.kind != "nil-return" || !(f.method is "display" | "inspect_row") { continue }
+            count += 1
+            if (change is "none" | "local") || ((change is "order" | "indirect" | "mixin" | "nested") && f.method == "display") {
+                assert f.verdict == "PROVED" && f.evidence.contains("nonempty") && f.inputs == [0, 0]
+            } else { assert f.verdict == "REVIEW" }
+        }
+        assert count == 2
+    }
+}

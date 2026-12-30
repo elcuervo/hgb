@@ -1,0 +1,278 @@
+namespace hgb
+
+// Match the literal subset of a Rails schema dump, never execute its DSL.
+// Read identifier text from the token span only after structural matching;
+// the general bug reader deliberately discards string contents.
+priv fn schema_identifier(p: BugSyntax, source: str, start: u64, end: u64) -> str {
+    if start >= end { return "" }
+    let token = p.tokens[start]
+    let name = ""
+    if start + 1 == end && token.kind == .String && token.end > token.start + 2 && (source.byte(token.start) is '\'' | '"') {
+        name = source[token.start + 1..token.end - 1].clone()
+    } else if start + 2 == end && p.words[start] == ":" { name = p.words[start + 1].clone() }
+    if !site_field(name) || name.starts_with("_") { return "" }
+    for i in 0..name.len() { if std.text.is_ascii_upper(name.byte(i)) { return "" } }
+    move name
+}
+
+priv fn schema_model(table: str) -> str {
+    let stem = if table.ends_with("ies") { "${table[0..table.len() - 3]}y" }
+        else if table.ends_with("s") { table[0..table.len() - 1].clone() } else { table.clone() }
+    let model = ""
+    let capitals = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    for word in std.text.split(stem, "_") {
+        if word.is_empty() || !std.text.is_ascii_lower(word.byte(0)) { return "" }
+        let offset = (word.byte(0) - 'a').to_u64()
+        model.push(capitals[offset..offset + 1])
+        model.push(word[1..word.len()])
+    }
+    move model
+}
+
+// Only literal options of the form `key: value`; reject splats, duplicate
+// flags, predicates and modifiers rather than proving a conditional index.
+priv fn schema_flag(p: BugSyntax, start: u64, end: u64, flag: str, value: str) -> bool {
+    let i = start
+    let found = false
+    while i < end {
+        if i + 3 >= end || p.words[i] != "," || !bp_name(p, i + 1) || p.words[i + 2] != ":" { return false }
+        let key = p.words[i + 1]
+        if key is "where" | "enabled" { return false }
+        if key == flag {
+            if found || p.words[i + 3] != value { return false }
+            found = true
+        }
+        i = bp_next(p, i + 3)
+    }
+    found
+}
+
+// A missing usable unique index is not evidence that duplicates can
+// commit. Admit only literal dumps with an ordinary generated id, known
+// columns and accounted-for secondary indexes.
+priv fn schema_plain_options(p: BugSyntax, start: u64, end: u64, table: bool) -> bool {
+    let i = start
+    while i < end {
+        if i + 3 >= end || p.words[i] != "," || p.words[i + 2] != ":" { return false }
+        let key = p.words[i + 1]
+        i += 3
+        if table {
+            if i + 1 >= end || p.words[i] != ":" { return false }
+            if !(key == "force" && p.words[i + 1] == "cascade") &&
+                !(key == "id" && (p.words[i + 1] is "serial" | "bigserial")) { return false }
+            i += 2
+        } else {
+            if !(key is "name" | "null" | "default" | "precision" | "limit" | "array") { return false }
+            if (p.words[i] is "[" | "{") && p.close[i] == i + 1 { i += 2 }
+            else if (p.tokens[i].kind is .String | .Number) || (p.words[i] is "true" | "false" | "nil") { i += 1 }
+            else { return false }
+        }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct SchemaKey { columns: Vec<str>, line: u64, null_field: str = "", expression: bool = false }
+
+// Equal non-null source tuples give equal results for these deterministic
+// expressions. No converse (injectivity) is needed or assumed.
+priv fn schema_expression(text: str, fields: Vec<str>, mut columns: Vec<str>) -> bool {
+    for part in std.text.split(text, ",") {
+        let term = part.trim()
+        let start = 0u64
+        let end = term.len()
+        for op in ["md5(", "lower(", "upper("] {
+            if term.starts_with(op) && term.ends_with(")") && end > op.len() + 1 {
+                start = op.len()
+                end -= 1
+                if term[start..end].starts_with("(") && term[start..end].ends_with(")::text") && end > start + 8 {
+                    start += 1
+                    end -= 7
+                }
+                break
+            }
+        }
+        if !fields.contains(term[start..end]) { return false }
+        columns.push(term[start..end].clone())
+    }
+    !columns.is_empty()
+}
+
+priv fn schema_index(p: BugSyntax, source: str, first: u64, end: u64, fields: Vec<str>, nullable: Vec<str>, mut keys: Vec<SchemaKey>) -> bool {
+    let i = bp_next(p, first)
+    let unique = false
+    let predicate = ""
+    while i < end {
+        if i + 3 >= end || p.words[i] != "," || p.words[i + 2] != ":" { return false }
+        let key = p.words[i + 1]
+        i += 3
+        let t = p.tokens[i]
+        if key == "unique" && !unique && p.words[i] == "true" { unique = true }
+        else if key == "name" && t.kind == .String {}
+        else if key == "where" && predicate.is_empty() && t.kind == .String && t.end > t.start + 2 {
+            predicate = source[t.start + 1..t.end - 1].clone()
+        } else if key == "order" && p.words[i] == "{" && p.close[i] == i + 5 && bp_name(p, i + 1) &&
+            p.words[i + 2] == ":" && p.words[i + 3] == ":" && (p.words[i + 4] is "asc" | "desc") {}
+        else { return false }
+        i = bp_next(p, i)
+    }
+    let t = p.tokens[first]
+    let index = SchemaKey { columns: [], line: t.line }
+    if p.words[first] == "[" {
+        let j = first + 1
+        while j < p.close[first] {
+            let stop = j
+            while stop < p.close[first] && p.words[stop] != "," { stop = bp_next(p, stop) }
+            let col = schema_identifier(p, source, j, stop)
+            if col != "id" && !fields.contains(col) { return false }
+            if unique { index.columns.push(move col) }
+            j = stop + 1
+        }
+    } else if t.kind == .String && t.end > t.start + 2 {
+        if !schema_expression(source[t.start + 1..t.end - 1], fields, mut index.columns) { return false }
+        index.expression = true
+    } else { return false }
+    if !unique { return true }
+    if index.columns.is_empty() { return false }
+    if !predicate.is_empty() {
+        if !predicate.starts_with("(") || !predicate.ends_with(" IS NULL)") || predicate.len() <= 10 { return false }
+        index.null_field = predicate[1..predicate.len() - 9].clone()
+        if !nullable.contains(index.null_field) { return false }
+    }
+    keys.push(move index)
+    true
+}
+
+priv fn schema_scalar_default(p: BugSyntax, start: u64, end: u64, boolean: bool) -> bool {
+    if !schema_plain_options(p, start, end, false) { return false }
+    let i = start
+    let supplied = false
+    while i < end {
+        let key = p.words[i + 1]
+        if key == "array" { return false }
+        if key == "default" {
+            if supplied || !boolean || !(p.words[i + 3] is "true" | "false") { return false }
+            supplied = true
+        }
+        i = bp_next(p, i + 3)
+    }
+    true
+}
+
+priv fn schema_table(p: BugSyntax, source: str, start: u64, stop: u64, mut data: BugInput) {
+    let block = start + 1
+    while block < stop && p.words[block] != "do" { block = bp_next(p, block) }
+    if block + 4 >= stop || bp_next(p, block) != stop || p.words[block + 1] != "|" || p.words[block + 3] != "|" { return }
+    let arg = start + 1
+    while arg < block && p.words[arg] != "," { arg = bp_next(p, arg) }
+    let table = schema_identifier(p, source, start + 1, arg)
+    if table.is_empty() { return }
+    let param = p.words[block + 2]
+    let required: Vec<str> = []
+    let mandatory: Vec<str> = []
+    let plain = schema_plain_options(p, arg, block, true)
+    let fields: Vec<str> = []
+    let strings: Vec<str> = []
+    let nullable: Vec<str> = []
+    let keys: Vec<SchemaKey> = []
+    let i = bp_start(p, block + 4, stop - 1)
+    while i < stop - 1 {
+        let end = bp_line_end(p, i, stop - 1)
+        if i + 3 < end && p.words[i] == param && p.words[i + 1] == "." {
+            let name = p.words[i + 2]
+            let first = i + 3
+            if name == "index" { plain = plain && schema_index(p, source, first, end, fields, nullable, mut keys) }
+            if name == "index" && p.words[first] == "[" && schema_flag(p, bp_next(p, first), end, "unique", "true") {
+                let columns: Vec<str> = []
+                let j = first + 1
+                while j < p.close[first] {
+                    let comma = j
+                    while comma < p.close[first] && p.words[comma] != "," { comma = bp_next(p, comma) }
+                    let column = schema_identifier(p, source, j, comma)
+                    if !required.contains(column) { columns.clear(); break }
+                    columns.push(move column)
+                    j = comma + 1
+                }
+                if !columns.is_empty() {
+                    data.indexes.push(BugIndex { table: table.clone(), model: schema_model(table), columns: move columns, line: p.tokens[i].line })
+                }
+            } else if name is "string" | "integer" | "bigint" | "uuid" | "text" | "date" | "datetime" | "boolean" | "decimal" | "binary" | "jsonb" | "float" | "daterange" {
+                let comma = first
+                while comma < end && p.words[comma] != "," { comma = bp_next(p, comma) }
+                let field = schema_identifier(p, source, first, comma)
+                if (name is "daterange" | "boolean") && !field.is_empty() && schema_scalar_default(p, comma, end, name == "boolean") {
+                    let mapping = BugMapping { name: schema_model(table), target: field.clone(), file: "db/schema.rb", line: p.tokens[i].line }
+                    if name == "daterange" { data.links.ranges.push(move mapping) }
+                    else { data.links.booleans.push(move mapping) }
+                }
+                plain = plain && name != "daterange" && !field.is_empty() && field != "id" && schema_plain_options(p, comma, end, false)
+                if plain {
+                    fields.push(field.clone())
+                    if (name == "string" || name == "text") && (comma == end ||
+                        (comma + 4 == end && p.words[comma + 1] == "null" && p.words[comma + 3] == "false")) { strings.push(field.clone()) }
+                    let nonnull = false
+                    let supplied = false
+                    let option = comma
+                    while option < end {
+                        let flag = p.words[option + 1]
+                        if flag == "default" && p.words[option + 3] != "nil" { supplied = true }
+                        if flag == "null" && p.words[option + 3] == "false" { nonnull = true }
+                        option = bp_next(p, option + 3)
+                    }
+                    // Rails fills timestamps, but other NOT NULL fields need
+                    // an actual source. Do not invent unseen generators.
+                    let timestamp = name == "datetime" && (field is "created_at" | "updated_at")
+                    if !supplied && !timestamp {
+                        if nonnull { mandatory.push(field.clone()) }
+                        else { nullable.push(field.clone()) }
+                    }
+                }
+                if !(name is "jsonb" | "daterange") && !field.is_empty() && schema_flag(p, comma, end, "null", "false") {
+                    required.push(move field)
+                }
+            } else if name != "index" { plain = false }
+        } else { plain = false }
+        i = bp_start(p, end + 1, stop - 1)
+    }
+    if plain && !fields.is_empty() {
+        data.plain_tables.push(BugTable { name: table.clone(), model: schema_model(table), columns: move fields, line: p.tokens[start].line,
+            required: move required, mandatory: move mandatory, strings: move strings, keys: move keys })
+    }
+}
+
+priv fn bug_schema(source: str, mut data: BugInput) {
+    let p = bp_syntax(source, mut data.tags) catch {
+        CompileError { .. } => { data.skipped.push("db/schema.rb: parse error; unique indexes not modeled"); return },
+    }
+    let end = p.end
+    let i = bp_start(p, 0, end)
+    while i < end {
+        let stop = bp_line_end(p, i, end)
+        let head = if p.words[i] == "::" { i + 1 } else { i }
+        if head + 5 < stop && p.words[head] == "ActiveRecord" && p.words[head + 1] == "::" && p.words[head + 2] == "Schema" {
+            let dot = head + 3
+            if p.words[dot] == "[" && p.close[dot] == dot + 2 && (p.tokens[dot + 1].kind is .Number | .Float) { dot += 3 }
+            if dot + 2 >= stop || p.words[dot] != "." || p.words[dot + 1] != "define" { return }
+            let block = dot + 2
+            if p.words[block] == "(" { block = bp_next(p, block) }
+            if block >= stop || p.words[block] != "do" || bp_next(p, block) != stop { return }
+            let complete = i == bp_start(p, 0, end) && bp_start(p, stop, end) == end
+            let seen = Map.new<str, bool>()
+            let j = bp_start(p, block + 1, stop - 1)
+            while j < stop - 1 {
+                let last = bp_line_end(p, j, stop - 1)
+                if p.words[j] == "create_table" && j + 1 < last {
+                    let table = schema_identifier(p, source, j + 1, bp_next(p, j + 1))
+                    if table.is_empty() || seen.contains(table) { complete = false }
+                    seen.insert(move table, true)
+                    schema_table(p, source, j, last, mut data)
+                } else if !(p.words[j] is "enable_extension" | "add_foreign_key") { complete = false }
+                j = bp_start(p, last + 1, stop - 1)
+            }
+            if !complete { data.plain_tables.clear() }
+            return
+        }
+        i = bp_start(p, stop + 1, end)
+    }
+    data.skipped.push("db/schema.rb: unsupported schema definition; unique indexes not modeled")
+}

@@ -1,0 +1,76 @@
+namespace hgb
+
+test "nested interpolations share locals, preserve coordinates and evaluate left to right" {
+    let r = bp_analyze_example("def label\n n = 2\n \"#{n = 0} #{\"nested #{8 / n}\"}\"\nend\ndef safe\n n = 0\n \"#{n = 2} #{8 / n}\"\nend\n")
+    assert r.skipped.is_empty() && r.issues.is_empty() && r.findings.len() == 1
+    let f = r.findings[0]
+    assert f.kind == "zero-divisor" && f.method == "label" && f.line == 3 && f.column == 26
+}
+
+test "regexp once stays partial and heredoc interpolation respects quoting and body lines" {
+    let r = bp_analyze_example("def once(x)\n /#{x}/o\nend\ndef query\n run(<<~'TXT', <<-SQL).first\n #{5 / 0}\n TXT\n #{6 / 0}\n SQL\nend\ndef match\n %r{#{4 / 0}}i\nend")
+    assert r.issues.is_empty() && r.skipped.len() == 1 && r.skipped[0].contains("at 2:2")
+    assert r.findings.len() == 2 && r.findings[0].line == 8 && r.findings[0].inputs[0] == 6
+    assert r.findings[1].line == 12 && r.findings[1].kind == "zero-divisor"
+}
+
+test "command arguments, quoted keys and indexed blocks expose nested operands" {
+    let r = bp_analyze_example("def example(rows)\n Trace[name: 'work'] do\n  rows.each_with_object({}) do |(k, v), result|\n   result[k] = v&.[](:id)\n   link_to v.name, data: { 'count': 6 / 0 }\n  end\n end\nend")
+    assert r.issues.is_empty() && r.skipped.is_empty() && r.findings.len() == 1
+    assert r.findings[0].kind == "zero-divisor" && r.findings[0].line == 5
+}
+
+test "compound stores do not evaluate receivers twice and ||= skips the RHS on a hit" {
+    let r = bp_analyze_example("def change\n n = 0\n get(n += 1).count *= 2\n 8 / (n - 1)\nend\ndef already_set\n n = 1\n n ||= 4 / 0\nend")
+    assert r.skipped.is_empty() && r.findings.len() == 1
+    assert r.findings[0].kind == "zero-divisor" && r.findings[0].line == 4
+}
+
+test "literal array shapes and hash keys preserve signed index witnesses" {
+    let r = bp_analyze_example("def build\n render json: { 'id' => %i[first last][2], value: %w[a b][-2] }\nend\ndef mutable\n a = %w[a b]\n a[2] = 'c'\n a[2]\nend")
+    assert r.skipped.is_empty() && r.findings.len() == 1
+    assert r.findings[0].method == "build" && r.findings[0].kind == "out-of-range-index" && r.findings[0].inputs[0] == 2
+}
+
+test "index updates evaluate keys once, invalidate array size and return the RHS" {
+    let r = bp_analyze_example("def change(a)\n n = 0\n a[n += 1] += 2\n 8 / (n - 1)\nend\ndef result(a)\n x = a[:key] = 0\n 7 / x\nend")
+    assert r.skipped.is_empty() && r.findings.len() == 2
+    assert r.findings[0].kind == "zero-divisor" && r.findings[0].line == 4 && r.findings[1].line == 8
+}
+
+test "parallel assignment snapshots before writing and never guesses a dynamic tuple" {
+    let r = bp_analyze_example("def swap\n a, b = 0, 2\n a, b = b, a\n 8 / a\n 8 / b\nend\ndef dynamic\n a, b = fetch_pair\n 8 / b\nend\ndef padded\n a, b = [2]\n return if b\nend")
+    assert r.skipped.is_empty() && r.findings.len() == 2
+    assert r.findings[0].kind == "zero-divisor" && r.findings[0].line == 5
+    assert r.findings[1].kind == "unreachable-guard" && r.findings[1].method == "padded"
+}
+
+test "parallel setters preserve tuple positions, unknown rest targets invalidate prior values" {
+    let r = bp_analyze_example("def split(obj)\n obj.first, n = [1, 0]\n 4 / n\nend\ndef tail(items)\n n = 0\n (*head, n) = *items\n 4 / n\nend")
+    assert r.skipped.is_empty() && r.issues.is_empty() && r.findings.len() == 1
+    assert r.findings[0].method == "split" && r.findings[0].kind == "zero-divisor"
+}
+
+test "a continued template and a conditional assignment preserve only reachable values" {
+    let r = bp_analyze_example("def format(x)\n x.nil? ? x = 1 : x\n return if x.nil?\n 'result: ' \\\n \"#{5 / 0}\"\nend")
+    assert r.skipped.is_empty() && r.findings.len() == 2
+    assert r.findings[0].kind == "unreachable-guard" && r.findings[1].line == 5
+}
+
+test "forwarded arguments preserve method boundaries, not a known arity or values" {
+    let r = bp_analyze_example("class C\n def_delegators :target, :<\n def proxy(...) = relay(...)\n def self.invoke(*)\n  f(*)\n  9 / 0\n end\n def fallback(key, **, &) = g(key, **, &)\n def -@ = self\nend")
+    assert r.methods == 4 && r.skipped.is_empty() && r.issues.is_empty()
+    assert r.findings.len() == 1 && r.findings[0].method == "self.invoke" && r.findings[0].kind == "zero-divisor"
+}
+
+test "case facts narrow singleton patterns but do not treat arbitrary case equality as equality" {
+    let r = bp_analyze_example("def decide(x)\n case x\n when nil, false then return\n else\n  return if x.nil?\n end\nend\ndef opaque(x)\n case x\n when Predicate then return\n else\n  return if x.nil?\n end\nend")
+    assert r.skipped.is_empty() && r.findings.len() == 1
+    assert r.findings[0].method == "decide" && r.findings[0].kind == "unreachable-guard" && r.findings[0].line == 5
+}
+
+test "a lambda body uses its own locals and is not executed at definition" {
+    let r = bp_analyze_example("def lazy\n n = 2\n f = ->(n) { n = 0; 9 / n }\n 8 / n\nend")
+    assert r.skipped.is_empty() && r.findings.len() == 1
+    assert r.findings[0].kind == "zero-divisor" && r.findings[0].line == 3
+}

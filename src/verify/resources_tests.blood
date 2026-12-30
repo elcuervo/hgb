@@ -25,16 +25,17 @@ test "a composite unique key excludes duplicates only with every column on the s
         BugNode { kind: "pair", args: [5, 3] }, BugNode { kind: "hash", args: [4, 6] },
         BugNode { kind: "call", name: "find_or_create_by!", args: [1, 7] },
     ] }
-    let indexes: Vec<BugIndex> = [BugIndex { table: "events", model: "Event", columns: ["code", "tenant"], line: 10 }]
+    let data = BugInput { base: ".", files: 1, single: true,
+        indexes: [BugIndex { table: "events", model: "Event", columns: ["code", "tenant"], line: 10 }] }
     let out: Vec<BugFinding> = []
-    resource_database(m, indexes, mut out)
+    resource_database(m, data, mut out)
     assert out.len() == 1 && out[0].kind == "unique-index"
     m.nodes[1].name = "Order"
-    resource_database(m, indexes, mut out)
+    resource_database(m, data, mut out)
     assert out[1].kind == "check-then-insert"
     m.nodes[1].name = "Event"
     m.nodes[7].args = [6]
-    resource_database(m, indexes, mut out)
+    resource_database(m, data, mut out)
     assert out[2].kind == "check-then-insert"
 }
 
@@ -50,4 +51,107 @@ test "read committed allows two matching inserts and a write from an old snapsho
         if insert { assert f.trace[3].ends_with("rows = 2") }
         else { assert f.trace[3].ends_with("version 0 over version 1") }
     }
+}
+
+test "direct read loses the open handle but passing it to a consumer has unknown ownership" {
+    let r = bp_analyze_example("def read(path)\n URI.open(path).read\nend\ndef transfer(path)\n consume(File.open(path))\nend\ndef scoped(path)\n File.open(path) { |f| f.read }\nend\ndef truncate(path)\n File.open(path, 'w').read\nend\ndef local(path)\n File.open(path).read\nend")
+    assert r.findings.len() == 4
+    assert r.findings[0].verdict == "COUNTEREXAMPLE" && r.findings[0].inputs[0] > 10240
+    assert r.findings[1].verdict == "REVIEW" && r.findings[1].method == "transfer"
+    assert r.findings[2].verdict == "REVIEW" && r.findings[2].method == "truncate"
+    assert r.findings[3].verdict == "COUNTEREXAMPLE" && r.findings[3].inputs[0] == 0
+}
+
+test "CSV returns a closable reader but consuming the reader drops ownership" {
+    let r = bp_analyze_example("def reader(path)\n io = URI.open(path)\n CSV.new(io, headers: true)\nend\ndef filter(path)\n CSV.new(URI.open(path), headers: true).select { |r| raise }\nend\ndef table(path)\n CSV.parse(File.open(path))\nend")
+    assert r.findings.len() == 3
+    assert r.findings[0].line == 2 && r.findings[0].verdict == "PROVED" && r.findings[0].detail.contains("caller")
+    assert r.findings[1].line == 6 && r.findings[1].verdict == "COUNTEREXAMPLE" && r.findings[1].inputs[0] > 10240
+    assert r.findings[2].verdict == "PROVED" && r.findings[2].trace[1].contains("ensure")
+}
+
+test "a header-only response skips row cleanup but not an enclosing ensure" {
+    let r = bp_analyze_example("def rows(path)\n io = URI.open(path)\n Rails.logger.tagged('rows') do\n CSV.parse(io, headers: true) { |r| io.close }\n end\nend\ndef clean(path)\n io = URI.open(path)\n CSV.parse(io) { |r| emit(r) }\nensure\n io&.close\nend")
+    assert r.findings.len() == 1 && r.findings[0].method == "rows"
+    assert r.findings[0].verdict == "COUNTEREXAMPLE" && r.findings[0].trace[1].contains("L4 ")
+}
+
+test "zero data rows skip row cleanup, not cleanup after each or a shadowed reader" {
+    let r = bp_analyze_example("def rows(path)\n io = URI.open(path)\n csv = CSV.new(io, headers: true)\n Enumerator.new do |y|\n csv.each { |row| io.close; y << row }\n end\nend\ndef nested(path)\n io = File.open(path)\n csv = CSV.new(io)\n Enumerator.new { |csv| csv.each { |row| emit(row) } }\nend\ndef cleanup(path)\n io = File.open(path)\n csv = CSV.new(io)\n Enumerator.new { |y| csv.each { |row| y << row }; io.close }\nend")
+    assert r.findings.len() == 3
+    assert r.findings[0].verdict == "COUNTEREXAMPLE" && r.findings[0].trace[2].contains("L5 ")
+    assert r.findings[1].verdict == "REVIEW" && r.findings[2].verdict == "REVIEW"
+}
+
+test "only the returned keyword batch Struct hands the CSV reader to the caller" {
+    let r = bp_analyze_example("def batches(path)\n io = URI.open(path)\n MaintenanceTasks::BatchCsvCollectionBuilder::BatchCsv.new(csv: CSV.new(io, headers: true), batch_size: SIZE)\nend\ndef discarded(path)\n io = URI.open(path)\n MaintenanceTasks::BatchCsvCollectionBuilder::BatchCsv.new(csv: CSV.new(io), batch_size: 1)\n nil\nend")
+    assert r.findings.len() == 2
+    assert r.findings[0].verdict == "PROVED" && r.findings[0].detail.contains(".csv.close")
+    assert r.findings[1].verdict == "REVIEW"
+}
+
+test "successful JSON count leaves the input open despite a rescue, but a different loader is opaque" {
+    let r = bp_analyze_example("def count(path)\n url = path\n io = URI.open(url, 'Accept' => 'application/json')\n Oj.load(io).count\nrescue IOError\n 0\nend\ndef other(path)\n io = File.open(path)\n Loader.load(io).count\nend\ndef opaque(path)\n url = Builder.compose(path)\n io = URI.open(url)\n Oj.load(io).count\nend")
+    assert r.findings.len() == 3
+    assert r.findings[0].verdict == "COUNTEREXAMPLE" && r.findings[0].inputs[0] == 2
+    assert r.findings[1].verdict == "REVIEW" && r.findings[2].verdict == "REVIEW"
+}
+
+test "URI encoding precedes acquisition; only a successful borrowed JSON count loses the reader" {
+    let r = bp_analyze_example("def encoded\n url = BASE + URI.encode(@query)\n io = URI.open(url, 'Accept' => 'application/json')\n Oj.load(io).count\nrescue OpenURI::HTTPError => e\n return 0 if e.io.status.first.to_i == 404\n raise e\nend\ndef other(q)\n url = BASE + Other.encode(q)\n io = URI.open(url)\n Oj.load(io).count\nend\ndef clean(q)\n url = BASE + URI.encode(q)\n io = URI.open(url)\n Oj.load(io).count\nensure\n io&.close\nend")
+    assert r.findings.len() == 2
+    let f = r.findings[0]
+    assert f.verdict == "PROVED" && f.proof_scope == "conditional-ownership"
+    assert f.trace[0].contains("L2 missing URI.encode") && f.trace[1].contains("L3 ")
+    assert f.trace[2].contains("without close or transfer")
+    assert r.findings[1].method == "other" && r.findings[1].verdict == "REVIEW"
+}
+
+test "S3 only closes files it reopens; a returned response or unrelated client can retain the request" {
+    let r = bp_analyze_example("def send_file(file)\n key = file[:name]\n client = Aws::S3::Client.new\n client.put_object key: key, body: File.open(file[:path]), bucket: Settings.bucket\n \"#{Settings.bucket}/#{key}\"\nend\ndef returned(path)\n client = Aws::S3::Client.new\n client.put_object(key: 'k', body: File.open(path), bucket: 'b')\nend\ndef other(path)\n client = Other::Client.new\n client.put_object(key: 'k', body: File.open(path), bucket: 'b')\n nil\nend\ndef options(path, opts)\n client = Aws::S3::Client.new\n client.put_object(key: 'k', body: File.open(path), bucket: 'b', **opts)\n nil\nend")
+    assert r.findings.len() == 4
+    let f = r.findings[0]
+    assert f.verdict == "COUNTEREXAMPLE" && f.inputs[0] == 0 && f.trace[1].contains("L4 put_object")
+    assert f.trace[2].contains("close_opened_files")
+    for i in 1..r.findings.len() { assert r.findings[i].verdict == "REVIEW" }
+}
+
+test "response body encoding binds the supplied stream copy, not another receiver or a rescued write" {
+    let r = bp_analyze_example("def save(response, dir, skip)\n if skip\n response.body.to_s\n else\n enc = response.body.encoding\n io = Tempfile.open('out', dir, encoding: enc)\n response.copy_to(io)\n io.close\n io\n end\nend\ndef different(response, other)\n enc = response.body.encoding\n io = Tempfile.open('out', encoding: enc)\n other.copy_to(io)\n io.close\nend\ndef handled(response)\n enc = response.body.encoding\n io = Tempfile.open('out', encoding: enc)\n response.copy_to(io)\n io.close\nrescue Errno::EFBIG\n io&.close\nend\ndef protected_copy(response)\n enc = response.body.encoding\n io = Tempfile.open('out', encoding: enc)\n response.copy_to(io)\nensure\n io&.close\nend")
+    assert r.findings.len() == 3
+    let f = r.findings[0]
+    assert f.verdict == "COUNTEREXAMPLE" && f.trace[1].contains("L7 copy_to") && f.trace[1].contains("Errno::EFBIG")
+    assert f.inputs[0] > 0 && f.inputs[1] == 0
+    assert r.findings[1].method == "different" && r.findings[1].verdict == "REVIEW"
+    assert r.findings[2].method == "handled" && r.findings[2].verdict == "REVIEW"
+}
+
+test "a failing later argument precedes dispatch, not a literal or an earlier argument" {
+    let r = bp_analyze_example("def later(path)\n send_data(body: File.open(path), bucket: Kernel.raise)\nend\ndef earlier(path)\n send_data(bucket: Kernel.raise, body: File.open(path))\nend\ndef literal(path)\n send_data(body: File.open(path), bucket: 'test')\nend\ndef getter(path)\n send_data(body: File.open(path), bucket: Config.bucket)\nend\ndef first(path)\n send_data(bucket: Config.bucket, body: File.open(path))\nend")
+    assert r.findings.len() == 4
+    assert r.findings[0].verdict == "COUNTEREXAMPLE" && r.findings[0].trace[1].contains("before the hash")
+    assert r.findings[1].method == "literal" && r.findings[1].verdict == "REVIEW"
+    assert r.findings[2].method == "getter" && r.findings[2].verdict == "REVIEW"
+    assert r.findings[3].method == "first" && r.findings[3].verdict == "REVIEW"
+}
+
+test "Tempfile source faults bypass close before tap returns and before a copied file is handed off" {
+    let r = bp_analyze_example("def cached(source)\n @file ||= Tempfile.new('out', binmode: true).tap do |f|\n f.write(source.read)\n f.close\n end\nend\ndef copied(source)\n dest = Tempfile.open('out')\n IO.copy_stream(source, dest)\n dest.close\n dest\nend\ndef protected_copy(source)\n dest = Tempfile.open('out')\n IO.copy_stream(source, dest)\nensure\n dest&.close\nend\ndef opaque(source)\n dest = Tempfile.open('out')\n source.copy_to(dest)\n dest.close\nend\ndef guarded(source)\n return if source.closed?\n dest = Tempfile.open('out')\n IO.copy_stream(source, dest)\n dest.close\nend")
+    assert r.findings.len() == 4
+    assert r.findings[0].verdict == "COUNTEREXAMPLE" && r.findings[0].trace[1].contains("L3 read raises")
+    assert r.findings[1].verdict == "COUNTEREXAMPLE" && r.findings[1].trace[1].contains("L9 copy_stream raises")
+    assert r.findings[2].method == "opaque" && r.findings[2].verdict == "REVIEW"
+    assert r.findings[3].method == "guarded" && r.findings[3].verdict == "REVIEW"
+}
+
+test "an opaque source allows a destination write fault but not an invented read error" {
+    let r = bp_analyze_example("def cached\n @file ||= Tempfile.new('out', binmode: true).tap do |f|\n f.write(input.read)\n f.close\n end\nend\ndef protected_write\n Tempfile.new('out').tap do |f|\n begin\n f.write(input.read)\n ensure\n f.close\n end\n end\nend")
+    assert r.findings.len() == 1 && r.findings[0].method == "cached"
+    assert r.findings[0].verdict == "COUNTEREXAMPLE" && r.findings[0].trace[1].contains("L3 write raises Errno::ENOSPC")
+}
+
+test "unknown CSV consumers, extra aliases and nonliteral options remain reviews" {
+    let r = bp_analyze_example("def wrapped(path)\n io = URI.open(path)\n Batch.new(csv: CSV.new(io, headers: true))\nend\ndef shared(path)\n io = File.open(path)\n retain(io)\n CSV.parse(io) { |r| emit(r) }\nend\ndef options(path, opts)\n CSV.new(File.open(path), **opts)\nend")
+    assert r.findings.len() == 3
+    for f in r.findings { assert f.kind == "resource-lifetime" && f.verdict == "REVIEW" }
 }

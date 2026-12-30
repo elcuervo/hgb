@@ -1,0 +1,150 @@
+namespace hgb
+
+// Keep the possible targets, not the application's literal keys. Duplicate
+// keys, splats and reopened constants cannot establish a unique mapping.
+priv fn lease_table(p: BugSyntax, first: u64, end: u64) -> str {
+    if first + 4 >= end || p.words[first] != "{" || bp_next(p, first) + 2 != end ||
+        p.words[end - 2] != "." || p.words[end - 1] != "freeze" { return "" }
+    let stop = p.close[first]
+    let i = bp_start(p, first + 1, stop)
+    let keys: Vec<str> = []
+    let targets = ""
+    while i < stop {
+        if i + 2 >= stop || p.tokens[i].kind != .String || p.words[i + 1] != "=>" { return "" }
+        let t = p.tokens[i]
+        if t.end < t.start + 2 || !(p.source.byte(t.start) is '\'' | '"') { return "" }
+        let key = p.source[t.start + 1..t.end - 1]
+        if key.contains("\\") || keys.contains(key) { return "" }
+        keys.push(key.clone())
+        let j = i + 2
+        while j < stop && p.words[j] != "," && !bp_separator(p, j) { j += 1 }
+        let name = bp_constant(p, i + 2, j)
+        if name.is_empty() || p.words[i + 2] == "::" { return "" }
+        if !targets.is_empty() { targets.push(",") }
+        targets.push(name)
+        if j == stop || bp_separator(p, j) {
+            if bp_start(p, j, stop) != stop { return "" }
+            break
+        }
+        i = bp_start(p, j + 1, stop)
+    }
+    move targets
+}
+
+priv fn site_dispatches(p: BugSyntax, file: str, scope: str, i: u64, stop: u64, mut links: Vec<BugMapping>) {
+    if i + 2 >= stop || p.tokens[i].kind != .Constant || p.words[i + 1] != "=" { return }
+    let target = lease_table(p, i + 2, stop)
+    links.push(BugMapping { name: "${scope}::${p.words[i]}", target: move target, file: file.clone(), line: p.tokens[i].line })
+}
+
+priv fn lease_local(n: BugNode) -> bool { n.kind == "call" && n.args.len() == 1 && n.args[0] == 0 }
+
+// A timing wrapper must forward its block, not recover from a miss or
+// return a replacement value. The external timer contract is explicit.
+priv fn lease_forward(m: BugMethod) -> bool {
+    let call = m.nodes[col_expr(m, m.root)]
+    if m.params.is_empty() || call.kind != "call" || call.args.len() < 2 || m.nodes[call.args[0]].kind != "const" { return false }
+    let pass = m.nodes[call.args[call.args.len() - 1]]
+    pass.kind == "blockarg" && col_element(m, pass.args[0], m.params[m.params.len() - 1])
+}
+
+priv struct LeaseDispatch { table: u64, error: str, line: u64, key: str }
+
+priv fn lease_dispatch(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, work: u64) -> Option<LeaseDispatch> {
+    let m = methods[owner]
+    if m.params.len() != 1 || m.signature.positional != 1 || m.nodes[work].kind != "call" { return .None }
+    let id = work
+    let block = col_block(m, work)
+    if block != 0 {
+        let wrapper = g.targets[owner][work]
+        if wrapper == methods.len() || !lease_forward(methods[wrapper]) || !m.nodes[block].name.is_empty() { return .None }
+        id = col_expr(m, bug_arg(m, block, 0))
+    }
+    let invoke = m.nodes[id]
+    if invoke.kind != "call" || invoke.name != "call" || invoke.args.len() != 2 { return .None }
+    let arg = invoke.args[1]
+    if !col_element(m, arg, m.params[0]) && !(m.nodes[arg].kind == "hash" && m.nodes[arg].args.len() == 1 &&
+        col_element(m, resource_key(m, arg, m.params[0]), m.params[0])) { return .None }
+    let via = invoke.args[0]
+    let send = m.nodes[via]
+    let resolver = g.targets[owner][via]
+    if resolver == methods.len() || send.kind != "call" || send.args.len() != 2 || send.args[0] != 0 { return .None }
+    let key = m.nodes[send.args[1]]
+    if key.kind != "call" || key.args.len() != 1 || !col_element(m, key.args[0], m.params[0]) { return .None }
+    let helper = methods[resolver]
+    let fallback = helper.nodes[col_expr(helper, helper.root)]
+    if helper.params.len() != 1 || helper.signature.positional != 1 || fallback.kind != "or" { return .None }
+    let lookup = helper.nodes[fallback.args[0]]
+    if lookup.kind != "call" || lookup.name != "[]" || lookup.args.len() != 2 || !col_element(helper, lookup.args[1], helper.params[0]) { return .None }
+    let table = helper.nodes[lookup.args[0]]
+    let miss = helper.nodes[fallback.args[1]]
+    if table.kind != "const" || miss.kind != "call" || miss.name != "raise" || miss.args.len() < 2 || miss.args[0] != 0 { return .None }
+    let error = helper.nodes[miss.args[1]]
+    let klass = if error.kind == "call" && error.name == "new" { error.args[0] } else { miss.args[1] }
+    if helper.nodes[klass].kind != "const" { return .None }
+    let .Some(index) = bug_unique(g.links.dispatches, "${m.scope}::${table.name}") else { return .None }
+    .Some(LeaseDispatch { table: index, error: helper.nodes[klass].name.clone(), line: lookup.line, key: "${m.params[0]}.${key.name}" })
+}
+
+priv fn lease_result_guard(m: BugMethod, id: u64, name: str) -> bool {
+    let n = m.nodes[id]
+    if n.kind == "and" {
+        let first = m.nodes[n.args[0]]
+        if first.kind != "call" || first.name != "respond_to?" || first.args.len() != 2 || !col_element(m, first.args[0], name) ||
+            m.nodes[first.args[1]].kind != "sym" || m.nodes[first.args[1]].name != "failure?" { return false }
+        return lease_result_guard(m, n.args[1], name)
+    }
+    n.kind == "call" && n.name == "failure?" && n.args.len() == 1 && col_element(m, n.args[0], name)
+}
+
+priv fn lease_outcome(methods: Vec<BugMethod>, g: SummaryGraph, site: WriteSite, mut f: BugFinding) {
+    let owner = g.index.lookup("${site.scope}\0${site.method}") ?? methods.len()
+    if owner == methods.len() { return }
+    let m = methods[owner]
+    let body = m.nodes[m.root]
+    if body.kind != "seq" || body.args.is_empty() || m.file != site.file { return }
+    let block = body.args[body.args.len() - 1]
+    let seq = m.nodes[bug_arg(m, block, 0)]
+    if seq.kind != "seq" || seq.args.len() != 2 || site.settlement >= m.nodes.len() { return }
+    let store = m.nodes[seq.args[0]]
+    let work = if store.kind == "set" { store.args[0] } else { seq.args[0] }
+    let .Some(dispatch) = lease_dispatch(methods, g, owner, work) else { return }
+    let table = g.links.dispatches[dispatch.table]
+    let clause = bug_arg(m, block, 1)
+    if m.nodes[clause].name == dispatch.error && col_expr(m, bug_arg(m, clause, 0)) == site.settlement {
+        f.verdict = "PROVED"
+        f.proof_scope = "fixed-dispatch-key"
+        f.detail = "${site.field}: For a fixed ${dispatch.key}, a dispatch miss raising ${dispatch.error} cannot race a successful dispatch."
+        f.trace = ["${table.file}:L${table.line} frozen ${table.name}",
+            "L${dispatch.line} both lookups hit the same target or both miss",
+            "L${site.line} a miss reaches this rescue, but prevents completion at L${site.success} on both attempts"]
+        f.evidence = "Only the lookup's own raise is covered. Assumes the same stable key, ordinary Hash lookup, no rebinding and a wrapper that runs the block and propagates its outcome. Other sources of ${dispatch.error} and handler failures are not excluded."
+        return
+    }
+    let result = m.nodes[seq.args[1]]
+    if store.kind != "set" || result.kind != "if" || !lease_result_guard(m, result.args[0], store.name) ||
+        m.nodes[col_expr(m, result.args[2])].line != site.success { return }
+    let split = m.nodes[col_expr(m, result.args[1])]
+    if split.kind != "if" { return }
+    let read = m.nodes[split.args[0]]
+    if read.kind != "call" || read.name != "[]" || read.args.len() != 2 || !col_element(m, read.args[0], store.name) || m.nodes[read.args[1]].kind != "sym" { return }
+    let missing = bug_arg(m, split.args[1], 0) == site.settlement
+    if !missing && bug_arg(m, split.args[2], 0) != site.settlement { return }
+    let prefix = if (try std.text.rsplit_once(m.scope, "::")) is .Ok(parts) { "${parts.before}::" } else { "" }
+    for target in std.text.split(table.target, ",") {
+        let handler = g.index.lookup("$prefix$target\0call") ?? methods.len()
+        if handler == methods.len() { continue }
+        let .Some(rows) = lease_rows(methods, g, handler, m.params[0], m.nodes[read.args[1]].name, missing) else { continue }
+        lease_replay(site, rows, missing, mut f)
+        if f.verdict == "COUNTEREXAMPLE" { return }
+    }
+}
+
+priv fn lease_outcomes(methods: Vec<BugMethod>, g: SummaryGraph, writes: Vec<WriteSite>, mut out: Vec<BugFinding>) {
+    for site in writes {
+        let f = BugFinding { file: site.file.clone(), scope: site.scope.clone(), method: site.method.clone(), line: site.line,
+            column: 1, kind: "write-lease", detail: "${site.field}: ${site.review}" }
+        lease_outcome(methods, g, site, mut f)
+        out.push(move f)
+    }
+}

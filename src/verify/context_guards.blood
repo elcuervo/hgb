@@ -1,0 +1,133 @@
+namespace hgb
+
+// A module that copies Interactor shares the Context contract, unless
+// the project declares an overriding method or another context reader.
+priv fn context_provider(links: BugLinks, scope: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for link in links.includes {
+        if link.name != scope { continue }
+        let .Some(i) = bug_unique(links.copies, link.target) else { continue }
+        if found.is_some() { return .None }
+        found = .Some(i)
+    }
+    found
+}
+
+priv fn context_call(m: BugMethod, id: u64) -> bool {
+    let call = m.nodes[id]
+    if call.kind != "call" || !call.name.ends_with("!") { return false }
+    let recv = m.nodes[call.args[0]]
+    recv.kind == "call" && recv.name == "context" && recv.args.len() == 1 && recv.args[0] == 0
+}
+
+// Follow row = find_by; data = helper(row); context.exit! if data.nil?.
+// Both locals must still denote the tested values on the continuing edge.
+priv fn context_excludes_miss(data: BugInput, m: BugMethod, source: u64, send: u64, mut f: BugFinding) -> bool {
+    if m.nodes[source].name != "find_by" || m.method.starts_with("self.") { return false }
+    let recv = m.nodes[bug_arg(m, send, 0)]
+    let body = m.nodes[m.root]
+    if recv.kind != "read" || body.kind != "seq" || body.args.len() < 4 { return false }
+    let .Some(provider) = context_provider(data.links, m.scope) else { return false }
+    let copy = data.links.copies[provider]
+    for i in 2..body.args.len() {
+        let store = m.nodes[body.args[i - 2]]
+        if store.kind != "set" || store.name != recv.name || store.args[0] != source { continue }
+        let value = m.nodes[body.args[i - 1]]
+        let branch = m.nodes[body.args[i]]
+        if value.kind != "set" || value.name == store.name || branch.kind != "if" || branch.args[2] != 0 || body.args[i] >= send { return false }
+        let helper = m.nodes[value.args[0]]
+        let check = m.nodes[branch.args[0]]
+        if helper.kind != "call" || helper.args.len() != 2 || helper.args[0] != 0 || !col_element(m, helper.args[1], recv.name) ||
+            check.kind != "call" || check.name != "nil?" || check.args.len() != 1 || !col_element(m, check.args[0], value.name) { return false }
+        let exit = summary_single(m, branch.args[1])
+        if !context_call(m, exit) || m.nodes[exit].args.len() != 1 { return false }
+        let name = "${copy.name}::Context#${m.nodes[exit].name}"
+        let .Some(at) = bug_unique(data.links.contexts, name) else { return false }
+        let contract = data.links.contexts[at]
+        let target = data.methods.len()
+        for j in 0..data.methods.len() {
+            let candidate = data.methods[j]
+            if candidate.scope != m.scope { continue }
+            if candidate.method == "context" { return false }
+            if candidate.method != helper.name { continue }
+            if target != data.methods.len() { return false }
+            target = j
+        }
+        if target == data.methods.len() { return false }
+        let method = data.methods[target]
+        if method.signature.positional != 1 || method.params.len() != 1 || method.nodes[method.root].kind != "seq" { return false }
+        let guard = method.nodes[bug_arg(method, method.root, 0)]
+        if guard.kind != "if" || guard.args[2] != 0 { return false }
+        let pred = method.nodes[guard.args[0]]
+        let ret = method.nodes[summary_single(method, guard.args[1])]
+        if pred.kind != "call" || !(pred.name is "blank?" | "nil?") || pred.args.len() != 1 ||
+            !col_element(method, pred.args[0], method.params[0]) || ret.kind != "return" || !ret.args.is_empty() { return false }
+        f.verdict = "PROVED"
+        f.detail = "A missing ${store.name} makes ${helper.name} return nil. ${m.nodes[exit].name} then exits before .${m.nodes[send].name}."
+        f.trace.push("L${m.nodes[source].line} ${store.name} = nil on a miss")
+        f.trace.push("${summary_location(method, guard.args[0])} nil.${pred.name} is true → ${value.name} = nil")
+        f.trace.push("L${check.line} $name raises ${contract.target} at ${contract.file}:L${contract.line}")
+        f.evidence = "${copy.file}:L${copy.line} copies Interactor. Assumes its context binding, ordinary Rails predicates and raise, no method overrides or reflective local writes."
+        return true
+    }
+    false
+}
+
+// A failing hook must leave through the same context, not just call a
+// method whose name happens to end in '!'. Reject local rescue or returns.
+priv fn context_aborts(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, exit: u64) -> bool {
+    let m = methods[owner]
+    let call = m.nodes[exit]
+    if context_call(m, exit) { return call.name == "fail!" && col_block(m, exit) == 0 }
+    let target = g.targets[owner][exit]
+    if target == methods.len() || call.kind != "call" || call.args[0] != 0 { return false }
+    let helper = methods[target]
+    let body = helper.nodes[helper.root]
+    if body.kind != "seq" || body.args.is_empty() || helper.signature.positional != call.args.len() - 1 { return false }
+    let tail = body.args[body.args.len() - 1]
+    if !context_call(helper, tail) || helper.nodes[tail].name != "fail!" { return false }
+    for n in helper.nodes { if n.kind is "return" | "begin" | "unknown" | "block" { return false } }
+    true
+}
+
+// Prove a cache hit only inside the hooked invocation. Direct calls to
+// helpers without the before hook are deliberately outside this contract.
+priv fn context_cache_guard(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, via: u64, target: u64, cached: u64) -> u64 {
+    let getter = methods[target]
+    let caller = methods[owner]
+    if getter.method.starts_with("self.") || summary_single(getter, getter.root) != cached ||
+        bug_arg(caller, via, 0) != 0 || caller.nodes[via].args.len() != 1 { return 0 }
+    let query = getter.nodes[bug_arg(getter, bug_arg(getter, cached, 1), 0)]
+    if query.kind != "call" || query.name != "find_by" || col_block(getter, bug_arg(getter, bug_arg(getter, cached, 1), 0)) != 0 { return 0 }
+    let scope = getter.scope
+    let .Some(index) = bug_unique(g.links.hooks, scope) else { return 0 }
+    let .Some(provider) = context_provider(g.links, scope) else { return 0 }
+    if g.index.contains("$scope\0context") || schema_resolve(g.links.contexts, "${g.links.copies[provider].name}::Context#fail!").is_some() { return 0 }
+    let hook = g.links.hooks[index]
+    let validator = g.index.lookup("$scope\0${hook.target}") ?? methods.len()
+    let entry = g.index.lookup("$scope\0call") ?? methods.len()
+    if validator == methods.len() || entry == methods.len() { return 0 }
+    let check = methods[validator]
+    if !check.params.is_empty() || check.nodes[check.root].kind != "seq" { return 0 }
+    let first = bug_arg(check, check.root, 0)
+    let guard = check.nodes[first]
+    if guard.kind != "if" || guard.args[1] != 0 || g.targets[validator][guard.args[0]] != target ||
+        check.nodes[guard.args[0]].args.len() != 1 || bug_arg(check, guard.args[0], 0) != 0 ||
+        !context_aborts(methods, g, validator, summary_single(check, guard.args[2])) { return 0 }
+    let covered = owner == entry || (owner == validator && via > first)
+    let slot = getter.nodes[bug_arg(getter, cached, 0)].name
+    for i in 0..methods.len() {
+        let m = methods[i]
+        if m.scope != scope || m.method.starts_with("self.") { continue }
+        for id in 1..m.nodes.len() {
+            let n = m.nodes[id]
+            if n.kind == "iset" && n.name == slot && !(i == target && id == bug_arg(getter, cached, 1)) { return 0 }
+            if n.kind == "unknown" || (n.kind == "call" && (n.name is "instance_variable_set" | "remove_instance_variable" | "eval")) { return 0 }
+            if g.targets[i][id] == owner && owner != validator && owner != entry {
+                if !(i == entry || (i == validator && id > first)) { return 0 }
+                covered = true
+            }
+        }
+    }
+    if covered { index + 1 } else { 0 }
+}

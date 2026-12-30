@@ -1,0 +1,44 @@
+namespace hgb
+
+test "a lookup miss can raise locally without escaping every resolved caller" {
+    let lookup = "def pattern\n routes = registry.routes\n key = routes.recognize(path)\n found = routes.entries.detect { |item| item.name == key }\n found.path\nend\n"
+    for handler in ["StandardError\n :unknown", "NoMethodError\n false", "ArgumentError\n :unknown", "StandardError\n raise", "StandardError\n :unknown\nensure\n cleanup"] {
+        let r = bp_analyze_example("${lookup}def display\n cached || pattern\nrescue $handler\nend")
+        assert r.findings.len() == 1
+        let f = r.findings[0]
+        if handler == "StandardError\n :unknown" || handler == "NoMethodError\n false" {
+            assert f.verdict == "PROVED" && f.proof_scope == "rescued-callers" && f.trace[2].contains("fallback")
+        } else { assert f.verdict == "REVIEW" && f.trace.len() == 2 }
+    }
+    let bypass = bp_analyze_example("${lookup}def display\n pattern\nrescue StandardError\n :unknown\nend\ndef direct = pattern")
+    assert bypass.findings[0].verdict == "REVIEW" && bypass.findings[0].trace.len() == 2
+}
+
+test "the same nil field must prevent the immediately preceding stage from returning normally" {
+    for expr in ["file[:type]", "file&.[](:type)", "file && file[:type]", "other[:type]", "file[:type] rescue nil"] {
+        let r = bp_analyze_example("Task = Interactor.dup\nclass Upload\n include Task::Organizer\n organize Check, Read\n class Check\n include Task\n def call\n context.skip! if context.url || context.path\n file = context.file\n bad = TYPES.values.exclude?($expr)\n end\n end\n class Read\n include Task\n def call = input\n def input = context.url || context.path || stream.read\n def stream\n return nil if context.file.nil?\n context.file[:stream]\n end\n end\nend")
+        assert r.findings.len() == 1 && r.findings[0].method == "input"
+        let f = r.findings[0]
+        if expr == "file[:type]" {
+            assert f.verdict == "PROVED" && f.proof_scope == "organizer" && f.evidence.contains("inner key")
+        } else { assert f.verdict == "REVIEW" }
+    }
+}
+
+test "one protected use cannot upgrade an unresolved cache group in either order" {
+    let getter = "def member\n @member ||= case params[:mode]\n when :on then fetch_user\n else nil\n end\nend\n"
+    let guarded = "def verified? = member.active? && params[:mode] == :on\ndef issue\n return true if member && verified?\nend\n"
+    let other = "def maybe\n return if skipped?\n member.name\nend\n"
+    for methods in ["$guarded$other", "$other$guarded"] {
+        let r = bp_analyze_example("$getter$methods")
+        assert r.findings.len() == 1 && r.findings[0].verdict == "REVIEW" && r.findings[0].proof_scope.is_empty()
+    }
+}
+
+test "keyword contracts preserve literal booleans separately from numeric and evaluated defaults" {
+    let data = BugInput { base: "test.rb", files: 1, single: true }
+    bug_project_source("def notify(e, message: e.message, stop: true, permanent: false, retries: 1, other: default(true), &block)\n yield if stop\nend", "test.rb", mut data)
+    let m = data.methods[0]
+    assert m.signature.true_keywords == ["stop"] && m.signature.false_keywords == ["permanent"]
+    assert m.defaults.len() == 1 && m.defaults[0].name == "retries" && m.defaults[0].value == 1
+}

@@ -1,0 +1,184 @@
+namespace hgb
+
+priv fn schema_method(data: BugInput, scope: str, name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..data.methods.len() {
+        if data.methods[i].scope != scope || data.methods[i].method != name { continue }
+        if found.is_some() { return .None }
+        found = .Some(i)
+    }
+    found
+}
+
+// The selection and the delete must start from the same owner's detail
+// association. Keep scope semantics (ordering and membership) external.
+priv fn schema_detail(m: BugMethod, id: u64, owner: str) -> str {
+    let at = id
+    while at != 0 {
+        let n = m.nodes[at]
+        if n.kind != "call" || n.args.len() != 1 || !site_field(n.name) || n.name == "lock" { return "" }
+        if col_element(m, n.args[0], owner) { return n.name.clone() }
+        at = n.args[0]
+    }
+    ""
+}
+
+// Only the result of a bare yield, or of a Rails transaction ending in
+// that yield, reaches the caller. A setup statement must not divert control.
+priv fn schema_returns_yield(m: BugMethod) -> bool {
+    let id = col_expr(m, m.root)
+    let call = m.nodes[id]
+    if call.kind != "call" || m.signature.positional != m.params.len() { return false }
+    if call.name == "transaction" {
+        let block = resource_block(m, id)
+        if call.args.len() != 2 || block == 0 || !m.nodes[block].name.is_empty() { return false }
+        let recv = m.nodes[call.args[0]]
+        if recv.kind != "const" || recv.name != "ActiveRecord::Base" { return false }
+        id = col_expr(m, bug_arg(m, block, 0))
+        let body = m.nodes[id]
+        if body.kind == "seq" && body.args.len() == 2 {
+            let setup = m.nodes[body.args[0]]
+            if setup.kind != "call" || setup.name != "execute" || setup.args.len() != 2 ||
+                !(m.nodes[setup.args[1]].kind is "str" | "dstr") { return false }
+            let conn = m.nodes[setup.args[0]]
+            if conn.kind != "call" || conn.name != "connection" || conn.args.len() != 1 ||
+                !resource_same(m, conn.args[0], call.args[0]) { return false }
+            for i in (setup.args[0] + 1)..setup.args[1] {
+                let n = m.nodes[i]
+                if n.kind is "str" | "read" | "int" | "seq" { continue }
+                if n.kind != "call" || !(n.name is "to_s" | "*") { return false }
+            }
+            id = col_expr(m, body.args[1])
+        }
+    }
+    let result = m.nodes[id]
+    result.kind == "call" && result.name == "<yield>" && result.args.len() == 1
+}
+
+priv fn schema_forwarder(m: BugMethod, mut forwarders: Vec<BugMapping>) {
+    if !m.method.starts_with("self.") || m.scope.is_empty() { return }
+    // Retain non-matches so a second definition invalidates the summary.
+    let target = if schema_returns_yield(m) { "${m.params.len()}" } else { "" }
+    forwarders.push(BugMapping { name: "${m.scope}.${m.method[5..m.method.len()]}", target: move target, file: m.file.clone(), line: m.line })
+}
+
+priv fn schema_wrapped_pluck(m: BugMethod, id: u64) -> u64 {
+    let call = m.nodes[id]
+    let block = resource_block(m, id)
+    if block == 0 || call.kind != "call" || call.args.len() < 2 || m.nodes[call.args[0]].kind != "const" ||
+        !m.nodes[block].name.is_empty() { return 0 }
+    let inner = col_expr(m, bug_arg(m, block, 0))
+    if m.nodes[inner].kind == "call" && m.nodes[inner].name == "pluck" { inner } else { 0 }
+}
+
+priv fn schema_forwarder_files(data: BugInput, mut files: Map<str, bool>) {
+    for m in data.methods {
+        if m.params.len() != 1 { continue }
+        let id = col_expr(m, m.root)
+        if schema_wrapped_pluck(m, id) == 0 { continue }
+        let file = bug_library_file(m.nodes[m.nodes[id].args[0]].name)
+        if !file.is_empty() { files.insert(move file, true) }
+    }
+}
+
+// A materialized group key can outlive every detail row. Check the pluck
+// columns against both the block binding and the later lookup attributes.
+priv fn schema_selected(m: BugMethod, caller: BugMethod, keys: BugNode, names: str, detail: str, links: BugLinks) -> u64 {
+    let id = col_expr(m, m.root)
+    if resource_block(m, id) != 0 {
+        let call = m.nodes[id]
+        id = schema_wrapped_pluck(m, id)
+        if id == 0 { return 0 }
+        let receiver = m.nodes[call.args[0]].name
+        if !bug_local_constant(links.constants, m.scope, receiver).is_empty() { return 0 }
+        let .Some(i) = bug_unique(links.forwarders, "$receiver.${call.name}") else { return 0 }
+        if links.forwarders[i].target != "${call.args.len() - 2}" { return 0 }
+        // Evaluating a wrapper argument must not rebind the selected owner.
+        for j in 1..(call.args.len() - 1) {
+            let arg = m.nodes[call.args[j]]
+            if arg.kind is "int" | "str" | "sym" | "read" | "const" { continue }
+            if arg.kind != "call" || arg.args.len() != 1 || m.nodes[arg.args[0]].kind != "int" { return 0 }
+        }
+    }
+    let select = m.nodes[id]
+    if select.kind != "call" || select.name != "pluck" || select.args.len() != keys.args.len() + 1 { return 0 }
+    let base = select.args[0]
+    if m.nodes[base].kind == "call" && m.nodes[base].name == "having" { base = m.nodes[base].args[0] }
+    let group = m.nodes[base]
+    if group.kind != "call" || group.name != "group" || group.args.len() != select.args.len() || m.params.len() != 1 ||
+        schema_detail(m, group.args[0], m.params[0]) != detail { return 0 }
+    let fields = std.text.split(names, ",")
+    if fields.len() != keys.args.len() { return 0 }
+    for i in 0..fields.len() {
+        let key = m.nodes[select.args[i + 1]]
+        let pair = keys.args[i]
+        if key.kind != "sym" || !resource_same(m, group.args[i + 1], select.args[i + 1]) ||
+            key.name != fields[i] || caller.nodes[bug_arg(caller, pair, 0)].name != fields[i] ||
+            !col_element(caller, bug_arg(caller, pair, 1), fields[i]) { return 0 }
+    }
+    select.line
+}
+
+// Reuse the two-miss witness only when both DELETEs can run before either
+// lookup without locking a row. In particular, don't cross a count guard.
+priv fn schema_empty_delete(m: BugMethod, data: BugInput, tx: u64, delete: u64, read: u64, mut f: BugFinding) -> bool {
+    let op = m.nodes[delete]
+    let insert = m.nodes[read]
+    let body = m.nodes[bug_arg(m, resource_block(m, tx), 0)]
+    if op.name != "delete_all" || op.args.len() != 1 || !(insert.name is "find_or_create_by" | "find_or_create_by!") ||
+        insert.args.len() != 2 || m.nodes[tx].args.len() != 2 || body.kind != "seq" || body.args.len() != 4 { return false }
+    let base = m.nodes[body.args[0]]
+    let count = m.nodes[body.args[1]]
+    let row = m.nodes[body.args[2]]
+    let update = m.nodes[body.args[3]]
+    if base.kind != "set" || count.kind != "set" || count.args[0] != delete || row.kind != "set" || row.args[0] != read ||
+        update.kind != "call" || update.args.len() != 2 || !col_element(m, update.args[0], row.name) || !col_element(m, update.args[1], count.name) { return false }
+    let offset = m.nodes[op.args[0]]
+    let filter = m.nodes[base.args[0]]
+    if offset.kind != "call" || offset.name != "offset" || offset.args.len() != 2 || !col_element(m, offset.args[0], base.name) ||
+        (m.nodes[offset.args[1]].kind != "const" && (bug_integer(m, offset.args[1]) ?? -1) < 0) ||
+        filter.kind != "call" || filter.name != "where" || filter.args.len() != 2 || !resource_same(m, filter.args[1], insert.args[1]) { return false }
+    let association = m.nodes[insert.args[0]]
+    if association.kind != "call" || association.args.len() != 1 || m.nodes[association.args[0]].kind != "read" { return false }
+    let detail = schema_detail(m, filter.args[0], m.nodes[association.args[0]].name)
+    if detail.is_empty() || detail == association.name { return false }
+    let .Some(link) = schema_association(data, association.name, "") else { return false }
+    let .Some(helper) = schema_method(data, data.associations[link].target, update.name) else { return false }
+    let writer = data.methods[helper]
+    let save = writer.nodes[col_expr(writer, writer.root)]
+    if writer.params.len() != 1 || save.kind != "call" || save.name != "update_columns" || save.args.len() != 2 || save.args[0] != 0 { return false }
+    let attrs = writer.nodes[save.args[1]]
+    if attrs.kind != "hash" || attrs.args.len() != 1 { return false }
+    let field = writer.nodes[bug_arg(writer, attrs.args[0], 0)]
+    if field.kind != "sym" { return false }
+    let adds_count = false
+    for n in writer.nodes {
+        if n.kind is "none" | "self" | "set" | "read" | "seq" | "hash" | "sym" | "pair" { continue }
+        if n.kind != "call" { return false }
+        if n.name == "+" && n.args.len() == 2 && col_element(writer, n.args[1], writer.params[0]) { adds_count = true }
+        else if n.name != field.name && n.name != "${field.name}=" && n.name != "update_columns" { return false }
+    }
+    if !adds_count { return false }
+    let root = m.nodes[m.root]
+    if root.kind != "seq" || root.args.is_empty() { return false }
+    let last = root.args[root.args.len() - 1]
+    let each = m.nodes[last]
+    let block = m.nodes[resource_block(m, last)]
+    if each.kind != "call" || !(each.name is "map" | "each") || each.args.len() != 2 || block.kind != "block" || col_expr(m, block.args[0]) != tx { return false }
+    let select = m.nodes[each.args[0]]
+    if select.kind != "call" || select.args.len() != 2 || select.args[0] != 0 || !resource_same(m, select.args[1], association.args[0]) { return false }
+    let .Some(source) = schema_method(data, m.scope, select.name) else { return false }
+    let query = data.methods[source]
+    let keys = m.nodes[insert.args[1]]
+    let line = schema_selected(query, m, keys, block.name, detail, data.links)
+    if line == 0 { return false }
+    let trace = std.mem.replace(mut f.trace, [])
+    f.trace.push("${query.file}:$line both pluck the same group before either L${m.nodes[tx].line} transaction starts")
+    f.trace.push("An independent commit removes the matching detail rows, leaving the owner, group identity and absent lookup row unchanged")
+    f.trace.push("L${op.line} each offset delete sees zero rows, takes no row lock and falls through to L${insert.line}")
+    for step in move trace { f.trace.push(move step) }
+    f.trace.push("${writer.file}:${save.line} ${update.name}(0) runs on each worker’s own inserted row before its commit")
+    f.detail = "A preselected key can survive an empty delete. Two READ COMMITTED workers can then insert matching rows. Overlapping nonempty deletes can instead serialize the lookups."
+    f.evidence.push(" Assumes a materialized group, the intervening removal leaves the filtered $detail scope empty, a nonnegative offset and a numeric ${field.name} on each new row.")
+    true
+}
