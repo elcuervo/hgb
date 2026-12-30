@@ -201,6 +201,43 @@ Dir.mktmpdir do |dir|
     puts(false && (1 / 0), true || (1 / 0))
   RUBY
 
+  compare.call <<~'RUBY'
+    class Base
+      def cost
+        10
+      end
+    end
+    class Small < Base; end
+    class Large < Base
+      def cost
+        super() + 2
+      end
+    end
+    class Free
+      def cost
+        0
+      end
+      def self.cost
+        5
+      end
+    end
+    def quote(item)
+      item.cost
+    end
+    items = [Base.new, Small.new, Large.new, Free.new, Free]
+    items.each do |item|
+      puts quote(item)
+    end
+    class Base
+      def cost
+        20
+      end
+    end
+    items.each do |item|
+      puts quote(item)
+    end
+  RUBY
+
   # Revisit the same call sites as the method tables change. In particular,
   # a miss for initialize or for method_defined? must not outlive a definition.
   compare.call <<~'RUBY'

@@ -47,6 +47,33 @@ test "optional arguments bind before trailing required arguments" {
     }
 }
 
+test "a polymorphic site retains hits and misses until the method table changes" {
+    let vm = RubyVm { features: Features { cwd: "." } }
+    let at = Token { kind: .Name, start: 0, end: 4, line: 1, column: 1 }
+    for name in ["A", "B", "C", "D", "E"] {
+        vm.spaces.push(RubySpace { name: name.clone(), is_class: true, outer: 0 })
+    }
+    ruby_install_method(mut vm, "0#rate", 10)
+    ruby_install_method(mut vm, "1#rate", 20)
+    ruby_install_method(mut vm, "2#rate", 30)
+    ruby_install_method(mut vm, "4#rate", 50)
+    for owner in 0..4 { let _ = ruby_dispatch(mut vm, owner, false, "rate", at) }
+    for owner in 0..4 {
+        let (target, fill) = ruby_resolve(vm, owner, false, "rate", at)
+        assert fill is .None
+        assert target.method == ruby_lookup(vm, owner, false, "rate")
+    }
+    assert ruby_dispatch(mut vm, 4, false, "rate", at).method == .Some(50)
+    assert ruby_dispatch(mut vm, 3, false, "rate", at).method is .None
+    ruby_install_method(mut vm, "3#rate", 40)
+    ruby_install_method(mut vm, "1#rate", 21)
+    assert ruby_dispatch(mut vm, 3, false, "rate", at).method == .Some(40)
+    assert ruby_dispatch(mut vm, 1, false, "rate", at).method == .Some(21)
+    assert ruby_dispatch(mut vm, 1, false, "cost", at).method is .None
+    let (rate, refill) = ruby_resolve(vm, 1, false, "rate", at)
+    assert refill is .None && rate.method == .Some(21)
+}
+
 test "hirb resolves different messages and receivers at reused send sites" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session = hirb_session()?

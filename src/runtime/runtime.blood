@@ -511,10 +511,10 @@ priv fn ruby_lookup(vm: RubyVm, owner: u64, singleton: bool, name: str) -> Optio
     }
 }
 
-// A source location selects a slot; it does not identify a message (hirb,
-// defaults and interpolation can all reuse locations). Guard the entire
-// lookup key and version, including for misses. Never cache a receiver.
-priv const DISPATCH_SLOTS: u64 = 256
+// A send site can see several classes. Keep first choices together and
+// allocate another row only when a site needs it.
+priv const DISPATCH_SITES: u64 = 256
+priv const DISPATCH_WAYS: u64 = 4
 
 @derive(Copy)
 priv struct RubyTarget { version: u64, method: Option<u64> }
@@ -523,12 +523,18 @@ priv struct RubyDispatch { owner: u64, singleton: bool, name: str, target: RubyT
 // Resolve without mutating the VM so super can borrow the defining name
 // directly from its method body. Only a cache fill needs an owned name.
 priv fn ruby_resolve(vm: RubyVm, owner: u64, singleton: bool, name: str, at: Token) -> (RubyTarget, Option<u64>) {
-    let site = vm.file * 31 + at.line * 17 + at.column + owner * 7 + name.len()
-    let slot = (if singleton { site + 1 } else { site }) % DISPATCH_SLOTS
-    if !vm.dispatch.is_empty() && vm.dispatch[slot] is .Some(entry) &&
-        entry.target.version == vm.dispatch_version && entry.owner == owner &&
-        entry.singleton == singleton && entry.name == name {
-        return (entry.target, .None)
+    let slot = (vm.file * 31 + at.line * 17 + at.column + name.len()) % DISPATCH_SITES
+    while slot < vm.dispatch.len() {
+        // Fills always use the first empty or stale way. The version covers misses too.
+        let .Some(entry) = vm.dispatch[slot] else { break }
+        if entry.target.version != vm.dispatch_version { break }
+        // Interpolation, defaults and hirb can reuse a location for different messages.
+        if entry.owner == owner && entry.singleton == singleton && entry.name == name {
+            return (entry.target, .None)
+        }
+        // On overflow, replace only the last way.
+        if slot >= (DISPATCH_WAYS - 1) * DISPATCH_SITES { break }
+        slot += DISPATCH_SITES
     }
     let method = ruby_lookup(vm, owner, singleton, name)
     let target = RubyTarget { version: vm.dispatch_version, method }
@@ -536,7 +542,10 @@ priv fn ruby_resolve(vm: RubyVm, owner: u64, singleton: bool, name: str, at: Tok
 }
 
 priv fn ruby_cache_dispatch(mut vm: RubyVm, slot: u64, owner: u64, singleton: bool, move name: str, target: RubyTarget) {
-    if vm.dispatch.is_empty() { vm.dispatch = Vec.filled(DISPATCH_SLOTS, .None) }
+    if slot >= vm.dispatch.len() {
+        vm.dispatch.reserve(DISPATCH_SITES)
+        for _ in 0..DISPATCH_SITES { vm.dispatch.push(.None) }
+    }
     vm.dispatch[slot] = .Some(RubyDispatch { owner, singleton, name: move name, target })
 }
 
