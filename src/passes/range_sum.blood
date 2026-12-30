@@ -1,16 +1,44 @@
 namespace hgb
 
-@derive(Copy)
-priv struct RangeSum { total: u64, delta: i64, counter: u64, last: i64, end: u64 }
-
 priv fn reads_slot(p: Program, id: u64, slot: u64) -> bool {
     p.nodes[id].expr is .Read(source) && source == slot
 }
 
+// Substitute one atomic argument for the parameter in the proof only.
+// The same two leaf shapes exclude nested calls, effects and divisor traps.
+priv fn range_period(p: Program, types: Vec<Type>, term: u64, item: u64, first: i64) -> Option<i64> {
+    let (body, slot) = if p.nodes[term].expr is .Call(f, args) {
+        let fun = p.functions[f]
+        if fun.owner.is_some() || !fun.statements.is_empty() || !fun.keywords.is_empty() ||
+                fun.params.len() != 1 || types[fun.params[0]] != .Int || types[fun.body] != .Int ||
+                types[term] != .Int || !reads_slot(p, args[0], item) { return .None }
+        (fun.body, fun.params[0])
+    } else { (term, item) }
+    if reads_slot(p, body, slot) && first >= 0 { return .Some(0) }
+    let .Binary(.Mod, a, b) = p.nodes[body].expr else { return .None }
+    let .Integer(divisor) = p.nodes[b].expr else { return .None }
+    if divisor <= 0 || !reads_slot(p, a, slot) { return .None }
+    .Some(divisor)
+}
+
+// Keep the fallback's scalar sites numbered for --limit and bisection.
+// The accumulation itself isn't scalar: only the call argument is.
+priv fn folded_range_locals(mut s: Passes, p: Program, stmts: Vec<Statement>, at: u64, end: u64, term: u64) {
+    for pos in at..end {
+        let id = match stmts[pos] {
+            .While(id, _) | .If(id, _) | .Bind(id) => id,
+            .Store(_, rhs) => if pos == at + 2 { term } else { rhs },
+            _ => continue,
+        }
+        let _ = choose_pass(mut s, p, id, "local", false, true)
+        if s.opts.explain { s.report.push("subsumed by range reduction\n") }
+    }
+}
+
 // Recognize the normalized range iterator, not the Ruby source spelling.
-// No effects, calls, rebinding of the limit, or exits except the exact
-// inclusive-range guard. Every partial sum lies between the two endpoints.
-priv fn range_sum(p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64) -> Option<RangeSum> {
+// No effects, rebinding of the limit, or exits except the exact inclusive
+// guard. Every partial sum lies between the two endpoints.
+priv fn emit_range_sum(mut e: Emitter, p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64) -> Option<u64> {
     if at < 2 || at + 4 >= stmts.len() { return .None }
     let .Bind(counter) = stmts[at - 2] else { return .None }
     let .Bind(bound) = stmts[at - 1] else { return .None }
@@ -24,14 +52,9 @@ priv fn range_sum(p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64) 
     if !reads_slot(p, item, counter) || types[item] != .Int { return .None }
     let .Store(total, value) = stmts[at + 2] else { return .None }
     if total == counter || total == bound || total == item || types[total] != .Int { return .None }
+    if wide_slot(e.wide, total) || wide_slot(e.wide, counter) { return .None }
     let .Binary(.Plus, prev, term) = p.nodes[value].expr else { return .None }
     if !reads_slot(p, prev, total) { return .None }
-    let period: i64 = 0
-    if p.nodes[term].expr is .Binary(.Mod, a, b) {
-        let .Integer(divisor) = p.nodes[b].expr else { return .None }
-        if divisor <= 0 || !reads_slot(p, a, item) { return .None }
-        period = divisor
-    } else if first < 0 || !reads_slot(p, term, item) { return .None }
     let pos = at + 3
     let .Ok(n) = try last.checked_sub(first) else { return .None }
     let count = n
@@ -46,6 +69,27 @@ priv fn range_sum(p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64) 
         pos += 3
     }
     if !increments(p, stmts[pos], counter) || !(stmts[pos + 1] is .EndLoop) { return .None }
-    let .Ok(delta) = try periodic_delta(first, count, period) else { return .None }
-    .Some(RangeSum { total, delta, counter, last, end: pos + 1 })
+    let period = range_period(p, types, term, item, first)
+    let delta: Option<i64> = .None
+    if period is .Some(m) && (try periodic_delta(first, count, m)) is .Ok(sum) { delta = .Some(sum) }
+    let enabled = e.passes.opts.reduction
+    let helper = p.nodes[term].expr is .Call(_, _)
+    if helper {
+        // Both decisions must fit the prefix; there is no standalone expansion.
+        let both = enabled && e.passes.opts.inline && e.passes.count + 2 <= e.passes.opts.limit
+        enabled = choose_pass(mut e.passes, p, term, "inline", both, delta.is_some())
+        if e.passes.opts.explain {
+            e.passes.report.push(if period.is_none() { "requires a positional Int helper of the range item returning only a nonnegative identity or remainder by a positive literal\n" }
+                else if delta.is_none() { "range sum exceeds checked integer arithmetic\n" }
+                else { "single-expression Int helper; requires inline and reduction together\n" })
+        }
+    }
+    let .Some(sum) = delta else { return .None }
+    let apply = choose_pass(mut e.passes, p, condition, "reduction", enabled, true)
+    if e.passes.opts.explain { e.passes.report.push("nonnegative range terms, exact checked sum $sum\n") }
+    if !apply { return .None }
+    if helper && e.wide.slots.is_empty() { folded_range_locals(mut e.passes, p, stmts, at, pos + 1, term) }
+    emitter_line(mut e, "v$total += $sum")
+    emitter_line(mut e, "v$counter = $last")
+    .Some(pos + 2)
 }

@@ -490,7 +490,8 @@ priv fn generate(p: Program, types: Vec<Type>, opts: PassOptions) -> Emitter {
     }
     if tagged_values { e.out.push(POLY_SUPPORT) }
     if !p.classes.is_empty() {
-        e.values = value_classes(p, types)
+        let modules = literal_modules(p, types)
+        e.values = value_classes(p, types, modules)
         e.stack = stack_objects(p, types, e.values, mut e.passes)
         // Skip ownership and storage of unobservable strings, even in
         // mutable objects. New still evaluates every initializer in order.
@@ -502,10 +503,12 @@ priv fn generate(p: Program, types: Vec<Type>, opts: PassOptions) -> Emitter {
             if node.expr is .Field(_, field) | .SetField(_, field, _) { e.unused_text[field] = false }
         }
         for c in 0..p.classes.len() {
-            let .Some(constructor) = p.classes[c].constructor else { continue }
-            let id = p.functions[constructor].body
+            let id = if p.classes[c].constructor is .Some(constructor) { p.functions[constructor].body }
+                else if modules.lookup(c) is .Some(instance) { instance }
+                else { continue }
             let valid = e.values[c]
             e.values[c] = choose_pass(mut e.passes, p, id, "values", opts.values, valid)
+            if e.values[c] && p.classes[c].singleton { emit_module_value(mut e, p, c, id) }
             if opts.explain {
                 let reason = if valid { "immutable, identity unobserved" } else { "not class-wide Copy; requires identity or non-Copy fields" }
                 e.passes.report.push("${p.classes[c].name}: $reason\n")
@@ -613,7 +616,7 @@ priv fn generate(p: Program, types: Vec<Type>, opts: PassOptions) -> Emitter {
         e.depth += 1
     }
     invalidate(mut e.passes)
-    emitter_statements(mut e, p, types, p.main)
+    emitter_statements(mut e, p, types, p.main, .None)
     if p.threaded { e.out.push("    }\n") }
     e.out.push("}\n")
     affine_tables(mut e)

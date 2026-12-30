@@ -20,6 +20,12 @@ Dir.mktmpdir('hgb-inline') do |dir|
     def scale(x)
       x * 1.5 - 0.25
     end
+    def identity(x)
+      x
+    end
+    def residue(x)
+      x % 5
+    end
     def ordered(n)
       if n > 0
         observe(n + 1) - observe(n)
@@ -47,10 +53,40 @@ Dir.mktmpdir('hgb-inline') do |dir|
     puts -9223372036854775808
     puts i / -2
     puts i % -2
+    sum = -9
+    (-3..7).each { |n| sum += residue(n) }
+    6.times { |n| sum += identity(n) }
+    (9223372036854775806..9223372036854775807).each { |n| sum += residue(n) }
+    (4...4).each { |n| sum += observe(n) }
+    puts sum
+    3.times { |n| sum += observe(n) }
+    3.times { |n| sum += identity(observe(n + 4)) }
+    puts sum
+    # The delta overflows i64, but both individual additions fit.
+    sum = -9223372036854775808
+    (9223372036854775806..9223372036854775807).each { |n| sum += identity(n) }
+    puts sum
   RUBY
   %w[none local all].each do |passes|
     out, status = Open3.capture2e(hgb, '--diff', file, '--passes', passes)
     raise "#{passes}: #{out}" unless status.success? && out.include?('native output matches CRuby')
+  end
+
+  # The negative first term underflows before the sum returns to its start.
+  File.write(file, <<~'RUBY')
+    def identity(n)
+      n
+    end
+    total = -9223372036854775808
+    (-1..1).each { |i| total += identity(i) }
+    puts total
+  RUBY
+  exe = File.join(dir, 'overflow')
+  %w[none all].each do |passes|
+    out, status = Open3.capture2e(hgb, file, '--passes', passes, '-o', exe)
+    raise out unless status.success?
+    out, err, status = Open3.capture3(exe)
+    raise "#{passes}: missing prefix underflow: #{out}#{err}" if status.success? || !out.empty?
   end
 
   # The unused arm must stay lazy, even when it would overflow at runtime.

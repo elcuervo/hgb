@@ -1,6 +1,6 @@
 namespace hgb
 
-priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: Vec<Statement>) {
+priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: Vec<Statement>, return_expr: Option<u64>) {
     let chains: Map<u64, Chain> = Map.new()
     if e.objects && e.wide.slots.is_empty() {
         for at in 0..stmts.len() {
@@ -22,6 +22,7 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
     let repeated: Option<RepeatedScan> = .None
     let folding: Option<ScanFold> = .None
     let output_end = std.u64.MAX
+    let cycle = ""
     let batch_end = std.u64.MAX
     let restored: Option<u64> = .None
     for at in 0..stmts.len() {
@@ -224,6 +225,13 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
             },
             .While(condition, until) => {
                 invalidate(mut e.passes)
+                if !until && e.depth == 1 && return_expr is .Some(body) && p.dict_iterations.is_empty() {
+                    cycle = counter_cycle(mut e, p, types, stmts, at, condition, body)
+                    if !cycle.is_empty() {
+                        emitter_loop_test(mut e, p, types, condition, false, false, .None)
+                        continue
+                    }
+                }
                 // Reductions introduce new checked arithmetic outside the
                 // output proof. Emit these scalar loops in source order.
                 if e.output.guarded {
@@ -337,16 +345,9 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                     skip = at + 4
                     continue
                 }
-                if range_sum(p, types, stmts, at) is .Some(sum) && !wide_slot(e.wide, sum.total) && !wide_slot(e.wide, sum.counter) {
-                    let enabled = e.passes.opts.reduction
-                    let apply = choose_pass(mut e.passes, p, condition, "reduction", enabled, true)
-                    if e.passes.opts.explain { e.passes.report.push("nonnegative range terms, exact checked sum ${sum.delta}\n") }
-                    if apply {
-                        emitter_line(mut e, "v${sum.total} += ${sum.delta}")
-                        emitter_line(mut e, "v${sum.counter} = ${sum.last}")
-                        skip = sum.end + 1
-                        continue
-                    }
+                if emit_range_sum(mut e, p, types, stmts, at) is .Some(next) {
+                    skip = next
+                    continue
                 }
                 if e.wide.slots.is_empty() && cycle_sum(p, types, stmts, at) is .Some(cycle) {
                     let enabled = e.passes.opts.reduction
@@ -480,6 +481,7 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
             .EndLoop | .EndIf => {
                 invalidate(mut e.passes)
                 if at == batch_end { emit_batch_reset(mut e) }
+                if at + 1 == stmts.len() && !cycle.is_empty() { emitter_line(mut e, cycle) }
                 if folding is .Some(scan) {
                     if at == scan.inner_end {
                         emitter_line(mut e, "low${scan.id} = std.num.min(low${scan.id}, v${scan.total})")
@@ -667,7 +669,12 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                 // Otherwise long runs of p/puts exhaust Blood's let depth.
                 emitter_line(mut e, "{")
                 e.depth += 1
-                emitter_print_value(mut e, p, types, id, stmts[at] is .Debug(_))
+                if !p.threaded && types[id] == .Int && !wide_value(e.wide, id) && at + 1 < stmts.len() &&
+                        stmts[at + 1] is .Print(.Some(next)) && p.nodes[next].expr is .Text(text) &&
+                        text.len() <= 32 && text_decision(mut e.passes, p, next, true, "write decimal and literal lines together") {
+                    emit_decimal_lines(mut e, p, types, id, text)
+                    skip = at + 2
+                } else { emitter_print_value(mut e, p, types, id, stmts[at] is .Debug(_)) }
                 e.depth -= 1
                 emitter_line(mut e, "}")
             },

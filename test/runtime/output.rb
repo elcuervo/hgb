@@ -8,6 +8,45 @@ Dir.mktmpdir('hgb-output') do |dir|
   source = File.join(dir, 'output.rb')
   exe = File.join(dir, 'output')
   File.write(source, <<~'RUBY')
+    def steps(x, y, limit)
+      i = 0
+      while i < limit
+        break if y > 20
+        x, y = (x + 1) % 3, y + x
+        i += 1
+      end
+      i
+    end
+    def period(x, limit)
+      i = 0
+      while i < limit
+        break if x > 10
+        x = (x + 1) % 7
+        i += 1
+      end
+      i
+    end
+    def varying(x, limit)
+      i = 0
+      while i < limit
+        break if i > 11
+        x = 1 - x
+        i += 1
+      end
+      i
+    end
+    puts steps(0, 0, 100)
+    puts steps(1, 21, 100)
+    puts varying(0, 100)
+    puts period(0, 0)
+    puts period(3, 1003)
+    puts "λ\n"
+    puts -9223372036854775807 - 1
+    puts ""
+    puts 9223372036854775807
+    puts "01234567890123456789012345678901"
+    puts 12
+    p "not a puts"
     def ratios(x)
       puts x / 3
       puts x / 100
@@ -85,6 +124,11 @@ Dir.mktmpdir('hgb-output') do |dir|
     puts line
     print line
     puts "\n"
+    i = 0
+    while i < 12
+      putc period(i, 95)
+      i += 1
+    end
     stream(ARGV[0].to_i, ARGV[1].to_i)
     putc 65
     putc 66

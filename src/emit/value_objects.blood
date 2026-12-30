@@ -19,16 +19,44 @@ priv fn output_identities(mut values: Vec<bool>, types: Vec<Type>, stmts: Vec<St
     }
 }
 
+// Stop at the first nonliteral statement: no call can observe a module
+// before initialization, and no intervening store can change a field input.
+priv fn literal_modules(p: Program, types: Vec<Type>) -> Map<u64, u64> {
+    let modules: Map<u64, u64> = Map.new()
+    for stmt in p.main {
+        if stmt is .Bind(id) && p.nodes[id].expr is .Integer(_) { continue }
+        let .Evaluate(id) = stmt else { break }
+        let .New(c, args) = p.nodes[id].expr else { break }
+        if !p.classes[c].singleton { break }
+        for arg in args {
+            let .Read(slot) = p.nodes[arg].expr else { return move modules }
+            if types[slot] != .Int || !(p.nodes[slot].expr is .Integer(_)) { return move modules }
+        }
+        if !args.is_empty() { modules.insert(c, id) }
+    }
+    move modules
+}
+
+priv fn emit_module_value(mut e: Emitter, p: Program, c: u64, id: u64) {
+    let .New(_, args) = p.nodes[id].expr else { assert false; return }
+    emitter_line(mut e, "priv const MODULE$c: Instance$c = Instance$c {")
+    for i in 0..args.len() {
+        let .Read(slot) = p.nodes[args[i]].expr else { assert false; return }
+        let .Integer(n) = p.nodes[slot].expr else { assert false; return }
+        emitter_line(mut e, "    f${p.classes[c].fields[i]}: $n,")
+    }
+    emitter_line(mut e, "}")
+}
+
 // Inferred Object(c) is monomorphic across assignments, branches, method
 // arguments (including self), and returns. Inspect every body, including
 // generated writers: a mutation through *any* alias vetoes the whole class.
 // Calls are closed over this program; an object may pass through a factory
 // or reader without exposing its identity outside that closed set of uses.
-priv fn value_classes(p: Program, types: Vec<Type>) -> Vec<bool> {
+priv fn value_classes(p: Program, types: Vec<Type>, modules: Map<u64, u64>) -> Vec<bool> {
     if p.classes.is_empty() { return [] }
     let values: Vec<bool> = []
-    // Singleton expressions refer to the unique instance at pool index zero.
-    for layout in p.classes { values.push(!layout.singleton) }
+    for c in 0..p.classes.len() { values.push(!p.classes[c].singleton || modules.contains(c)) }
     // Nullable references and arrays store pool handles, not inline structs.
     for ty in types {
         if ty is .Parts(c) | .Part(c) { values[c] = false }
@@ -113,6 +141,39 @@ priv fn field_method(p: Program, types: Vec<Type>, f: Function) -> bool {
         }
     }
     field_expression(p, types, receiver, f.body)
+}
+
+// A unary helper can use the existing receiver borrow convention if every
+// path only reads that same object's fields. This says nothing about traps
+// or termination of arbitrary calls; do not use it to elide evaluation.
+priv fn reader_borrow(p: Program, types: Vec<Type>, mut readers: Vec<Option<bool>>, f: u64) -> bool {
+    let fnc = p.functions[f]
+    if fnc.params.len() != 1 || !fnc.keywords.is_empty() || !fnc.statements.is_empty() ||
+            !(types[fnc.params[0]] is .Object(_)) || !instance_field(types[fnc.body]) { return false }
+    if readers.is_empty() { readers = Vec.filled(p.functions.len(), .None) }
+    if readers[f] is .Some(result) { return result }
+    // Re-entering an unfinished summary is a recursive call, not a proof.
+    readers[f] = .Some(false)
+    let result = reader_expr(p, types, mut readers, fnc.params[0], fnc.body)
+    readers[f] = .Some(result)
+    result
+}
+
+priv fn reader_expr(p: Program, types: Vec<Type>, mut readers: Vec<Option<bool>>, slot: u64, id: u64) -> bool {
+    if !instance_field(types[id]) { return false }
+    match p.nodes[id].expr {
+        .Integer(_) | .Boolean(_) | .Float(_) | .Text(_) | .Nil => true,
+        .Field(receiver, _) => receiver == slot,
+        .Send(name, args) => args.len() == 1 && reads_slot(p, args[0], slot) &&
+            reader_borrow(p, types, mut readers, method_id(p, types, name, args)),
+        .Call(f, args) => args.len() == 1 && reads_slot(p, args[0], slot) && reader_borrow(p, types, mut readers, f),
+        .Binary(_, a, b) | .Logical(_, a, b) =>
+            reader_expr(p, types, mut readers, slot, a) && reader_expr(p, types, mut readers, slot, b),
+        .Not(a) | .IsNil(a) => reader_expr(p, types, mut readers, slot, a),
+        .Branch(cond, yes, no) => reader_expr(p, types, mut readers, slot, cond) &&
+            reader_expr(p, types, mut readers, slot, yes) && reader_expr(p, types, mut readers, slot, no),
+        _ => false,
+    }
 }
 
 // Only terminal New can transfer an initialized instance out of a
@@ -237,22 +298,27 @@ priv fn ObjectUses.statements(mut s: ObjectUses, p: Program, types: Vec<Type>, s
     }
 }
 
+priv fn ObjectUses.invoke(mut s: ObjectUses, p: Program, types: Vec<Type>, mut readers: Vec<Option<bool>>, f: u64, args: Vec<u64>) {
+    if args.is_empty() { return }
+    let receiver = args[0]
+    let borrow = s.field_methods.contains(f) || (!s.pooled && types[receiver] is .Object(c) &&
+        s.layouts.contains(c) && reader_borrow(p, types, mut readers, f))
+    if borrow && p.nodes[receiver].expr is .Read(slot) {
+        if !s.pooled { s.borrows.push((slot, f)) }
+    } else if borrow && !s.pooled && s.fresh(p, types, receiver) {
+        s.candidates.insert(receiver)
+        s.borrows.push((receiver, f))
+    } else { s.escape(p, types, receiver) }
+    for i in 1..args.len() { s.escape(p, types, args[i]) }
+}
+
 priv fn ObjectUses.expressions(mut s: ObjectUses, p: Program, types: Vec<Type>) {
+    let readers: Vec<Option<bool>> = []
     for node in p.nodes {
         match node.expr {
-            .Send(name, args) => {
-                let receiver = args[0]
-                let f = method_id(p, types, name, args)
-                let borrow = s.field_methods.contains(f)
-                if borrow && p.nodes[receiver].expr is .Read(slot) {
-                    if !s.pooled { s.borrows.push((slot, f)) }
-                } else if borrow && !s.pooled && s.fresh(p, types, receiver) {
-                    s.candidates.insert(receiver)
-                    s.borrows.push((receiver, f))
-                } else { s.escape(p, types, receiver) }
-                for i in 1..args.len() { s.escape(p, types, args[i]) }
-            },
-            .New(_, args) | .Call(_, args) | .Builtin(_, args) | .Template(_, args) | .Array(args) => {
+            .Send(name, args) => s.invoke(p, types, mut readers, method_id(p, types, name, args), args),
+            .Call(f, args) => s.invoke(p, types, mut readers, f, args),
+            .New(_, args) | .Builtin(_, args) | .Template(_, args) | .Array(args) => {
                 for arg in args { s.escape(p, types, arg) }
             },
             .Branch(a, b, c) | .MapRange(a, b, _, _, c) => {
@@ -346,10 +412,16 @@ priv fn stack_objects(p: Program, types: Vec<Type>, values: Vec<bool>, mut passe
     for (slot, value) in uses.stores {
         if stack.instances.contains(slot) { stack.instances.insert(value) }
     }
-    for (slot, f) in uses.borrows {
-        if stack.instances.contains(slot) {
-            stack.methods.insert(f)
-            stack.instances.insert(p.functions[f].params[0])
+    // A borrowed helper can in turn borrow a reader. Propagate only from
+    // selected sites, irrespective of definition order or the pass limit.
+    let changed = true
+    while changed {
+        changed = false
+        for (slot, f) in uses.borrows {
+            if stack.instances.contains(slot) && stack.methods.insert(f) {
+                stack.instances.insert(p.functions[f].params[0])
+                changed = true
+            }
         }
     }
     move stack

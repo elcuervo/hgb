@@ -7,6 +7,8 @@ priv struct PassOptions {
     forward: bool = true
     remainder: bool = true
     recursion: bool = true
+    dispatch: bool = true
+    inline: bool = true
     values: bool = true
     local: bool = true
     reduction: bool = true
@@ -20,7 +22,7 @@ priv fn pass_selection(names: str) -> Option<PassOptions> {
     if names == "all" { return .Some(PassOptions {}) }
     let opts = PassOptions {
         reserve: false, bounds: false, forward: false, remainder: false, recursion: false,
-        values: false, local: false, reduction: false, arena: false,
+        dispatch: false, inline: false, values: false, local: false, reduction: false, arena: false,
     }
     if names != "none" {
         for name in std.text.split(names, ",") {
@@ -30,6 +32,8 @@ priv fn pass_selection(names: str) -> Option<PassOptions> {
                 "forward" => opts.forward = true,
                 "remainder" => opts.remainder = true,
                 "recursion" => opts.recursion = true,
+                "dispatch" => opts.dispatch = true,
+                "inline" => opts.inline = true,
                 "values" => opts.values = true,
                 "local" => opts.local = true,
                 "reduction" => opts.reduction = true,

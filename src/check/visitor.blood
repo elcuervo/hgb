@@ -167,6 +167,49 @@ priv struct Visitor {
     offsets: Vec<u64>
     io: bool = false
     rewind: bool = false
+    passes: Passes
+    guards: Vec<ClassSet> = []
+}
+
+@derive(Copy)
+priv enum VisitorDispatch { Unknown, Missing, Unchanged, Direct(u64), Pruned(u64) }
+
+priv fn dispatch_plan(p: Program, guards: Vec<ClassSet>, name: str, args: Vec<u64>) -> VisitorDispatch {
+    let .Some(i) = guarded_local(guards, p, args[0]) else { return .Unknown }
+    let classes = guards[i].classes
+    for c in classes {
+        let .Some(f) = p.classes[c].methods.lookup(name) else { return .Missing }
+        if p.functions[f].params.len() != args.len() { return .Missing }
+        if classes.len() == 1 { return .Direct(f) }
+    }
+    for c in 0..p.classes.len() {
+        if !classes.contains(c) && p.classes[c].methods.lookup(name) is .Some(f) && p.functions[f].params.len() == args.len() {
+            return .Pruned(i)
+        }
+    }
+    .Unchanged
+}
+
+priv fn Visitor.dispatch(mut s: Visitor, p: Program, id: u64, name: str, args: Vec<u64>) -> VisitorDispatch {
+    let plan = dispatch_plan(p, s.guards, name, args)
+    let enabled = s.passes.opts.dispatch
+    let apply = choose_pass(mut s.passes, p, id, "dispatch", enabled, plan is .Direct(_) | .Pruned(_))
+    if s.passes.opts.explain {
+        let reason = match plan {
+            .Unknown => "no live local class guard",
+            .Missing => "guard includes missing method or wrong arity",
+            .Unchanged => "guard excludes no matching arms",
+            .Direct(_) => "single guarded class; direct call",
+            .Pruned(_) => "guarded class set; prune dispatch arms",
+        }
+        s.passes.report.push("$name: $reason\n")
+    }
+    if apply { plan } else { .Unknown }
+}
+
+priv fn Visitor.other_arm(mut s: Visitor) {
+    let i = s.guards.len() - 1
+    s.guards[i].active = !s.guards[i].active
 }
 
 priv fn Visitor.line(mut s: Visitor, text: str) { s.out.push(text); s.out.push("\n") }
@@ -248,16 +291,22 @@ priv fn Visitor.expr(mut s: Visitor, p: Program, id: u64) {
         .Branch(cond, a, b) => {
             s.expr(p, cond)
             s.line("${binding}if truth(t$cond) {")
+            s.guards.push(class_guard(p, cond, false))
             s.expr(p, a)
             s.line("t$a\n} else {")
+            s.other_arm()
             s.expr(p, b)
+            let _ = s.guards.try_pop()
             s.line("t$b\n}")
         },
         .Logical(and_op, a, b) => {
             s.expr(p, a)
             let neg = if and_op { "" } else { "!" }
             s.line("${binding}if ${neg}truth(t$a) {")
+            let guarded = and_op || p.nodes[a].expr is .Not(_)
+            if guarded { s.guards.push(class_guard(p, a, !and_op)) }
             s.expr(p, b)
+            if guarded { let _ = s.guards.try_pop() }
             s.line("t$b\n} else { t$a }")
         },
         .Binary(op, a, b) => {
@@ -306,15 +355,21 @@ priv fn Visitor.expr(mut s: Visitor, p: Program, id: u64) {
             if p.nodes[id].expr is .Send(_, _) || core_method(name) {
                 let writer = name.ends_with("=")
                 let result = if writer { "let _ = " } else { binding.clone() }
-                s.line("${result}match t$a {")
-                for c in 0..p.classes.len() {
-                    let .Some(f) = p.classes[c].methods.lookup(name) else { continue }
-                    if p.functions[f].params.len() != args.len() { continue }
-                    if p.functions[f].statements.is_empty() && p.nodes[p.functions[f].body].expr is .Field(_, field) {
-                        s.line(".Object$c(pos) => h.fields[pos + ${s.offsets[field]}],")
-                    } else { s.line(".Object$c(_) => ${s.call(f, args)},") }
+                let plan = s.dispatch(p, id, name, args)
+                if plan is .Direct(f) {
+                    s.line("$result${s.call(f, args)}")
+                } else {
+                    s.line("${result}match t$a {")
+                    for c in 0..p.classes.len() {
+                        if plan is .Pruned(i) && !s.guards[i].classes.contains(c) { continue }
+                        let .Some(f) = p.classes[c].methods.lookup(name) else { continue }
+                        if p.functions[f].params.len() != args.len() { continue }
+                        if p.functions[f].statements.is_empty() && p.nodes[p.functions[f].body].expr is .Field(_, field) {
+                            s.line(".Object$c(pos) => h.fields[pos + ${s.offsets[field]}],")
+                        } else { s.line(".Object$c(_) => ${s.call(f, args)},") }
+                    }
+                    s.line("_ => { assert false; Cell.Nil },\n}")
                 }
-                s.line("_ => { assert false; Cell.Nil },\n}")
                 if writer { s.line("${binding}t${args[1]}") }
                 return
             }
@@ -337,20 +392,28 @@ priv fn Visitor.statements(mut s: Visitor, p: Program, stmts: Vec<Statement>) {
     for stmt in stmts {
         match stmt {
             .Bind(id) => { s.expr(p, id); s.line("let v$id = t$id") },
-            .Store(slot, id) => { s.expr(p, id); s.line("v$slot = t$id") },
+            .Store(slot, id) => {
+                s.expr(p, id)
+                s.line("v$slot = t$id")
+                forget_classes(mut s.guards, .Some(slot))
+            },
             .Evaluate(id) => s.expr(p, id),
             .While(id, until) => {
+                forget_classes(mut s.guards, .None)
                 s.line("while true {")
                 s.expr(p, id)
                 let stop = if until { "" } else { "!" }
                 s.line("if ${stop}truth(t$id) { break }")
+                s.guards.push(class_guard(p, id, until))
             },
             .If(id, inverted) => {
                 s.expr(p, id)
                 let neg = if inverted { "!" } else { "" }
                 s.line("if ${neg}truth(t$id) {")
+                s.guards.push(class_guard(p, id, inverted))
             },
-            .Else => s.line("} else {"), .EndIf | .EndLoop => s.line("}"),
+            .Else => { s.other_arm(); s.line("} else {") },
+            .EndIf | .EndLoop => { let _ = s.guards.try_pop(); s.line("}") },
             .Break => s.line("break"), .Next => s.line("continue"),
             .Exit(.None) => s.result("Cell.Nil", true),
             .Exit(.Some(id)) => { s.expr(p, id); s.result("t$id", true) },
@@ -371,8 +434,7 @@ priv fn Visitor.statements(mut s: Visitor, p: Program, stmts: Vec<Statement>) {
 }
 
 priv fn visitor_code(p: Program, opts: PassOptions) -> Emitter {
-    let s = Visitor { offsets: Vec.filled(p.nodes.len(), 0u64) }
-    let passes = Passes { opts }
+    let s = Visitor { offsets: Vec.filled(p.nodes.len(), 0u64), passes: Passes { opts } }
     let cache = Vec.filled(p.functions.len(), false)
     for layout in p.classes {
         for i in 0..layout.fields.len() { s.offsets[layout.fields[i]] = i }
@@ -392,12 +454,12 @@ priv fn visitor_code(p: Program, opts: PassOptions) -> Emitter {
         if !stable || f.owner.is_none() || f.params.len() != 2 || !f.statements.is_empty() { continue }
         let recursive = false
         if !visitor_pure(p, i, f.body, mut recursive) || !recursive { continue }
-        cache[i] = choose_pass(mut passes, p, f.body, "recursion", opts.recursion, true)
-        if opts.explain { passes.report.push("immutable recursive visitor; key by receiver and argument identity\n") }
+        cache[i] = choose_pass(mut s.passes, p, f.body, "recursion", opts.recursion, true)
+        if opts.explain { s.passes.report.push("immutable recursive visitor; key by receiver and argument identity\n") }
         if cache[i] { s.line("cache$i: Vec<Vec<Cell>> = []\nowner$i: Cell = .Nil") }
     }
     s.line("}")
-    let frames = visitor_frames(p, mut passes)
+    let frames = visitor_frames(p, mut s.passes)
     s.line("priv const FRAME_ARENA: bool = ${frames.contains(true)}")
     let effects = if s.io { " needs { std.sys.Stdio } fails { std.sys.IoError }" } else { "" }
     for i in 0..p.functions.len() {
@@ -427,5 +489,5 @@ priv fn visitor_code(p: Program, opts: PassOptions) -> Emitter {
     s.line("pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\nlet h = Heap {}")
     s.statements(p, p.main)
     s.line("}")
-    Emitter { out: move s.out, arrays: false, passes: move passes }
+    Emitter { out: move s.out, arrays: false, passes: move s.passes }
 }

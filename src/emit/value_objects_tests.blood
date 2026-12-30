@@ -27,6 +27,16 @@ puts point.x
     assert on.passes.decisions == off.passes.decisions
 }
 
+test "literal module values require immutable fields and an unconditional initializer" {
+    for (init, body, valid) in [("4", "@step", true), ("4", "@step += 1", false), ("ARGV[0].to_i", "@step", false)] {
+        let checked = compile("module Units\n@step = $init\ndef self.read\n$body\nend\nend\nputs Units.read")?
+        let plan = generate(checked.program, checked.types, PassOptions {})
+        assert plan.values[0] == valid
+        let off = generate(checked.program, checked.types, PassOptions { limit: 0 })
+        assert !off.values[0]
+    }
+}
+
 test "escaping sites do not poison other allocations of the same mutable class" {
     let source = """
 Box = Struct.new(:value)
@@ -51,6 +61,57 @@ puts local.value + items[0].value
         let .Bind(slot) = p.main[i] else { assert false; return }
         assert !plan.stack.instances.contains(slot)
     }
+}
+
+test "read-only helper chains borrow the original object even when other callers publish theirs" {
+    let source = """
+Box = Struct.new(:n)
+def read_n(box)
+  box.n
+end
+def twice(box)
+  read_n(box) * 2
+end
+local = Box.new(5)
+other = Box.new(6)
+shared = other
+puts twice(local)
+puts twice(other)
+"""
+    let checked = compile(source)?
+    let p = checked.program
+    let .Bind(local) = p.main[0] else { assert false; return }
+    let .Bind(other) = p.main[1] else { assert false; return }
+    let on = generate(p, checked.types, PassOptions { explain: true })
+    assert on.stack.instances.contains(local) && !on.stack.instances.contains(other)
+    let .Some(reader) = p.classes[0].methods.lookup("n") else { assert false; return }
+    assert on.stack.methods.contains(reader)
+    let off = generate(p, checked.types, PassOptions { explain: true, limit: 0 })
+    assert off.stack.methods.is_empty() && off.passes.decisions == on.passes.decisions
+}
+
+test "a helper cannot borrow through mutation, recursion or publication" {
+    let source = """
+Box = Struct.new(:n)
+def change(box)
+  box.n = 9
+end
+def follow(box)
+  box.n > 0 ? box.n : follow(box)
+end
+def keep(box)
+  [box]
+end
+a = Box.new(1)
+b = Box.new(2)
+c = Box.new(3)
+puts change(a)
+puts follow(b)
+puts keep(c)[0].n
+"""
+    let checked = compile(source)?
+    let plan = generate(checked.program, checked.types, PassOptions {})
+    assert plan.stack.instances.is_empty()
 }
 
 test "an initializer publishing self cannot return an unpooled instance" {

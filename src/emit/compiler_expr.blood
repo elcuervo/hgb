@@ -94,7 +94,10 @@ priv fn emitter_value(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
             emitter_value(mut e, p, types, arg)
             emitter_line(mut e, "let t$id = !${truth(types, arg)}")
         },
-        .Singleton(_) => emitter_line(mut e, "let t$id: u64 = 0"),
+        .Singleton(c) => {
+            if e.values[c] { emitter_line(mut e, "let t$id = MODULE$c") }
+            else { emitter_line(mut e, "let t$id: u64 = 0") }
+        },
         .Logical(and_op, lhs, rhs) => {
             if e.floats && !e.output.guarded && e.wide.slots.is_empty() &&
                     float_window(mut e.passes, p, types, id, and_op) is .Some(tests) {

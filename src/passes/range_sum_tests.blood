@@ -1,0 +1,33 @@
+namespace hgb
+
+test "range helper substitution and reduction share one pass boundary" {
+    let cases: [(str, str, i64); 2] = [("n", "6.times", 15), ("n % 5", "(-3..7).each", 22)]
+    for (body, iter, delta) in cases {
+        let checked = compile("def term(n)\n  $body\nend\ns = -9\n$iter { |i| s += term(i) }\nputs s\n")?
+        let p = checked.program
+        let on = generate(p, checked.types, PassOptions { explain: true })
+        assert on.passes.report.contains("exact checked sum $delta\n") && !on.out.contains("while true {")
+        let cut = for i in 0..on.passes.decisions.len() {
+            if on.passes.decisions[i].starts_with("inline:") { break i + 1 }
+        } else { assert false; return }
+        assert on.passes.decisions[cut].starts_with("reduction:")
+        for opts in [PassOptions { explain: true, inline: false }, PassOptions { explain: true, reduction: false },
+                PassOptions { explain: true, limit: 0 }, PassOptions { explain: true, limit: cut }] {
+            let off = generate(p, checked.types, opts)
+            assert on.passes.decisions == off.passes.decisions && off.out.contains("while true {")
+        }
+        let both = generate(p, checked.types, PassOptions { limit: cut + 1 })
+        assert !both.out.contains("while true {")
+    }
+}
+
+test "range helper substitution refuses effects, non-atomic arguments and unsafe arithmetic" {
+    let cases: [(str, str, str); 6] = [("n", "puts n\n  n", "i"), ("n", "n += 1\n  n", "i"),
+        ("n:", "n", "n: i"), ("n", "n", "i + 1"), ("n", "n % 0", "i"), ("n", "n % -3", "i")]
+    for (params, body, arg) in cases {
+        let checked = compile("def term($params)\n  $body\nend\ns = 0\n4.times { |i| s += term($arg) }\nputs s\n")?
+        let result = generate(checked.program, checked.types, PassOptions { explain: true })
+        assert result.passes.report.contains("reject requires a positional Int helper")
+        assert !result.passes.report.contains("exact checked sum")
+    }
+}

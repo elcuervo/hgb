@@ -21,6 +21,7 @@ Try the [Ruby examples](../examples/README.md) or check the [supported Ruby subs
 | [Benchmarks](guides/benchmarks.md) | Loop, array, output and Spinel [programs and harnesses](../bench/README.md) | Guide |
 | [Demo video](guides/demo-video.md) | Bloodshot short renderer | Guide |
 | [Native compiler optimizations](plans/compiler-optimizations.md) | String construction, binary size and measured tradeoffs | Current |
+| [Optimization research](plans/optimization-research.md) | Council decisions, evidence limits and 50 research topics | Planning |
 | [Rails verification plan](plans/rails-verification.md) | Roadmap and limits for verification and Rails boot | Planning |
 | [Organization plan](plans/organization.md) | Repository layout implementation plan | Completed |
 | [Optimization history](history/optimizations.md) | Historical optimization logs and measurements | Historical |

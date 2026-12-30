@@ -378,6 +378,69 @@ priv fn emitter_reduce(mut e: Emitter, p: Program, types: Vec<Type>, condition: 
     invalidate(mut e.passes)
 }
 
+// No iteration-dependent input except the saved integer locals. A repeated
+// state has already run through its whole cycle without a break or a trap.
+priv fn cycle_operand(p: Program, types: Vec<Type>, id: u64, counter: u64) -> bool {
+    if !(types[id] is .Int | .Bool) { return false }
+    match p.nodes[id].expr {
+        .Read(slot) => slot != counter,
+        .Integer(_) | .Boolean(_) => true,
+        .Binary(_, a, b) => cycle_operand(p, types, a, counter) && cycle_operand(p, types, b, counter),
+        _ => false,
+    }
+}
+
+// Only the count is live after this final loop. Checkpoint at powers of
+// two (Brent's cycle detection), so a long transient costs constant space.
+priv fn counter_cycle(mut e: Emitter, p: Program, types: Vec<Type>, stmts: Vec<Statement>, at: u64, cond: u64, result: u64) -> str {
+    let end = stmts.len() - 1
+    if at + 5 >= end || !(stmts[end] is .EndLoop) || !e.wide.slots.is_empty() { return "" }
+    let .Binary(.Lt, a, b) = p.nodes[cond].expr else { return "" }
+    let .Read(i) = p.nodes[a].expr else { return "" }
+    if types[i] != .Int || types[b] != .Int || !reads_slot(p, result, i) || !increments(p, stmts[end - 1], i) { return "" }
+    let limit = match p.nodes[b].expr {
+        .Integer(n) => "${n}i64",
+        .Read(s) => if s != i { "v$s" } else { return "" },
+        _ => return "",
+    }
+    let state: Vec<u64> = []
+    let guarded = false
+    let pos = at + 1
+    while pos < end - 1 {
+        let id = match stmts[pos] {
+            .Bind(value) => value,
+            .Store(slot, value) => {
+                if slot == i || slot >= cond || types[slot] != .Int || reads_slot(p, b, slot) { return "" }
+                if !state.contains(slot) { state.push(slot) }
+                value
+            },
+            .If(guard, _) => {
+                if pos + 2 >= end - 1 || !(stmts[pos + 1] is .Break) || !(stmts[pos + 2] is .EndIf) { return "" }
+                guarded = true
+                pos += 2
+                guard
+            },
+            _ => return "",
+        }
+        if !cycle_operand(p, types, id, i) { return "" }
+        pos += 1
+    }
+    if !guarded || state.is_empty() { return "" }
+    let enabled = e.passes.opts.reduction
+    let apply = choose_pass(mut e.passes, p, cond, "reduction", enabled, true)
+    if e.passes.opts.explain { e.passes.report.push("repeated integer state; only the exit counter is observed\n") }
+    if !apply { return "" }
+    let equal = ""
+    let save = ""
+    for slot in state {
+        emitter_line(mut e, "let saved$slot = v$slot")
+        if !equal.is_empty() { equal.push(" && ") }
+        equal.push("v$slot == saved$slot")
+        save.push("saved$slot = v$slot; ")
+    }
+    "if $equal { v$i = $limit; break }\nif (v$i & v$i.wrapping_sub(1)) == 0 { $save }"
+}
+
 priv fn emitter_loop_test(mut e: Emitter, p: Program, types: Vec<Type>, condition: u64, until: bool, reclaim: bool, folding: Option<ScanFold>) {
     emitter_line(mut e, "while true {")
     e.depth += 1

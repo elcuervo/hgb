@@ -1,0 +1,50 @@
+namespace hgb
+
+// A positive test constrains only the tested local, never a repeated field
+// read or call. A disjunction proves a set only if every leaf tests that slot.
+priv struct ClassSet {
+    slot: Option<u64> = .None
+    classes: Vec<u64> = []
+    active: bool
+}
+
+priv fn ClassSet.collect(mut s: ClassSet, p: Program, id: u64) -> bool {
+    match p.nodes[id].expr {
+        .IsA(arg, .Object(c)) => {
+            let .Read(slot) = p.nodes[arg].expr else { return false }
+            if s.slot.is_some() && s.slot != .Some(slot) { return false }
+            s.slot = .Some(slot)
+            if !s.classes.contains(c) { s.classes.push(c) }
+            true
+        },
+        .Logical(false, a, b) => s.collect(p, a) && s.collect(p, b),
+        _ => false,
+    }
+}
+
+priv fn class_guard(p: Program, condition: u64, inverted: bool) -> ClassSet {
+    let id = condition
+    let positive = !inverted
+    while p.nodes[id].expr is .Not(inner) { id = inner; positive = !positive }
+    let fact = ClassSet { active: positive }
+    if !fact.collect(p, id) { fact.slot = .None }
+    move fact
+}
+
+priv fn guarded_local(guards: Vec<ClassSet>, p: Program, receiver: u64) -> Option<u64> {
+    let .Read(slot) = p.nodes[receiver].expr else { return .None }
+    let i = guards.len()
+    while i > 0 {
+        i -= 1
+        if guards[i].active && guards[i].slot == .Some(slot) { return .Some(i) }
+    }
+    .None
+}
+
+// A store kills outer proofs too, including after a conditional merge.
+// Forget incoming proofs before emitting a loop header reachable by backedge.
+priv fn forget_classes(mut guards: Vec<ClassSet>, slot: Option<u64>) {
+    for i in 0..guards.len() {
+        if guards[i].active && (slot.is_none() || guards[i].slot == slot) { guards[i].slot = .None }
+    }
+}

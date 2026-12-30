@@ -264,6 +264,78 @@ Dir.mktmpdir('hgb-visitors') do |dir|
     p holder.root['child']['tail']['second']
   RUBY
 
+  compare.call(<<~'RUBY', [%w[--passes none], %w[--passes dispatch --limit 1], %w[--passes dispatch], %w[--passes all]])
+    class First
+      attr_accessor :value
+      def initialize(n); @value = n; end
+      def score(a, b); @value + a - b; end
+    end
+    class Second
+      def value; 20; end
+      def score(a, b); a + b; end
+    end
+    class Third
+      def value; 30; end
+      def score(a, b); a * b; end
+    end
+    def tick(n)
+      puts n
+      n
+    end
+    def visit(x)
+      case x
+      when First then x.score(tick(5), tick(2))
+      when Second, Third then x.score(3, 4)
+      else 0
+      end
+    end
+    def update(x)
+      if x.is_a?(First)
+        return x.value = tick(x.value + 1)
+      end
+      0
+    end
+    def replace(x, other)
+      if x.is_a?(First)
+        puts x.value
+        x = other
+        return x.value
+      end
+      x.value
+    end
+    def carry(x, other)
+      if x.is_a?(First)
+        i = 0
+        while i < 2
+          puts x.value
+          x = other
+          i += 1
+        end
+        return x.value
+      end
+      0
+    end
+    def mixed(x, other)
+      if x.is_a?(First) || other.is_a?(Second)
+        return x.value
+      end
+      0
+    end
+    one = First.new(10)
+    two = Second.new
+    three = Third.new
+    puts visit(one)
+    puts visit(two)
+    puts visit(three)
+    puts visit(nil)
+    puts visit(5)
+    puts update(one)
+    puts replace(one, two)
+    puts replace(three, two)
+    puts carry(one, three)
+    puts mixed(three, two)
+  RUBY
+
   File.write(file, "#{tree}puts root.unknown\n")
   _, err, status = Open3.capture3(hgb, '--check', file)
   raise 'accepted missing method' unless !status.success? && err.include?('unknown')
