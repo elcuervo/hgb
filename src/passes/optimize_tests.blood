@@ -2,11 +2,11 @@ namespace hgb
 
 test "pass selection accepts named subsets and rejects unknown names" {
     let .Some(all) = pass_selection("all") else { assert false; return }
-    assert all.reserve && all.bounds && all.arena && !all.explain
+    assert all.reserve && all.bounds && all.arena && all.dispatch && all.inline && !all.explain
     let .Some(none) = pass_selection("none") else { assert false; return }
-    assert !none.reserve && !none.bounds && !none.arena
-    let .Some(subset) = pass_selection("reserve,arena") else { assert false; return }
-    assert subset.reserve && subset.arena && !subset.bounds && !subset.local
+    assert !none.reserve && !none.bounds && !none.arena && !none.dispatch && !none.inline
+    let .Some(subset) = pass_selection("reserve,arena,dispatch,inline") else { assert false; return }
+    assert subset.reserve && subset.arena && subset.dispatch && subset.inline && !subset.bounds && !subset.local
     assert pass_selection("unknown").is_none()
     assert pass_selection("all,reserve").is_none()
 }

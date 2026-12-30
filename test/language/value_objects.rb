@@ -127,6 +127,37 @@ Dir.mktmpdir('hgb-value-objects') do |dir|
     puts saved.advance(Tally.new(4).n)
   RUBY
 
+  # The same reader must work for stack temporaries and published handles.
+  compare.call(true, <<~'RUBY', stack: 2)
+    Box = Struct.new(:n)
+    def read_n(box)
+      box.n
+    end
+    def twice(box)
+      read_n(box) * 2
+    end
+    def bump(box)
+      box.n += 1
+    end
+    def follow(box)
+      box.n > 0 ? box.n : follow(box)
+    end
+    saved = Box.new(5)
+    other = saved
+    local = Box.new(3)
+    recursive = Box.new(2)
+    changed = Box.new(7)
+    puts twice(local)
+    local.n = 10
+    puts twice(local)
+    puts twice(Box.new(4))
+    other.n = 9
+    puts twice(saved)
+    puts follow(recursive)
+    bump(changed)
+    puts changed.n
+  RUBY
+
   # One record escapes, another with the same layout is local. Preserve
   # initializer order, including a different key order and a text payload.
   compare.call(true, <<~'RUBY', stack: 1)

@@ -90,15 +90,9 @@ priv fn compiler_args(args: Vec<str>) -> Option<Command> {
         if pos == args.len() || check { return .None }
         if flag == "--passes" {
             let .Some(selected) = pass_selection(args[pos]) else { return .None }
-            cmd.opts.reserve = selected.reserve
-            cmd.opts.bounds = selected.bounds
-            cmd.opts.forward = selected.forward
-            cmd.opts.remainder = selected.remainder
-            cmd.opts.recursion = selected.recursion
-            cmd.opts.values = selected.values
-            cmd.opts.local = selected.local
-            cmd.opts.reduction = selected.reduction
-            cmd.opts.arena = selected.arena
+            selected.explain = cmd.opts.explain
+            selected.limit = cmd.opts.limit
+            cmd.opts = selected
         } else if flag == "--limit" {
             cmd.opts.limit = std.num.parse_u64(args[pos]) catch {
                 std.Malformed { .. } | std.Overflow { .. } => return .None,

@@ -68,3 +68,66 @@ puts walker.score(4)
     assert selected[visit] && selected[step] && selected[score]
     assert first[visit] && first[step] && !first[score]
 }
+
+test "tagged case dispatch selects one complete local class set per guarded send" {
+    let source = """
+class A
+  def score; 1; end
+end
+class B
+  def score; 2; end
+end
+class C
+  def score; 3; end
+end
+def visit(x)
+  case x
+  when A then x.score
+  when B, C then x.score
+  else 0
+  end
+end
+puts visit(A.new)
+"""
+    let checked = compile(source)?
+    let p = checked.program
+    let on = visitor_code(p, PassOptions { explain: true })
+    let first = visitor_code(p, PassOptions { explain: true, limit: 1 })
+    let off = visitor_code(p, PassOptions { explain: true, dispatch: false })
+    assert on.passes.decisions.len() == 2
+    assert on.passes.decisions == first.passes.decisions && on.passes.decisions == off.passes.decisions
+    assert on.passes.report.contains("apply #1 score: single guarded class; direct call")
+    assert on.passes.report.contains("apply #2 score: guarded class set; prune dispatch arms")
+    assert first.passes.report.contains("disabled #2 score:") && off.passes.report.contains("disabled #1 score:")
+    assert on.out != first.out && first.out != off.out
+}
+
+test "tagged sends keep ordinary dispatch without a complete stable guard" {
+    let source = """
+class A
+  def score; 1; end
+end
+class B
+  def score(n); n; end
+end
+def visit(x, other)
+  if x.is_a?(A)
+    x = other
+    return x.score
+  end
+  if x.is_a?(A) || other.is_a?(B)
+    return x.score
+  end
+  case x
+  when A, B then x.score
+  else other.score
+  end
+end
+puts visit(A.new, A.new)
+"""
+    let checked = compile(source)?
+    let result = visitor_code(checked.program, PassOptions { explain: true })
+    assert result.passes.decisions.is_empty()
+    assert result.passes.report.contains("reject score: no live local class guard")
+    assert result.passes.report.contains("reject score: guard includes missing method or wrong arity")
+}

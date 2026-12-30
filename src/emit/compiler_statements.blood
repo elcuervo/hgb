@@ -337,16 +337,9 @@ priv fn emitter_statements(mut e: Emitter, p: Program, types: Vec<Type>, stmts: 
                     skip = at + 4
                     continue
                 }
-                if range_sum(p, types, stmts, at) is .Some(sum) && !wide_slot(e.wide, sum.total) && !wide_slot(e.wide, sum.counter) {
-                    let enabled = e.passes.opts.reduction
-                    let apply = choose_pass(mut e.passes, p, condition, "reduction", enabled, true)
-                    if e.passes.opts.explain { e.passes.report.push("nonnegative range terms, exact checked sum ${sum.delta}\n") }
-                    if apply {
-                        emitter_line(mut e, "v${sum.total} += ${sum.delta}")
-                        emitter_line(mut e, "v${sum.counter} = ${sum.last}")
-                        skip = sum.end + 1
-                        continue
-                    }
+                if emit_range_sum(mut e, p, types, stmts, at) is .Some(next) {
+                    skip = next
+                    continue
                 }
                 if e.wide.slots.is_empty() && cycle_sum(p, types, stmts, at) is .Some(cycle) {
                     let enabled = e.passes.opts.reduction
