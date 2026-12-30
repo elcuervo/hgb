@@ -23,6 +23,9 @@ priv fn observe_branch(mut file: RubyFile, at: Token, taken: bool, alternate: bo
 // Locate matching ends before running the selected body. Match keywords on
 // statement boundaries, not substring occurrences such as `return x if y`.
 priv fn opens_block(line: str) -> bool {
+    if line.starts_with("def ") && (try std.text.rsplit_once(line, ";")) is .Ok(pair) && std.text.trim_view(pair.after) == "end" {
+        return false
+    }
     line.starts_with("if ") || line.starts_with("unless ") || line.starts_with("while ") || line.starts_with("until ") ||
         line.starts_with("case ") || line == "case" || line.ends_with(" = case") || line == "begin" ||
         line.starts_with("def ") || line.starts_with("class ") || line.starts_with("module ") ||
@@ -44,6 +47,58 @@ priv fn ruby_block(file: RubyFile, start: u64, limit: u64, at: Token) -> RubyBlo
     fail diagnostic(at, "missing end")
 }
 
+priv fn ruby_local(vm: RubyVm, scope: RubyScope, name: str) -> Option<Value> {
+    if scope.locals.lookup(name) is .Some(value) { return .Some(value) }
+    let cursor = scope.captured
+    while cursor is .Some(id) {
+        if vm.bindings[id].locals.lookup(name) is .Some(value) { return .Some(value) }
+        cursor = vm.bindings[id].parent
+    }
+    .None
+}
+
+priv fn ruby_assign(mut vm: RubyVm, mut scope: RubyScope, move name: str, value: Value) {
+    if scope.captured is .Some(_) && !scope.locals.contains(name) {
+        let cursor = scope.captured
+        while cursor is .Some(id) {
+            if vm.bindings[id].locals.contains(name) {
+                vm.bindings[id].locals.insert(move name, value)
+                return
+            }
+            cursor = vm.bindings[id].parent
+        }
+    }
+    scope.locals.insert(move name, value)
+}
+
+// Promote existing locals once. Sibling lambdas share writes, but each
+// invocation gets fresh parameters and locals that shadow outer bindings.
+priv fn ruby_lambda(mut vm: RubyVm, mut p: Parser, mut scope: RubyScope, start: u64, end: u64) -> Value fails { CompileError } {
+    let params: Vec<str> = []
+    if token_take(mut p, .Pipe) {
+        loop {
+            let param = token_expect(mut p, .Name, "expected a lambda parameter")?
+            let name = ruby_word(p, param)
+            if params.contains(name) { fail diagnostic(param, "duplicate lambda parameter") }
+            params.push(move name)
+            if !token_take(mut p, .Comma) { break }
+        }
+        let _ = token_expect(mut p, .Pipe, "expected '|'")?
+    } else { let _ = token_take(mut p, .Or) }
+    let _ = token_expect(mut p, .Eof, "unsupported lambda parameters")?
+    let value: Value = .Lambda(vm.lambdas.len())
+    let target = p.tokens[0]
+    if target.kind == .Constant { vm.constants.insert(ruby_qualified(vm, scope.owner, ruby_word(p, target)), value) }
+    else if p.tokens[1].kind == .Assign { ruby_assign(mut vm, mut scope, ruby_word(p, target), value) }
+    if !scope.locals.is_empty() {
+        let locals = std.mem.replace(mut scope.locals, Map.new())
+        vm.bindings.push(RubyBindings { locals: move locals, parent: scope.captured })
+        scope.captured = .Some(vm.bindings.len() - 1)
+    }
+    vm.lambdas.push(RubyLambda { file: vm.file, start, end, params: move params, owner: scope.owner, receiver: scope.receiver, captured: scope.captured })
+    value
+}
+
 // Catch only failed feature resolution. Missing syntax and unavailable
 // native extensions must never be mistaken for optional gems.
 priv fn rescue_load(mut vm: RubyVm, mut scope: RubyScope, start: u64, block: RubyBlock, at: Token) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
@@ -63,7 +118,8 @@ priv fn rescue_load(mut vm: RubyVm, mut scope: RubyScope, start: u64, block: Rub
             vm.file = file
             vm.line = at.line
             if !target.is_empty() {
-                scope.locals.insert(move target, .Missing(vm.errors.len()))
+                let index = vm.errors.len()
+                ruby_assign(mut vm, mut scope, move target, .Missing(index))
                 vm.errors.push(MissingFeature { line, column, message: move message })
             }
             ruby_execute(mut vm, file, block.alternate + 1, block.last, mut scope)?
@@ -100,6 +156,30 @@ priv fn ruby_alias(mut vm: RubyVm, mut p: Parser, owner: u64, at: Token) needs {
     if token_peek(p).kind != .Eof && defined_guard(mut vm, mut p, owner)? { return }
     let .Some(id) = ruby_lookup(vm, owner, false, source) else { fail diagnostic(at, "cannot alias undefined method '$source'") }
     ruby_install_method(mut vm, "$owner#$target", id)
+}
+
+// A single-expression block can read outer locals. Its parameter shadows
+// them, and the receiver may grow or shrink while the block is running.
+priv fn ruby_map(mut vm: RubyVm, mut p: Parser, scope: RubyScope, id: u64) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+    let _ = token_expect(mut p, .Pipe, "expected '|'")?
+    let param = token_expect(mut p, .Name, "expected a block parameter")?
+    let name = ruby_word(p, param)
+    let _ = token_expect(mut p, .Pipe, "expected '|'")?
+    let start = p.pos
+    let values: Vec<Value> = Vec.with_capacity(vm.arrays[id].len())
+    if vm.arrays[id].is_empty() {
+        skip_operand(mut p, 1)?
+        let _ = token_expect(mut p, .RightBrace, "expected '}'")?
+    } else {
+        let block = RubyScope { owner: scope.owner, receiver: scope.receiver, captured: scope.captured, locals: scope.locals.clone() }
+        while values.len() < vm.arrays[id].len() {
+            block.locals.insert(name.clone(), vm.arrays[id][values.len()])
+            p.pos = start
+            values.push(ruby_expr(mut vm, mut p, block, 1)?)
+            let _ = token_expect(mut p, .RightBrace, "expected '}'")?
+        }
+    }
+    ruby_array(mut vm, move values)
 }
 
 priv fn ruby_sync(mut vm: RubyVm, mut p: Parser, scope: RubyScope, receiver: Value, at: Token) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {

@@ -43,6 +43,14 @@ APP = Endpoint.new
 
 The interpreter calls `APP.call` once with a fresh request hash and writes the status, headers and joined body as JSON. No socket, server, Rack gem, authentication or database is provided. This is a GET probe, not the entire Rack protocol: localhost, raw path and query, string headers, and an array of text chunks. App `puts` output still goes to stdout; keep it separate from parsed responses. Unsupported response shapes fail rather than returning a successful empty response.
 
+An endpoint can also be a multiline `APP = lambda do |env|` with fixed positional parameters. Lambdas share captured locals and enforce argument counts. `require 'rack'` can register lazy constants with `autoload`. A read loads the feature from the same paths as `require`; `autoload?` and `defined?` can inspect a pending constant without loading it. To compare a GET through the actual `Rack::NullLogger` middleware and a lambda with CRuby, use the [testbed gems](../../bench/README.md#project-compatibility-and-speed):
+
+```sh
+ruby --disable-gems test/rails/rack.rb ./hgb "$GEM_HOME/gems/rack-3.2.9/lib"
+```
+
+This exercises Rack's entry point and one middleware, not the full `Rack::Request` or `Rack::MockRequest` stack.
+
 ## Offline native regions
 
 ```sh

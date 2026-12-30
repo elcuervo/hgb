@@ -3,17 +3,29 @@ namespace hgb
 // Heap indices, not borrowed views: nested require and method calls can grow
 // the pools while their callers hold references to earlier Ruby objects.
 @derive(Copy, Eq)
-priv enum Value { Nil, Bool(bool), Int(i64), Text(u64), Path(u64), Version(u64), List(u64), Set(u64), Symbol(u64), Space(u64), Object(u64), Keyword(u64), Missing(u64) }
+priv enum Value { Nil, Bool(bool), Int(i64), Text(u64), Path(u64), Version(u64), List(u64), Set(u64), Symbol(u64), Space(u64), Object(u64), Keyword(u64), Missing(u64), Lambda(u64) }
 priv struct RubySet { entries: Map<str, bool> = Map.new(), frozen: bool = false }
 priv struct Keyword { name: str, value: Value }
 priv struct NamedParam { name: str, default_expr: str }
 priv struct RubyFile { path: str, lines: Vec<str>, observed: Vec<u8> = [] }
 priv struct RubySpace { name: str, is_class: bool, outer: u64, base: u64 = 0, extensions: Vec<u64> = [], includes: Vec<u64> = [] }
 priv struct RubyObject { klass: u64, fields: Map<str, Value> = Map.new(), frozen: bool = false, locked: bool = false }
+priv struct RubyBindings { locals: Map<str, Value>, parent: Option<u64> }
+priv struct RubyLambda {
+    file: u64
+    start: u64
+    end: u64
+    params: Vec<str>
+    owner: u64
+    receiver: Value
+    captured: Option<u64>
+}
 priv struct RubyScope {
     owner: u64 = 0
     receiver: Value = .Space(0)
     locals: Map<str, Value> = Map.new()
+    captured: Option<u64> = .None
+    in_lambda: bool = false
     private_methods: bool = false
     singleton: bool = false
     returned: bool = false
@@ -31,7 +43,7 @@ priv struct RubyMethod {
     end: u64
     params: Vec<str>
     optional: u64
-    default_expr: str
+    defaults: Vec<str>
     named: Vec<NamedParam>
     rest: str
     block: str
@@ -51,6 +63,9 @@ priv struct RubyVm {
     stack: Vec<RubyFrame> = []
     spaces: Vec<RubySpace> = []
     constants: Map<str, Value> = Map.new()
+    autoloads: Map<str, u64> = Map.new()
+    lambdas: Vec<RubyLambda> = []
+    bindings: Vec<RubyBindings> = []
     private_constants: Map<str, bool> = Map.new()
     errors: Vec<MissingFeature> = []
     methods: Map<str, u64> = Map.new()
@@ -62,6 +77,7 @@ priv struct RubyVm {
     strings: Vec<str> = []
     symbols: Map<str, u64> = Map.new()
     frozen_arrays: Map<u64, bool> = Map.new()
+    frozen_strings: Map<u64, bool> = Map.new()
     arrays: Vec<Vec<Value>> = []
     sets: Vec<RubySet> = []
     keywords: Vec<Keyword> = []
@@ -105,7 +121,7 @@ priv fn ruby_install_core(mut vm: RubyVm, at: Token) fails { CompileError } {
     vm.spaces[vm.spaces.len() - 1].base = vm.spaces.len() - 2
     for name in ["NoMethodError", "ArgumentError", "RuntimeError"] {
         ruby_namespace_for(mut vm, name, true, at)?
-        let .Space(standard) = ruby_constant(vm, 0, "StandardError", at)? else { fail diagnostic(at, "expected StandardError") }
+        let .Some(.Space(standard)) = vm.constants.lookup("StandardError") else { fail diagnostic(at, "expected StandardError") }
         vm.spaces[vm.spaces.len() - 1].base = standard
     }
     let engine = ruby_text(mut vm, "hgb")
@@ -134,16 +150,35 @@ priv fn ruby_qualified(vm: RubyVm, owner: u64, name: str) -> str {
     if owner == 0 { name.clone() } else { "${vm.spaces[owner].name}::$name" }
 }
 
-priv fn ruby_constant(vm: RubyVm, owner: u64, name: str, at: Token) -> Value fails { CompileError } {
-    let scope = owner
-    loop {
-        let key = ruby_qualified(vm, scope, name)
-        if vm.constants.lookup(key) is .Some(value) {
-            if name.contains("::") && vm.private_constants.contains(key) { fail diagnostic(at, "private constant $name") }
-            return value
-        }
-        if scope == 0 { fail diagnostic(at, "uninitialized constant $name") }
-        scope = vm.spaces[scope].outer
+priv fn ruby_autoload(mut vm: RubyVm, owner: u64, query: bool, args: Vec<Value>, at: Token) -> Value fails { CompileError } {
+    if args.len() != (if query { 1 } else { 2 }) { fail diagnostic(at, "wrong number of arguments") }
+    let index = match args[0] {
+        .Symbol(i) | .Text(i) => i,
+        _ => fail diagnostic(at, "expected constant name"),
+    }
+    let name = vm.strings[index]
+    if name.is_empty() || !std.text.is_ascii_upper(name.byte(0)) { fail diagnostic(at, "invalid constant name") }
+    for i in 1..name.len() {
+        if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' { fail diagnostic(at, "invalid constant name") }
+    }
+    let key = ruby_qualified(vm, owner, name)
+    if query {
+        if !vm.constants.contains(key) && vm.autoloads.lookup(key) is .Some(path) { return .Text(path) }
+        return .Nil
+    }
+    let .Text(path) = args[1] else { fail diagnostic(at, "expected a path string") }
+    if vm.strings[path].is_empty() { fail diagnostic(at, "empty file name") }
+    if !vm.constants.contains(key) { vm.autoloads.insert(move key, path) }
+    .Nil
+}
+
+// Remove the pending entry during require so the file can define its own
+// class. Failed loads remain retryable, just like an explicit require.
+priv fn ruby_load_constant(mut vm: RubyVm, key: str, at: Token) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+    if !vm.autoloads.is_empty() && vm.autoloads.remove(key) is .Some(path) {
+        errdefer { vm.autoloads.insert(key.clone(), path) }
+        let feature = vm.strings[path].clone()
+        let _ = ruby_require(mut vm, feature, false, at)?
     }
 }
 
@@ -170,7 +205,7 @@ priv fn hash_key(vm: RubyVm, value: Value, at: Token) -> str fails { CompileErro
 }
 
 priv fn ruby_hash(mut vm: RubyVm, move entries: Map<str, Value>, at: Token) -> Value fails { CompileError } {
-    let .Space(klass) = ruby_constant(vm, 0, "Hash", at)? else { fail diagnostic(at, "expected Hash") }
+    let .Some(.Space(klass)) = vm.constants.lookup("Hash") else { fail diagnostic(at, "expected Hash") }
     let index = vm.objects.len()
     vm.objects.push(RubyObject { klass, fields: move entries })
     .Object(index)
@@ -284,7 +319,9 @@ priv fn RubyVm.invoke(mut vm: RubyVm, method: u64, message: str, receiver: Value
         args.len() == 1 && args[0] is .Int(n) && series_lookup(series, n, vm.stack.len()) is .Some(value) {
         return value
     }
-    let sample: Option<u64> = if vm.recorder.active { .Some(profile_observe(mut vm, method, message, receiver, args)) } else { .None }
+    let sample: Option<u64> = if vm.recorder.active && vm.bodies[method].start < vm.bodies[method].end {
+        .Some(profile_observe(mut vm, method, message, receiver, args))
+    } else { .None }
     if vm.bodies[method].warmup > 0 {
         vm.bodies[method].warmup -= 1
         if vm.bodies[method].warmup == 0 {
@@ -301,8 +338,9 @@ priv fn RubyVm.invoke(mut vm: RubyVm, method: u64, message: str, receiver: Value
     for j in 0..positional { if args[j] is .Keyword(_) { fail diagnostic(at, "positional argument after keyword") } }
     let count = vm.bodies[method].params.len()
     let optional = vm.bodies[method].optional
-    let missing = positional + 1 == count && optional < count
-    if !missing && (positional < count || (positional > count && vm.bodies[method].rest.is_empty())) {
+    let missing = if positional < count { count - positional } else { 0 }
+    let defaults = vm.bodies[method].defaults.len()
+    if missing > defaults || (positional > count && vm.bodies[method].rest.is_empty()) {
         fail diagnostic(at, "wrong number of arguments")
     }
     if !vm.bodies[method].rest.is_empty() {
@@ -312,12 +350,15 @@ priv fn RubyVm.invoke(mut vm: RubyVm, method: u64, message: str, receiver: Value
         scope.locals.insert(vm.bodies[method].rest.clone(), rest)
     }
     if !vm.bodies[method].block.is_empty() { scope.locals.insert(vm.bodies[method].block.clone(), .Nil) }
+    // Required arguments after the optional group bind from the right.
+    let after = optional + defaults
     for i in 0..count {
-        let value = if missing && i == optional {
-            let expr = vm.bodies[method].default_expr.clone()
+        let value = if i >= after {
+            args[i - missing]
+        } else if i >= after - missing {
+            let expr = vm.bodies[method].defaults[i - optional].clone()
             ruby_evaluate(mut vm, move expr, mut scope, at.line)?
-        }
-            else if missing && i > optional { args[i - 1] } else { args[i] }
+        } else { args[i] }
         scope.locals.insert(vm.bodies[method].params[i].clone(), value)
     }
     let consumed: u64 = 0
@@ -455,7 +496,79 @@ priv fn ruby_decimal(text: str, at: Token) -> Value fails { CompileError } {
     .Int(value)
 }
 
+priv fn ruby_split(mut vm: RubyVm, index: u64, args: Vec<Value>, at: Token) -> Value fails { CompileError } {
+    let separator = if args.is_empty() || args[0] == .Nil { " " } else {
+        let .Text(i) = args[0] else { fail diagnostic(at, "expected String separator") }
+        vm.strings[i].clone()
+    }
+    let items: Vec<Value> = []
+    if separator.is_empty() {
+        let pos: u64 = 0
+        while pos < vm.strings[index].len() {
+            let next = pos + (std.bytes.utf8_step(vm.strings[index], pos) ?? 1)
+            let part = vm.strings[index][pos..next].clone()
+            items.push(ruby_text(mut vm, move part))
+            pos = next
+        }
+    } else {
+        let parts = if separator == " " { std.text.split_whitespace(vm.strings[index]) }
+            else { std.text.split(vm.strings[index], separator) }
+        let end = parts.len()
+        while end > 0 && parts[end - 1].is_empty() { end -= 1 }
+        for i in 0..end { items.push(ruby_text(mut vm, parts[i].clone())) }
+    }
+    ruby_array(mut vm, move items)
+}
+
+priv fn ruby_rjust(text: str, width: i64, pad: str, at: Token) -> str fails { CompileError } {
+    if pad.is_empty() { fail diagnostic(at, "zero width padding") }
+    let size = text.char_count()
+    if width <= 0 || width.to_u64() <= size { return text.clone() }
+    let need = width.to_u64() - size
+    let chars = pad.char_count()
+    let count = need / chars
+    let end: u64 = 0
+    for _ in 0..need % chars { end += std.bytes.utf8_step(pad, end) ?? 1 }
+    if count > (std.i64.MAX.to_u64() - text.len() - end) / pad.len() { fail diagnostic(at, "string size too big") }
+    let result = std.text.repeat(pad, count)
+    result.push(pad[..end])
+    result.push(text)
+    move result
+}
+
 priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, at: Token, checked: Option<RubyTarget>) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+    if receiver is .Lambda(id) {
+        if name == "lambda?" && args.is_empty() { return .Bool(true) }
+        if name == "arity" && args.is_empty() { return .Int(vm.lambdas[id].params.len().to_i64()) }
+        if name == "call" || name == "[]" {
+            let body = vm.lambdas[id]
+            if args.len() != body.params.len() { fail diagnostic(at, "wrong number of arguments to lambda") }
+            let scope = RubyScope { owner: body.owner, receiver: body.receiver, captured: body.captured, in_lambda: true }
+            for i in 0..args.len() {
+                if args[i] is .Keyword(_) { fail diagnostic(at, "unsupported lambda keyword argument") }
+                scope.locals.insert(body.params[i].clone(), args[i])
+            }
+            let file = body.file
+            let start = body.start
+            let end = body.end
+            return ruby_execute(mut vm, file, start, end, mut scope)?
+        }
+    }
+    if receiver is .Text(i) {
+        if name == "freeze" && args.is_empty() { vm.frozen_strings.insert(i, true); return receiver }
+        if name == "frozen?" && args.is_empty() { return .Bool(vm.frozen_strings.contains(i)) }
+        if name == "to_s" && args.is_empty() { return receiver }
+        if name == "split" && args.len() <= 1 { return ruby_split(mut vm, i, args, at)? }
+        if name == "rjust" && (args.len() == 1 || args.len() == 2) {
+            let .Int(width) = args[0] else { fail diagnostic(at, "expected Integer width") }
+            let pad = if args.len() == 1 { " " } else {
+                let .Text(j) = args[1] else { fail diagnostic(at, "expected String padding") }
+                vm.strings[j].clone()
+            }
+            let result = ruby_rjust(vm.strings[i], width, pad, at)?
+            return ruby_text(mut vm, move result)
+        }
+    }
     if name == "inspect" && args.is_empty() {
         if receiver is .Symbol(i) { return ruby_text(mut vm, ":${vm.strings[i]}") }
         if receiver is .Text(i) {
@@ -489,6 +602,7 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
     }
     if receiver is .Space(id) {
         if ruby_dispatch(mut vm, id, true, name, at).method is .Some(method) { return vm.invoke(method, name, receiver, args, at)? }
+        if name == "autoload" || name == "autoload?" { return ruby_autoload(mut vm, id, name == "autoload?", args, at)? }
         let owner = vm.spaces[id].name.clone()
         if owner == "SecureRandom" { return secure_random(mut vm, name, args, at)? }
         if owner == "Thread" {
@@ -600,7 +714,10 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
     if receiver is .List(i) {
         if name == "freeze" && args.is_empty() { vm.frozen_arrays.insert(i, true); return receiver }
         if name == "frozen?" && args.is_empty() { return .Bool(vm.frozen_arrays.contains(i)) }
-        if name == "class" && args.is_empty() { return ruby_constant(vm, 0, "Array", at)? }
+        if name == "class" && args.is_empty() {
+            let .Some(klass) = vm.constants.lookup("Array") else { fail diagnostic(at, "expected Array") }
+            return klass
+        }
         if name == "push" {
             ruby_array_mutable(vm, i, at)?
             vm.arrays[i].append_copy(args)

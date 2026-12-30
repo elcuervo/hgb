@@ -1,5 +1,11 @@
 namespace hgb
 
+test "right justification truncates repeated padding at a character boundary" {
+    let at = Token { kind: .Eof, start: 0, end: 0, line: 1, column: 1 }
+    assert ruby_rjust("猫", 4, "éa", at)? == "éaé猫"
+    assert (try ruby_rjust("x", 1, "", at)).is_err()
+}
+
 test "runtime integer operators use floor semantics and checked overflow" {
     let at = Token { kind: .Eof, start: 0, end: 0, line: 1, column: 1 }
     assert ruby_integer_op(7, 3, .Plus, at)? == 10

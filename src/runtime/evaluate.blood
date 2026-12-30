@@ -93,17 +93,17 @@ priv fn ruby_statement(mut vm: RubyVm, mut p: Parser, mut scope: RubyScope) -> V
     }
     if at.kind == .Name && p.tokens[1].kind is .Update(op) {
         let name = ruby_word(p, at)
-        let .Some(old) = scope.locals.lookup(name) else { fail diagnostic(at, "uninitialized local $name") }
+        let .Some(old) = ruby_local(vm, scope, name) else { fail diagnostic(at, "uninitialized local $name") }
         p.pos = 2
         let rhs = ruby_expr(mut vm, mut p, scope, 1)?
         let value = ruby_operation(mut vm, old, rhs, op, p.tokens[1])?
-        scope.locals.insert(move name, value)
+        ruby_assign(mut vm, mut scope, move name, value)
         return value
     }
     if (at.kind == .Constant || at.kind == .Name) && p.tokens[1].kind == .Assign {
         p.pos = 2
         let value = ruby_expr(mut vm, mut p, scope, 1)?
-        if at.kind == .Name { scope.locals.insert(ruby_word(p, at), value) }
+        if at.kind == .Name { ruby_assign(mut vm, mut scope, ruby_word(p, at), value) }
         else { vm.constants.insert(ruby_qualified(vm, scope.owner, ruby_word(p, at)), value) }
         return value
     }
@@ -153,16 +153,23 @@ priv fn ruby_define(mut vm: RubyVm, mut p: Parser, scope: RubyScope, limit: u64)
     let singleton = token_peek(p).kind == .Name && ruby_word(p, token_peek(p)) == "self"
     if singleton { p.pos += 1; let _ = token_expect(mut p, .Dot, "expected self.method")? }
     singleton = singleton || scope.singleton
-    let name = if token_take(mut p, .LeftBracket) {
+    let name = if token_take(mut p, .Append) { "<<" } else if token_take(mut p, .LeftBracket) {
         let _ = token_expect(mut p, .RightBracket, "expected ]")?
         if token_take(mut p, .Assign) { "[]=" } else { "[]" }
-    } else { ruby_message(mut p)? }
+    } else {
+        let name = ruby_message(mut p)?
+        if token_peek(p).kind == .Assign && token_peek(p).start == p.tokens[p.pos - 1].end {
+            p.pos += 1
+            name.push("=")
+        }
+        move name
+    }
     let params: Vec<str> = []
     let named: Vec<NamedParam> = []
     let rest = ""
     let block = ""
-    let optional = p.tokens.len()
-    let default_expr = ""
+    let optional: u64 = 0
+    let defaults: Vec<str> = []
     if token_take(mut p, .Open) && !token_take(mut p, .Close) {
         loop {
             if token_take(mut p, .Amp) {
@@ -191,20 +198,21 @@ priv fn ruby_define(mut vm: RubyVm, mut p: Parser, scope: RubyScope, limit: u64)
                 continue
             }
             if token_take(mut p, .Assign) {
-                if optional != p.tokens.len() { fail diagnostic(token_peek(p), "expected a single default expression") }
-                optional = params.len()
-                default_expr = ruby_default(mut p)?
+                if defaults.is_empty() { optional = params.len() }
+                if params.len() != optional + defaults.len() { fail diagnostic(param, "nonconsecutive optional parameters") }
+                defaults.push(ruby_default(mut p)?)
             }
             params.push(move key)
             if !token_take(mut p, .Comma) { break }
         }
         let _ = token_expect(mut p, .Close, "expected ')'")?
     }
+    let inline = token_take(mut p, .Semicolon)
+    if inline { let _ = token_expect(mut p, .End, "expected end of empty method")? }
     if token_peek(p).kind != .Eof { fail diagnostic(token_peek(p), "unsupported method signature") }
-    let start = vm.line
-    let end = ruby_block(vm.files[vm.file], start, limit, token_peek(p))?.last
-    let close = std.text.trim_view(vm.files[vm.file].lines[end])
-    if close.starts_with("end unless ") {
+    let start = token_peek(p).line
+    let end = if inline { start } else { ruby_block(vm.files[vm.file], start, limit, token_peek(p))?.last }
+    if !inline && std.text.trim_view(vm.files[vm.file].lines[end]).starts_with("end unless ") {
         let guard = ruby_line(vm.files[vm.file].lines[end].clone(), end + 1)?
         guard.pos = 1
         let skip = defined_guard(mut vm, mut guard, owner)?
@@ -215,7 +223,8 @@ priv fn ruby_define(mut vm: RubyVm, mut p: Parser, scope: RubyScope, limit: u64)
     let method = vm.bodies.len()
     ruby_install_method(mut vm, "$owner$sep$name", method)
     let hidden = !singleton && scope.private_methods
-    vm.bodies.push(RubyMethod { owner, name: move name, file: vm.file, start, end, params: move params, optional, default_expr: move default_expr, named: move named, rest: move rest, block: move block, hidden })
+    vm.bodies.push(RubyMethod { owner, name: move name, file: vm.file, start, end, params: move params, optional, defaults: move defaults, named: move named, rest: move rest, block: move block, hidden })
+    if inline { return start }
     if !vm.targets.is_empty() { profile_bind(mut vm, method) }
     else if !vm.recorder.active {
         let series = ruby_series(vm.files[vm.file], vm.bodies[method])
@@ -283,11 +292,12 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
         let after = i
         let at = token_peek(p)
         let guard_at: u64 = 0
+        let guard_kind: Kind = .If
         defer {
             if start != 0 && p.tokens.len() <= 128 && p.source.len() <= 4096 {
                 // Postfix guards temporarily terminate the expression at `if`.
                 if guard_at != 0 {
-                    p.tokens[guard_at].kind = .If
+                    p.tokens[guard_at].kind = guard_kind
                     p.tokens[0] = at
                 }
                 vm.decoded[slot] = .Some(DecodedLine {
@@ -298,6 +308,14 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
             }
         }
         if at.kind == .Eof { continue }
+        let rhs: u64 = if (at.kind is .Name | .Constant) && p.tokens[1].kind == .Assign { 2 } else { 0 }
+        if p.tokens[rhs].kind == .Name && p.tokens[rhs + 1].kind == .Do && ruby_word(p, p.tokens[rhs]) == "lambda" {
+            let block = ruby_block(vm.files[file], i, end, at)?
+            p.pos = rhs + 2
+            result = ruby_lambda(mut vm, mut p, mut scope, i, block.last)?
+            i = block.last + 1
+            continue
+        }
         if at.kind == .Constant && p.tokens.len() == 4 && p.tokens[1].kind == .Assign && ruby_word(p, p.tokens[2]) == "case" {
             let target = ruby_qualified(vm, scope.owner, ruby_word(p, at))
             let branch = select_branch(mut vm, mut scope, i, end, at)?
@@ -317,7 +335,7 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
             let _ = token_expect(mut p, .Colon, "expected constant symbol")?
             let t = token_expect(mut p, .Constant, "expected constant")?
             let key = ruby_qualified(vm, scope.owner, ruby_word(p, t))
-            if !vm.constants.contains(key) { fail diagnostic(t, "unknown constant $key") }
+            if !vm.constants.contains(key) && !vm.autoloads.contains(key) { fail diagnostic(t, "unknown constant $key") }
             vm.private_constants.insert(move key, true)
         } else if token_take(mut p, .Def) {
             i = ruby_define(mut vm, mut p, scope, end)?
@@ -333,7 +351,10 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
                 let taken = !(condition is .Nil | .Bool(false)) == (at.kind == .While)
                 if vm.features.trace && (first || !taken) { observe_branch(mut vm.files[file], at, taken, false) }
                 if !taken { break }
+                let in_lambda = scope.in_lambda
+                scope.in_lambda = false
                 let value = ruby_execute(mut vm, file, i, block.last, mut scope)?
+                scope.in_lambda = in_lambda
                 if scope.returned { result = value; break }
                 record_iterations(mut vm, scope, 1)
                 if first {
@@ -368,7 +389,7 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
                 ruby_install_method(mut vm, "${scope.owner}#$name", method)
                 vm.bodies.push(RubyMethod {
                     owner: scope.owner, name: move name, file, start: i, end: i,
-                    params: [], optional: 0, default_expr: "", named: [], rest: "", block: "",
+                    params: [], optional: 0, defaults: [], named: [], rest: "", block: "",
                     hidden: scope.private_methods, reader: true,
                 })
                 if !token_take(mut p, .Comma) { break }
@@ -399,6 +420,7 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
             let t = token_expect(mut p, .Constant, "expected a namespace")?
             let name = ruby_qualified(vm, scope.owner, ruby_word(p, t))
             let klass = ruby_word(p, at) == "class"
+            if !vm.constants.contains(name) { ruby_load_constant(mut vm, name, t)? }
             ruby_namespace_for(mut vm, name, klass, t)?
             let .Some(.Space(id)) = vm.constants.lookup(name) else { fail diagnostic(t, "expected class or module") }
             if klass && token_take(mut p, .Op(.Lt)) {
@@ -412,24 +434,30 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
             if token_take(mut p, .Semicolon) {
                 let _ = token_expect(mut p, .End, "only an empty class or module may end inline")?
             } else { outer.push(std.mem.replace(mut scope, RubyScope { owner: id, receiver: .Space(id) })) }
-        } else if token_take(mut p, .Return) {
-            if scope.method is .None { fail diagnostic(at, "unexpected return") }
+        } else if at.kind == .Return || (scope.in_lambda && at.kind == .Name && ruby_word(p, at) == "next") {
+            if scope.method is .None && !scope.in_lambda { fail diagnostic(at, "unexpected return") }
+            p.pos += 1
             let saved = p.pos
             for j in saved..p.tokens.len() {
-                if p.tokens[j].kind == .If { p.pos = j + 1; break }
+                let t = p.tokens[j]
+                if t.kind == .If || (t.kind == .Name && ruby_word(p, t) == "unless") {
+                    guard_kind = t.kind
+                    p.pos = j + 1
+                    break
+                }
             }
             if p.pos != saved {
                 let guard = p.pos - 1
                 let condition = ruby_expr(mut vm, mut p, scope, 1)?
                 let _ = token_expect(mut p, .Eof, "unsupported guard")?
-                let taken = !(condition is .Nil | .Bool(false))
+                let taken = ruby_truthy(condition) == (guard_kind == .If)
                 if vm.features.trace { observe_branch(mut vm.files[file], p.tokens[guard], taken, false) }
                 if !taken { continue }
                 p.pos = saved
                 guard_at = guard
                 p.tokens[guard].kind = .Eof
             }
-            result = ruby_expr(mut vm, mut p, scope, 1)?
+            result = if token_peek(p).kind == .Eof { .Nil } else { ruby_expr(mut vm, mut p, scope, 1)? }
             let _ = token_expect(mut p, .Eof, "unsupported return")?
             scope.returned = true
             break

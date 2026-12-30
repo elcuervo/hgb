@@ -251,6 +251,7 @@ priv fn run_register_loop(mut vm: RubyVm, mut plan: RubyLoop, at: Token) -> u64 
 }
 
 priv fn run_hot_loop(mut vm: RubyVm, mut scope: RubyScope, mut guard: Parser, start: u64, end: u64) -> bool needs { std.sys.Stdio } fails { CompileError } {
+    if scope.captured is .Some(_) { return false }
     let .Ok(plan) = try decode_loop(vm.files[vm.file], mut guard, scope, start, end, vm.stack.len()) else { return false }
     let count = run_register_loop(mut vm, mut plan, guard.tokens[0])?
     for binding in plan.writes { scope.locals.insert(binding.name.clone(), plan.values[binding.slot]) }
@@ -285,7 +286,7 @@ priv struct RubyMethodCode {
 }
 
 priv fn decode_method(file: RubyFile, body: RubyMethod) -> RubyMethodCode fails { CompileError } {
-    if body.optional < body.params.len() || !body.named.is_empty() || !body.rest.is_empty() || !body.block.is_empty() {
+    if !body.defaults.is_empty() || !body.named.is_empty() || !body.rest.is_empty() || !body.block.is_empty() {
         fail CompileError { line: body.start, column: 1, message: "not a fixed positional signature" }
     }
     let plan = RubyLoop { parameters: .Some(body.params.len()) }

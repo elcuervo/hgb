@@ -1,5 +1,30 @@
 namespace hgb
 
+test "autoload retries a failed feature and resolves nested constants once" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+        let session = hirb_session()?
+        let _ = hirb_eval(mut session, ["module Shop", "  autoload :Orders, './orders'", "end"])?
+        assert hirb_eval(mut session, ["defined?(Shop::Orders)"])? == "\"constant\""
+        assert hirb_eval(mut session, ["Shop::Orders::SIZE"])? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot load feature './orders'")
+        std.sys.write_text("orders.rb", "module Shop\n  module Orders\n    SIZE = 42\n  end\nend\n")?
+        assert hirb_eval(mut session, ["Shop::Orders::SIZE"])? == "42"
+        assert hirb_eval(mut session, ["Shop.autoload?(:Orders)"])? == "nil"
+        assert hirb_eval(mut session, ["require './orders'"])? == "false"
+    }
+}
+
+test "optional arguments bind before trailing required arguments" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let session = hirb_session()?
+        let _ = hirb_eval(mut session, ["def route(a = 2, b = 3, c)", "  a * 100 + b * 10 + c", "end"])?
+        assert hirb_eval(mut session, ["route(4)"])? == "234"
+        assert hirb_eval(mut session, ["route(1, 4)"])? == "134"
+        assert hirb_eval(mut session, ["route(1, 5, 4)"])? == "154"
+        assert hirb_eval(mut session, ["route()"])? == ""
+    }
+}
+
 test "hirb resolves different messages and receivers at reused send sites" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
         let session = hirb_session()?

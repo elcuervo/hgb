@@ -61,6 +61,90 @@ Dir.mktmpdir('hgb-rack') do |root|
   File.write(entry, "class PrivateApp\n  private\n  def call(env)\n    [200, {}, []]\n  end\nend\nAPP = PrivateApp.new\n")
   _, err, status = Open3.capture3(env, *cmd, '--get', '/')
   raise err unless status.exitstatus == 1 && err.include?("private method 'call'")
+  File.write("#{root}/middleware.rb", <<~'RUBY')
+    puts 'loaded once'
+    module Stack
+      class Middleware
+        def log(level, message = nil, source = nil, &block); end
+        def call(env)
+          [env['PATH_INFO'], log(1), log(2, 'msg'), log(3, 'msg', 'app')].join(':')
+        end
+      end
+    end
+  RUBY
+  File.write(entry, <<~'RUBY')
+    module Stack
+      autoload :Unused, 'absent'
+      autoload :Middleware, 'middleware'
+      def self.build
+        Middleware.new
+      end
+    end
+    puts Stack.autoload?(:Middleware)
+    puts defined?(Stack::Middleware)
+    puts defined?(Unknown::Missing::Name)
+    puts Stack.build.call({'PATH_INFO' => '/orders'})
+    puts Stack::Middleware.name
+    puts Stack.autoload?(:Middleware) == nil
+    puts require('middleware')
+    puts Stack.autoload?(:Unused)
+  RUBY
+  loaders = env.merge('RUBYLIB' => root)
+  expected, err, status = Open3.capture3(loaders, RbConfig.ruby, '--disable-gems', entry)
+  raise err unless status.success?
+  out, err, status = Open3.capture3(loaders, *cmd)
+  raise "#{err}\n#{out} vs #{expected}" unless status.success? && err.empty? && out == expected
+
+  File.write(entry, "module Stack\n  autoload :Secret, 'absent'\n  private_constant :Secret\nend\nputs Stack::Secret\n")
+  _, err, status = Open3.capture3(loaders, *cmd)
+  raise err unless status.exitstatus == 1 && err.include?('private constant Stack::Secret')
+  File.write(entry, "autoload :Missing, 'middleware'\nputs Missing\n")
+  _, err, status = Open3.capture3(loaders, *cmd)
+  raise err unless status.exitstatus == 1 && err.include?('uninitialized constant Missing')
+
+  File.write(entry, <<~'RUBY')
+    def endpoint(prefix)
+      hits = 0
+      lambda do |env|
+        next [404, {}, ['missing']] unless env['PATH_INFO'] == '/orders'
+        hits += 1
+        [200, {'content-type' => 'text/plain'}, [prefix, hits.to_s]]
+      end
+    end
+    APP = endpoint('count:')
+    other = endpoint('other:')
+    puts APP.call({'PATH_INFO' => '/orders'})[2].join
+    puts APP.call({'PATH_INFO' => '/other'})[0]
+    puts APP.call({'PATH_INFO' => '/orders'})[2].join
+    puts other.call({'PATH_INFO' => '/orders'})[2].join
+  RUBY
+  expected, err, status = Open3.capture3(env, RbConfig.ruby, '--disable-gems', entry)
+  raise err unless status.success?
+  out, err, status = Open3.capture3(env, *cmd)
+  raise "#{err}\n#{out} vs #{expected}" unless status.success? && out == expected && err.empty?
+
+  # Optional: run unmodified Rack middleware, not just a Rack-shaped app.
+  if ARGV[1]
+    loaders['RUBYLIB'] = File.expand_path(ARGV[1])
+    File.write(entry, <<~'RUBY')
+      require 'rack'
+      endpoint = lambda do |env|
+        logger = env.fetch(Rack::RACK_LOGGER)
+        logger.info('request')
+        logger.add(1)
+        [200, {Rack::CONTENT_TYPE => 'text/plain'}, [Rack.release, ':', logger.class.name, ':', env[Rack::PATH_INFO]]]
+      end
+      APP = Rack::NullLogger.new(endpoint)
+    RUBY
+    ref = "require 'json'; require_relative 'entry'; puts JSON.generate(APP.call({'PATH_INFO' => '/orders'}))"
+    expected, err, status = Open3.capture3(loaders, RbConfig.ruby, '--disable-gems', '-e', ref, chdir: root)
+    raise err unless status.success?
+    code, headers, body = JSON.parse(expected)
+    out, err, status = Open3.capture3(loaders, *cmd, '--get', '/orders')
+    raise "#{err}\n#{out} vs #{expected}" unless status.success? && err.empty? &&
+      JSON.parse(out).values_at('status', 'headers', 'body') == [code, headers, body.join]
+  end
+
   File.write(entry, "require 'bundler/setup' if File.exist?(ENV.fetch('BUNDLE_GEMFILE', nil))\n")
   File.write("#{root}/Gemfile", "raise 'not for evaluation'\n")
   File.write("#{root}/Gemfile.lock", "\nGIT\n  remote: confidential.example\n")

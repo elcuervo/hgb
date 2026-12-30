@@ -27,6 +27,53 @@ priv fn ruby_values(mut vm: RubyVm, mut p: Parser, scope: RubyScope, close: Kind
     args
 }
 
+// Search lexical parents only for the first component. A qualified read
+// can load an intermediate namespace; defined? never forces the final one.
+priv fn ruby_constant(mut vm: RubyVm, mut p: Parser, owner: u64, probe: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+    let qualified = token_take(mut p, .Scope)
+    let space = if qualified { 0 } else { owner }
+    let missing = false
+    loop {
+        let at = token_peek(p)
+        if !(at.kind is .Constant | .ArrayClass | .Argv) { fail diagnostic(at, "expected constant") }
+        p.pos += 1
+        let more = token_take(mut p, .Scope)
+        if missing {
+            if !more { return .Nil }
+            continue
+        }
+        let name = ruby_word(p, at)
+        let key = ruby_qualified(vm, space, name)
+        while !qualified && space != 0 && !vm.constants.contains(key) && !vm.autoloads.contains(key) {
+            space = vm.spaces[space].outer
+            key = ruby_qualified(vm, space, name)
+        }
+        if qualified && vm.private_constants.contains(key) {
+            if !probe { fail diagnostic(at, "private constant $key") }
+            if !more { return .Nil }
+            missing = true
+            continue
+        }
+        if probe && !more {
+            if vm.constants.contains(key) || vm.autoloads.contains(key) { return ruby_text(mut vm, "constant") }
+            return .Nil
+        }
+        let current = vm.constants.lookup(key)
+        if current is .None && !vm.autoloads.is_empty() {
+            ruby_load_constant(mut vm, key, at)?
+            current = vm.constants.lookup(key)
+        }
+        if current is .Some(value) {
+            if !more { return value }
+            if value is .Space(id) { space = id }
+            else if probe { missing = true }
+            else { fail diagnostic(at, "$key is not a class or module") }
+        } else if probe { missing = true }
+        else { fail diagnostic(at, "uninitialized constant $key") }
+        qualified = true
+    }
+}
+
 priv fn ruby_atom(mut vm: RubyVm, mut p: Parser, scope: RubyScope) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
     let at = token_peek(p)
     if token_take(mut p, .Open) {
@@ -64,7 +111,9 @@ priv fn ruby_atom(mut vm: RubyVm, mut p: Parser, scope: RubyScope) -> Value need
         return ruby_array(mut vm, move items)
     }
     if token_take(mut p, .Colon) {
-        let t = token_expect(mut p, .Name, "expected symbol name")?
+        let t = token_peek(p)
+        if !(t.kind is .Name | .Constant | .ArrayClass | .Argv) { fail diagnostic(t, "expected symbol name") }
+        p.pos += 1
         return ruby_symbol(mut vm, ruby_word(p, t))
     }
     if token_take(mut p, .Words) {
@@ -99,22 +148,15 @@ priv fn ruby_atom(mut vm: RubyVm, mut p: Parser, scope: RubyScope) -> Value need
         let .Object(obj) = scope.receiver else { fail diagnostic(at, "expected instance receiver") }
         return vm.objects[obj].fields.lookup(ruby_word(p, name)) ?? .Nil
     }
-    let absolute = token_take(mut p, .Scope)
-    if absolute && !(token_peek(p).kind is .Constant | .ArrayClass | .Argv) { fail diagnostic(at, "expected absolute constant") }
-    let first = token_peek(p)
-    if token_take(mut p, .Constant) || token_take(mut p, .ArrayClass) || token_take(mut p, .Argv) {
-        let name = ruby_word(p, first)
-        while token_take(mut p, .Scope) {
-            let part = token_expect(mut p, .Constant, "expected constant after ::")?
-            name.push("::${ruby_word(p, part)}")
-        }
-        if name == "ENV" && token_take(mut p, .LeftBracket) {
+    if at.kind is .Scope | .Constant | .ArrayClass | .Argv {
+        let value = ruby_constant(mut vm, mut p, scope.owner, false)?
+        if value is .Space(id) && vm.spaces[id].name == "ENV" && token_take(mut p, .LeftBracket) {
             let key = ruby_expr(mut vm, mut p, scope, 1)?
             let _ = token_expect(mut p, .RightBracket, "expected ']'")?
             if feature_env(vm.features, ruby_path_arg(vm, key, at)?) is .Some(value) { return ruby_text(mut vm, move value) }
             return .Nil
         }
-        return ruby_constant(vm, if absolute { 0 } else { scope.owner }, name, at)?
+        return value
     }
     if at.kind == .Name || at.kind == .Puts {
         let name = if token_take(mut p, .Puts) { "puts" } else { ruby_message(mut p)? }
@@ -135,22 +177,15 @@ priv fn ruby_atom(mut vm: RubyVm, mut p: Parser, scope: RubyScope) -> Value need
         }
         if name == "defined?" {
             let _ = token_expect(mut p, .Open, "expected '('")?
-            let first_part = token_peek(p)
-            if !token_take(mut p, .Constant) && !token_take(mut p, .ArrayClass) { fail diagnostic(first_part, "expected a constant") }
-            let key = ruby_word(p, first_part)
-            while token_take(mut p, .Scope) {
-                let part = token_expect(mut p, .Constant, "expected nested constant")?
-                key.push("::${ruby_word(p, part)}")
-            }
+            let value = ruby_constant(mut vm, mut p, scope.owner, true)?
             let _ = token_expect(mut p, .Close, "expected ')'")?
-            let _ = ruby_constant(vm, scope.owner, key, at) catch { CompileError { .. } => return .Nil }
-            return ruby_text(mut vm, "constant")
+            return value
         }
         if name == "__dir__" { return ruby_text(mut vm, parent_dir(vm.files[vm.file].path)) }
         if name == "__FILE__" { return ruby_text(mut vm, vm.files[vm.file].path.clone()) }
-        if token_peek(p).kind != .Open && scope.locals.lookup(name) is .Some(value) { return value }
+        if token_peek(p).kind != .Open && ruby_local(vm, scope, name) is .Some(value) { return value }
         let args = if token_take(mut p, .Open) { ruby_values(mut vm, mut p, scope, .Close)? }
-            else if name == "require" || name == "require_relative" || name == "puts" || name == "extend" || name == "include" || name == "warn" { ruby_values(mut vm, mut p, scope, .Eof)? }
+            else if name == "require" || name == "require_relative" || name == "puts" || name == "extend" || name == "include" || name == "warn" || name == "autoload" || name == "autoload?" { ruby_values(mut vm, mut p, scope, .Eof)? }
             else { [] }
         if name == "require" || name == "require_relative" {
             if args.len() != 1 { fail diagnostic(at, "expected one feature name") }
@@ -312,6 +347,10 @@ priv fn ruby_expr(mut vm: RubyVm, mut p: Parser, scope: RubyScope, min: u64) -> 
             value = .Bool(ruby_dispatch(mut vm, owner, false, method, at).method is .Some(_))
             continue
         }
+        if name == "map" && value is .List(id) && token_take(mut p, .LeftBrace) {
+            value = ruby_map(mut vm, mut p, scope, id)?
+            continue
+        }
         if name == "synchronize" && token_take(mut p, .LeftBrace) {
             value = ruby_sync(mut vm, mut p, scope, value, at)?
             continue
@@ -321,7 +360,7 @@ priv fn ruby_expr(mut vm: RubyVm, mut p: Parser, scope: RubyScope, min: u64) -> 
             .Some(ruby_visible_target(mut vm, klass, name, at)?)
         } else { .None }
         let args = if token_take(mut p, .Open) { ruby_values(mut vm, mut p, scope, .Close)? }
-            else if token_peek(p).kind is .Constant | .ArrayClass | .Number | .String || (token_peek(p).kind == .Name && ruby_word(p, token_peek(p)) != "and") { ruby_values(mut vm, mut p, scope, .Eof)? }
+            else if token_peek(p).kind is .Constant | .ArrayClass | .Number | .String | .Colon || (token_peek(p).kind == .Name && ruby_word(p, token_peek(p)) != "and") { ruby_values(mut vm, mut p, scope, .Eof)? }
             else { [] }
         value = ruby_send(mut vm, value, name, args, at, checked)?
     }

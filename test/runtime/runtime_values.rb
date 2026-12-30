@@ -38,6 +38,22 @@ Dir.mktmpdir do |dir|
   end
 
   compare.call <<~'RUBY'
+    version = '1.1.1'
+    same = version
+    version.freeze
+    puts same.to_s.frozen?
+    puts version.split('.').map{|s| s.rjust(2, '0')}.join.freeze
+    prefix = 'x'
+    s = 'outer'
+    puts 'a::b::::c::'.split('::').map { |s| prefix + s }.join('|')
+    puts s
+    puts '  a   b  '.split.join(':')
+    puts 'éa'.split('').join(':')
+    puts 'é'.rjust(4, 'ab'), 'xyz'.rjust(2), 'a'.rjust(3)
+    puts [].map { |item| missing(item) }.length
+  RUBY
+
+  compare.call <<~'RUBY'
     a = Array.new
     puts(a.first == nil, a.last == nil, a.pop == nil)
     a << 3 * 4 + 2 << 1

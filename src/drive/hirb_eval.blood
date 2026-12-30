@@ -56,6 +56,7 @@ priv fn hirb_append(vm: RubyVm, value: Value, mut parents: Vec<Value>, mut out: 
         .Path(i) => out.push("#<Pathname:${vm.strings[i]}>"),
         .Version(i) => out.push("#<Gem::Version ${std.json.encode(vm.strings[i])}>"),
         .Missing(i) => out.push("#<LoadError: ${vm.errors[i].message}>"),
+        .Lambda(i) => out.push("#<Proc:${vm.files[vm.lambdas[i].file].path}:${vm.lambdas[i].start} (lambda)>"),
         .Keyword(i) => {
             out.push("${vm.keywords[i].name}: ")
             hirb_append(vm, vm.keywords[i].value, mut parents, mut out)
@@ -91,16 +92,17 @@ priv fn hirb_append(vm: RubyVm, value: Value, mut parents: Vec<Value>, mut out: 
 
 // A method stores a file index, not a copy of its body. Keep that source
 // even if a later statement failed; otherwise reuse the prompt's file slot.
-priv fn hirb_finish(mut vm: RubyVm, file: u64, first_method: u64) {
+priv fn hirb_finish(mut vm: RubyVm, file: u64, first_method: u64, first_lambda: u64) {
     vm.stack.clear()
     vm.line = 1
     vm.file = file
-    for i in first_method..vm.bodies.len() {
-        if vm.bodies[i].file == file && !vm.bodies[i].reader {
-            vm.file = vm.files.len()
-            vm.files.push(RubyFile { path: "(hirb)", lines: [] })
-            return
-        }
+    let retained = for i in first_method..vm.bodies.len() {
+        if vm.bodies[i].file == file && !vm.bodies[i].reader { break true }
+    } else { false }
+    if retained || vm.lambdas.len() != first_lambda {
+        vm.file = vm.files.len()
+        vm.files.push(RubyFile { path: "(hirb)", lines: [] })
+        return
     }
     // The next prompt reuses this file index for different source.
     vm.decoded.clear()
@@ -112,7 +114,8 @@ priv fn hirb_eval(mut session: HirbSession, move lines: Vec<str>) -> str needs {
     let first_method = session.vm.bodies.len()
     let end = lines.len()
     session.vm.files[file].lines = move lines
-    defer { hirb_finish(mut session.vm, file, first_method) }
+    let first_lambda = session.vm.lambdas.len()
+    defer { hirb_finish(mut session.vm, file, first_method, first_lambda) }
     let value = ruby_execute(mut session.vm, file, 0, end, mut session.scope) catch {
         CompileError { line, column, message } | MissingFeature { line, column, message } => {
             ruby_diagnostic(session.vm, "(hirb)", line, column, message)
@@ -124,7 +127,7 @@ priv fn hirb_eval(mut session: HirbSession, move lines: Vec<str>) -> str needs {
         },
         _ => ?,
     }
-    session.scope.locals.insert("_", value)
+    ruby_assign(mut session.vm, mut session.scope, "_", value)
     let out = ""
     let parents: Vec<Value> = []
     hirb_append(session.vm, value, mut parents, mut out)
