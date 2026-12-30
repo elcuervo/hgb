@@ -38,6 +38,27 @@ Dir.mktmpdir do |dir|
   end
 
   compare.call <<~'RUBY'
+    def line(value)
+      prefix + value
+    end
+    class Record
+      def prefix
+        'row:'
+      end
+      def output
+        line('one')
+      end
+    end
+    puts Record.new.output
+    headers = {'type' => 'text'}
+    puts headers.delete('type'), headers.delete('type').nil?, headers.size
+    pieces = ['a', 'bb', 'ccc']
+    parts = pieces.dup
+    puts parts.shift, parts.map(&:bytesize).reduce(0, :+), pieces.length
+    puts [].shift.nil?
+  RUBY
+
+  compare.call <<~'RUBY'
     module Fallback
       def value; 8; end
     end

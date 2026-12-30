@@ -308,6 +308,10 @@ priv fn ruby_library_send(mut vm: RubyVm, receiver: Value, owner: str, name: str
                 return .Some(.Object(ruby_library_object(mut vm, owner, move fields, at)?))
             }
         }
+        if owner == "Rack::Utils" && vm.spaces[space].fields.contains("default_query_parser") &&
+            name == "status_code" && args.len() == 1 && args[0] is .Int(_) {
+            return .Some(args[0])
+        }
         if owner == "Rack::Utils" && (name == "default_query_parser" || name == "parse_nested_query") {
             let .Some(.Object(parser)) = vm.spaces[space].fields.lookup("default_query_parser") else { return .None }
             if name == "parse_nested_query" { return .Some(rack_nested_query(mut vm, parser, args, at)?) }

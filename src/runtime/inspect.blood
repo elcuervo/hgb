@@ -47,7 +47,7 @@ priv fn ruby_inspect(vm: RubyVm, value: Value, mut parents: Vec<Value>, mut out:
         .Missing(i) => out.push("#<LoadError: ${vm.errors[i].message}>"),
         .Regex(i) => out.push(ruby_pattern_inspect(vm, i)),
         .Bound(i) => out.push("#<Method: ${vm.bodies[vm.bound[i].method].name}>"),
-        .Lambda(i) => out.push("#<Proc:${vm.files[vm.lambdas[i].file].path}:${vm.lambdas[i].start} (lambda)>"),
+        .Lambda(i) | .Block(i) => out.push("#<Proc:${vm.files[vm.lambdas[i].file].path}:${vm.lambdas[i].start} (lambda)>"),
         .Keyword(i) => {
             out.push("${vm.keywords[i].name}: ")
             ruby_inspect(vm, vm.keywords[i].value, mut parents, mut out)

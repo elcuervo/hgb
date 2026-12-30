@@ -36,7 +36,7 @@ priv fn ruby_block(file: RubyFile, start: u64, limit: u64, at: Token) -> RubyBlo
     for i in start..limit {
         let line = std.text.trim_view(file.lines[i])
         if line.is_empty() || line.starts_with("#") { continue }
-        if line == "end" || line.starts_with("end #") || line.starts_with("end unless ") || line.starts_with("end)") || line.starts_with("end.") ||
+        if line == "end" || line.starts_with("end #") || line.starts_with("end if ") || line.starts_with("end unless ") || line.starts_with("end)") || line.starts_with("end.") ||
             (at.kind == .LeftBrace && depth == 0 && line == "}") {
             if depth == 0 { return RubyBlock { alternate: if alternate == limit { i } else { alternate }, last: i } }
             depth -= 1
@@ -72,7 +72,7 @@ priv fn ruby_assign(mut vm: RubyVm, mut scope: RubyScope, move name: str, value:
 
 // Promote existing locals once. Sibling lambdas share writes, but each
 // invocation gets fresh parameters and locals that shadow outer bindings.
-priv fn ruby_lambda(mut vm: RubyVm, mut p: Parser, mut scope: RubyScope, start: u64, end: u64) -> Value fails { CompileError } {
+priv fn ruby_lambda(mut vm: RubyVm, mut p: Parser, mut scope: RubyScope, start: u64, end: u64, assign: bool) -> u64 fails { CompileError } {
     let inline = p.tokens[p.pos - 1].kind == .LeftBrace
     let params: Vec<str> = []
     if token_take(mut p, .Pipe) {
@@ -87,24 +87,22 @@ priv fn ruby_lambda(mut vm: RubyVm, mut p: Parser, mut scope: RubyScope, start: 
     } else { let _ = token_take(mut p, .Or) }
     let expression = ""
     if inline {
-        if p.tokens[p.tokens.len() - 2].kind != .RightBrace { fail diagnostic(token_peek(p), "expected '}'") }
-        expression = p.source[token_peek(p).start..p.tokens[p.tokens.len() - 2].start].clone()
-        p.pos = p.tokens.len() - 1
+        // A postfix guard can terminate the statement before the physical EOF.
+        let first = p.pos
+        while token_peek(p).kind != .Eof { p.pos += 1 }
+        if p.pos == first || p.tokens[p.pos - 1].kind != .RightBrace { fail diagnostic(token_peek(p), "expected '}'") }
+        expression = p.source[p.tokens[first].start..p.tokens[p.pos - 1].start].clone()
     }
     if token_peek(p).kind != .Eof { fail diagnostic(token_peek(p), "unsupported lambda parameters") }
-    let value: Value = .Lambda(vm.lambdas.len())
-    let target = p.tokens[0]
-    if p.tokens[1].kind == .Assign {
-        if target.kind == .Constant { vm.constants.insert(ruby_qualified(vm, scope.owner, ruby_word(p, target)), value) }
-        else { ruby_assign(mut vm, mut scope, ruby_word(p, target), value) }
-    }
+    let id = vm.lambdas.len()
+    if assign { ruby_store(mut vm, mut scope, p, .Lambda(id)) }
     if !scope.locals.is_empty() {
         let locals = std.mem.replace(mut scope.locals, Map.new())
         vm.bindings.push(RubyBindings { locals: move locals, parent: scope.captured })
         scope.captured = .Some(vm.bindings.len() - 1)
     }
     vm.lambdas.push(RubyLambda { file: vm.file, start, end, params: move params, owner: scope.owner, receiver: scope.receiver, captured: scope.captured, expression: move expression })
-    value
+    id
 }
 
 // Cleanup runs even on an early return or failed nested send. Keep the
@@ -113,7 +111,10 @@ priv fn ruby_ensured(mut vm: RubyVm, mut scope: RubyScope, file: u64, start: u64
     let value = ruby_execute(mut vm, file, start, cleanup, mut scope) catch {
         e => {
             scope.returned = false
+            // A failing ensure replaces the original exit, including a pending throw.
+            let pending = std.mem.replace(mut vm.thrown, .None)
             let _ = ruby_execute(mut vm, file, cleanup + 1, end, mut scope)?
+            vm.thrown = pending
             fail e
         },
     }

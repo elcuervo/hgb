@@ -130,6 +130,12 @@ Dir.mktmpdir('hgb-rack') do |root|
   out, err, status = Open3.capture3(loaders, *cmd)
   raise "#{err}\n#{out}" unless status.success? && err.empty? && out == "local utils\n"
 
+  Dir.mkdir("#{root}/sinatra")
+  File.write("#{root}/sinatra/base.rb", "puts 'local base'\n")
+  File.write(entry, "require 'sinatra/base'\n")
+  out, err, status = Open3.capture3(loaders, *cmd)
+  raise "#{err}\n#{out}" unless status.success? && err.empty? && out == "local base\n"
+
   # Optional: run unmodified Rack middleware, not just a Rack-shaped app.
   if ARGV[1]
     loaders['RUBYLIB'] = File.expand_path(ARGV[1])
@@ -174,6 +180,49 @@ Dir.mktmpdir('hgb-rack') do |root|
     raise err unless status.success?
     out, err, status = Open3.capture3(loaders, *cmd)
     raise "#{err}\n#{out} vs #{expected}" unless status.success? && err.empty? && out == expected
+  end
+
+  if ARGV[2]
+    bundle = env.merge('BUNDLE_GEMFILE' => File.expand_path(ARGV[2]), 'BUNDLE_FROZEN' => 'true',
+                       'BUNDLE_PATH__SYSTEM' => 'true', 'RACK_ENV' => 'test', 'APP_ENV' => nil)
+    File.write(entry, <<~'RUBY')
+      require 'bundler/setup'
+      require 'sinatra/base'
+      require 'rack/mock'
+      def label(id, who)
+        id + ':' + who
+      end
+      class Orders < Sinatra::Base
+        get '/orders/:id' do |id|
+          content_type :txt
+          halt(409, 'duplicate') if id == 'taken'
+          label(params[:id], params['user'][:name])
+        end
+        get '/orders/:id' do
+          'shadowed'
+        end
+        get '/health' do
+          'healthy'
+        end
+        not_found do
+          'no order'
+        end
+      end
+      client = Rack::MockRequest.new(Orders)
+      paths = ['/orders/A%20B?id=bad&user[name]=C+D', '/orders/taken', '/orders/taken/', '/health', '/missing']
+      paths.each do |path|
+        response = client.get(path)
+        puts [response.status, response['content-type'], response['content-length'], response['x-frame-options'], response['x-content-type-options'], response['x-cascade'], response.body].inspect
+      end
+      response = client.head('/health')
+      puts [response.status, response['content-length'], response.body].inspect
+    RUBY
+    expected, err, status = Open3.capture3(bundle, RbConfig.ruby, entry)
+    raise err unless status.success?
+    out, err, status = Open3.capture3(bundle, *cmd)
+    raise "#{err}\n#{out} vs #{expected}" unless status.success? && err.empty? && out == expected
+    _, err, status = Open3.capture3(bundle.merge('APP_ENV' => 'production'), *cmd)
+    raise err unless status.exitstatus == 1 && err.include?('in-process tests only')
   end
 
   File.write(entry, "require 'bundler/setup' if File.exist?(ENV.fetch('BUNDLE_GEMFILE', nil))\n")

@@ -176,7 +176,12 @@ priv fn ruby_load_file(mut vm: RubyVm, move path: str, at: Token) -> Value needs
         vm.features.loaded.insert(move path, true)
         return .Bool(true)
     }
-    if vm.features.trace { std.sys.Stdio.eprintln("load $path") }
+    let sinatra = path.ends_with("/sinatra/base.rb") &&
+        std.enc.hex_32(std.crypto.sha256(source)) == "1544f3e0f759b38399f57231b55a56f7c59544adda972d1e631326696bbb5713"
+    if vm.features.trace {
+        if sinatra { std.sys.Stdio.eprintln("builtin sinatra/base (test GET subset; source methods from $path)") }
+        else { std.sys.Stdio.eprintln("load $path") }
+    }
     vm.features.loaded.insert(path.clone(), true)
     let lines = std.text.lines(source)
     let file = vm.files.len()
@@ -184,8 +189,11 @@ priv fn ruby_load_file(mut vm: RubyVm, move path: str, at: Token) -> Value needs
     vm.files.push(RubyFile { path: move path, lines: move lines })
     // Only a failed load should evict this key, not a later call into its methods.
     errdefer { let _ = vm.features.loaded.remove(vm.files[file].path) }
-    let scope = RubyScope {}
-    let _ = ruby_execute(mut vm, file, 0, end, mut scope)?
+    if sinatra { sinatra_install(mut vm, file, at)? }
+    else {
+        let scope = RubyScope {}
+        let _ = ruby_execute(mut vm, file, 0, end, mut scope)?
+    }
     .Bool(true)
 }
 

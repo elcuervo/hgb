@@ -16,6 +16,7 @@ priv fn hirb_session() -> HirbSession needs { std.sys.Fs, std.sys.Env } fails { 
 priv fn hirb_finish(mut vm: RubyVm, file: u64, first_method: u64, first_lambda: u64) {
     vm.stack.clear()
     vm.raised = false
+    vm.thrown = .None
     vm.line = 1
     vm.file = file
     let retained = for i in first_method..vm.bodies.len() {

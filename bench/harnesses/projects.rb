@@ -72,7 +72,7 @@ projects = File.join(output, 'projects')
 FileUtils.cp_r(File.expand_path('../projects', __dir__), projects)
 ENV.update('BUNDLE_GEMFILE' => File.join(projects, 'Gemfile'), 'BUNDLE_FROZEN' => 'true',
            'BUNDLE_PATH__SYSTEM' => 'true', 'RAILS_ENV' => 'test', 'RACK_ENV' => 'test', 'HANAMI_ENV' => 'test')
-%w[RUBYOPT RUBYLIB RUBY_YJIT_ENABLE RUBY_ZJIT_ENABLE].each { |key| ENV.delete(key) }
+%w[APP_ENV RUBYOPT RUBYLIB RUBY_YJIT_ENABLE RUBY_ZJIT_ENABLE].each { |key| ENV.delete(key) }
 apps = File.expand_path('../../examples/apps', __dir__)
 savings = File.join(apps, 'savings.rb')
 shipping = File.join(apps, 'shipping/batch.rb')
@@ -120,7 +120,7 @@ results = cases.to_h do |name, entry|
                ref[:launch_ms], candidate[:launch_ms], ratio, *[ref, candidate].map { |t| t[:request_us]&.round(2) || '-' }
       else
         actual = row[:actual]
-        failed = true unless engine == :blood && !%i[shipping rack].include?(name) && actual[:exit] == 1
+        failed = true unless engine == :blood && !%i[shipping rack sinatra].include?(name) && actual[:exit] == 1
         lines = actual[:stderr].lines
         diagnostic = lines.find { |line| line.match?(/:\d+:\d+:/) } || lines.first
         printf "%-12s %-8s %-16s %s\n", name, engine, status, diagnostic&.strip

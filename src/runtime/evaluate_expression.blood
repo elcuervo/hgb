@@ -17,7 +17,13 @@ priv fn ruby_values(mut vm: RubyVm, mut p: Parser, scope: RubyScope, close: Kind
     let args: Vec<Value> = []
     if token_peek(p).kind != close {
         loop {
-            if token_take(mut p, .Op(.Star)) {
+            if close != .RightBracket && token_take(mut p, .Amp) {
+                let at = token_peek(p)
+                let block = ruby_expr(mut vm, mut p, scope, 1)?
+                if block is .Lambda(id) { args.push(.Block(id)) }
+                else if block != .Nil { fail diagnostic(at, "expected a Proc for block forwarding") }
+                break
+            } else if token_take(mut p, .Op(.Star)) {
                 let value = ruby_expr(mut vm, mut p, scope, 1)?
                 if value is .List(i) { args.append_copy(vm.arrays[i]) }
                 else if value != .Nil { args.push(value) }
@@ -120,7 +126,7 @@ priv fn ruby_atom(mut vm: RubyVm, mut p: Parser, scope: RubyScope) -> Value need
     }
     if token_take(mut p, .Colon) {
         let t = token_peek(p)
-        if !(t.kind is .Name | .Constant | .ArrayClass | .Argv) { fail diagnostic(t, "expected symbol name") }
+        if !(t.kind is .Name | .Constant | .ArrayClass | .Argv | .Op(.Plus)) { fail diagnostic(t, "expected symbol name") }
         p.pos += 1
         return ruby_symbol(mut vm, ruby_word(p, t))
     }
@@ -211,9 +217,10 @@ priv fn ruby_atom(mut vm: RubyVm, mut p: Parser, scope: RubyScope) -> Value need
         if name == "__dir__" { return ruby_text(mut vm, parent_dir(vm.files[vm.file].path)) }
         if name == "__FILE__" { return ruby_text(mut vm, vm.files[vm.file].path.clone()) }
         if token_peek(p).kind != .Open && ruby_local(vm, scope, name) is .Some(value) { return value }
-        let args = if token_take(mut p, .Open) { ruby_values(mut vm, mut p, scope, .Close)? }
-            else if name == "require" || name == "require_relative" || name == "puts" || name == "extend" || name == "include" || name == "warn" || name == "autoload" || name == "autoload?" || token_peek(p).kind == .Constant { ruby_values(mut vm, mut p, scope, .Eof)? }
-            else { [] }
+        let args = ruby_arguments(mut vm, mut p, scope, name)?
+        if name == "block_given?" && args.is_empty() {
+            return .Bool(!scope.arguments.is_empty() && scope.arguments[scope.arguments.len() - 1] is .Block(_))
+        }
         if name == "require" || name == "require_relative" {
             if args.len() != 1 { fail diagnostic(at, "expected one feature name") }
             let path = ruby_path_arg(vm, args[0], at)?
@@ -232,7 +239,7 @@ priv fn ruby_atom(mut vm: RubyVm, mut p: Parser, scope: RubyScope) -> Value need
             }
             return .Nil
         }
-        return ruby_send(mut vm, scope.receiver, name, args, at, .None)?
+        return ruby_implicit_send(mut vm, scope.receiver, name, args, at)?
     }
     if token_take(mut p, .Op(.Minus)) && (token_peek(p).kind != .Number || token_peek(p).start != at.end ||
         (p.tokens[p.pos + 1].kind is .Power | .Dot)) {
@@ -266,6 +273,7 @@ priv fn ruby_operation(mut vm: RubyVm, left: Value, right: Value, op: Operator, 
         for item in vm.arrays[j] { items.push(item) }
         return ruby_array(mut vm, move items)
     }
+    if left is .Version(i) && right is .Version(j) { return ruby_version_compare(vm.strings[i], vm.strings[j], op, at)? }
     if op is .Eq | .Ne {
         let same = ruby_equal(vm, left, right)
         return .Bool(same == (op == .Eq))
@@ -420,13 +428,15 @@ priv fn ruby_expr(mut vm: RubyVm, mut p: Parser, scope: RubyScope, min: u64) -> 
             value = ruby_sync(mut vm, mut p, scope, value, at)?
             continue
         }
-        let checked: Option<RubyTarget> = if value is .Object(id) {
-            let klass = vm.objects[id].klass
-            .Some(ruby_visible_target(mut vm, klass, name, at)?)
-        } else { .None }
-        let args = if token_take(mut p, .Open) { ruby_values(mut vm, mut p, scope, .Close)? }
-            else if token_peek(p).kind is .Constant | .ArrayClass | .Number | .String || (token_peek(p).kind == .Colon && token_peek(p).end == p.tokens[p.pos + 1].start) || (token_peek(p).kind == .Name && ruby_word(p, token_peek(p)) != "and") { ruby_values(mut vm, mut p, scope, .Eof)? }
-            else { [] }
+        if name == "map" && value is .List(id) && token_peek(p).kind == .Open && p.tokens[p.pos + 1].kind == .Amp && p.tokens[p.pos + 2].kind == .Colon {
+            p.pos += 2
+            let method = method_symbol(mut p)?
+            let _ = token_expect(mut p, .Close, "expected ')' after symbol block")?
+            value = ruby_symbol_map(mut vm, id, method, at)?
+            continue
+        }
+        let checked = ruby_explicit_target(mut vm, value, name, at)?
+        let args = ruby_arguments(mut vm, mut p, scope, name)?
         value = ruby_send(mut vm, value, name, args, at, checked)?
     }
     if min <= 100 && token_take(mut p, .Power) {

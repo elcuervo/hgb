@@ -46,16 +46,19 @@ The interpreter calls `APP.call` once with a fresh request hash and writes the s
 An endpoint can also be a multiline `APP = lambda do |env|` with fixed positional parameters. Lambdas share captured locals and enforce argument counts. `require 'rack'` can register lazy constants with `autoload`. A read loads the feature from the same paths as `require`; `autoload?` and `defined?` can inspect a pending constant without loading it. To compare a GET through the actual `Rack::NullLogger` middleware and a lambda with CRuby, use the [testbed gems](../../bench/README.md#project-compatibility-and-speed):
 
 ```sh
-ruby --disable-gems test/rails/rack.rb ./hgb "$GEM_HOME/gems/rack-3.2.9/lib"
+ruby --disable-gems test/rails/rack.rb ./hgb "$GEM_HOME/gems/rack-3.2.9/lib" bench/projects/Gemfile
 ```
 
 The test also runs `Rack::MockRequest` through a second endpoint with path captures, nested query parameters, case-insensitive headers and a multi-chunk body. To run all 105 GETs from the project testbed without a Ruby executable on `PATH`:
 
 ```sh
 BUNDLE_GEMFILE="$PWD/bench/projects/Gemfile" PATH='' ./hgb run bench/projects/rack_app.rb --runtime blood
+RACK_ENV=test BUNDLE_GEMFILE="$PWD/bench/projects/Gemfile" PATH='' ./hgb run bench/projects/sinatra_app.rb --runtime blood
 ```
 
 The interpreter loads Rack's request, response, mock and header classes from the installed gem. It supplies a limited Blood implementation of `Rack::Utils` and `Rack::QueryParser` for the pinned 3.2.9 sources, plus the URI, StringIO and time operations used by this path. `--trace` lists these as built-ins. This is not full Rack compatibility: multipart parsing, cookie handling and arbitrary regular expressions are outside the tested GET path.
+
+For Sinatra 4.2.2, use `RACK_ENV=test` with `APP_ENV` unset. The Blood adapter loads selected methods from `sinatra/base` instead of booting the whole gem. It supports in-process modular `get` routes with literal and `:name` segments, query parameters, text bodies and `halt`. It does not provide a server, template engines, sessions or the full middleware and protection stack. Use only with trusted test requests.
 
 ## Offline native regions
 

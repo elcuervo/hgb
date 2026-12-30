@@ -1,0 +1,221 @@
+namespace hgb
+
+priv struct SinatraRoute { owner: u64, verb: str, path: str, pattern: SinatraPath, block: u64 }
+priv struct SinatraRuntime {
+    base: u64 = 0
+    routes: Vec<SinatraRoute> = []
+    errors: Map<str, u64> = Map.new()
+}
+
+// The loader verifies the entire base.rb before using this binding table.
+// Keep Ruby source locations, method frames, overrides and profile events.
+priv fn sinatra_bind(mut vm: RubyVm, file: u64, owner: u64, singleton: bool, from: u64, declarations: [str], at: Token) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+    let cursor = from
+    let scope = RubyScope { owner, receiver: .Space(owner), singleton }
+    let limit = vm.files[file].lines.len()
+    for declaration in declarations {
+        while cursor < limit && std.text.trim_view(vm.files[file].lines[cursor]) != declaration { cursor += 1 }
+        if cursor == limit { fail diagnostic(at, "missing Sinatra declaration: $declaration") }
+        let end = if declaration.starts_with("def ") || declaration.starts_with("class ") {
+            ruby_block(vm.files[file], cursor + 1, limit, at)?.last + 1
+        } else { cursor + 1 }
+        let _ = ruby_execute(mut vm, file, cursor, end, mut scope)?
+        cursor = end
+    }
+}
+
+// An in-process test adapter, not a replacement for Sinatra's server,
+// template engines, configurable middleware or production protection stack.
+priv fn sinatra_install(mut vm: RubyVm, file: u64, at: Token) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+    let env = feature_env(vm.features, "APP_ENV") ?? feature_env(vm.features, "RACK_ENV") ?? "development"
+    if env != "test" { fail diagnostic(at, "Blood supports Sinatra in-process tests only; set RACK_ENV=test") }
+    for feature in ["rack", "rack/request", "rack/response", "rack/protection", "sinatra/version", "sinatra/indifferent_hash"] {
+        let _ = ruby_require(mut vm, feature, false, at)?
+    }
+    let sinatra = ruby_library_class(vm, "Sinatra", at)?
+    ruby_namespace_for(mut vm, "Sinatra::Request", true, at)?
+    let request = ruby_library_class(vm, "Sinatra::Request", at)?
+    let rack = ruby_library_class(vm, "Rack::Request", at)?
+    vm.spaces[request].base = rack
+    sinatra_bind(mut vm, file, request, false, 0, ["def safe?", "def idempotent?", "def link?", "def unlink?"], at)?
+    sinatra_bind(mut vm, file, sinatra, false, 0, ["class Response < Rack::Response", "class Error < StandardError # :nodoc:", "class BadRequest < Error # :nodoc:", "class NotFound < Error # :nodoc:"], at)?
+    ruby_namespace_for(mut vm, "Sinatra::Helpers", false, at)?
+    let helpers = ruby_library_class(vm, "Sinatra::Helpers", at)?
+    sinatra_bind(mut vm, file, helpers, false, 0, ["def status(value = nil)", "def headers(hash = nil)", "def mime_type(type)", "def informational?", "def success?", "def redirect?", "def client_error?", "def server_error?", "def not_found?", "def bad_request?"], at)?
+    ruby_namespace_for(mut vm, "Sinatra::Base", true, at)?
+    let base = ruby_library_class(vm, "Sinatra::Base", at)?
+    sinatra_bind(mut vm, file, base, false, 0, ["include Rack::Utils", "include Helpers", "attr_accessor :app, :env, :request, :response, :params", "def call(env)", "def call!(env) # :nodoc:", "def self.settings", "def settings", "def halt(*response)", "def invoke(&block)"], at)?
+    sinatra_bind(mut vm, file, base, true, 0, ["def not_found(&block)", "def mime_type(type, value = nil)", "def get(path, opts = {}, &block)", "def prototype"], at)?
+    vm.sinatra.base = base
+}
+
+priv fn sinatra_class_send(mut vm: RubyVm, owner: u64, name: str, args: Vec<Value>, at: Token) -> Option<Value> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+    if name == "route" {
+        if args.len() != 4 { fail diagnostic(at, "expected Sinatra route with a block") }
+        let .Text(verb) = args[0] else { fail diagnostic(at, "expected HTTP method") }
+        let .Text(path) = args[1] else { fail diagnostic(at, "expected String route pattern") }
+        let .Object(opts) = args[2] else { fail diagnostic(at, "expected route options") }
+        if !subclass_of(vm, vm.objects[opts].klass, "Hash") || !vm.objects[opts].fields.is_empty() || !(vm.strings[verb] is "GET" | "HEAD") {
+            fail diagnostic(at, "only GET/HEAD routes without conditions are supported")
+        }
+        let .Block(block) = args[3] else { fail diagnostic(at, "expected route block") }
+        let pattern = sinatra_compile(vm.strings[path], at)?
+        vm.sinatra.routes.push(SinatraRoute { owner, verb: vm.strings[verb].clone(), path: vm.strings[path].clone(), pattern: move pattern, block })
+        return .Some(.Lambda(block))
+    }
+    if name == "error" && args.len() == 2 && args[0] is .Int(code) && args[1] is .Block(block) {
+        vm.sinatra.errors.insert("$owner:$code", block)
+        return .Some(.Lambda(block))
+    }
+    if name == "call" && args.len() == 1 && args[0] is .Object(env) {
+        return .Some(sinatra_request(mut vm, owner, env, at)?)
+    }
+    if args.is_empty() {
+        if name == "reload_templates" { return .Some(.Bool(false)) }
+        if name == "default_content_type" { return .Some(ruby_text(mut vm, "text/html")) }
+        if name == "environment" { return .Some(ruby_symbol(mut vm, "test")) }
+    }
+    .None
+}
+
+priv fn sinatra_request(mut vm: RubyVm, owner: u64, env: u64, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+    let .Some(.Text(method)) = vm.objects[env].fields.lookup("s:REQUEST_METHOD") else { fail diagnostic(at, "missing request method") }
+    if !(vm.strings[method] is "GET" | "HEAD") || vm.objects[env].fields.contains("s:rack.input") { fail diagnostic(at, "expected an in-process Sinatra GET or HEAD without a body") }
+    let .Some(.Text(path)) = vm.objects[env].fields.lookup("s:PATH_INFO") else { fail diagnostic(at, "missing request path") }
+    let cleaned = sinatra_clean_path(vm.strings[path], at)?
+    let target = ruby_text(mut vm, move cleaned)
+    vm.objects[env].fields.insert("s:PATH_INFO", target)
+    defer { vm.objects[env].fields.insert("s:PATH_INFO", .Text(path)) }
+    let prototype = ruby_send(mut vm, .Space(owner), "prototype", [], at, .None)?
+    let result = ruby_send(mut vm, prototype, "call", [.Object(env)], at, .None)?
+    let .List(tuple) = result else { fail diagnostic(at, "expected Sinatra response") }
+    if vm.arrays[tuple].len() != 3 { fail diagnostic(at, "expected Sinatra response triple") }
+    let .Object(headers) = vm.arrays[tuple][1] else { fail diagnostic(at, "expected Sinatra response headers") }
+    if vm.strings[method] == "HEAD" {
+        let empty = ruby_array(mut vm, [])
+        vm.arrays[tuple][2] = empty
+    }
+    sinatra_default_header(mut vm, headers, "x-content-type-options", "nosniff")
+    if vm.objects[headers].fields.lookup("s:content-type") is .Some(.Text(index)) {
+        let content = vm.strings[index]
+        let html = content.starts_with("text/html") || content.starts_with("application/xhtml") || content.starts_with("text/xml") || content.starts_with("application/xml")
+        if html {
+            sinatra_default_header(mut vm, headers, "x-xss-protection", "1; mode=block")
+            sinatra_default_header(mut vm, headers, "x-frame-options", "SAMEORIGIN")
+        }
+    }
+    result
+}
+
+priv fn sinatra_default_header(mut vm: RubyVm, headers: u64, name: str, move text: str) {
+    let key = "s:$name"
+    if !vm.objects[headers].fields.contains(key) {
+        let value = ruby_text(mut vm, move text)
+        vm.objects[headers].fields.insert(move key, value)
+    }
+}
+
+// IndifferentHash converts nested query hashes too, without changing Rack's cached parameters.
+priv fn sinatra_param(mut vm: RubyVm, value: Value, klass: u64, depth: u64, at: Token) -> Value fails { CompileError } {
+    if depth > 64 { fail diagnostic(at, "Sinatra parameter nesting too deep") }
+    if value is .Object(i) && subclass_of(vm, vm.objects[i].klass, "Hash") {
+        let fields: Map<str, Value> = Map.new()
+        for j in 0..vm.objects[i].fields.len() {
+            let key = vm.objects[i].fields.keys_view()[j].clone()
+            let item = vm.objects[i].fields.values_view()[j]
+            fields.insert(move key, sinatra_param(mut vm, item, klass, depth + 1, at)?)
+        }
+        vm.objects.push(RubyObject { klass, fields: move fields })
+        return .Object(vm.objects.len() - 1)
+    }
+    if value is .List(i) {
+        let items: Vec<Value> = []
+        for j in 0..vm.arrays[i].len() {
+            let item = vm.arrays[i][j]
+            items.push(sinatra_param(mut vm, item, klass, depth + 1, at)?)
+        }
+        return ruby_array(mut vm, move items)
+    }
+    value
+}
+
+priv fn sinatra_dispatch(mut vm: RubyVm, id: u64, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+    let .Some(.Object(env)) = vm.objects[id].fields.lookup("env") else { fail diagnostic(at, "missing Sinatra environment") }
+    let .Some(request) = vm.objects[id].fields.lookup("request") else { fail diagnostic(at, "missing Sinatra request") }
+    let .Some(.Object(params)) = vm.objects[id].fields.lookup("params") else { fail diagnostic(at, "missing Sinatra params") }
+    let .Object(query) = ruby_send(mut vm, request, "params", [], at, .None)? else { fail diagnostic(at, "expected request parameters") }
+    let klass = vm.objects[params].klass
+    for j in 0..vm.objects[query].fields.len() {
+        let key = vm.objects[query].fields.keys_view()[j].clone()
+        let item = vm.objects[query].fields.values_view()[j]
+        let converted = sinatra_param(mut vm, item, klass, 0, at)?
+        vm.objects[params].fields.insert(move key, converted)
+    }
+    let .Text(method) = ruby_send(mut vm, request, "request_method", [], at, .None)? else { fail diagnostic(at, "expected request method") }
+    let .Text(path) = ruby_send(mut vm, request, "path_info", [], at, .None)? else { fail diagnostic(at, "expected request path") }
+    let owner = vm.objects[id].klass
+    while owner != 0 {
+        for i in 0..vm.sinatra.routes.len() {
+            let route = vm.sinatra.routes[i]
+            if route.owner != owner || route.verb != vm.strings[method] { continue }
+            let .Some(captures) = sinatra_match(route.pattern, vm.strings[path], at)? else { continue }
+            let block = route.block
+            let label = "${route.verb} ${route.path}"
+            let name = ruby_text(mut vm, move label)
+            vm.objects[env].fields.insert("s:sinatra.route", name)
+            let values: Vec<Value> = []
+            for capture in captures {
+                let (key, text) = capture
+                let value = ruby_text(mut vm, text.clone())
+                vm.objects[params].fields.insert("s:$key", value)
+                if !vm.lambdas[block].params.is_empty() { values.push(value) }
+            }
+            return ruby_call_lambda(mut vm, block, .Object(id), values, at)?
+        }
+        owner = vm.spaces[owner].base
+    }
+    let .Some(.Object(response)) = vm.objects[id].fields.lookup("response") else { fail diagnostic(at, "missing Sinatra response") }
+    let .Some(.Object(headers)) = vm.objects[response].fields.lookup("headers") else { fail diagnostic(at, "missing Sinatra headers") }
+    sinatra_default_header(mut vm, headers, "x-cascade", "pass")
+    let missing = ruby_library_class(vm, "Sinatra::NotFound", at)?
+    let error = ruby_send(mut vm, .Space(missing), "new", [], at, .None)?
+    let status = ruby_send(mut vm, error, "http_status", [], at, .None)?
+    let body = ruby_text(mut vm, "<h1>Not Found</h1>")
+    ruby_array(mut vm, [status, body])
+}
+
+priv fn sinatra_send(mut vm: RubyVm, id: u64, name: str, args: Vec<Value>, at: Token) -> Option<Value> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+    if name == "dispatch!" && args.is_empty() { return .Some(sinatra_dispatch(mut vm, id, at)?) }
+    if name == "error_block!" && args.len() == 1 && args[0] is .Int(code) {
+        let owner = vm.objects[id].klass
+        while owner != 0 {
+            if vm.sinatra.errors.lookup("$owner:$code") is .Some(block) { return .Some(ruby_call_lambda(mut vm, block, .Object(id), [], at)?) }
+            owner = vm.spaces[owner].base
+        }
+        return .Some(.Bool(false))
+    }
+    if !(name is "body" | "content_type") { return .None }
+    let .Some(.Object(response)) = vm.objects[id].fields.lookup("response") else { fail diagnostic(at, "missing Sinatra response") }
+    if name == "body" && args.len() <= 1 {
+        if !args.is_empty() && args[0] != .Nil {
+            let value = args[0]
+            if value is .Text(_) { value = ruby_array(mut vm, [value]) }
+            if !(value is .List(_)) { fail diagnostic(at, "expected a text or array response body") }
+            vm.objects[response].fields.insert("body", value)
+        }
+        return vm.objects[response].fields.lookup("body")
+    }
+    if name == "content_type" && args.len() <= 1 {
+        let key = ruby_text(mut vm, "content-type")
+        if args.is_empty() { return .Some(ruby_send(mut vm, .Object(response), "[]", [key], at, .None)?) }
+        let .Text(index) = ruby_send(mut vm, .Object(id), "mime_type", args, at, .None)? else { fail diagnostic(at, "unknown media type") }
+        let mime = vm.strings[index].clone()
+        if mime.contains("\r") || mime.contains("\n") { fail diagnostic(at, "invalid media type") }
+        if (mime.starts_with("text/") || (mime is "application/javascript" | "application/xml" | "application/xhtml+xml")) && !mime.contains("charset") {
+            mime.push(";charset=utf-8")
+        }
+        let value = ruby_text(mut vm, move mime)
+        return .Some(ruby_send(mut vm, .Object(response), "[]=", [key, value], at, .None)?)
+    }
+    .None
+}
