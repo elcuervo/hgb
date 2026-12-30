@@ -147,6 +147,30 @@ priv fn RubyLoop.statement(mut plan: RubyLoop, mut p: RubyCursor, scope: RubySco
     }
 }
 
+// A parameterless times block can update an existing integer local without
+// materializing a block scope on each trip. Commit only after all trips succeed:
+// a trap must run the original block with its partial writes and source frame.
+priv fn ruby_counted_update(file: RubyFile, mut scope: RubyScope, start: u64, end: u64, trips: u64) -> bool fails { CompileError } {
+    let cursor = start
+    let p = ruby_logical_line(file, mut cursor, end)?
+    if cursor != end || p.tokens.len() < 4 || p.tokens[0].kind != .Name || !(p.tokens[1].kind is .Update(_)) { return false }
+    let plan = RubyLoop {}
+    plan.statement(mut p, scope)?
+    if ruby_peek(p).kind != .Eof || plan.writes.len() != 1 { return false }
+    for slot in plan.slots.values_view() { if !(plan.values[slot] is .Int(_)) { return false } }
+    for _ in 0..trips {
+        for inst in plan.code {
+            let .Binary(op, a, b) = inst.op else { return false }
+            let .Int(x) = plan.values[a] else { return false }
+            let .Int(y) = plan.values[b] else { return false }
+            plan.values[inst.dst] = .Int(ruby_integer_op(x, y, op, inst.at)?)
+        }
+    }
+    let dest = plan.writes[0]
+    scope.locals.insert(dest.name.clone(), plan.values[dest.slot])
+    true
+}
+
 priv fn decode_loop(file: RubyFile, mut guard: RubyCursor, scope: RubyScope, start: u64, end: u64, depth: u64) -> RubyLoop fails { CompileError } {
     if depth >= 128 { fail diagnostic(guard.tokens[0], "Ruby call depth exceeded") }
     let plan = RubyLoop { until: guard.tokens[0].kind == .Until }

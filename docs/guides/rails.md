@@ -56,7 +56,7 @@ BUNDLE_GEMFILE="$PWD/bench/projects/Gemfile" PATH='' ./hgb run bench/projects/ra
 RACK_ENV=test BUNDLE_GEMFILE="$PWD/bench/projects/Gemfile" PATH='' ./hgb run bench/projects/sinatra_app.rb --runtime blood
 ```
 
-The interpreter loads Rack's request, response, mock and header classes from the installed gem. It supplies a limited Blood implementation of `Rack::Utils` and `Rack::QueryParser` for the pinned 3.2.9 sources, plus the URI, StringIO and time operations used by this path. `--trace` lists these as built-ins. This is not full Rack compatibility: multipart parsing, cookie handling and arbitrary regular expressions are outside the tested GET path.
+The interpreter loads Rack's request, response, mock and header classes from the installed gem. For verified Rack 3.2.9 sources it can run common `MockRequest` GET/HEAD operations, request parameters and buffered responses directly in Blood. The application still runs for every request. `--trace` runs the Ruby methods instead and lists the separate built-ins for `Rack::Utils`, `Rack::QueryParser`, URI, StringIO and time. This is not full Rack compatibility: multipart parsing, cookie handling and arbitrary regular expressions are outside the tested GET path.
 
 For Sinatra 4.2.2, use `RACK_ENV=test` with `APP_ENV` unset. The Blood adapter loads selected methods from `sinatra/base` instead of booting the whole gem. It supports in-process modular `get` routes with literal and `:name` segments, query parameters, text bodies and `halt`. It does not provide a server, template engines, sessions or the full middleware and protection stack. Use only with trusted test requests.
 

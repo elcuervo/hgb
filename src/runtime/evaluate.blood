@@ -118,11 +118,19 @@ priv fn take_line(mut vm: RubyVm, file: u64, mut i: u64, limit: u64, slot: u64) 
     ruby_logical_line(vm.files[file], mut i, limit)?
 }
 
+priv fn ruby_store_constant(mut vm: RubyVm, move key: str, value: Value) {
+    if vm.constants.contains(key) { rack_mutation(mut vm, if key.starts_with("Rack::") { "Rack" } else { key }) }
+    vm.constants.insert(move key, value)
+}
+
 priv fn ruby_store(mut vm: RubyVm, mut scope: RubyScope, p: RubyCursor, value: Value) {
     let target = p.tokens[0]
     let name = ruby_word(p, target)
     if target.kind == .Name { ruby_assign(mut vm, mut scope, move name, value) }
-    else { vm.constants.insert(ruby_qualified(vm, scope.owner, name), value) }
+    else {
+        let key = ruby_qualified(vm, scope.owner, name)
+        ruby_store_constant(mut vm, move key, value)
+    }
 }
 
 priv fn ruby_statement(mut vm: RubyVm, mut p: RubyCursor, mut scope: RubyScope) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
@@ -418,7 +426,7 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
             let branch = select_branch(mut vm, mut scope, i, end, at)?
             result = if branch.first < branch.last { ruby_execute(mut vm, file, branch.first, branch.last, mut scope)? } else { .Nil }
             if scope.returned { break }
-            vm.constants.insert(move target, result)
+            ruby_store_constant(mut vm, move target, result)
             i = branch.next
             continue
         } else if word == "begin" {
@@ -539,6 +547,7 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
             let t = ruby_expect(mut p, .Constant, "expected a namespace")?
             let name = ruby_qualified(vm, scope.owner, ruby_word(p, t))
             let klass = word == "class"
+            if name != "Rack" { rack_mutation(mut vm, name) }
             if !vm.constants.contains(name) { ruby_load_constant(mut vm, name, t)? }
             ruby_namespace_for(mut vm, name, klass, t)?
             let .Some(.Space(id)) = vm.constants.lookup(name) else { fail diagnostic(t, "expected class or module") }

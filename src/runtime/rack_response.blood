@@ -1,0 +1,124 @@
+namespace hgb
+
+// Rack::Headers consults a mutable table before downcasing. Use the VM's
+// encoded Hash keys throughout, including when copying the response headers.
+priv fn rack_header_key(vm: RubyVm, known: u64, move key: str) -> Option<str> {
+    if !key.starts_with("s:") || !std.text.is_ascii(key) { return .None }
+    let mapped = vm.objects[known].fields.lookup(key) ?? .Nil
+    if mapped is .Text(i) {
+        if key[2..] != vm.strings[i] { return .Some("s:${vm.strings[i]}") }
+    } else if ruby_truthy(mapped) { return .None }
+    else { return .Some(std.text.ascii_lower_str(key)) }
+    .Some(move key)
+}
+
+priv fn rack_response_init(mut vm: RubyVm, id: u64, mock: bool, known: u64, args: Vec<Value>, at: Token) -> Option<Value> fails { CompileError } {
+    if vm.objects[id].frozen || (if mock { args.len() < 3 || args.len() > 4 } else { args.len() > 3 }) { return .None }
+    let status: Value = if mock { args[0] } else if args.len() > 1 { args[1] } else { .Int(200) }
+    let body: Value = if mock { args[2] } else if args.is_empty() { .Nil } else { args[0] }
+    if !(status is .Int(_)) || !(body is .Nil | .Text(_) | .List(_)) { return .None }
+    let errors: Value = .Nil
+    let length: Value = .Nil
+    if mock {
+        let .List(parts) = body else { return .None }
+        let size: i64 = 0
+        for part in vm.arrays[parts] {
+            let .Text(i) = part else { return .None }
+            size += vm.strings[i].len().to_i64()
+        }
+        length = .Int(size)
+        if args.len() == 4 && ruby_truthy(args[3]) {
+            let .Object(io) = args[3] else { return .None }
+            if vm.spaces[vm.objects[io].klass].name != "StringIO" || !vm.features.loaded.contains("stringio") { return .None }
+            let .Some(.Text(i)) = vm.objects[io].fields.lookup("string") else { return .None }
+            errors = .Text(i)
+        }
+    }
+    let fields: Map<str, Value> = Map.new()
+    if args.len() >= 3 {
+        let .Object(source) = args[if mock { 1 } else { 2 }] else { return .None }
+        if !(vm.spaces[vm.objects[source].klass].name is "Hash" | "Rack::Headers") { return .None }
+        for i in 0..vm.objects[source].fields.len() {
+            let .Some(key) = rack_header_key(vm, known, vm.objects[source].fields.keys_view()[i].clone()) else { return .None }
+            fields.insert(move key, vm.objects[source].fields.values_view()[i])
+        }
+    }
+    if mock {
+        let .Some(cookie) = rack_header_key(vm, known, "s:set-cookie") else { return .None }
+        if fields.contains(cookie) { return .None }
+    }
+    let klass = vm.objects[id].klass
+    let .Some(method) = ruby_dispatch(mut vm, klass, false, "append", at).method else { return .None }
+    let headers = ruby_library_object(mut vm, "Rack::Headers", move fields, at)?
+    let buffered: Value = if mock || !(body is .List(_)) { .Bool(true) } else { .Nil }
+    if mock && body is .List(parts) {
+        // Array#compact copies the container, not the chunks. #body snapshots
+        // their contents only on first read, even when the length is known.
+        let copy = vm.arrays[parts].clone()
+        body = ruby_array(mut vm, move copy)
+        let cookies = ruby_hash(mut vm, Map.new(), at)?
+        if errors == .Nil {
+            // MockResponse's default is a frozen literal, not a StringIO buffer.
+            vm.frozen_strings.insert(vm.strings.len(), true)
+            errors = ruby_text(mut vm, "")
+        }
+        vm.objects[id].fields.insert("original_headers", args[1])
+        vm.objects[id].fields.insert("errors", errors)
+        vm.objects[id].fields.insert("cookies", cookies)
+    } else if body == .Nil { body = ruby_array(mut vm, []) }
+    else if body is .Text(i) {
+        length = .Int(vm.strings[i].len().to_i64())
+        body = ruby_array(mut vm, [body])
+    }
+    vm.bound.push(RubyBound { receiver: .Object(id), method })
+    vm.objects[id].fields.insert("status", status)
+    vm.objects[id].fields.insert("headers", .Object(headers))
+    vm.objects[id].fields.insert("writer", .Bound(vm.bound.len() - 1))
+    vm.objects[id].fields.insert("block", .Nil)
+    vm.objects[id].fields.insert("body", body)
+    vm.objects[id].fields.insert("buffered", buffered)
+    vm.objects[id].fields.insert("length", length)
+    .Some(if mock { .Bool(true) } else { .Nil })
+}
+
+priv fn rack_response_fast(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, at: Token) -> Option<Value> fails { CompileError } {
+    let .Object(id) = receiver else { return .None }
+    let klass = vm.spaces[vm.objects[id].klass].name
+    let mock = klass == "Rack::MockResponse"
+    if mock && name == "body" && args.is_empty() {
+        if vm.objects[id].fields.lookup("buffered_body") is .Some(cached) { return .Some(cached) }
+        if vm.objects[id].frozen { return .None }
+        let .Some(.List(parts)) = vm.objects[id].fields.lookup("body") else { return .None }
+        let buffer = ""
+        for part in vm.arrays[parts] {
+            let .Text(i) = part else { return .None }
+            buffer.push(vm.strings[i])
+        }
+        let result = ruby_text(mut vm, move buffer)
+        vm.objects[id].fields.insert("buffered_body", result)
+        return .Some(result)
+    }
+    let response = mock || klass == "Rack::Response" || (vm.sinatra.base != 0 && klass == "Sinatra::Response")
+    if !response && klass != "Rack::Headers" { return .None }
+    let .Some(.Object(known)) = vm.constants.lookup("Rack::Headers::KNOWN_HEADERS") else { return .None }
+    if vm.spaces[vm.objects[known].klass].name != "Hash" { return .None }
+    if response && name == "initialize" { return rack_response_init(mut vm, id, mock, known, args, at)? }
+    let write = name is "[]=" | "set_header"
+    if write {
+        if args.len() != 2 || args[1] is .Block(_) | .Keyword(_) { return .None }
+    } else if args.len() != 1 || !(name is "[]" | "get_header" | "has_key?" | "has_header?" | "delete" | "delete_header") { return .None }
+    let .Text(index) = args[0] else { return .None }
+    let headers = id
+    if response {
+        let .Some(.Object(h)) = vm.objects[id].fields.lookup("headers") else { return .None }
+        if vm.spaces[vm.objects[h].klass].name != "Rack::Headers" { return .None }
+        headers = h
+    }
+    let .Some(key) = rack_header_key(vm, known, "s:${vm.strings[index]}") else { return .None }
+    if name is "[]" | "get_header" { return .Some(vm.objects[headers].fields.lookup(key) ?? .Nil) }
+    if name is "has_key?" | "has_header?" { return .Some(.Bool(vm.objects[headers].fields.contains(key))) }
+    if vm.objects[headers].frozen { return .None }
+    if !write { return .Some(vm.objects[headers].fields.remove(key) ?? .Nil) }
+    vm.objects[headers].fields.insert(move key, args[1])
+    .Some(args[1])
+}

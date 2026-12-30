@@ -175,6 +175,48 @@ Dir.mktmpdir('hgb-rack') do |root|
         response = client.get(path)
         puts [response.status, response['x-record'], response.body, response.body, response.errors].inspect
       end
+
+      label = 'initial'
+      chunk = 'é'
+      headers = {'X-Label' => label}
+      parts = [chunk]
+      dynamic = lambda do |env|
+        env['rack.errors'].write(env['PATH_INFO'])
+        [202, headers, parts]
+      end
+      response = Rack::MockRequest.new(dynamic).get('/dynamic')
+      headers['X-Label'] = 'replaced'
+      label << '!'
+      parts << 'ignored'
+      chunk << '?'
+      response.write('tail'.freeze)
+      puts [response.original_headers['X-Label'], response['x-LABEL'], response.errors, response.cookies.size, response.length].inspect
+      response.headers['X-Label'] = 'new'
+      cached = response.body
+      cached << '!'
+      chunk << 'ignored'
+      puts [response.get_header('X-LABEL'), response.body, response.original_headers['X-Label']].inspect
+
+      echo = lambda do |env|
+        request = Rack::Request.new(env)
+        [200, {}, [request.request_method, ':', request.path_info, '?', env['QUERY_STRING'], ':', env['SERVER_NAME']]]
+      end
+      client = Rack::MockRequest.new(echo)
+      puts client.get('/again%20here?a=1#skip').body
+      puts client.get('https://other.example/path?b=2').body
+      module Rack
+        class MockRequest
+          def self.parse_uri_rfc2396(uri)
+            URI::Parser.new.parse('/rewritten')
+          end
+        end
+        class Request
+          def request_method
+            'CUSTOM'
+          end
+        end
+      end
+      puts client.get('/again').body
     RUBY
     expected, err, status = Open3.capture3(loaders, RbConfig.ruby, entry)
     raise err unless status.success?

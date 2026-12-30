@@ -76,6 +76,18 @@ priv fn ruby_library_install(mut vm: RubyVm, name: str, at: Token) needs { std.s
     vm.constants.insert("Rack::Utils::STATUS_WITH_NO_ENTITY_BODY", excluded)
 }
 
+priv fn ruby_uri_validate(text: str, start: u64, at: Token) fails { CompileError } {
+    for i in start..text.len() {
+        let c = text.byte(i)
+        if c <= 32 || c >= 127 || (c is '<' | '>' | '"' | '\\' | '^' | '`' | '{' | '|' | '}') {
+            fail diagnostic(at, "invalid URI character")
+        }
+        if c == '%' && (i + 2 >= text.len() || std.num.digit_value(text.byte(i + 1)) >= 16 || std.num.digit_value(text.byte(i + 2)) >= 16) {
+            fail diagnostic(at, "invalid URI escape")
+        }
+    }
+}
+
 // Split the request target without WHATWG normalization. In particular, Rack
 // expects escaped path bytes, literal query brackets, and nil for absent parts.
 priv fn ruby_uri_parse(mut vm: RubyVm, index: u64, at: Token) -> Value fails { CompileError } {
@@ -100,15 +112,7 @@ priv fn ruby_uri_parse(mut vm: RubyVm, index: u64, at: Token) -> Value fails { C
         else if scheme == "http" { port = .Int(80) }
         else if scheme == "https" { port = .Int(443) }
     }
-    for i in start..text.len() {
-        let c = text.byte(i)
-        if c <= 32 || c >= 127 || (c is '<' | '>' | '"' | '\\' | '^' | '`' | '{' | '|' | '}') {
-            fail diagnostic(at, "invalid URI character")
-        }
-        if c == '%' && (i + 2 >= text.len() || std.num.digit_value(text.byte(i + 1)) >= 16 || std.num.digit_value(text.byte(i + 2)) >= 16) {
-            fail diagnostic(at, "invalid URI escape")
-        }
-    }
+    ruby_uri_validate(text, start, at)?
     let path = text[start..path_end].clone()
     let query = if path_end < end { text[path_end + 1..end].clone() } else { "" }
     let fields: Map<str, Value> = Map.new()
@@ -118,6 +122,13 @@ priv fn ruby_uri_parse(mut vm: RubyVm, index: u64, at: Token) -> Value fails { C
     if !scheme.is_empty() { fields.insert("scheme", ruby_text(mut vm, move scheme)) }
     fields.insert("port", port)
     .Object(ruby_library_object(mut vm, "URI::Generic", move fields, at)?)
+}
+
+priv fn ruby_stringio_new(mut vm: RubyVm, buffer: Value, at: Token) -> Value fails { CompileError } {
+    let fields: Map<str, Value> = Map.new()
+    fields.insert("string", buffer)
+    fields.insert("pos", .Int(0))
+    .Object(ruby_library_object(mut vm, "StringIO", move fields, at)?)
 }
 
 priv fn ruby_stringio_write(mut vm: RubyVm, id: u64, args: Vec<Value>, at: Token) -> Value fails { CompileError } {
@@ -314,10 +325,7 @@ priv fn ruby_library_send(mut vm: RubyVm, receiver: Value, owner: str, name: str
         if owner == "StringIO" && name == "new" {
             if args.len() > 1 || (!args.is_empty() && !(args[0] is .Text(_))) { fail diagnostic(at, "expected optional StringIO buffer") }
             let buffer = if args.is_empty() { ruby_text(mut vm, "") } else { args[0] }
-            let fields: Map<str, Value> = Map.new()
-            fields.insert("string", buffer)
-            fields.insert("pos", .Int(0))
-            return .Some(.Object(ruby_library_object(mut vm, owner, move fields, at)?))
+            return .Some(ruby_stringio_new(mut vm, buffer, at)?)
         }
         if owner == "Time" {
             if name is "now" | "new" { fail diagnostic(at, "runtime clock unavailable for Time.$name") }

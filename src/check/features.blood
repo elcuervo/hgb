@@ -190,10 +190,12 @@ priv fn ruby_load_file(mut vm: RubyVm, move path: str, at: Token) -> Value needs
         else { std.sys.Stdio.eprintln("load $path") }
     }
     vm.features.loaded.insert(path.clone(), true)
+    let rack = if sinatra { RackSource.Sinatra } else { rack_source(path, source) }
+    if rack == .Changed { vm.rack_changed = true }
     let lines = std.text.lines(source)
     let file = vm.files.len()
     let end = lines.len()
-    vm.files.push(RubyFile { path: move path, lines: move lines })
+    vm.files.push(RubyFile { path: move path, lines: move lines, rack })
     // Only a failed load should evict this key, not a later call into its methods.
     errdefer { let _ = vm.features.loaded.remove(vm.files[file].path) }
     if sinatra { sinatra_install(mut vm, file, at)? }
@@ -201,6 +203,7 @@ priv fn ruby_load_file(mut vm: RubyVm, move path: str, at: Token) -> Value needs
     else {
         let scope = RubyScope {}
         let _ = ruby_execute(mut vm, file, 0, end, mut scope)?
+        if rack == .Constants { vm.rack_constants = true }
     }
     .Bool(true)
 }

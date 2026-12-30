@@ -1,0 +1,26 @@
+namespace hgb
+
+test "Rack params caches a shallow merge without replacing GET or POST" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let session = hirb_session()?
+        let at = Token { kind: .Eof, start: 0, end: 0, line: 1, column: 1 }
+        ruby_library_install(mut session.vm, "rack/utils", at)?
+        ruby_namespace_for(mut session.vm, "Rack::Request", true, at)?
+        let id = ruby_library_object(mut session.vm, "Rack::Request", Map.new(), at)?
+        let _ = hirb_eval(mut session, ["env = {'QUERY_STRING' => 'tags[]=a+b&x=get'}"])?
+        let env = session.scope.locals.lookup("env") ?? .Nil
+        let _ = rack_request_fast(mut session.vm, .Object(id), "initialize", [env], at)?
+        let merged = rack_request_fast(mut session.vm, .Object(id), "params", [], at)?
+        session.scope.locals.insert("p", merged ?? .Nil)
+        assert hirb_eval(mut session, [
+            "query = env['rack.request.query_hash']", "form = env['rack.request.form_hash']",
+            "p['x'] = 'local'", "p['tags'].push('c')", "form['x'] = 'post'",
+            "[query['x'], query['tags'], env['rack.request.form_pairs']]",
+        ])? == "[\"get\", [\"a b\", \"c\"], []]"
+        assert rack_request_fast(mut session.vm, .Object(id), "params", [], at)? == merged
+        let _ = rack_request_fast(mut session.vm, .Object(id), "initialize", [env], at)?
+        let fresh = rack_request_fast(mut session.vm, .Object(id), "params", [], at)?
+        session.scope.locals.insert("fresh", fresh ?? .Nil)
+        assert hirb_eval(mut session, ["[p['x'], fresh['x'], fresh['tags']]"])? == "[\"local\", \"post\", [\"a b\", \"c\"]]"
+    }
+}

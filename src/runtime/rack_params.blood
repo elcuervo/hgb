@@ -1,0 +1,76 @@
+namespace hgb
+
+priv fn rack_request_fast(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, at: Token) -> Option<Value> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    let .Object(id) = receiver else { return .None }
+    let klass = vm.objects[id].klass
+    if vm.spaces[klass].name != "Rack::Request" && !(vm.sinatra.base != 0 && vm.spaces[klass].name == "Sinatra::Request") { return .None }
+    if name == "initialize" {
+        if args.len() != 1 || vm.objects[id].frozen { return .None }
+        let .Object(env) = args[0] else { return .None }
+        if vm.spaces[vm.objects[env].klass].name != "Hash" { return .None }
+        vm.objects[id].fields.insert("env", args[0])
+        vm.objects[id].fields.insert("ip", .Nil)
+        vm.objects[id].fields.insert("params", .Nil)
+        return .Some(.Nil)
+    }
+    if !args.is_empty() { return .None }
+    if name == "params" {
+        let cached = vm.objects[id].fields.lookup("params") ?? .Nil
+        if ruby_truthy(cached) { return .Some(cached) }
+        if vm.objects[id].frozen { return .None }
+    }
+    let .Some(.Object(env)) = vm.objects[id].fields.lookup("env") else { return .None }
+    if vm.spaces[vm.objects[env].klass].name != "Hash" { return .None }
+    if name == "path_info" {
+        let .Some(.Text(path)) = vm.objects[env].fields.lookup("s:PATH_INFO") else { return .None }
+        return .Some(.Text(path))
+    }
+    if name is "request_method" | "get?" {
+        let verb = vm.objects[env].fields.lookup("s:REQUEST_METHOD") ?? .Nil
+        if name == "request_method" { return .Some(verb) }
+        let .Text(index) = verb else { return .None }
+        return .Some(.Bool(vm.strings[index] == "GET"))
+    }
+    if !(name is "params" | "GET" | "POST") { return .None }
+    let query = vm.objects[env].fields.lookup("s:rack.request.query_hash") ?? .Nil
+    let form = vm.objects[env].fields.lookup("s:rack.request.form_hash") ?? .Nil
+    let parse = name != "POST" && !ruby_truthy(query)
+    let expand = name != "GET" && !ruby_truthy(form)
+    if name == "params" {
+        if !parse && !(query is .Object(q) && vm.spaces[vm.objects[q].klass].name == "Hash") { return .None }
+        if !expand && !(form is .Object(f) && vm.spaces[vm.objects[f].klass].name == "Hash") { return .None }
+    }
+    if parse || expand {
+        if vm.objects[env].frozen || ruby_truthy(vm.objects[id].fields.lookup("query_parser") ?? .Nil) { return .None }
+        let .Some(.Space(utils)) = vm.constants.lookup("Rack::Utils") else { return .None }
+        let .Some(.Object(parser)) = vm.spaces[utils].fields.lookup("default_query_parser") else { return .None }
+        if vm.spaces[vm.objects[parser].klass].name != "Rack::QueryParser" || !(vm.constants.lookup("Rack::QueryParser::Params") is .Some(.Space(_))) { return .None }
+        // Check POST before publishing GET: fallback must see the untouched env.
+        let pairs = vm.objects[env].fields.lookup("s:rack.request.form_pairs") ?? .Nil
+        if expand {
+            if ruby_truthy(vm.objects[env].fields.lookup("s:rack.request.form_error") ?? .Nil) { return .None }
+            if ruby_truthy(pairs) {
+                if !(pairs is .List(i) && vm.arrays[i].is_empty()) { return .None }
+            } else if (vm.objects[env].fields.lookup("s:rack.input") ?? .Nil) != .Nil { return .None }
+        }
+        if parse {
+            let text = vm.objects[env].fields.lookup("s:QUERY_STRING") ?? .Nil
+            if !(text is .Nil | .Text(_)) { return .None }
+            query = rack_nested_query(mut vm, parser, [text], at)?
+            vm.objects[env].fields.insert("s:rack.request.query_hash", query)
+        }
+        if expand {
+            if !ruby_truthy(pairs) {
+                let empty = ruby_array(mut vm, [])
+                vm.objects[env].fields.insert("s:rack.request.form_pairs", empty)
+            }
+            form = ruby_hash(mut vm, Map.new(), at)?
+            vm.objects[env].fields.insert("s:rack.request.form_hash", form)
+        }
+    }
+    if name == "GET" { return .Some(query) }
+    if name == "POST" { return .Some(form) }
+    let merged = ruby_send(mut vm, query, "merge", [form], at, .None)?
+    vm.objects[id].fields.insert("params", merged)
+    .Some(merged)
+}

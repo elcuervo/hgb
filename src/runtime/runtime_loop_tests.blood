@@ -1,5 +1,21 @@
 namespace hgb
 
+test "counted updates commit integer results and leave trapping runs to the interpreter" {
+    let file = RubyFile { path: "rate.rb", lines: ["value += (value - 2) / scale"] }
+    let scope = RubyScope {}
+    scope.locals.insert("value", .Int(-1))
+    scope.locals.insert("scale", .Int(2))
+    assert ruby_counted_update(file, mut scope, 0, 1, 3)?
+    assert scope.locals.lookup("value") == .Some(.Int(-10))
+    scope.locals.insert("scale", .Int(0))
+    assert (try ruby_counted_update(file, mut scope, 0, 1, 10)).is_err()
+    assert scope.locals.lookup("value") == .Some(.Int(-10))
+    scope.locals.insert("scale", .Int(1))
+    scope.locals.insert("value", .Int(std.i64.MAX / 3))
+    assert (try ruby_counted_update(file, mut scope, 0, 1, 10)).is_err()
+    assert scope.locals.lookup("value") == .Some(.Int(std.i64.MAX / 3))
+}
+
 test "hot methods rebind locals without overwriting old values or evaluating skipped returns" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session = hirb_session()?

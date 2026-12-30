@@ -123,6 +123,12 @@ priv fn ruby_iteration(mut vm: RubyVm, mut p: RubyCursor, mut scope: RubyScope, 
         .Int(n) if times => if n > 0 { n.to_u64() } else { 0 },
         _ => fail diagnostic(at, "unsupported receiver for ${ruby_word(p, at)}"),
     }
+    if times && limit >= 8 && params.is_empty() && last == start + 1 && vm.stack.len() < 128 &&
+        (try ruby_counted_update(vm.files[file], mut scope, start, last, limit)) is .Ok(true) {
+        record_iterations(mut vm, scope, limit)
+        if !assign.is_empty() { ruby_assign(mut vm, mut scope, move assign, receiver) }
+        return (receiver, last + 1)
+    }
     let mapped: Vec<Value> = if mapping { Vec.with_capacity(limit) } else { [] }
     let expand = unpack && receiver is .List(_) && !indexed
     // A block sees and writes the caller's existing bindings. Reclaim the

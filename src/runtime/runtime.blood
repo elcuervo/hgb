@@ -9,7 +9,7 @@ priv struct RubyBound { receiver: Value, method: u64 }
 priv struct RubySet { entries: Map<str, bool> = Map.new(), frozen: bool = false }
 priv struct Keyword { name: str, value: Value }
 priv struct NamedParam { name: str, default_expr: str }
-priv struct RubyFile { path: str, lines: Vec<str>, observed: Vec<u8> = [] }
+priv struct RubyFile { path: str, lines: Vec<str>, observed: Vec<u8> = [], rack: RackSource = .Other }
 priv struct RubySpace {
     name: str
     is_class: bool
@@ -85,6 +85,8 @@ priv struct RubyVm {
     bound: Vec<RubyBound> = []
     raised: bool = false
     thrown: Option<(Value, Value)> = .None
+    rack_constants: bool = false
+    rack_changed: bool = false
     sinatra: SinatraRuntime = SinatraRuntime {}
     hanami: HanamiRuntime = HanamiRuntime {}
     bindings: Vec<RubyBindings> = []
@@ -395,6 +397,11 @@ priv fn RubyVm.invoke(mut vm: RubyVm, method: u64, message: str, receiver: Value
         if args.len() != 1 { fail diagnostic(at, "attribute writer takes one argument") }
         let key = vm.bodies[method].name.clone()
         return ruby_set_field(mut vm, receiver, move key, args[0], at)?
+    }
+    // Preserve source frames for tracing, profiles and near-limit calls.
+    if vm.rack_constants && !vm.rack_changed && !vm.features.trace && !vm.recorder.active &&
+        vm.targets.is_empty() && vm.stack.len() < 112 && (vm.files[vm.bodies[method].file].rack is .Mock | .Request | .Response) {
+        if rack_invoke(mut vm, method, receiver, args, at)? is .Some(value) { return value }
     }
     if !vm.targets.is_empty() {
         if profile_enter(mut vm, method, message, receiver, args)? is .Some(value) { return value }
@@ -903,6 +910,7 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
         if (name == "extend" || name == "include") && args.len() == 1 {
             let .Space(mixin) = args[0] else { fail diagnostic(at, "expected a module") }
             if vm.spaces[mixin].is_class { fail diagnostic(at, "cannot extend a class") }
+            rack_mutation(mut vm, owner)
             if name == "extend" { vm.spaces[id].extensions.push(mixin) }
             else { vm.spaces[id].includes.push(mixin) }
             vm.dispatch_version += 1
