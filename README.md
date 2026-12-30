@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/elcuervo/hgb.svg)](https://bloodpkg.org/pkg/elcuervo/hgb/)
+
 [![hgb — Write Ruby. Drip Blood.](site/readme.png)](https://hgb.dev/)
 
 **Ahead-of-time compiler · Built in [Blood](https://blood-lang.org/)**
