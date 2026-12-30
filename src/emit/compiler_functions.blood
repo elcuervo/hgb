@@ -131,7 +131,7 @@ priv fn emitter_functions(mut e: Emitter, p: Program, types: Vec<Type>, export: 
             if field_method && param == f.params[0] { continue }
             emitter_value(mut e, p, types, param)
         }
-        emitter_statements(mut e, p, types, f.statements)
+        emitter_statements(mut e, p, types, f.statements, .Some(f.body))
         if ends_in_raise(f.statements) { e.out.push("}\n\n"); continue }
         let body = f.body
         if scalar_tail(mut e, p, types, body) { e.out.push("}\n\n"); continue }

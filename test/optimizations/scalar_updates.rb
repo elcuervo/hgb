@@ -181,7 +181,11 @@ Dir.mktmpdir('hgb-scalar-updates') do |dir|
     [6, x, i, stop]
   end
   cases += [[6, max, 1, 2], [6, max - 4, 0, 1], [6, 9, max - 1, max]]
+  cases += [0, 2, -4, -2].product([-7, 0, 1, 3, 4, 5, 7, 8]).map { |seed, i| [6, seed, i, i + 37] }
+  cases += [[6, min, min, min + 1], [6, max - 1, 3, 4], [6, 0, max - 1, max]]
   failures = [[6, max, 0, 1], [6, max - 2, 0, 1],
+              [6, max - 1, 0, 1], [6, max - 3, 1, 2], [6, max - 3, 3, 4],
+              [6, max - 5, 5, 6], [6, min, -1, 0],
               [0, max, 0, 1], [0, max - 15, 0, 16], [0, max - 127, 0, 64],
               [1, max - 3, -1, 1], [3, 0, max - 1, max],
               [4, max - 5, 1, 0], [4, min, -1, 0],

@@ -14,6 +14,28 @@ test "checked scalar trees preserve grouping and expose their actual Blood span"
     assert baseline.inlined == 0 && baseline.blood.len() > view.blood.len()
 }
 
+test "only autonomous integer loops returning their count can stop on a repeated state" {
+    let cases: [(str, str, bool); 5] = [
+        ("x = 1 - x", "i", true), ("x = 1 - x", "x", false),
+        ("x = i - x", "i", false), ("limit -= 1\nx = 1 - x", "i", false),
+        ("puts x\nx = 1 - x", "i", false),
+    ]
+    for (step, result, valid) in cases {
+        let src = "def run(x, limit)\ni = 0\nwhile i < limit\nbreak if x > 5\n$step\ni += 1\nend\n$result\nend\nputs run(0, 7)"
+        let checked = compile(src)?
+        let plan = generate(checked.program, checked.types, PassOptions { explain: true })
+        assert plan.passes.report.contains("repeated integer state") == valid
+    }
+}
+
+test "decimal lines merge only with short literal puts, not observable string expressions" {
+    for (tail, valid) in [("puts 'ok'", true), ("p 'ok'", false), ("puts 'x' * 50", false)] {
+        let checked = compile("puts ARGV.length\n$tail")?
+        let plan = generate(checked.program, checked.types, PassOptions { explain: true })
+        assert plan.passes.report.contains("decimal and literal") == valid
+    }
+}
+
 test "inline float updates keep their binary64 type without a temporary" {
     let view = inspect("x = 0.0\nx = x + 1.0\nputs x", true)
     let .Some((start, end)) = view.nodes[3].direct else { assert false; return }

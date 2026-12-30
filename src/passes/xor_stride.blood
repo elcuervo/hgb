@@ -46,20 +46,37 @@ priv fn xor_stride(p: Program, types: Vec<Type>, stmt: Statement, i: u64) -> Opt
     .Some(XorStride { receiver, slot, mask })
 }
 
-// For odd x, two applications of (x ^ i) + 1 restore parity. If i is
-// odd, each increment merely sets bit zero and the pair cancels. If i
-// is even, only the first increment can carry: the pair is ((x ^ i) + 2)
-// ^ i. Adjacent masks cancel across pairs. The combined checked addition
-// crosses MAX exactly when a constituent increment would have overflowed.
+// Each pair preserves parity. For even i the pair adds 2, conjugated
+// by XOR i only if x is odd. Adjacent masks cancel and the checked sum
+// crosses MAX exactly when an original increment would overflow.
+// For odd i and odd x the update is a no-op. For even x, each step
+// becomes (x ^ (i-1)) + 2: apply the same pair rule one bit higher
+// when i-1 is divisible by four, otherwise keep the individual carries.
 priv fn xor_pairs(dst: str, i: u64, limit: str, repeats: u64) -> str {
     """
-    if v$i < $limit && ($dst & 1) != 0 {
+    if v$i < $limit {
         let x = $dst
-        if (v$i & 1) != 0 { v$i += 1 }
-        while v$i < $limit {
-            x = ((x ^ v$i) + $repeats) ^ v$i
-            v$i += 1
-            if v$i < $limit { v$i += 1 }
+        if (x & 1) != 0 {
+            if (v$i & 1) != 0 { v$i += 1 }
+            while v$i < $limit {
+                x = ((x ^ v$i) + $repeats) ^ v$i
+                v$i += 1
+                if v$i < $limit { v$i += 1 }
+            }
+        } else {
+            while v$i < $limit {
+                if (v$i & 1) == 0 { x += $repeats }
+                else {
+                    let mask = v$i - 1
+                    if (mask & 2) == 0 {
+                        let toggle = if (x & 2) == 0 { 0i64 } else { mask }
+                        x = ((x ^ toggle) + ${2 * repeats}) ^ toggle
+                    } else if (x & 2) == 0 {
+                        for _ in 0..$repeats { x = (x ^ mask) + 2 }
+                    }
+                }
+                v$i += 1
+            }
         }
         $dst = x
     }
@@ -89,7 +106,7 @@ priv fn stride_prefix(mut passes: Passes, stack: StackObjects, p: Program, types
     let enabled = passes.opts.reduction
     let apply = choose_pass(mut passes, p, condition, "reduction", enabled, true)
     if s.mask == i {
-        if passes.opts.explain { passes.report.push("paired XOR increments, odd accumulator guard, checked carry\n") }
+        if passes.opts.explain { passes.report.push("paired XOR increments, parity-specific checked carries\n") }
         if !apply { return .None }
         return .Some(xor_pairs(dst, i, limit, repeats))
     }

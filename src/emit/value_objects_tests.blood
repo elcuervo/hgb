@@ -27,6 +27,16 @@ puts point.x
     assert on.passes.decisions == off.passes.decisions
 }
 
+test "literal module values require immutable fields and an unconditional initializer" {
+    for (init, body, valid) in [("4", "@step", true), ("4", "@step += 1", false), ("ARGV[0].to_i", "@step", false)] {
+        let checked = compile("module Units\n@step = $init\ndef self.read\n$body\nend\nend\nputs Units.read")?
+        let plan = generate(checked.program, checked.types, PassOptions {})
+        assert plan.values[0] == valid
+        let off = generate(checked.program, checked.types, PassOptions { limit: 0 })
+        assert !off.values[0]
+    }
+}
+
 test "escaping sites do not poison other allocations of the same mutable class" {
     let source = """
 Box = Struct.new(:value)

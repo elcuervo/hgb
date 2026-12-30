@@ -19,16 +19,44 @@ priv fn output_identities(mut values: Vec<bool>, types: Vec<Type>, stmts: Vec<St
     }
 }
 
+// Stop at the first nonliteral statement: no call can observe a module
+// before initialization, and no intervening store can change a field input.
+priv fn literal_modules(p: Program, types: Vec<Type>) -> Map<u64, u64> {
+    let modules: Map<u64, u64> = Map.new()
+    for stmt in p.main {
+        if stmt is .Bind(id) && p.nodes[id].expr is .Integer(_) { continue }
+        let .Evaluate(id) = stmt else { break }
+        let .New(c, args) = p.nodes[id].expr else { break }
+        if !p.classes[c].singleton { break }
+        for arg in args {
+            let .Read(slot) = p.nodes[arg].expr else { return move modules }
+            if types[slot] != .Int || !(p.nodes[slot].expr is .Integer(_)) { return move modules }
+        }
+        if !args.is_empty() { modules.insert(c, id) }
+    }
+    move modules
+}
+
+priv fn emit_module_value(mut e: Emitter, p: Program, c: u64, id: u64) {
+    let .New(_, args) = p.nodes[id].expr else { assert false; return }
+    emitter_line(mut e, "priv const MODULE$c: Instance$c = Instance$c {")
+    for i in 0..args.len() {
+        let .Read(slot) = p.nodes[args[i]].expr else { assert false; return }
+        let .Integer(n) = p.nodes[slot].expr else { assert false; return }
+        emitter_line(mut e, "    f${p.classes[c].fields[i]}: $n,")
+    }
+    emitter_line(mut e, "}")
+}
+
 // Inferred Object(c) is monomorphic across assignments, branches, method
 // arguments (including self), and returns. Inspect every body, including
 // generated writers: a mutation through *any* alias vetoes the whole class.
 // Calls are closed over this program; an object may pass through a factory
 // or reader without exposing its identity outside that closed set of uses.
-priv fn value_classes(p: Program, types: Vec<Type>) -> Vec<bool> {
+priv fn value_classes(p: Program, types: Vec<Type>, modules: Map<u64, u64>) -> Vec<bool> {
     if p.classes.is_empty() { return [] }
     let values: Vec<bool> = []
-    // Singleton expressions refer to the unique instance at pool index zero.
-    for layout in p.classes { values.push(!layout.singleton) }
+    for c in 0..p.classes.len() { values.push(!p.classes[c].singleton || modules.contains(c)) }
     // Nullable references and arrays store pool handles, not inline structs.
     for ty in types {
         if ty is .Parts(c) | .Part(c) { values[c] = false }

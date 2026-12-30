@@ -209,11 +209,26 @@ Dir.mktmpdir('hgb-value-objects') do |dir|
     puts last.n
   RUBY
 
-  # A singleton, indirect mutation, generated writers, and captured or
-  # aliased objects must all retain their pooled representation.
+  compare.call(true, <<~'RUBY')
+    module Scale
+      @step = 3
+      @bias = -2
+      def self.apply(x)
+        x * @step + @bias
+      end
+    end
+    puts Scale.apply(7)
+    puts Scale.apply(-8)
+  RUBY
+
+  # A mutable singleton, indirect mutation, generated writers, and captured
+  # or aliased objects must all retain their pooled representation.
   compare.call(false, <<~'RUBY')
     module Units
       @step = 3
+      def self.advance
+        @step += 1
+      end
       def self.step
         @step
       end
@@ -258,6 +273,7 @@ Dir.mktmpdir('hgb-value-objects') do |dir|
     def update(meter, cell)
       cell.value = meter.twice
     end
+    Units.advance
     meter = Meter.new(7)
     cell = Cell.new(0)
     other = cell
