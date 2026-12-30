@@ -99,8 +99,8 @@ priv fn bp_tokens(source: str, move tokens: Vec<Token>, mut p: BugSyntax, mut li
                 } else {
                     let id = literals.lookup(text) ?? (literals.len() + 1)
                     if id > literals.len() { literals.insert(text.clone(), id) }
-                    let column = bp_between_column(text)
-                    if !column.is_empty() { "#nonblank:$id:between:$column" }
+                    let predicate = bp_batch_predicate(text)
+                    if !predicate.is_empty() { "#nonblank:$id:$predicate" }
                     else if text.len() > 2 && !text.contains("\\") && !text[1..text.len() - 1].trim().is_empty() { "#nonblank:$id" }
                     else { "#$id" }
                 }
@@ -447,6 +447,25 @@ priv fn bp_declarations(p: BugSyntax, file: str, scope: str, singleton: bool, fi
             if !singleton && !scope.contains("<") {
                 if p.words[i] == "delegate_missing_to" && stop == i + 3 && p.words[i + 1] == ":" && bp_name(p, i + 2) {
                     data.links.delegates.push(BugMapping { name: scope.clone(), target: p.words[i + 2].clone(), file: file.clone(), line: p.tokens[i].line })
+                }
+                if p.words[i] == "scope" && i + 3 < stop && p.words[i + 1] == ":" && bp_name(p, i + 2) {
+                    // Only an unparameterized, single-key order preserves membership here.
+                    let ordered = stop == i + 14 && p.words[i + 3] == "," && p.words[i + 4] == "->" &&
+                        p.words[i + 5] == "{" && p.words[i + 6] == "order" && p.words[i + 7] == "(" &&
+                        site_field(p.words[i + 8]) && p.words[i + 9] == ":" && p.words[i + 10] == ":" &&
+                        (p.words[i + 11] is "asc" | "desc") && p.words[i + 12] == ")" && p.words[i + 13] == "}"
+                    data.links.scopes.push(BugMapping { name: "$scope#${p.words[i + 2]}", target: if ordered { "order" } else { "" },
+                        file: file.clone(), line: p.tokens[i].line })
+                }
+                if p.words[i] == "organize" {
+                    let stage = i + 1
+                    while stage < stop && p.tokens[stage].kind == .Constant && (stage + 1 == stop || p.words[stage + 1] == ",") {
+                        if stage > i + 1 {
+                            data.links.stages.push(BugMapping { name: "${scope}::${p.words[stage]}", target: p.words[stage - 2].clone(),
+                                file: file.clone(), line: p.tokens[stage].line })
+                        }
+                        stage += 2
+                    }
                 }
                 if p.words[i] == "before" {
                     let hook = if stop == i + 4 && p.words[i + 1] == "{" && bp_name(p, i + 2) && p.words[i + 3] == "}" {

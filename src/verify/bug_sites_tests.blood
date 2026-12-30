@@ -24,6 +24,72 @@ test "native tuple partitions distinguish nested payloads from a whole grouping 
     assert partition_result(sites[1].clone()).verdict == "PROVED"
 }
 
+priv fn site_lease_example(guard: str, op: str, condition: str) -> BugReport {
+    let claim = "def take(id)\n row = Item.find_by(id: id)\n row.with_lock do\n  raise Busy if $guard\n  raise Busy if row.working? && row.held_at && row.held_at $op LIMIT.ago\n  row.update!(state: :working, held_at: Time.current)\n end\n row\nrescue Busy\n nil\nend\n"
+    let run = "def run(id)\n row = take(id)\n return unless row\n begin\n  result = deliver(id)\n  if $condition\n   if result[:fatal]\n    row.update!(state: :stopped, held_at: nil)\n   else\n    row.update!(state: :ready, held_at: nil)\n    raise Retry\n   end\n  else\n   row.update!(state: :done, finished_at: Time.current, held_at: nil)\n  end\n rescue UnknownKind\n  row.update!(state: :stopped, held_at: nil)\n rescue StandardError\n  row.update!(state: :ready, held_at: nil)\n  raise\n end\nend\n"
+    bp_analyze_example("$run$claim")
+}
+
+test "only the independent exception yields a replayable stale lease schedule" {
+    let r = site_lease_example("row.done? || row.stopped?", ">", "result.respond_to?(:failed?) && result.failed?")
+    assert r.skipped.is_empty() && r.issues.is_empty()
+    let seen = 0u64
+    for f in r.findings {
+        if f.kind != "write-lease" { continue }
+        seen += 1
+        if f.line == 19 {
+            assert f.verdict == "COUNTEREXAMPLE" && f.inputs[2] == 1 && f.trace[4].contains("over B")
+            assert f.evidence.contains("remains live") && f.evidence.contains("deadlines")
+        } else {
+            assert f.verdict == "REVIEW" && f.inputs.is_empty() && f.trace.is_empty()
+            if f.line == 17 { assert f.detail.contains("UnknownKind") }
+            else { assert (f.line == 8 || f.line == 10) && f.detail.contains("opposite result branches") }
+        }
+    }
+    assert seen == 4
+    let inclusive = site_lease_example("row.done?", ">=", "result.failed?")
+    let later = false
+    for f in inclusive.findings {
+        if f.kind == "write-lease" && f.line == 19 {
+            later = f.verdict == "COUNTEREXAMPLE" && f.inputs[2] == 2 && f.trace[2].contains("Timeout passed")
+        }
+    }
+    assert later
+}
+
+test "a permanent exclusion of the claimed state blocks reclamation" {
+    let r = site_lease_example("row.working? || row.done?", ">", "result.failed?")
+    for f in r.findings { assert f.kind != "write-lease" }
+    let impossible = site_lease_example("row.done?", ">", "true")
+    for f in impossible.findings { if f.kind == "write-lease" { assert f.verdict == "REVIEW" } }
+}
+
+test "snapshot witnesses respect local guards, rebinding and transaction locks" {
+    let write = "row.update!(total: row.total + n)"
+    for prefix in ["return if n == 1", "n = 0"] {
+        let r = bp_analyze_example("def add(row, n)\n $prefix\n $write\nend")
+        let f = r.findings[0]
+        assert f.kind == "write-snapshot" && f.verdict == "REVIEW" && f.inputs.is_empty() && f.trace.is_empty()
+    }
+    let locked = bp_analyze_example("def add(row, n)\n Item.transaction do\n  row.lock!\n  old = row.total\n  $write\n end\nend")
+    assert locked.skipped.is_empty() && locked.findings.is_empty()
+    let other = bp_analyze_example("def add(row, n)\n Item.transaction do\n  row.lock!\n  row = Item.find(2)\n  $write\n end\nend")
+    assert other.findings[0].kind == "write-snapshot" && other.findings[0].verdict == "COUNTEREXAMPLE"
+}
+
+test "a single group supplies a unit increment only for the actual count projection" {
+    let update = "def add(rows)\n counts(rows).each do |key, n|\n  row = Item.find(key)\n  old = row.total\n  row.update(total: row.total + n)\n end\nend\n"
+    for amount in ["items.size", "items.size + 1"] {
+        let groups = "def counts(rows)\n rows.uniq { |r| r[1][:code] }.group_by { |key, _| key }.map { |k, items| [k, $amount] }\nend"
+        let r = bp_analyze_example("$update$groups")
+        let f = r.findings[0]
+        assert f.kind == "write-snapshot" && r.skipped.is_empty()
+        if amount == "items.size" {
+            assert f.verdict == "COUNTEREXAMPLE" && f.trace[3].contains("writes 1") && f.inputs[1] == 1
+        } else { assert f.verdict == "REVIEW" && f.inputs.is_empty() }
+    }
+}
+
 test "native snapshots require a lock on the updated row, not just a transaction" {
     let methods: Vec<BugMethod> = [BugMethod { file: "batch.rb", method: "bump", root: 13, nodes: [
         BugNode { kind: "none" }, BugNode { kind: "read", name: "other" },

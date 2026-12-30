@@ -16,6 +16,47 @@ priv fn input_reader(g: SummaryGraph, scope: str, name: str) -> bool {
     site_field(name) && flow_review_receiver(name) && input_external(g, scope, name)
 }
 
+priv fn input_clock(m: BugMethod, g: SummaryGraph, id: u64) -> bool {
+    let clock = m.nodes[id]
+    clock.kind == "call" && clock.args.len() == 1 && clock.name == "current" &&
+        m.nodes[clock.args[0]].kind == "const" && m.nodes[clock.args[0]].name == "Date" &&
+        !g.index.contains("Date\0self.current") && !g.index.contains("${m.scope}::Date\0self.current")
+}
+
+// NOT NULL and presence validation apply too late for a fresh record.
+// Require independent schema columns, not just two unresolved method names.
+priv fn input_range(m: BugMethod, g: SummaryGraph, mut out: Vec<BugFinding>) {
+    let body = m.nodes[summary_single(m, m.root)]
+    if body.kind != "and" || g.links.ranges.is_empty() || m.method.starts_with("self.") || !m.params.is_empty() { return }
+    let id = body.args[1]
+    let use = m.nodes[id]
+    if use.kind != "call" || use.name != "cover?" || use.args.len() != 2 || !input_clock(m, g, use.args[1]) { return }
+    let field = m.nodes[use.args[0]]
+    let check = m.nodes[body.args[0]]
+    let negated = check.kind == "call" && check.name == "!" && check.args.len() == 1
+    let gate = m.nodes[if negated { check.args[0] } else { body.args[0] }]
+    if gate.kind != "call" || gate.args.len() != 1 || gate.args[0] != 0 ||
+        field.kind != "call" || field.args.len() != 1 || field.args[0] != 0 ||
+        !input_record(g, m.scope) || !input_reader(g, m.scope, gate.name) || !input_reader(g, m.scope, field.name) ||
+        g.links.custom_new.contains(m.scope) || g.index.contains("${m.scope}\0initialize") ||
+        g.index.contains("${m.scope}\0self.table_name") || g.index.contains("NilClass\0cover?") { return }
+    let flag = for b in g.links.booleans { if b.name == m.scope && b.target == gate.name { break true } } else { false }
+    if !flag { return }
+    for column in g.links.ranges {
+        if column.name != m.scope || column.target != field.name { continue }
+        let enabled = !negated
+        let f = bug_finding(m, id, "nil-return", "Before validation, ${m.method} sends .cover? to an unset ${field.name}.")
+        f.inputs = [if enabled { 1i64 } else { 0i64 }, 0]
+        f.verdict = "COUNTEREXAMPLE"
+        f.trace.push("${column.file}:L${column.line} ${field.name} has no default on a new ${m.scope}")
+        f.trace.push("${summary_location(m, body.args[0])} ${gate.name} = $enabled selects the right side of &&")
+        f.trace.push("${summary_location(m, id)} Date.current returns normally; nil.cover? raises NoMethodError")
+        f.evidence = "Inputs are the boolean and range presence, before validation or save. Assumes conventional table mapping, generated readers, no initializer callback filling the field, and standard Date.current and nil dispatch."
+        out.push(move f)
+        return
+    }
+}
+
 priv fn input_initializer(m: BugMethod) -> u64 {
     let cached = summary_cache(m)
     if cached == 0 || cached != summary_single(m, m.root) || !m.nodes[bug_arg(m, cached, 0)].name.starts_with("@") { return 0 }
@@ -174,10 +215,7 @@ priv fn input_path(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, send: u
         if gate.args[0] != 0 || !input_reader(g, m.scope, gate.name) || field.kind != "call" || field.args.len() != 1 ||
             field.args[0] != 0 || field.name == gate.name || !input_reader(g, m.scope, field.name) ||
             !(use.name is "<" | ">" | "<=" | ">=") || use.args.len() != 2 { return false }
-        let clock = m.nodes[use.args[1]]
-        if clock.kind != "call" || clock.args.len() != 1 || clock.name != "current" ||
-            m.nodes[clock.args[0]].kind != "const" || m.nodes[clock.args[0]].name != "Date" ||
-            g.index.contains("Date\0self.current") || g.index.contains("${m.scope}::Date\0self.current") { return false }
+        if !input_clock(m, g, use.args[1]) { return false }
         f.inputs = [1, 0]
         f.detail = "On an unsaved record, ${getter.method} can return nil and ${m.method} sends .${use.name} to nil."
         f.trace.push("${summary_location(m, body.args[0])} ${gate.name} = true on an unsaved record")

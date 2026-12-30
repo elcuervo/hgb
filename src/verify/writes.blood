@@ -3,7 +3,7 @@ namespace hgb
 @derive(std.Json)
 priv struct WriteSite {
     file: str, method: str, kind: str, field: str, line: u64, read: u64
-    guard: u64 = 0, success: u64 = 0, strict: bool = false, scope: str = ""
+    guard: u64 = 0, success: u64 = 0, strict: bool = false, scope: str = "", review: str = ""
 }
 
 @derive(std.Json)
@@ -118,10 +118,15 @@ priv fn write_replay(m: WriteSite, steps: Vec<WriteAction>, mut trace: Vec<Write
 }
 
 priv fn checked_writes(move site: WriteSite, options: verify.ExploreOptions) -> (WriteReport, u64, Option<WriteState>) {
+    let report = WriteReport { file: site.file.clone(), method: site.method.clone(), kind: site.kind.clone(), field: site.field.clone(), line: site.line }
+    if !site.review.is_empty() {
+        report.verdict = "REVIEW"
+        report.detail = move site.review
+        return (move report, 0, .None)
+    }
     let spec = verify.spec<WriteSite, WriteState, WriteAction>(move site)
     let run = spec.try_explore(options)
     let m = spec.model
-    let report = WriteReport { file: m.file.clone(), method: m.method.clone(), kind: m.kind.clone(), field: m.field.clone(), line: m.line }
     let failure: Option<WriteState> = .None
     if run.verdict is .Violated { id, witness, .. } && witness is .Trace { steps, root } &&
         (root ?? 0) == 0 && id.op == m.field && id.kind == verify.FailureKind.Custom("preserve both writes") {

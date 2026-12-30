@@ -41,8 +41,14 @@ Dir.mktmpdir('hgb-insert-keys') do |root|
       end
     end
     class Ticket
-      def self.issue(code)
+      def self.issue(code, serial)
+        create_with(serial: serial).find_or_create_by(code: code)
+      end
+      def self.unassigned(code)
         find_or_create_by(code: code)
+      end
+      def self.coupled(code)
+        create_with(serial: code).find_or_create_by(code: code)
       end
     end
     class Review
@@ -53,7 +59,7 @@ Dir.mktmpdir('hgb-insert-keys') do |root|
       end
     end
   RUBY
-  out, err, status = Open3.capture3(File.expand_path(ARGV.fetch(0)), 'verify', root, '--bugs', '--json', '--runtime', 'blood')
+  out, err, status = Open3.capture3({ 'PATH' => '' }, File.expand_path(ARGV.fetch(0)), 'verify', root, '--bugs', '--json', '--runtime', 'blood')
   raise "#{out}\n#{err}" unless status.success?
   rows = JSON.parse(out).fetch('findings').select { |f| f['kind'] == 'check-then-insert' }
   findings = rows.to_h { |f| [f.fetch('method'), f] }
@@ -71,6 +77,12 @@ Dir.mktmpdir('hgb-insert-keys') do |root|
   ids = findings.fetch('self.issue').fetch('inputs')
   raise ids.inspect unless ids.size == 2 && ids.uniq.size == 2
   duplicate.call('self.issue', ids.map { |id| { id:, code: 'shared', serial: id.to_s } }, [:code], ->(r) { r[:serial] })
+  { 'self.unassigned' => [nil, nil], 'self.coupled' => %w[shared shared] }.each do |method, serials|
+    # Neither NULL nor two identical strings can satisfy NOT NULL UNIQUE.
+    valid = serials.none?(&:nil?) && serials.uniq == serials
+    finding = findings.fetch(method)
+    raise finding.inspect if valid || finding.fetch('verdict') == 'COUNTEREXAMPLE'
+  end
   key = %i[folder_id item_id]
   { 'self.fresh' => ids, 'existing' => [7, 7] }.each do |method, owners|
     pair = ids.zip(owners).map { |id, folder_id| { id:, folder_id:, item_id: 8 } }

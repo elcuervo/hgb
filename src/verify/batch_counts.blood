@@ -2,16 +2,19 @@ namespace hgb
 
 // Recognize only a complete, literal two-bind predicate. Retain the column
 // identifier for comparison with SELECT DISTINCT, never the SQL text.
-priv fn bp_between_column(text: str) -> str {
-    if text.len() < 18 || !text.contains("?") { return "" }
+priv fn bp_batch_predicate(text: str) -> str {
+    if text.len() < 17 || !text.contains("?") { return "" }
     let parts = std.text.split_whitespace(text[1..text.len() - 1])
-    if parts.len() != 5 || !(parts[1] is "BETWEEN" | "between") || parts[2] != "?" ||
-        !(parts[3] is "AND" | "and") || parts[4] != "?" || !site_field(parts[0]) { return "" }
-    parts[0].clone()
+    if parts.len() < 5 || !site_field(parts[0]) || parts[2] != "?" || !(parts[3] is "AND" | "and") { return "" }
+    if parts.len() == 5 && (parts[1] is "BETWEEN" | "between") && parts[4] == "?" { return "between:${parts[0]}" }
+    if parts.len() == 7 && parts[1] == ">=" && parts[4] == parts[0] && parts[5] == "<" && parts[6] == "?" {
+        return "half:${parts[0]}"
+    }
+    ""
 }
 
 priv struct CountWindow {
-    first: i64, next: i64, last: i64, step: i64, line: u64, shared: bool, exclusive: bool
+    first: i64, next: i64, last: i64, step: i64, line: u64, trim: i64, exclusive: bool
     limit: Option<i64>, argument: u64
 }
 
@@ -57,10 +60,10 @@ priv fn batch_windows(caller: BugMethod, call: u64, m: BugMethod) -> Option<Coun
     if name.is_empty() || name.contains(",") || m.nodes[send].kind != "call" || m.nodes[send].name != "<yield>" ||
         m.nodes[send].args.len() != 3 || !col_element(m, bug_arg(m, send, 1), name) { return .None }
     let bound = bug_arg(m, send, 2)
-    let shared = true
+    let trim = 0i64
     if m.nodes[bound].kind == "call" && m.nodes[bound].name == "-" && m.nodes[bound].args.len() == 2 &&
         bug_integer(m, bug_arg(m, bound, 1)) == .Some(1) {
-        shared = false
+        trim = 1
         bound = bug_arg(m, bound, 0)
     }
     let delta = bug_arg(m, bound, 1)
@@ -86,7 +89,7 @@ priv fn batch_windows(caller: BugMethod, call: u64, m: BugMethod) -> Option<Coun
         if limit < next || (exclusive && limit == next) { return .None }
     } else if m.nodes[high].kind != "read" || !m.params.contains(m.nodes[high].name) || m.nodes[high].name == m.nodes[width].name ||
         argument == 0 { return .None }
-    .Some(CountWindow { first, next, last, step: stride, line: at.line, shared, exclusive, limit: bound_value, argument })
+    .Some(CountWindow { first, next, last, step: stride, line: at.line, trim, exclusive, limit: bound_value, argument })
 }
 
 // Don't choose a high-water mark for an arbitrary expression or another
@@ -144,7 +147,7 @@ priv fn batch_witness(m: BugMethod, call: u64, model: u64, w: CountWindow, repea
     let b = if repeated || (w.limit.is_none() && w.exclusive) { w.next + 1 } else { w.next }
     let limit = w.limit ?? b
     if limit < w.next || (w.exclusive && limit == w.next) { return }
-    let trim = if w.shared { 0i64 } else { 1i64 }
+    let trim = w.trim
     let left = batch_cardinality(w.first, w.next - trim, a, b, repeated)
     let right = batch_cardinality(w.next, w.last - trim, a, b, repeated)
     let total = batch_cardinality(w.first, w.last - trim, a, b, repeated)
@@ -161,6 +164,26 @@ priv fn batch_witness(m: BugMethod, call: u64, model: u64, w: CountWindow, repea
     else if a != b { f.evidence.push(" Any projected values are distinct and non-null.") }
 }
 
+// The row supplying .last is itself in the target population. At an exact
+// boundary, correcting just the SQL overlap can leave that row uncovered.
+priv fn batch_gap(m: BugMethod, call: u64, query: u64, model: u64, helper: BugMethod, w: CountWindow, mut out: Vec<BugFinding>) {
+    if model == 0 || w.limit.is_some() { return }
+    let high = w.next - w.trim
+    let limit = if w.trim == 1 { w.next } else { w.next - 1 }
+    if limit <= w.first || (!w.exclusive && limit == w.next) { return }
+    let counted = batch_cardinality(w.first, high, limit, limit, false)
+    if counted != 0 { return }
+    let op = if w.exclusive { "..." } else { ".." }
+    let f = bug_finding(m, query, "batch-gap", "The final id can fall outside every batch. Include the last range start and use disjoint bounds.")
+    f.verdict = "COUNTEREXAMPLE"
+    f.inputs = [w.first, high, limit]
+    f.trace = ["L${m.nodes[call].line}: sample ${m.nodes[model].name}.last&.id = $limit",
+        "${helper.file}:L${w.line}: (${w.first}$op$limit).step(${w.step}) yields only ${w.first}",
+        "L${m.nodes[query].line}: [$limit] contributes $counted to [${w.first}, $high]; sum $counted vs global 1"]
+    f.evidence = "Reduced model only; no database queried. Assume increasing id order, a single qualifying row with a non-null selected value, and ordinary Range#step and Active Record counts on the same table."
+    out.push(move f)
+}
+
 priv fn batch_count(m: BugMethod, call: u64, helper: BugMethod, mut out: Vec<BugFinding>) {
     let args = m.nodes[call].args
     if args.len() != 2 && !(args.len() == 3 && m.nodes[args[1]].kind == "hash") { return }
@@ -172,11 +195,14 @@ priv fn batch_count(m: BugMethod, call: u64, helper: BugMethod, mut out: Vec<Bug
     if filter.kind != "call" || filter.name != "where" || filter.args.len() != 4 { return }
     let sql = m.nodes[filter.args[1]]
     if sql.kind != "str" { return }
-    let .Ok(parts) = try std.text.rsplit_once(sql.name, ":between:") else { return }
+    let half = sql.name.contains(":half:")
+    let separator = if half { ":half:" } else { ":between:" }
+    let .Ok(parts) = try std.text.rsplit_once(sql.name, separator) else { return }
     let params = std.text.split(m.nodes[block].name, ",")
     if params.len() != 2 || params[0] == params[1] || !col_element(m, filter.args[2], params[0]) ||
         !col_element(m, filter.args[3], params[1]) { return }
     let .Some(w) = batch_windows(m, call, helper) else { return }
+    if half { w.trim += 1 }
     let distinct = filter.args[0]
     let select = bug_arg(m, distinct, 0)
     let key = m.nodes[bug_arg(m, select, 1)]
@@ -185,7 +211,7 @@ priv fn batch_count(m: BugMethod, call: u64, helper: BugMethod, mut out: Vec<Bug
     let relation = if projected { bug_arg(m, select, 0) } else { distinct }
     let model = batch_source(m, call, helper, relation, parts.after, w)
     let origin = "${helper.file}:L${w.line} ${helper.method} yields adjacent batches with step ${w.step}"
-    if w.shared {
+    if w.trim == 0 {
         let f = bug_finding(m, query, "batch-overlap", "Inclusive BETWEEN counts ${parts.after} = ${w.next} in both batches. Use disjoint bounds and include the final row.")
         f.inputs = [w.first, w.next, w.last]
         f.trace = [origin.clone(), "L${filter.line}: [${w.first}, ${w.next}] and [${w.next}, ${w.last}] share ${w.next}",
@@ -193,8 +219,8 @@ priv fn batch_count(m: BugMethod, call: u64, helper: BugMethod, mut out: Vec<Bug
         batch_witness(m, call, model, w, false, mut f)
         if f.verdict == "REVIEW" { f.evidence = "Check that the call admits a second iteration and a qualifying row exists at the shared endpoint. No database queried." }
         out.push(move f)
-    }
-    if w.step < 2 || !projected || key.name == parts.after { return }
+    } else { batch_gap(m, call, query, model, helper, w, mut out) }
+    if w.step < 2 || w.step <= w.trim || !projected || key.name == parts.after { return }
     let f = bug_finding(m, distinct, "batch-distinct", "Summing distinct ${key.name} counts per ${parts.after} batch can count the same value twice, even with disjoint bounds.")
     f.inputs = [w.first + 1, w.next + 1]
     f.trace = [move origin, "L${filter.line}: rows ${w.first + 1} and ${w.next + 1} can share one ${key.name}",

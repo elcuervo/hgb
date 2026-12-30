@@ -2,7 +2,9 @@ namespace hgb
 
 // fixed: equal for both lookups; ids: non-null when the referenced records
 // are persisted; assigned: supplied only for insertion, not part of lookup.
-priv struct SchemaTuple { fixed: Vec<str> = [], ids: Vec<str> = [], assigned: Vec<str> = [] }
+priv struct SchemaTuple {
+    fixed: Vec<str> = [], ids: Vec<str> = [], assigned: Vec<str> = [], independent: Vec<str> = []
+}
 
 priv fn schema_column(data: BugInput, model: str, name: str) -> str {
     if schema_resolve(data.belongs_to, "$model#$name") is .Some(i) {
@@ -31,6 +33,24 @@ priv fn schema_attributes(m: BugMethod, hash: u64, table: BugTable, model: str, 
     true
 }
 
+// Vary a create_with argument only for a single, unconditional call where
+// it cannot change any lookup value or the receiver.
+priv fn schema_independent(m: BugMethod, read: u64, defaults: u64, table: BugTable, mut tuple: SchemaTuple) {
+    if col_expr(m, m.root) != read || resource_block(m, read) != 0 { return }
+    let lookup = m.nodes[bug_arg(m, read, 1)]
+    for pair in m.nodes[defaults].args {
+        let key = m.nodes[bug_arg(m, pair, 0)]
+        let value = m.nodes[bug_arg(m, pair, 1)]
+        if !table.strings.contains(key.name) || value.kind != "read" || !m.params.contains(value.name) { continue }
+        let independent = for attr in lookup.args {
+            let v = m.nodes[bug_arg(m, attr, 1)]
+            if !(v.kind is "int" | "sym" | "str" | "true" | "false") &&
+                !(v.kind == "read" && m.params.contains(v.name) && v.name != value.name) { break false }
+        } else { true }
+        if independent { tuple.independent.push(key.name.clone()) }
+    }
+}
+
 priv fn schema_assignment(data: BugInput, model: str, name: str, mut tuple: SchemaTuple) -> bool {
     let col = schema_column(data, model, name)
     if !site_field(col) || col == "id" || tuple.fixed.contains(col) { return false }
@@ -51,13 +71,14 @@ priv fn schema_preserved(m: BugMethod, points: Vec<ResourceScope>, read: u64, wr
         if n.kind != "call" || i == read { continue }
         let recv = m.nodes[n.args[0]]
         let row = if i < read { recv.kind == "read" && recv.name == param } else { resource_value(m, points, n.args[0]) == read }
-        if !row { continue }
+        if !row || (n.name == "new_record?" && n.args.len() == 1) { continue }
         if n.name == "assign_attributes" && n.args.len() == 2 {
             let attrs = m.nodes[n.args[1]]
             if attrs.kind == "hash" {
                 for pair in attrs.args {
                     let key = m.nodes[bug_arg(m, pair, 0)]
-                    if m.nodes[pair].kind != "pair" || key.kind != "sym" || !schema_assignment(data, model, key.name, mut tuple) { return false }
+                    if m.nodes[pair].kind != "pair" || key.kind != "sym" || m.nodes[bug_arg(m, pair, 1)].kind == "nil" ||
+                        !schema_assignment(data, model, key.name, mut tuple) { return false }
                 }
             } else if attrs.kind == "call" && attrs.name == "slice" {
                 for j in 1..attrs.args.len() {
@@ -67,7 +88,7 @@ priv fn schema_preserved(m: BugMethod, points: Vec<ResourceScope>, read: u64, wr
             } else { return false }
         } else if n.name.ends_with("=") && n.args.len() == 2 {
             let field = n.name[0..n.name.len() - 1].clone()
-            if !schema_assignment(data, model, field, mut tuple) { return false }
+            if m.nodes[n.args[1]].kind == "nil" || !schema_assignment(data, model, field, mut tuple) { return false }
         } else if n.args.len() != 1 || !site_field(n.name) || (n.name is "save" | "reload" | "delete" | "destroy") { return false }
     }
     true
@@ -96,12 +117,18 @@ priv fn schema_keys(table: BugTable, tuple: SchemaTuple, model: str, read: u64, 
         }
         let distinct = for col in key.columns {
             if col == "id" && !key.expression { break true }
-            if !key.expression && table.strings.contains(col) && !tuple.fixed.contains(col) && !tuple.assigned.contains(col) {
+            if !key.expression && tuple.independent.contains(col) {
                 if !free.contains(col) { free.push(col.clone()) }
                 break true
             }
         } else { false }
         if !distinct { possible = false }
+    }
+    for col in table.mandatory {
+        if tuple.fixed.contains(col) || tuple.assigned.contains(col) { continue }
+        f.detail = "Two lookups can miss, but successful inserts require ${table.name}.$col."
+        f.evidence = "Candidate schedule only: ${table.name}.$col is NOT NULL with no modeled default. Check how each insert supplies it before assuming two successful commits."
+        return false
     }
     if !possible { return false }
     if !table.keys.is_empty() {
@@ -110,7 +137,6 @@ priv fn schema_keys(table: BugTable, tuple: SchemaTuple, model: str, read: u64, 
     }
     f.inputs = [1, 2]
     f.verdict = "COUNTEREXAMPLE"
-    f.evidence = "Inputs are distinct generated IDs for $model. The two commits satisfy the primary key but duplicate the lookup tuple. Assumes the stated Rails mapping, identical valid attributes, successful inserts under READ COMMITTED and no extra constraints, callbacks or serialization."
-    if !free.is_empty() { f.evidence = "Inputs distinguish both generated IDs and independently populated ${std.json.encode(free)}. Assumes those strings can differ as shown, identical valid lookup values, the stated table mapping, successful READ COMMITTED inserts and no other constraints or serialization." }
+    f.evidence = "Inputs are distinct generated IDs for $model. Both rows match ${std.json.encode(tuple.fixed)}. Assumes two callers reach this site on a writable database, valid attributes, the stated Rails mapping, successful READ COMMITTED inserts and no extra constraints, key changes or serialization."
     true
 }

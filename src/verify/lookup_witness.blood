@@ -256,13 +256,47 @@ priv fn lookup_parameter(caller: BugMethod, send: u64, source: SummarySite, m: B
     true
 }
 
+// BasicObject is a Class, but has no strict superclass. This exercises a
+// different exit from the non-Class argument that produced the nil result.
+priv fn lookup_comparison(caller: BugMethod, send: u64, source: SummarySite, m: BugMethod, g: SummaryGraph, mut out: Vec<BugFinding>) {
+    let use = caller.nodes[send]
+    let via = caller.nodes[source.via]
+    let body = m.nodes[m.root]
+    if !(use.name is "<" | "<=" | ">" | ">=") || use.args.len() != 2 || caller.nodes[use.args[1]].kind != "int" ||
+        via.args.len() != 2 || !caller.method.starts_with("self.") || m.params.len() != 1 ||
+        caller.nodes[via.args[1]].kind != "read" || !caller.params.contains(caller.nodes[via.args[1]].name) ||
+        body.kind != "seq" || body.args.len() < 2 || m.scope.is_empty() || m.scope.contains("<") ||
+        g.index.contains("BasicObject\0self.<") || g.index.contains("FalseClass\0${use.name}") { return }
+    let first = m.nodes[body.args[0]]
+    let second = m.nodes[body.args[1]]
+    if first.kind != "if" || second.kind != "if" || second.args[1] != 0 { return }
+    let negated = m.nodes[first.args[0]].name == "!"
+    let predicate = m.nodes[if negated { bug_arg(m, first.args[0], 0) } else { first.args[0] }]
+    if predicate.kind != "call" || !(predicate.name is "is_a?" | "kind_of?") || predicate.args.len() != 2 ||
+        !col_element(m, predicate.args[0], m.params[0]) || m.nodes[predicate.args[1]].kind != "const" ||
+        m.nodes[predicate.args[1]].name != "Class" || first.args[if negated { 2 } else { 1 }] != 0 { return }
+    let check = m.nodes[second.args[0]]
+    let exit = m.nodes[summary_single(m, second.args[2])]
+    if check.kind != "call" || check.name != "<" || check.args.len() != 2 || !col_element(m, check.args[0], m.params[0]) ||
+        m.nodes[check.args[1]].kind != "const" || m.nodes[check.args[1]].name != m.scope ||
+        exit.kind != "return" || exit.args.len() != 1 || m.nodes[exit.args[0]].kind != "false" { return }
+    let f = bug_finding(caller, send, "false-comparison", "With BasicObject as the argument, <=> returns false. FalseClass has no .${use.name} operator.")
+    f.verdict = "COUNTEREXAMPLE"
+    f.trace.push("${summary_location(caller, source.via)} ${caller.nodes[via.args[1]].name} = BasicObject")
+    f.trace.push("${summary_location(m, body.args[0])} BasicObject.is_a?(Class) is true")
+    f.trace.push("${summary_location(m, body.args[1])} BasicObject < ${m.scope} is not truthy → return false")
+    f.trace.push("${summary_location(caller, send)} false ${use.name} ${caller.nodes[use.args[1]].name} raises NoMethodError")
+    f.evidence = "Input is the class object BasicObject, not an instance. Assumes standard constants, BasicObject ancestry, Module#< and FalseClass dispatch. No application caller is implied."
+    out.push(move f)
+}
+
 priv fn lookup_summary(methods: Vec<BugMethod>, g: SummaryGraph, caller: BugMethod, send: u64, source: SummarySite,
     cached: u64, mut f: BugFinding) {
     let via = source.via
     let getter = methods[source.owner]
     if cached == 0 && (lookup_parameter(caller, send, source, getter, mut f) ||
         split_summary(caller, send, source, getter, mut f) ||
-        lookup_missing_input(caller, send, source, getter, g, mut f)) { return }
+        lookup_missing_input(methods, caller, send, source, getter, g, mut f)) { return }
     if !lookup_immediate(caller, via, send) { return }
     let body = summary_single(getter, getter.root)
     if cached != 0 {

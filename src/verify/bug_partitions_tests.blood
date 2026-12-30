@@ -1,16 +1,25 @@
 namespace hgb
 
 test "partition collisions require equal keys and distinct selected groups" {
-    let site = PartitionInput { file: "batch.rb", line: 3, group_line: 4, group: 2,
-        key: [TupleField { slot: 0, whole: true }, TupleField { slot: 1, whole: true }] }
-    let inputs = partition_witness(site, [])
+    let r = bp_analyze_example("def groups(rows)\n rows.uniq { |r| [r[0], r[1]] }.group_by { |r| r[2] }\nend")
+    let inputs = r.findings[0].inputs
     assert inputs.len() == 3 && inputs[0] == 2 && inputs[1] != inputs[2]
-    site.key[1].slot = 2
-    assert partition_witness(site, []).is_empty()
-    site.key[1].slot = 32
-    assert partition_witness(site, []).is_empty()
-    site.key[1] = TupleField { slot: 1, whole: false }
-    assert partition_witness(site, []).is_empty()
+    let fixed = bp_analyze_example("def groups(rows)\n rows.uniq { |r| [r[0], r[2]] }.group_by { |r| r[2] }\nend")
+    assert fixed.findings[0].verdict == "PROVED" && fixed.findings[0].inputs.is_empty()
+    let wide = bp_analyze_example("def groups(rows)\n rows.uniq { |r| r[32] }.group_by { |r| r[2] }\nend")
+    assert wide.findings[0].verdict == "REVIEW" && wide.findings[0].inputs.is_empty()
+}
+
+test "tuple collision samples require a reachable pair of input rows" {
+    for source in ["rows.take(1)", "return unless rows.size == 1\n rows", "rows = []\n rows"] {
+        let r = bp_analyze_example("def groups(rows)\n $source.uniq { |r| r[1] }.group_by { |r| r[0] }\nend")
+        assert r.findings[0].kind == "partition" && r.findings[0].verdict == "REVIEW"
+        assert r.findings[0].inputs.is_empty() && r.findings[0].replay.is_empty()
+    }
+    let block = bp_analyze_example("def groups(&rows)\n rows.uniq { |r| r[1] }.group_by { |r| r[0] }\nend")
+    assert block.findings[0].verdict == "REVIEW"
+    let direct = bp_analyze_example("def tally(rows)\n rows.uniq { |r| r[1]['key'] }.group_by { |k, _| k }.map { |k, v| [k, v.count] }\nend")
+    assert direct.findings[0].verdict == "COUNTEREXAMPLE" && direct.findings[0].inputs[0] == 0
 }
 
 test "only one verified lookup into a payload can use the default hash witness" {

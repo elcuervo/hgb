@@ -236,6 +236,65 @@ Dir.mktmpdir('hgb-blood-bugs') do |root|
   end
   raise unless payload.new(JSON.generate(rows: [{ tag: 1 }])).tag == 1
 
+  guarded = <<~'RUBY'
+    class Channel
+      attr_reader :params
+      def initialize(params)
+        @params = params
+      end
+      def deliver
+        if member
+          return :ready if allowed?
+        end
+        :skip
+      end
+      private
+      def allowed?
+        member.active? && params[:mode] == :on
+      end
+      def member
+        @member ||= case params[:mode]
+                    when :on then params[:member]
+                    else nil
+                    end
+      end
+    end
+    module Store
+      def fetch(key)
+        yield
+      end
+    end
+    class Envelope
+      include Store
+      def raw
+        @raw ||= fetch(:row) { {} }
+      end
+      def copy(row)
+        return unless row
+        row.dup
+      end
+      def data
+        @data ||= copy(raw)
+      end
+      def tag
+        data[:tag] = 1
+      end
+    end
+  RUBY
+  File.write(fixed, guarded)
+  reviews = run.call(fixed, '--json').fetch('findings').select { |f| f['kind'] == 'nil-cache' }
+  raise reviews.inspect unless reviews.map { |f| f['method'] }.sort == %w[data member] &&
+                               reviews.all? { |f| f['verdict'] == 'REVIEW' && f['inputs'].empty? }
+  sandbox.module_eval(guarded)
+  channel = sandbox.const_get(:Channel).new({})
+  raise unless channel.deliver == :skip && sandbox.const_get(:Envelope).new.tag == 1
+  begin
+    channel.send(:allowed?)
+    raise 'expected a direct call to bypass the guard'
+  rescue NoMethodError => e
+    raise unless e.receiver.nil? && e.name == :active?
+  end
+
   run.call(file, '--replay', status: 2)
   run.call(File.join(root, 'absent.rb'), '--json', status: 2)
   File.write(fixed, "def missing(\n")

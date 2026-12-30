@@ -18,12 +18,50 @@ test "a fetch hit cannot witness the setter when an earlier argument could deref
     let blocked = "def blocked\n data[:x] = raw[:x]\nend\n"
     let direct = "def direct\n data[:x] = { tag: record.tag }\nend\n"
     for body in [blocked.clone(), "${direct}def fetch(key)\n {}\nend", "def guarded\n return if done\n data[:x] = 1\nend"] {
-        let r = bp_analyze_example("$methods$body")
+        let r = bp_analyze_example("class Packet < Hash\n$methods$body\nend")
         assert r.findings.len() == 1 && r.findings[0].verdict == "REVIEW" && r.findings[0].evidence.is_empty()
     }
-    let r = bp_analyze_example("$methods$blocked$direct")
+    let plain = bp_analyze_example("class Packet\n$methods$direct\nend")
+    assert plain.findings.len() == 1 && plain.findings[0].verdict == "REVIEW" && plain.findings[0].inputs.is_empty()
+    let r = bp_analyze_example("class Packet < Hash\n$methods$blocked$direct\nend")
     assert r.findings.len() == 1 && r.findings[0].verdict == "COUNTEREXAMPLE"
     assert r.findings[0].detail.contains("direct sends .[]=") && r.findings[0].evidence.contains("stored nil")
+}
+
+test "a caller that already required a cache hit excludes the missing-key entry" {
+    let helper = "def member\n @member ||= case params[:mode]\n when 'enabled' then Account.find_by(id: 1)\n else nil\n end\nend\ndef allowed?\n Config.enabled && @client.trusted? && member.active? && params[:mode] == 'enabled'\nend\n"
+    let entry = "def issue\n if ready? && member\n raise Denied if allowed?\n end\nrescue Denied\n nil\nend\n"
+    let guarded = bp_analyze_example("$helper$entry")
+    assert guarded.findings.len() == 1 && guarded.findings[0].verdict == "REVIEW" && guarded.findings[0].inputs.is_empty()
+    assert guarded.findings[0].detail.contains("guarded calls")
+    let bypass = bp_analyze_example("${helper}${entry}def other\n allowed?\nend")
+    assert bypass.findings.len() == 1 && bypass.findings[0].verdict == "COUNTEREXAMPLE" && bypass.findings[0].inputs == [0]
+}
+
+test "empty search must reach the first constructor argument without an earlier cache write or guard" {
+    let getter = "def item\n @item ||= Feed.call(id: 1).rows.find { |row| row.selected? }\nend\n"
+    for setup in ["rate = Tax.find_by(id: 1)&.rate || 0", "@item = fallback", "return if done"] {
+        let r = bp_analyze_example("${getter}def build\n $setup\n Pair.new(item.title, item.code)\nend")
+        assert r.findings.len() == 1 && r.findings[0].kind == "nil-cache"
+        let f = r.findings[0]
+        if setup.starts_with("rate") { assert f.verdict == "COUNTEREXAMPLE" && f.inputs == [0] && f.detail.contains(".title") }
+        else { assert f.verdict == "REVIEW" && f.inputs.is_empty() }
+    }
+}
+
+test "a constructor can bind the decoded document or prefill the memoized value" {
+    let reader = "def row\n @row ||= begin\n obj = JSON.parse(@body)\n obj['rows'].first\n end\nend\ndef title\n row['title']\nend"
+    for setup in ["@body = body", "@body = '{}'", "@row = {}\n @body = body"] {
+        let r = bp_analyze_example("class Data\n def initialize(body)\n $setup\n end\n$reader\nend")
+        assert r.findings.len() == 1 && (r.findings[0].verdict == "COUNTEREXAMPLE") == (setup == "@body = body")
+    }
+}
+
+test "a known parent of an unresolved reader cannot be replaced by a fresh collection" {
+    let consumer = "def row\n @row ||= feed.reverse.first\nend\ndef title\n row.title\nend"
+    let r = bp_analyze_example("def feed\n [1]\nend\n$consumer")
+    assert r.findings.len() == 1 && r.findings[0].kind == "nil-cache"
+    assert r.findings[0].verdict == "REVIEW" && r.findings[0].inputs.is_empty()
 }
 
 test "a decoded empty array reaches the cached consumer only if the indexed local is the decoded object" {

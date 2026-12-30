@@ -1,0 +1,121 @@
+namespace hgb
+
+// Look only at expressions Ruby must evaluate on the way to the use.
+// In particular, an earlier node ID in an untaken arm proves nothing.
+priv fn lookup_prior(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, root: u64, stop: u64,
+    getter: u64, depth: u64) -> SummarySite {
+    let m = methods[owner]
+    let n = m.nodes[root]
+    if root == stop || root == 0 { return SummarySite {} }
+    if n.kind is "if" | "and" | "or" | "safe" | "set" | "iset" {
+        return lookup_prior(methods, g, owner, n.args[0], stop, getter, depth)
+    }
+    if !(n.kind is "call" | "seq" | "array" | "hash" | "pair" | "return") { return SummarySite {} }
+    for child in n.args {
+        let fault = lookup_prior(methods, g, owner, child, stop, getter, depth)
+        if fault.id != 0 { return fault }
+        if child >= stop { return SummarySite {} }
+    }
+    if n.kind != "call" || n.args.len() != 1 { return SummarySite {} }
+    let recv = n.args[0]
+    if g.targets[owner][recv] == getter && m.nodes[recv].args.len() == 1 && flow_review_receiver(n.name) {
+        return SummarySite { owner, id: root }
+    }
+    let target = g.targets[owner][root]
+    if recv == 0 && target != getter && target < methods.len() && depth < 2 && methods[target].params.is_empty() {
+        let helper = methods[target]
+        let body = summary_single(helper, helper.root)
+        if helper.nodes[body].kind == "call" {
+            return lookup_prior(methods, g, target, body, helper.nodes.len(), getter, depth + 1)
+        }
+    }
+    SummarySite {}
+}
+
+// An existence test and first cannot see different cardinalities in one
+// snapshot unless the latter narrows the query. Don't assume named scopes
+// preserve rows merely because they sound like sort orders.
+priv fn lookup_membership(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, source: SummarySite,
+    mut f: BugFinding) -> bool {
+    let m = methods[owner]
+    let body = m.nodes[m.root]
+    let getter = methods[source.owner]
+    let first = getter.nodes[source.id]
+    if body.kind != "seq" || first.name != "first" || source.id != summary_single(getter, getter.root) { return false }
+    let query = getter.nodes[first.args[0]]
+    if query.kind != "call" || query.args.len() != 1 { return false }
+    let base = if query.args[0] == 0 { first.args[0] } else { query.args[0] }
+    let rows = getter.nodes[base]
+    if rows.kind != "call" || rows.args.len() != 1 || rows.args[0] != 0 { return false }
+    for i in 1..body.args.len() {
+        if body.args[i - 1] >= source.via || body.args[i] < source.via { continue }
+        let branch = m.nodes[body.args[i - 1]]
+        if branch.kind != "if" || branch.args[1] != 0 || m.nodes[summary_single(m, branch.args[2])].kind != "return" { return false }
+        let target = g.targets[owner][branch.args[0]]
+        if target == methods.len() || m.nodes[branch.args[0]].args.len() != 1 || !methods[target].params.is_empty() { return false }
+        let guard = methods[target]
+        let check = summary_single(guard, guard.root)
+        let exists = guard.nodes[check]
+        if exists.kind != "call" || exists.name != "exists?" || exists.args.len() != 1 { return false }
+        let other = guard.nodes[exists.args[0]]
+        if other.kind != "call" || other.name != rows.name || other.args.len() != 1 || other.args[0] != 0 { return false }
+        let _ = f.trace.try_pop()
+        f.trace.push("${summary_location(guard, check)} ${rows.name}.exists? must be true to continue")
+        f.verdict = "REVIEW"
+        f.inputs.clear()
+        f.evidence = "An empty lookup alone does not establish the preceding existence test. Check scope filters and snapshot changes."
+        let links = g.links.collections
+        let found = links.len()
+        for j in 0..links.len() {
+            if links[j].owner != m.scope || links[j].name != rows.name { continue }
+            if found != links.len() { return true }
+            found = j
+        }
+        if found == links.len() || links[found].target.is_empty() || !input_record(g, m.scope) || !input_reader(g, m.scope, rows.name) { return true }
+        let model = links[found].target
+        if query.args[0] != 0 {
+            let .Some(at) = bug_unique(g.links.scopes, "$model#${query.name}") else { return true }
+            let scope = g.links.scopes[at]
+            if scope.target != "order" || g.index.contains("$model\0self.${query.name}") { return true }
+            f.trace.push("${scope.file}:L${scope.line} ${query.name} changes only the order of $model rows")
+        }
+        f.verdict = "PROVED"
+        f.detail = "On one snapshot, ${guard.method} excludes an empty ${rows.name} before ${getter.method}."
+        f.evidence = "Assumes standard Active Record association, exists? and first on the same unchanged records. Does not exclude a concurrent delete, stale loaded association or separate snapshots."
+        return true
+    }
+    false
+}
+
+priv fn lookup_prefix(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, send: u64, source: SummarySite,
+    mut f: BugFinding) -> bool {
+    let m = methods[owner]
+    let getter = methods[source.owner]
+    if !getter.params.is_empty() || m.nodes[source.via].args.len() != 1 || bug_arg(m, send, 0) != source.via { return false }
+    let fault = lookup_prior(methods, g, owner, m.root, source.via, source.owner, 0)
+    if fault.id != 0 {
+        let prior = methods[fault.owner]
+        let name = prior.nodes[fault.id].name
+        f.verdict = "PROVED"
+        f.detail = "With the same empty response, .${m.nodes[send].name} cannot be the first failure: ${getter.method} already returns nil before .$name."
+        f.trace.push("${summary_location(prior, fault.id)}:${prior.nodes[fault.id].column} nil.$name fails before the later read")
+        f.evidence = "Only for the indicated empty inputs held fixed across reads, ordinary dispatch and no intervening repair. This is not proof the method is safe."
+        return true
+    }
+    if lookup_membership(methods, g, owner, source, mut f) { return false }
+    for i in 1..source.via {
+        if g.targets[owner][i] != source.owner { continue }
+        f.verdict = "REVIEW"
+        f.trace.push("${summary_location(m, i)} earlier read of ${getter.method} on a possibly different path")
+        f.evidence = "An empty response at the last lookup does not establish a consistent path through the previous read."
+        return false
+    }
+    for hook in g.links.hooks {
+        if hook.name != m.scope { continue }
+        f.verdict = "REVIEW"
+        f.trace.push("${hook.file}:L${hook.line} before callback; entry with this empty response is not established")
+        f.evidence = "The lookup would fail on direct entry. The empty response is not established through the registered callbacks."
+        break
+    }
+    false
+}

@@ -74,6 +74,18 @@ Dir.mktmpdir('hgb-returns') do |dir|
     rejected = lines.reject! { |line| line.empty? }
     raise unless rejected.nil? && lines == original
   end
+  File.write(after, source.sub('line.empty?', "line.include?('vendor')"))
+  filtered = scan.call(after).find { |f| f['kind'] == 'unchanged-array' }
+  raise filtered.inspect unless filtered.values_at('verdict', 'inputs') == ['COUNTEREXAMPLE', [1]]
+  error = RuntimeError.new
+  error.set_backtrace(Array.new(filtered.fetch('inputs').first, ''))
+  begin
+    error.backtrace.reject! { |line| line.include?('vendor') }.join(',')
+    raise 'expected nil.join on an unchanged nonempty backtrace'
+  rescue NoMethodError => e
+    raise unless e.receiver.nil? && e.name == :join
+  end
+  raise unless ['vendor/a.rb', 'app.rb'].reject! { |line| line.include?('vendor') }.join(',') == 'app.rb'
   row = {}
   old, current = by_kind['create-only'].fetch('inputs')
   [old, current].each { |id| row[:fixed] ||= id }

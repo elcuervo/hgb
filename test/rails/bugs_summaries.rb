@@ -346,9 +346,12 @@ Dir.mktmpdir('hgb-summaries') do |root|
   end
   raise findings.inspect unless actual_sends == nil_sends
   findings.each do |f|
-    raise f.inspect unless f['scope'] == 'Shop::Enrollment' && f['file'] == 'callers.rb' && f['verdict'] == 'REVIEW'
+    verdict = f['method'] == 'optional' ? 'COUNTEREXAMPLE' : 'REVIEW'
+    raise f.inspect unless f['scope'] == 'Shop::Enrollment' && f['file'] == 'callers.rb' && f['verdict'] == verdict
     raise f.inspect unless f['trace'].all? { |step| step.match?(/\.rb:L[1-9]\d* /) }
-    if f['method'] == 'reduced'
+    if f['method'] == 'optional'
+      raise f.inspect unless f['replay'].empty? && f['evidence'].include?('flag = nil')
+    elsif f['method'] == 'reduced'
       raise f.inspect unless f['replay'] == 'ensure' && f['inputs'].empty? && !f['evidence'].empty?
     else
       raise f.inspect unless f['replay'].empty? && f['evidence'].empty?
@@ -381,7 +384,11 @@ Dir.mktmpdir('hgb-summaries') do |root|
   raise unless service.aliased(false).nil? && service.fallback(false) == :GUEST && service.after_check(true) == :CREATED
   nil_sends.each do |name, messages|
     messages.each_with_index do |message, index|
-      argument = name == 'reread' ? [:created] : index.positive?
+      argument = case name
+                 when 'reread' then [:created]
+                 when 'optional' then nil
+                 else index.positive?
+                 end
       service.public_send(name, argument)
       raise "expected nil dispatch in #{name}"
     rescue NoMethodError => e

@@ -27,7 +27,7 @@ priv struct BugIndex { table: str, model: str, columns: Vec<str>, line: u64 }
 @derive(std.Json)
 priv struct BugTable {
     name: str, model: str, columns: Vec<str>, line: u64
-    required: Vec<str> = [], strings: Vec<str> = [], keys: Vec<SchemaKey> = []
+    required: Vec<str> = [], mandatory: Vec<str> = [], strings: Vec<str> = [], keys: Vec<SchemaKey> = []
 }
 
 @derive(std.Json)
@@ -37,6 +37,9 @@ priv struct BugMapping { name: str, target: str, file: str, line: u64 }
 priv struct BugLinks {
     parents: Vec<BugMapping> = [], delegates: Vec<BugMapping> = []
     includes: Vec<BugMapping> = [], hooks: Vec<BugMapping> = []
+    ranges: Vec<BugMapping> = [], booleans: Vec<BugMapping> = []
+    scopes: Vec<BugMapping> = [], collections: Vec<SchemaAssociation> = []
+    stages: Vec<BugMapping> = []
     factories: Vec<BugMapping> = [], contexts: Vec<BugMapping> = [], copies: Vec<BugMapping> = []
     custom_new: Vec<str> = []
     transports: Vec<BugMapping> = []

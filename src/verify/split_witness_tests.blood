@@ -13,6 +13,25 @@ test "separator-only reader input reaches the send, not arbitrary methods or ove
     assert found == 3
 }
 
+test "split witnesses need a scalar input, a reachable endpoint and ordinary argument evaluation" {
+    let r = bp_analyze_example("def saved(text)\n text = text.split(':').last\n text if text.match?(FORMAT)\nend\ndef indexed(rows)\n row = rows[0]\n row['field'].split('@').first.delete('.')\nend\ndef constrained(text)\n return unless text == 'fixed'\n text.split('/').first.downcase\nend\ndef filled(text)\n fields = text.split('/')\n fields << 'default'\n fields.last.strip\nend\ndef fixed\n ['value'][0].split('/').first.downcase\nend\ndef interrupted(text)\n text.split('/').last.delete(raise('stop'))\nend\ndef supported(text)\n text.split('/').first.to_s\n text.split('/').last.nil?\n text.split('/', -1).first.strip\nend")
+    assert r.skipped.is_empty()
+    let hits = 0u64
+    for f in r.findings {
+        if f.kind != "empty-split" { continue }
+        if f.method is "saved" | "indexed" {
+            assert f.verdict == "COUNTEREXAMPLE" && !f.evidence.is_empty()
+            hits += 1
+        } else { assert f.method != "supported" && f.verdict == "REVIEW" }
+    }
+    assert hits == 2
+}
+
+test "a successful write before splitting prevents replay from the original argument" {
+    let r = bp_analyze_example("def forced(text)\n text.replace('fixed')\n text.split('/').first.strip\nend")
+    assert r.findings.len() == 1 && r.findings[0].verdict == "REVIEW" && r.findings[0].replay.is_empty()
+}
+
 test "split return witness checks both index alternatives and caller continuation" {
     let r = bp_analyze_example("class Labels\n def pick(text)\n  parts = text.split('.')\n  KEYS.include?(parts.first) ? parts[1] : parts.first\n end\n def other(text)\n  parts = text.split('.')\n  KEYS.include?(parts.first) ? 'fixed' : parts.first\n end\n def format(text)\n  part = pick(text)\n  data = { 'key' => VALUE }\n  \"#{part.downcase} #{data}\"\n end\n def different(text) = other(text).downcase\n def intervening(text)\n  part = pick(text)\n  notify\n  part.downcase\n end\nend")
     let found = 0u64

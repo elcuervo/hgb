@@ -143,6 +143,22 @@ priv fn schema_index(p: BugSyntax, source: str, first: u64, end: u64, fields: Ve
     true
 }
 
+priv fn schema_scalar_default(p: BugSyntax, start: u64, end: u64, boolean: bool) -> bool {
+    if !schema_plain_options(p, start, end, false) { return false }
+    let i = start
+    let supplied = false
+    while i < end {
+        let key = p.words[i + 1]
+        if key == "array" { return false }
+        if key == "default" {
+            if supplied || !boolean || !(p.words[i + 3] is "true" | "false") { return false }
+            supplied = true
+        }
+        i = bp_next(p, i + 3)
+    }
+    true
+}
+
 priv fn schema_table(p: BugSyntax, source: str, start: u64, stop: u64, mut data: BugInput) {
     let block = start + 1
     while block < stop && p.words[block] != "do" { block = bp_next(p, block) }
@@ -153,6 +169,7 @@ priv fn schema_table(p: BugSyntax, source: str, start: u64, stop: u64, mut data:
     if table.is_empty() { return }
     let param = p.words[block + 2]
     let required: Vec<str> = []
+    let mandatory: Vec<str> = []
     let plain = schema_plain_options(p, arg, block, true)
     let fields: Vec<str> = []
     let strings: Vec<str> = []
@@ -179,25 +196,38 @@ priv fn schema_table(p: BugSyntax, source: str, start: u64, stop: u64, mut data:
                 if !columns.is_empty() {
                     data.indexes.push(BugIndex { table: table.clone(), model: schema_model(table), columns: move columns, line: p.tokens[i].line })
                 }
-            } else if name is "string" | "integer" | "bigint" | "uuid" | "text" | "date" | "datetime" | "boolean" | "decimal" | "binary" | "jsonb" | "float" {
+            } else if name is "string" | "integer" | "bigint" | "uuid" | "text" | "date" | "datetime" | "boolean" | "decimal" | "binary" | "jsonb" | "float" | "daterange" {
                 let comma = first
                 while comma < end && p.words[comma] != "," { comma = bp_next(p, comma) }
                 let field = schema_identifier(p, source, first, comma)
-                plain = plain && !field.is_empty() && field != "id" && schema_plain_options(p, comma, end, false)
+                if (name is "daterange" | "boolean") && !field.is_empty() && schema_scalar_default(p, comma, end, name == "boolean") {
+                    let mapping = BugMapping { name: schema_model(table), target: field.clone(), file: "db/schema.rb", line: p.tokens[i].line }
+                    if name == "daterange" { data.links.ranges.push(move mapping) }
+                    else { data.links.booleans.push(move mapping) }
+                }
+                plain = plain && name != "daterange" && !field.is_empty() && field != "id" && schema_plain_options(p, comma, end, false)
                 if plain {
                     fields.push(field.clone())
                     if (name == "string" || name == "text") && (comma == end ||
                         (comma + 4 == end && p.words[comma + 1] == "null" && p.words[comma + 3] == "false")) { strings.push(field.clone()) }
-                    let unset = true
+                    let nonnull = false
+                    let supplied = false
                     let option = comma
                     while option < end {
                         let flag = p.words[option + 1]
-                        if flag == "default" || (flag == "null" && p.words[option + 3] != "true") { unset = false; break }
+                        if flag == "default" && p.words[option + 3] != "nil" { supplied = true }
+                        if flag == "null" && p.words[option + 3] == "false" { nonnull = true }
                         option = bp_next(p, option + 3)
                     }
-                    if unset { nullable.push(field.clone()) }
+                    // Rails fills timestamps, but other NOT NULL fields need
+                    // an actual source. Do not invent unseen generators.
+                    let timestamp = name == "datetime" && (field is "created_at" | "updated_at")
+                    if !supplied && !timestamp {
+                        if nonnull { mandatory.push(field.clone()) }
+                        else { nullable.push(field.clone()) }
+                    }
                 }
-                if name != "jsonb" && !field.is_empty() && schema_flag(p, comma, end, "null", "false") {
+                if !(name is "jsonb" | "daterange") && !field.is_empty() && schema_flag(p, comma, end, "null", "false") {
                     required.push(move field)
                 }
             } else if name != "index" { plain = false }
@@ -206,7 +236,7 @@ priv fn schema_table(p: BugSyntax, source: str, start: u64, stop: u64, mut data:
     }
     if plain && !fields.is_empty() {
         data.plain_tables.push(BugTable { name: table.clone(), model: schema_model(table), columns: move fields, line: p.tokens[start].line,
-            required: move required, strings: move strings, keys: move keys })
+            required: move required, mandatory: move mandatory, strings: move strings, keys: move keys })
     }
 }
 

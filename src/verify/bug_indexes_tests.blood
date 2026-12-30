@@ -64,15 +64,67 @@ priv fn schema_rows(body: str, code: str) -> BugReport {
     bug_analyze(move data)
 }
 
-test "unrelated unique keys need independent values outside all supplied attributes" {
+test "independent insertion parameters satisfy all unique keys, unlike a missing, fixed or shared value" {
     let schema = "create_table 'auth_tickets' do |t|\n t.string 'code'\n t.string 'serial', null: false\n t.string 'nonce'\n t.datetime 'expired_at'\n t.index ['serial'], unique: true\n t.index ['nonce'], unique: true\n t.index ['serial'], where: '(expired_at IS NULL)'\nend"
-    let code = "class Reader\n has_many :tickets, class_name: 'Vendor::Ticket'\n def issue(code)\n Vendor::Ticket.find_or_create_by(code: code)\n end\n def pinned(code)\n Vendor::Ticket.create_with(serial: 'x').find_or_create_by(code: code)\n end\nend"
+    let code = "class Reader\n has_many :tickets, class_name: 'Vendor::Ticket'\n def issue(code, serial, nonce)\n Vendor::Ticket.create_with(serial: serial, nonce: nonce).find_or_create_by(code: code)\n end\n def pinned(code, nonce)\n Vendor::Ticket.create_with(serial: 'x', nonce: nonce).find_or_create_by(code: code)\n end\n def missing(code)\n Vendor::Ticket.find_or_create_by(code: code)\n end\n def linked(code, nonce)\n Vendor::Ticket.create_with(serial: code, nonce: nonce).find_or_create_by(code: code)\n end\nend"
     let r = schema_rows(schema, code)
-    assert r.findings.len() == 2
+    assert r.findings.len() == 4
     assert r.findings[0].verdict == "COUNTEREXAMPLE" && r.findings[0].trace[4].contains("nonce")
-    assert r.findings[1].verdict == "REVIEW"
+    assert r.findings[0].trace[4].contains("serial")
+    for i in 1..4 { assert r.findings[i].verdict == "REVIEW" && r.findings[i].inputs.is_empty() }
+    assert r.findings[2].evidence.contains("auth_tickets.serial")
     let ambiguous = schema_rows("$schema\ncreate_table 'other_tickets' do |t|\n t.string 'code'\nend", code)
     assert ambiguous.findings[0].verdict == "REVIEW"
+}
+
+test "both rows need a source for every mandatory column, including direct guarded creates" {
+    let code = "def offer(code)\n Entry.find_or_create_by(code: code)\nend\ndef manual(code)\n Entry.create!(code: code) unless Entry.exists?(code: code)\nend\ndef supplied(code)\n Entry.find_or_create_by(code: code) { |row| row.active = true }\nend"
+    for option in ["", ", default: nil", ", default: false"] {
+        let r = schema_rows("create_table 'entries' do |t|\n t.string 'code'\n t.datetime 'created_at', null: false\n t.boolean 'active', null: false$option\nend", code)
+        assert r.findings.len() == 3
+        for i in 0..2 {
+            assert (r.findings[i].verdict == "COUNTEREXAMPLE") == (option == ", default: false")
+            if option != ", default: false" { assert r.findings[i].evidence.contains("entries.active") }
+        }
+        assert r.findings[2].verdict == "COUNTEREXAMPLE"
+    }
+}
+
+test "a nil initializer cannot supply a mandatory value" {
+    let schema = "create_table 'entries' do |t|\n t.string 'code'\n t.string 'label', null: false\nend"
+    for assignment in ["row.label = nil", "row.assign_attributes(label: nil)"] {
+        let r = schema_rows(schema, "def save_entry(code)\n Entry.find_or_create_by(code: code) { |row| $assignment }\nend")
+        assert r.findings.len() == 1 && r.findings[0].verdict == "REVIEW"
+    }
+}
+
+test "a conventional index cannot discharge a remapped lookup or a changed key" {
+    let schema = "create_table 'entries' do |t|\n t.string 'code', null: false\n t.index ['code'], unique: true\nend\ncreate_table 'records' do |t|\n t.string 'code'\nend"
+    let mapped = schema_rows(schema, "class Entry\n self.table_name = 'records'\n def store(code)\n Entry.find_or_create_by(code: code)\n end\nend")
+    assert mapped.findings[0].verdict == "COUNTEREXAMPLE" && mapped.findings[0].evidence.contains("code")
+    let changed = schema_rows(schema, "def store(code)\n Entry.find_or_create_by(code: code) { |row| row.code = other }\nend\ndef manual(code)\n row = Entry.find_or_initialize_by(code: code)\n row.code = other\n row.save!\nend")
+    assert changed.findings.len() == 2
+    for f in changed.findings { assert f.verdict == "REVIEW" }
+}
+
+test "an index protects a later save only while the indexed attributes survive" {
+    let schema = "create_table 'entries' do |t|\n t.string 'code', null: false\n t.index ['code'], unique: true\nend"
+    for column in ["note", "code"] {
+        let r = schema_rows(schema, "def import(code)\n row = Entry.find_or_initialize_by(code: code)\n if row.new_record?\n row.$column = change\n row.save!\n end\nend")
+        assert r.findings.len() == 1
+        if column == "note" { assert r.findings[0].kind == "unique-index" && r.findings[0].verdict == "PROVED" }
+        else { assert r.findings[0].verdict == "REVIEW" }
+    }
+}
+
+test "prior bulk writes can serialize a lookup only while their transaction remains open" {
+    let schema = "create_table 'entries' do |t|\n t.string 'code'\nend"
+    for op in ["delete_all", "update_all(active: false)"] {
+        let r = schema_rows(schema, "def held(code)\n Entry.transaction do\n  count = Item.where(code: code).$op\n  Entry.find_or_create_by(code: code)\n end\nend\ndef released(code)\n Item.transaction do\n  Item.where(code: code).$op\n end\n Entry.find_or_create_by(code: code)\nend")
+        assert r.findings.len() == 2
+        assert r.findings[0].verdict == "REVIEW" && r.findings[0].evidence.contains("row locks")
+        assert r.findings[1].verdict == "COUNTEREXAMPLE" && r.findings[1].trace[3].ends_with("rows = 2")
+    }
 }
 
 test "generated owner ids separate associations and persisted ids cover nullable composite keys" {
@@ -117,4 +169,32 @@ test "both writes can pass a present guard only on the initial snapshot" {
     assert r.findings.len() == 3 && r.findings[0].verdict == "COUNTEREXAMPLE"
     assert r.findings[0].trace[4].contains("already passed")
     assert r.findings[1].verdict == "REVIEW" && r.findings[2].verdict == "REVIEW"
+}
+
+test "different guarded decisions can overwrite each other unless a version check intervenes" {
+    let code = "class Request\n def cancel\n  return if state.present?\n  update(state: 'cancelled')\n end\n def fulfill\n  return if state.present?\n  transaction do\n   reserve!\n   update!(state: 'sent')\n  end\n end\nend"
+    let schema = "create_table 'requests' do |t|\n t.string 'state'"
+    let r = schema_rows("$schema\nend", code)
+    assert r.findings.len() == 2
+    for f in r.findings {
+        assert f.verdict == "COUNTEREXAMPLE" && f.detail.contains("cancel") && f.detail.contains("fulfill")
+        assert f.trace[3].ends_with("version 0 over version 1")
+    }
+    let checked = schema_rows("$schema\n t.integer 'lock_version', default: 0, null: false\nend", code)
+    assert checked.findings.len() == 2
+    for f in checked.findings { assert f.verdict == "REVIEW" && f.evidence.contains("lock_version") }
+}
+
+test "a registered callback runs after commit but a rollback prevents the stale commit" {
+    for tail in ["ActiveRecord.after_all_transactions_commit { notify }", "raise ActiveRecord::Rollback"] {
+        let r = bp_analyze_example("def release\n return if state.present?\n transaction do\n  update!(state: 'done')\n  $tail\n end\nend")
+        assert r.findings.len() == 1
+        assert (r.findings[0].verdict == "COUNTEREXAMPLE") == tail.starts_with("ActiveRecord.")
+    }
+}
+
+test "a same-value or unrelated writer does not establish conflicting decisions" {
+    let r = bp_analyze_example("class Item\n def close\n  return if state.present?\n  update!(state: 'done')\n end\n def finish\n  return if state.present?\n  update!(state: 'done')\n end\nend\nclass Order\n def suspend\n  return if state.present?\n  update!(state: 'pending')\n end\nend")
+    assert r.findings.len() == 3
+    for f in r.findings { assert f.verdict == "COUNTEREXAMPLE" && !f.detail.contains("different values") }
 }

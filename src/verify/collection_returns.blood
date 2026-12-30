@@ -29,12 +29,41 @@ priv fn col_depends(m: BugMethod, path: ColPath, root: u64, source: u64) -> bool
     false
 }
 
+// A value obtained from the same producer may require a nonempty
+// collection (e.g. catalog.entries.detect { |e| matches(e, catalog.pick) }).
+priv fn col_independent_response(m: BugMethod, path: ColPath, source: u64, collection: u64) -> bool {
+    let block = col_block(m, source)
+    for fact in path.tests {
+        let kind = m.nodes[fact.id].kind
+        if (fact.yes && (kind is "nil" | "false")) || (!fact.yes && kind == "true") { return false }
+        if block != 0 && col_depends(m, path, fact.id, collection) { return false }
+    }
+    if block == 0 { return true }
+    let origin = col_origin(m, path, collection)
+    let owner = bug_arg(m, origin, 0)
+    if m.nodes[origin].kind == "call" && owner != 0 && col_depends(m, path, block, owner) { return false }
+    true
+}
+
+// A singleton containing "" cannot match a nonempty literal substring.
+// Unlike the empty case this exercises the projected predicate once.
+priv fn col_kept_frame(m: BugMethod, source: u64) -> bool {
+    let block = col_block(m, source)
+    if m.nodes[source].name != "reject!" || block == 0 { return false }
+    let predicate = m.nodes[col_expr(m, bug_arg(m, block, 0))]
+    if predicate.kind != "call" || predicate.name != "include?" || predicate.args.len() != 2 ||
+        !col_element(m, predicate.args[0], m.nodes[block].name) { return false }
+    let needle = m.nodes[predicate.args[1]]
+    needle.kind == "str" && needle.name.starts_with("#nonblank:")
+}
+
 priv fn col_empty_mutation(m: BugMethod, path: ColPath, array: u64, source: u64, send: u64) -> bool {
     let input = m.nodes[array]
     let trace = input.kind == "call" && input.name == "backtrace" && input.args.len() == 1 &&
         m.nodes[input.args[0]].kind == "read" && m.method == "<rescue_from block>" &&
         m.nodes[m.nodes.len() - 1].name == m.nodes[input.args[0]].name
     if !trace && input.kind != "array" { return false }
+    if !col_direct_use(m, source, send) { return false }
     if !col_empty_input(m, path, array, source) || !contract_stable(m, path, bug_arg(m, source, 0), false) ||
         !contract_stable(m, path, bug_arg(m, send, 0), false) { return false }
     for fact in path.tests {
@@ -64,13 +93,22 @@ priv fn col_unchanged(m: BugMethod, path: ColPath, source: u64, send: u64, mut o
     if col_excluded(m, path, array, true) || (m.nodes[array].kind == "array" && !m.nodes[array].args.is_empty()) { return }
     let target = m.nodes[send]
     let f = bug_finding(m, send, "unchanged-array", "Array#${call.name} returns nil when nothing changes. Calling .${target.name} on that result can raise NoMethodError.")
-    if col_empty_mutation(m, path, array, source, send) {
+    let confirmed = col_empty_mutation(m, path, array, source, send)
+    let handler = confirmed && m.nodes[array].kind == "call"
+    let singleton = handler && col_kept_frame(m, source)
+    if confirmed {
         f.verdict = "COUNTEREXAMPLE"
-        f.inputs = [0]
+        f.inputs = [if singleton { 1 } else { 0 }]
     }
-    f.trace = ["L${call.line}: an empty mutable array needs no changes → ${call.name} returns nil",
-        "L${target.line}: nil.${target.name} instead of a call on the array"]
-    f.evidence = "Reduced model: empty mutable Array at this call, standard Array and NilClass dispatch, arguments evaluate normally. No block iterations. Use the non-mutating method or call the next method on the original array."
+    if singleton {
+        f.trace.push("L${call.line}: the only frame lacks the literal → include? is false → reject! removes nothing and returns nil")
+        f.evidence = "Input is the backtrace length. For a mutable Array containing one empty String, the nonempty substring cannot match. The same result holds for any backtrace with no matching frame. Assumes the handler reaches this branch and standard String, Array and nil dispatch."
+    } else {
+        f.trace.push("L${call.line}: an empty mutable array needs no changes → ${call.name} returns nil")
+        f.evidence = "Reduced model: empty mutable Array at this call, standard Array and NilClass dispatch, arguments evaluate normally. No block iterations. Use the non-mutating method or call the next method on the original array."
+        if handler { f.evidence.push(" Assumes the handler reaches this branch and the exception has an explicitly empty backtrace.") }
+    }
+    f.trace.push("L${target.line}: nil.${target.name} instead of a call on the array")
     out.push(move f)
 }
 
@@ -97,15 +135,28 @@ priv fn col_lookup_input(m: BugMethod, path: ColPath, source: u64, send: u64, mu
     if query.name != "find_by" || query.args.len() != 2 || query.args[0] == 0 { return }
     let attrs = m.nodes[query.args[1]]
     if attrs.kind != "hash" || attrs.args.len() != 1 { return }
-    let endpoint = col_origin(m, path, resource_key(m, query.args[1], "id"))
-    if !col_empty_endpoint(m, path, endpoint) { return }
+    let key = resource_key(m, query.args[1], "id")
+    let endpoint = col_origin(m, path, key)
+    if !col_empty_endpoint(m, path, endpoint) || !contract_stable(m, path, key, false) { return }
     let item = m.nodes[endpoint]
+    let list = col_origin(m, path, item.args[0])
+    let input = m.nodes[list]
+    if !(input.kind is "array" | "ivar") && !(input.kind == "read" && m.params.contains(input.name)) &&
+        !(input.kind == "call" && input.name == "ids" && input.args.len() == 1 && input.args[0] != 0) { return }
+    let model = query.args[0]
+    while contract_scope(m, model) { model = bug_arg(m, model, 0) }
+    if m.nodes[model].kind != "const" || !contract_stable(m, path, item.args[0], false) ||
+        !col_empty_input(m, path, list, endpoint) || !col_direct_use(m, source, send) { return }
+    for fact in path.tests {
+        if col_depends(m, path, fact.id, list) || col_depends(m, path, fact.id, source) { return }
+    }
+    if ruby_array_load([], if item.name == "last" { -1 } else { 0 }) != .Nil { return }
     f.verdict = "COUNTEREXAMPLE"
     f.detail = "An empty ID list gives find_by(id: nil); the missing record receives .${m.nodes[send].name}."
     f.inputs = [0]
     f.trace.push("L${item.line}: [].${item.name} → nil")
     f.trace.push("L${query.line}: find_by(id: nil) cannot match a non-null primary key")
-    f.evidence = "Input is the list length. Assumes Array endpoints and Active Record with a non-null id. Check whether the ID source can be empty."
+    f.evidence = "Input is the list length at the endpoint. Assumes this list can be empty, independent guards and arguments complete normally, standard Array and nil dispatch, and relation-preserving Active Record scopes with a non-null primary key."
 }
 
 // One projected endpoint field: None is an empty list; Some(n) is a

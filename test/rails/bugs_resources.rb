@@ -7,6 +7,7 @@ require 'rubygems' # CSV ships as a bundled gem on Ruby 4.
 require 'csv'
 require 'stringio'
 require 'tempfile'
+require 'open-uri'
 
 Dir.mktmpdir('hgb-resources') do |root|
   Dir.mkdir("#{root}/app")
@@ -156,6 +157,10 @@ Dir.mktmpdir('hgb-resources') do |root|
         CSV.parse(File.open(path), headers: true)
       end
 
+      def bytes(path)
+        URI.open(path).read
+      end
+
       def filter(path)
         CSV.new(URI.open(path), headers: true).select { |row| raise 'unexpected row' }
       end
@@ -197,13 +202,13 @@ Dir.mktmpdir('hgb-resources') do |root|
 
       def copied(source)
         dest = Tempfile.open('out')
-        source.copy_to(dest)
+        IO.copy_stream(source, dest)
         dest.close
         dest
       end
 
       def arguments(client, path)
-        client.put_object(body: File.open(path), bucket: Config.bucket)
+        client.put_object(body: File.open(path), bucket: Kernel.raise)
       end
 
       def wrapped_reader(path)
@@ -317,14 +322,14 @@ Dir.mktmpdir('hgb-resources') do |root|
       end
     end
   RUBY
-  output, err, status = Open3.capture3(ARGV.fetch(0), 'verify', root, '--bugs', '--json')
+  output, err, status = Open3.capture3({ 'PATH' => '' }, File.expand_path(ARGV.fetch(0)), 'verify', root, '--bugs', '--json', '--runtime', 'blood')
   raise "#{output}\n#{err}" unless status.success?
   report = JSON.parse(output)
   raise report.inspect unless report.fetch('issues').empty?
   by_kind = report.fetch('findings').group_by { |f| f.fetch('kind') }
   expected = {
     'resource-lifetime' => %w[upload early exceptional locked named_lock rescue_handle overwritten wrong_pool conditional rescued
-                              reader table filter parse_rows wrapped_reader generated batched counted cached copied arguments],
+                              reader table bytes filter parse_rows wrapped_reader generated batched counted cached copied arguments],
     'check-then-insert' => %w[create_once create_on_miss initialize_save convenience],
     'stale-write' => %w[stale released late_guard]
   }
@@ -335,11 +340,17 @@ Dir.mktmpdir('hgb-resources') do |root|
   end
   resources = by_kind['resource-lifetime'].to_h { |f| [f.fetch('method'), f] }
   # Compare the reduced stream model with CSV itself, never the application.
-  %w[filter parse_rows generated].each do |name|
+  %w[bytes filter parse_rows generated].each do |name|
     finding = resources.fetch(name)
-    raise finding.inspect unless finding.values_at('verdict', 'inputs') == ['COUNTEREXAMPLE', [0]]
-    io = StringIO.new('x' * finding.fetch('inputs').first)
-    if name == 'filter'
+    raise finding.inspect unless finding.fetch('verdict') == 'COUNTEREXAMPLE'
+    buffer = OpenURI::Buffer.new
+    buffer << ('x' * (finding.fetch('inputs').first - 1) + "\n")
+    io = buffer.io
+    io.rewind
+    raise finding.inspect unless io.is_a?(Tempfile)
+    if name == 'bytes'
+      raise finding.inspect unless io.read.bytesize == finding.fetch('inputs').first
+    elsif name == 'filter'
       rows = CSV.new(io, headers: true).select { raise 'unexpected row' }
       raise finding.inspect unless rows == []
     elsif name == 'generated'
@@ -350,7 +361,7 @@ Dir.mktmpdir('hgb-resources') do |root|
       CSV.parse(io, headers: true) { io.close }
     end
     raise finding.inspect if io.closed?
-    io.close
+    io.close!
   end
   io = StringIO.new("key\nvalue\n")
   reader = CSV.new(io, headers: true)
@@ -384,12 +395,7 @@ Dir.mktmpdir('hgb-resources') do |root|
       if name == 'cached'
         dest.tap { |f| f.write(source.read); f.close }
       else
-        # In-memory copy_to delegates to copy_stream, closing only its source.
-        begin
-          IO.copy_stream(source, dest)
-        ensure
-          source.close
-        end
+        IO.copy_stream(source, dest)
         dest.close
       end
       raise 'expected a read failure'
@@ -411,7 +417,7 @@ Dir.mktmpdir('hgb-resources') do |root|
     io.close
   end
 
-  reviews = resources.except('reader', 'table', 'filter', 'parse_rows', 'generated', 'batched', 'counted',
+  reviews = resources.except('reader', 'table', 'bytes', 'filter', 'parse_rows', 'generated', 'batched', 'counted',
                              'cached', 'copied', 'arguments')
   raise reviews.inspect unless reviews.values.all? { |f| f.fetch('verdict') == 'REVIEW' }
   { 'upload' => 'normal exit', 'early' => 'early return', 'exceptional' => 'exceptional exit',

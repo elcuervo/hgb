@@ -52,6 +52,16 @@ test "handler keeps backtrace receiver separate from a destructive filter's retu
     assert r.findings[1].inputs[0] == 0
 }
 
+test "a backtrace filter can return nil after visiting a nonmatching frame" {
+    for predicate in ["frame.include?('vendor')", "frame.include?('')", "other.include?('vendor')"] {
+        let r = bp_analyze_example("module API\n rescue_from :all do |err|\n  lines = err.backtrace\n  lines.reject! { |frame| $predicate }.join(',')\n end\nend")
+        assert r.findings.len() == 1
+        let f = r.findings[0]
+        assert f.kind == "unchanged-array" && f.verdict == "COUNTEREXAMPLE"
+        assert f.inputs[0] == (if predicate == "frame.include?('vendor')" { 1 } else { 0 })
+    }
+}
+
 test "empty array witness requires a real block, a nil-unsafe send and no refill" {
     let r = bp_analyze_example("def clean(proc)\n  [].reject! { break 1 }.join(',')\n  [].reject!(&proc).join(',')\n  a = []\n  a << nil\n  a.compact!.size\n  [].compact!&.size\nend")
     assert r.findings.len() == 3
@@ -81,6 +91,18 @@ test "a guard on a different list does not rule out an empty lookup key" {
     assert safe.findings.is_empty()
     let unknown = bp_analyze_example("def label(ids)\n return if ids.empty?\n Item.find_by(id: ids.last).title\nend")
     assert unknown.findings.len() == 1 && unknown.findings[0].verdict == "REVIEW"
+}
+
+test "empty key witnesses reject refills, correlated guards, custom finders and intervening repairs" {
+    let r = bp_analyze_example("def direct(keys)\n Row.find_by(id: keys.first).title\nend\ndef refill(keys)\n other = keys\n other << 7\n Row.find_by(id: keys.last).title\nend\ndef constrained(keys)\n return unless keys.include?(1)\n Row.find_by(id: keys.first).title\nend\ndef custom(index, keys)\n index.find_by(id: keys.first).title\nend\ndef repaired(keys, flag)\n row = Row.find_by(id: keys.first)\n row = fallback if flag\n row.title\nend")
+    let count = 0u64
+    for f in r.findings {
+        if f.kind != "nil-lookup" { continue }
+        if f.method == "direct" { assert f.verdict == "COUNTEREXAMPLE" && f.inputs[0] == 0 }
+        else { assert f.verdict == "REVIEW" && f.inputs.is_empty() }
+        count += 1
+    }
+    assert count == 5
 }
 
 test "a missing endpoint and an unchanged lookup key are independent" {

@@ -1,0 +1,87 @@
+namespace hgb
+
+test "only the first mandatory dereference can fail on a stable empty response" {
+    let getter = "def item = feed.rows.first\ndef quantity = item.quantity.to_i\ndef team? = quantity > 1\n"
+    for expr in ["return if item.hidden?\n item.title", "pair(item.name, item.title)", "owner = team? ? group : user\n save(owner: owner, title: item.title)"] {
+        let r = bp_analyze_example("${getter}def run\n $expr\nend")
+        let hits = 0u64
+        let excluded = 0u64
+        for f in r.findings {
+            if f.method != "run" || f.kind != "nil-return" { continue }
+            if f.verdict == "COUNTEREXAMPLE" { hits += 1; assert f.inputs == [0] }
+            if f.verdict == "PROVED" { excluded += 1; assert f.detail.contains(".title") && f.evidence.contains("fixed") }
+        }
+        assert excluded == 1 && hits == (if expr.starts_with("owner") { 0u64 } else { 1u64 })
+    }
+    for earlier in ["item.name if show?", "item&.name", "return unless item", "show? && item.name", "begin\n item.name\n rescue NoMethodError\n nil\n end"] {
+        let r = bp_analyze_example("${getter}def run\n $earlier\n item.title\nend")
+        let seen = false
+        for f in r.findings {
+            if f.method == "run" && f.detail.contains(".title") { seen = true; assert f.verdict == "REVIEW" }
+        }
+        assert seen
+    }
+}
+
+test "existence excludes an empty first only for the same association and an order-only scope" {
+    for scope in ["order(created_at: :desc)", "where(visible: true)", "order(created_at: :desc).limit(0)"] {
+        let data = BugInput { base: "app", files: 1, single: false }
+        bug_schema("ActiveRecord::Schema.define do\n create_table 'entries' do |t|\n t.integer 'folder_id'\n end\nend", mut data)
+        bug_project_source("class Folder < ApplicationRecord\n has_many :entries\n def any? = entries.exists?\n def newest = entries.recent.first\n def run\n return unless any?\n use(newest.id)\n end\nend\nclass Entry < ApplicationRecord\n scope :recent, -> { $scope }\nend", "folder.rb", mut data)
+        let r = bug_analyze(move data)
+        assert r.findings.len() == 1 && r.findings[0].method == "run"
+        let f = r.findings[0]
+        if scope == "order(created_at: :desc)" { assert f.verdict == "PROVED" && f.evidence.contains("delete") }
+        else { assert f.verdict == "REVIEW" }
+        assert f.inputs.is_empty()
+    }
+}
+
+test "a guarded parent, a callback and an earlier stage do not establish direct entry" {
+    for key in ["user", "other"] {
+        let r = bp_analyze_example("def user\n return unless params[:user]\n lookup!\nend\ndef label = user.id\ndef render(hash)\n if params[:$key]\n hash[:id] = label\n end\nend")
+        assert r.findings.len() == 1 && (r.findings[0].verdict == "REVIEW") == (key == "user")
+    }
+    let flow = bp_analyze_example("class Pipeline\n organize Validate, Read\n class Read\n def file\n return nil if context.upload.nil?\n context.upload[:file]\n end\n def read = context.url || file.read\n end\nend\nclass Import\n before :validate\n def pick = feed.rows.first\n def name = pick.name\nend")
+    assert flow.findings.len() == 2
+    for f in flow.findings { assert f.verdict == "REVIEW" && f.evidence.contains("entry") }
+}
+
+test "comparison must actually return false on the non-subclass edge" {
+    for result in ["false", "0", "-1"] {
+        let r = bp_analyze_example("class Metric\n def self.<=>(other)\n return if !other.is_a?(Class)\n return $result unless other < Metric\n 1\n end\n def self.fits(other) = (self <=> other) <= 0\nend")
+        let found = false
+        for f in r.findings {
+            if f.kind == "false-comparison" { found = true; assert f.verdict == "COUNTEREXAMPLE" && f.trace[0].contains("BasicObject") }
+        }
+        assert found == (result == "false")
+    }
+}
+
+test "unset date range needs two independent schema readers and a normal argument" {
+    for column in ["daterange :window, null: false", "daterange :window, array: true", "daterange :window, default: 'empty'", "date :window"] {
+        let data = BugInput { base: "app", files: 1, single: false }
+        bug_schema("ActiveRecord::Schema.define do\n create_table 'offers' do |t|\n t.$column\n t.boolean :live, default: false\n end\nend", mut data)
+        bug_project_source("class Offer < ApplicationRecord\n def active? = live && window.cover?(Date.current)\n def paused? = !live && window.cover?(Date.current)\n def guarded? = window && window.cover?(Date.current)\n def safe? = live && window&.cover?(Date.current)\n def other? = unknown && window.cover?(Date.current)\n def opaque? = live && window.cover?(clock.now)\nend", "offer.rb", mut data)
+        let r = bug_analyze(move data)
+        if column.ends_with("null: false") {
+            assert r.findings.len() == 2
+            for f in r.findings {
+                assert f.verdict == "COUNTEREXAMPLE" && f.trace[0].contains("window")
+                assert (f.method == "active?" && f.inputs == [1, 0]) || (f.method == "paused?" && f.inputs == [0, 0])
+            }
+        } else { assert r.findings.is_empty() }
+    }
+}
+
+test "empty, unchanged and changed IDs distinguish conversion from insertion defaults" {
+    for id in [1i64, 2i64, 3i64] {
+        let row = col_find_or_create(.None, id)
+        for next in [0i64, 1i64, 2i64, 3i64] {
+            let field: Option<i64> = if next == 0 { .None } else { .Some(next) }
+            assert col_id_result(field, true, false) == .Some(next)
+            assert col_id_result(field, true, true) == field
+            assert (col_find_or_create(.Some(row), next) != next) == (id != next)
+        }
+    }
+}

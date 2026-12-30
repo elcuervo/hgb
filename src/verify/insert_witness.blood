@@ -137,7 +137,11 @@ priv fn schema_owner_key(link: SchemaAssociation, table: BugTable) -> str {
 priv fn schema_insert_witness(m: BugMethod, data: BugInput, points: Vec<ResourceScope>, read: u64, write: u64, mut f: BugFinding) {
     let n = m.nodes[read]
     if data.plain_tables.is_empty() || n.args.len() < 2 || (n.args.len() != 2 && (n.args.len() != 3 || resource_block(m, read) == 0)) { return }
-    if read != write && m.nodes[write].args.len() != 1 { return }
+    let direct = n.name == "exists?" || n.name == "find_by"
+    if direct {
+        let op = m.nodes[write]
+        if op.args.len() != 2 || m.nodes[op.args[1]].args.len() != m.nodes[n.args[1]].args.len() { return }
+    } else if read != write && m.nodes[write].args.len() != 1 { return }
     let receiver = n.args[0]
     let defaults = 0u64
     let chain = m.nodes[receiver]
@@ -187,6 +191,9 @@ priv fn schema_insert_witness(m: BugMethod, data: BugInput, points: Vec<Resource
     let tuple = SchemaTuple {}
     if !schema_attributes(m, n.args[1], table, model, data, true, mut tuple) ||
         (defaults != 0 && !schema_attributes(m, defaults, table, model, data, false, mut tuple)) { return }
+    if defaults != 0 && !table.keys.is_empty() && (receiver == 0 || recv.kind == "self" || recv.kind == "const") {
+        schema_independent(m, read, defaults, table, mut tuple)
+    }
     if !scope_field.is_empty() {
         if !table.columns.contains(scope_field) || tuple.fixed.contains(scope_field) { return }
         tuple.fixed.push(scope_field.clone())
@@ -204,9 +211,9 @@ priv fn schema_insert_witness(m: BugMethod, data: BugInput, points: Vec<Resource
                 if !table.columns.contains(tag) || tuple.fixed.contains(tag) { return }
                 tuple.fixed.push(move tag)
             }
-        } else if fresh != 0 || !table.keys.is_empty() { return }
+        } else { return }
     }
-    if !schema_preserved(m, points, read, write, model, data, mut tuple) { return }
+    if !direct && !schema_preserved(m, points, read, write, model, data, mut tuple) { return }
     if fresh != 0 {
         let owner = data.associations[association].owner
         let .Some(parent) = schema_table_for(data, owner) else { return }

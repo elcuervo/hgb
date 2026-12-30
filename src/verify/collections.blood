@@ -146,16 +146,23 @@ priv fn col_endpoint(m: BugMethod, path: ColPath, source: u64, send: u64, mut ou
     if guarded && !separator { return }
     let example = if separator { "a String containing only the separator" } else { "an empty String" }
     let finding = bug_finding(m, send, "empty-split", "For $example, split has no elements; $endpoint returns nil before .$message.")
-    if accessor && separator && !guarded && m.reader_calls.contains(text) && n.args[0] == text &&
-        bug_arg(m, source, 0) == split && split_first(m, m.root, source) && split_use(m, source, send) &&
-        split_miss(m, source, split, "") {
+    let fields = bug_arg(m, source, 0)
+    let miss = path.tests.is_empty() && col_direct_use(m, split, source) && col_direct_use(m, source, send) &&
+        split_miss(m, source, split, if fields == split { "" } else { m.nodes[fields].name.clone() })
+    if accessor && miss && separator && m.reader_calls.contains(text) && n.args[0] == text &&
+        split_first(m, m.root, source) {
         finding.verdict = "COUNTEREXAMPLE"
         finding.trace.push("L${input.line}: ${input.name} returns $example")
         finding.evidence = "Assumes the declared reader is not overridden, its backing field contains exactly the nonblank separator, and standard String and Array dispatch. Default split discards all trailing empty fields."
     } else if accessor { finding.trace.push("L${input.line}: check whether ${input.name} can return $example") }
     else if guarded { finding.trace.push("Check whether the input guard permits $example") }
-    else { finding.verdict = "COUNTEREXAMPLE" }
-    if !separator { finding.replay = "split" }
+    else if miss && (input.kind == "call" || split_first(m, m.root, split)) && split_input(m, path, n.args[0]) {
+        finding.verdict = "COUNTEREXAMPLE"
+        let binding = if input.kind == "call" { "the indexed value" } else { input.name.clone() }
+        finding.evidence = "At the split call, $binding is $example. Assumes standard String, Array and nil dispatch, normal argument evaluation and no reflective writes. Default split discards trailing empty fields."
+        if input.kind == "call" { finding.evidence.push(" The lookup result is an input; upstream parsing and validation are not proved.") }
+        if !separator { finding.replay = "split" }
+    }
     finding.trace.push("L${n.line}: $example → split → []")
     finding.trace.push("L${m.nodes[source].line}: [].$endpoint → nil")
     finding.trace.push("L${m.nodes[send].line}: nil.$message")
@@ -234,10 +241,14 @@ priv fn col_send(m: BugMethod, data: BugInput, mut path: ColPath, send: u64, mut
     col_lookup_input(m, path, source, send, mut f)
     let collection = bug_arg(m, source, 0)
     if f.trace.is_empty() && (lookup_immediate(m, source, send) || lookup_saved_field(m, source, send)) &&
+        col_independent_response(m, path, source, collection) &&
         !col_excluded(m, path, collection, true) &&
         contract_stable(m, path, collection, false) && col_empty_input(m, path, collection, source) &&
         lookup_empty(m, source, col_origin(m, path, collection), mut f) is .Some(.Nil) {
         lookup_confirm(mut f)
+        if lookup.name is "detect" | "find" {
+            f.evidence.push(" Assumes the collection can be empty independently of the predicate's inputs.")
+        }
         if m.nodes[recv].kind == "ivar" {
             f.evidence.push(" Assumes independent option reads complete normally without changing ${m.nodes[recv].name}.")
         }

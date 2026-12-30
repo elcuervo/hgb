@@ -22,7 +22,7 @@ priv fn bug_batch(move writes: Vec<WriteSite>, move partitions: Vec<PartitionInp
                 let reclaim = if state.age == .Boundary { 1i64 } else { 2i64 }
                 let guard = if strict { ">" } else { ">=" }
                 f.inputs = [0, 1, reclaim]
-                f.evidence = "Two-worker model: A claims an available row at t=0, timeout=1. At t=$reclaim, claim time $guard cutoff is false. Assume B completes and A’s rescue commits on that row without an ownership check. Final ${w.field}: failure, not completion."
+                f.evidence = "Two-worker model: A claims an available row at t=0, timeout=1. At t=$reclaim, claim time $guard cutoff is false. Assume A remains live past expiry, B reclaims and completes the same work, and A independently raises a rescued error and commits failure without an ownership check. Final ${w.field}: failure, not completion. Worker deadlines are not modeled."
             }
         } else if w.verdict == "PROVED" {
             f.evidence = "Assumes two successful atomic unit increments on one row, starting at 0."
@@ -68,6 +68,7 @@ priv fn bug_analyze(move data: BugInput) -> BugReport {
     for m in data.methods { bug_body(m, data, mut report.findings) }
     // A handler is an isolated lexical body, never a callable Ruby method.
     for m in data.handlers { bug_body(m, data, mut report.findings) }
+    data.links.collections = std.mem.replace(mut data.associations, [])
     bug_summaries(data.methods, move data.singleton_mixins, move data.links, mut report.findings)
     report.skipped = move data.skipped
     for issue in move data.issues { report.issues.push(move issue) }

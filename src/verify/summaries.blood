@@ -515,6 +515,7 @@ priv fn bug_summaries(methods: Vec<BugMethod>, move mixins: Vec<BugMapping>, mov
     let queued = Vec.filled(count, false)
     for i in 0..count {
         let m = methods[i]
+        input_range(m, g, mut out)
         let targets = Vec.filled(m.nodes.len(), count)
         let linked = false
         for id in 1..m.nodes.len() {

@@ -310,6 +310,12 @@ priv fn summary_nil_send(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, i
             !input_path(methods, g, owner, id, source, mut finding) &&
             !query_result(g.links, caller, id, getter, source, mut finding) {
             lookup_summary(methods, g, caller, id, source, cached, mut finding)
+            if finding.verdict == "COUNTEREXAMPLE" && getter.method == "self.<=>" {
+                lookup_comparison(caller, id, source, getter, g, mut out)
+            }
+            if finding.verdict == "COUNTEREXAMPLE" && (n.name is "first" | "last" | "find" | "detect" | "find_by") {
+                earlier = lookup_prefix(methods, g, owner, id, source, mut finding)
+            }
         }
         if earlier {
             use = "${summary_location(caller, id)}:${caller.nodes[id].column} cannot dispatch .$name on that nil"

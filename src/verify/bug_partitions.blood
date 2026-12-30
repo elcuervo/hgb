@@ -1,31 +1,38 @@
 namespace hgb
 
-// The shared flow projection records only whole vs partial. Check the source
-// IR before applying Hash.new(7): it supports one literal lookup, not a chain.
-priv fn partition_payloads(p: PartitionInput, methods: Vec<BugMethod>) -> bool {
+// A two-row sample must be admissible at uniq. Do not substitute it for a
+// filtered, reassigned or guarded collection, even for whole-slot selectors.
+priv fn partition_sample(p: PartitionInput, methods: Vec<BugMethod>) -> bool {
     let found = false
     for m in methods {
         if m.file != p.file || m.scope != p.scope || m.method != p.method { continue }
-        for id in 1..m.nodes.len() {
-            let call = m.nodes[id]
-            if call.line != p.line || call.kind != "call" || call.name != "uniq" { continue }
-            if found { return false }
-            found = true
-            let block = col_block(m, id)
-            let names = std.text.split(m.nodes[block].name, ",")
-            let body = col_expr(m, bug_arg(m, block, 0))
-            let array = m.nodes[body].kind == "array"
-            let parts = if array { m.nodes[body].args.len() } else { 1u64 }
-            if parts != p.key.len() { return false }
-            for i in 0..parts {
-                if p.key[i].whole { continue }
-                let part = if array { m.nodes[body].args[i] } else { body }
-                let n = m.nodes[part]
-                if n.kind != "call" || n.name != "[]" || n.args.len() != 2 ||
-                    !(m.nodes[n.args[1]].kind is "int" | "str" | "sym") { return false }
-                let .Some(base) = site_selector(m, names, n.args[0]) else { return false }
-                if !base.whole || base.slot != p.key[i].slot { return false }
-            }
+        if found || m.signature.positional != m.params.len() { return false }
+        found = true
+        let group = col_expr(m, m.root)
+        if m.nodes[group].kind == "call" && m.nodes[group].name == "map" && col_block(m, group) != 0 {
+            group = bug_arg(m, group, 0)
+        }
+        let id = bug_arg(m, group, 0)
+        let call = m.nodes[id]
+        let source = m.nodes[bug_arg(m, id, 0)]
+        if m.nodes[group].kind != "call" || m.nodes[group].name != "group_by" || m.nodes[group].line != p.group_line ||
+            call.kind != "call" || call.name != "uniq" || call.line != p.line ||
+            source.kind != "read" || !m.params.contains(source.name) { return false }
+        // Hash.new(7) supports one literal payload lookup, not a chain.
+        let block = col_block(m, id)
+        let names = std.text.split(m.nodes[block].name, ",")
+        let body = col_expr(m, bug_arg(m, block, 0))
+        let array = m.nodes[body].kind == "array"
+        let parts = if array { m.nodes[body].args.len() } else { 1u64 }
+        if parts != p.key.len() { return false }
+        for i in 0..parts {
+            if p.key[i].whole { continue }
+            let part = if array { m.nodes[body].args[i] } else { body }
+            let n = m.nodes[part]
+            if n.kind != "call" || n.name != "[]" || n.args.len() != 2 ||
+                !(m.nodes[n.args[1]].kind is "int" | "str" | "sym") { return false }
+            let .Some(base) = site_selector(m, names, n.args[0]) else { return false }
+            if !base.whole || base.slot != p.key[i].slot { return false }
         }
     }
     found
@@ -34,11 +41,13 @@ priv fn partition_payloads(p: PartitionInput, methods: Vec<BugMethod>) -> bool {
 @derive(Copy, Eq)
 priv enum PartitionValue { Int(i64), DefaultHash(i64) }
 
-priv fn partition_select(row: Vec<PartitionValue>, field: TupleField) -> Option<PartitionValue> {
-    if field.slot >= row.len() { return .None }
-    if field.whole { return .Some(row[field.slot]) }
-    if row[field.slot] is .DefaultHash(value) { return .Some(.Int(value)) }
-    .None
+priv fn partition_select(group: u64, value: i64, field: TupleField) -> Option<PartitionValue> {
+    if field.slot >= 32 { return .None }
+    if field.slot == group {
+        if !field.whole { return .None }
+        return .Some(.Int(value))
+    }
+    if field.whole { .Some(.DefaultHash(7)) } else { .Some(.Int(7)) }
 }
 
 // Same two tuples as the optional host replay. For two rows, uniq drops a
@@ -46,23 +55,10 @@ priv fn partition_select(row: Vec<PartitionValue>, field: TupleField) -> Option<
 priv fn partition_witness(p: PartitionInput, methods: Vec<BugMethod>) -> Vec<i64> {
     if p.group >= 32 || p.key.is_empty() { return [] }
     for field in p.key {
-        if !field.whole {
-            if !partition_payloads(p, methods) { return [] }
-            break
-        }
-    }
-    let a = Vec.filled(32, PartitionValue.DefaultHash(7))
-    let b = Vec.filled(32, PartitionValue.DefaultHash(7))
-    a[p.group] = .Int(1)
-    b[p.group] = .Int(2)
-    let group = TupleField { slot: p.group, whole: true }
-    let .Some(.Int(first)) = partition_select(a, group) else { return [] }
-    let .Some(.Int(second)) = partition_select(b, group) else { return [] }
-    if first == second { return [] }
-    for field in p.key {
-        let .Some(left) = partition_select(a, field) else { return [] }
-        let .Some(right) = partition_select(b, field) else { return [] }
+        let .Some(left) = partition_select(p.group, 1, field) else { return [] }
+        let .Some(right) = partition_select(p.group, 2, field) else { return [] }
         if left != right { return [] }
     }
-    [p.group.to_i64(), first, second]
+    if !partition_sample(p, methods) { return [] }
+    [p.group.to_i64(), 1, 2]
 }

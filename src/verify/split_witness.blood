@@ -21,6 +21,13 @@ priv fn split_character_class(text: str) -> bool {
 priv fn split_first(m: BugMethod, root: u64, send: u64) -> bool {
     let id = root
     while id != send {
+        if m.nodes[id].kind is "hash" | "pair" {
+            for child in m.nodes[id].args {
+                if child >= send { return split_first(m, child, send) }
+                if !split_data(m, child) { return false }
+            }
+            return false
+        }
         if !(m.nodes[id].kind is "seq" | "set" | "return" | "call" | "if" | "dstr") { return false }
         id = bug_arg(m, id, 0)
     }
@@ -33,12 +40,12 @@ priv fn split_data(m: BugMethod, id: u64) -> bool {
         for child in n.args { if !split_data(m, child) { return false } }
         return true
     }
-    n.args.is_empty() && (n.kind is "const" | "sym" | "str" | "regexp" | "int" | "true" | "false" | "nil")
+    n.args.is_empty() && (n.kind is "const" | "sym" | "str" | "regexp" | "int" | "true" | "false" | "nil" | "read")
 }
 
 // A branch-local assignment must be its arm's last statement to survive
 // the join. Only independent data stores may separate it from the use.
-priv fn split_use(m: BugMethod, source: u64, send: u64) -> bool {
+priv fn col_direct_use(m: BugMethod, source: u64, send: u64) -> bool {
     let use = m.nodes[send]
     for i in 1..use.args.len() { if !split_data(m, use.args[i]) { return false } }
     let recv = use.args[0]
@@ -83,6 +90,24 @@ priv fn split_miss(m: BugMethod, id: u64, split: u64, local: str) -> bool {
     if n.name != "[]" || n.args.len() != 2 { return false }
     let .Some(index) = bug_integer(m, n.args[1]) else { return false }
     ruby_array_load([], index) == .Nil
+}
+
+// Model only literal key/index chains rooted in caller data. A slice,
+// dynamic index or lookup on a constructed value need not yield a String.
+priv fn split_input(m: BugMethod, path: ColPath, root: u64) -> bool {
+    let id = root
+    while id != 0 {
+        if !contract_stable(m, path, id, false) { return false }
+        id = col_origin(m, path, id)
+        let n = m.nodes[id]
+        if n.kind == "read" { return m.params.contains(n.name) }
+        if n.kind == "ivar" { return true }
+        if n.kind != "call" { return false }
+        if id != root && n.args.len() == 1 && n.args[0] == 0 { return true }
+        if n.name != "[]" || n.args.len() != 2 || !(m.nodes[n.args[1]].kind is "sym" | "str" | "int") { return false }
+        id = n.args[0]
+    }
+    false
 }
 
 priv fn split_capture(m: BugMethod, via: u64, name: str) -> bool {
@@ -134,7 +159,7 @@ priv fn split_summary(caller: BugMethod, send: u64, source: SummarySite, getter:
     let separator = getter.nodes[op.args[1]]
     let literal = separator.kind == "str" && separator.name.starts_with("#nonblank:")
     let pattern = separator.kind == "regexp" && separator.name.starts_with("#class:")
-    if (!literal && !pattern) || !split_use(caller, source.via, send) { return false }
+    if (!literal && !pattern) || !col_direct_use(caller, source.via, send) { return false }
     let param = caller.params.contains(arg.name) && caller.params.len() == caller.signature.positional && split_first(caller, caller.root, source.via)
     if !param && !split_capture(caller, source.via, arg.name) { return false }
     let input = if literal { "one copy of the nonblank separator" } else { "one character matched by the separator class" }

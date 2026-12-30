@@ -108,16 +108,27 @@ priv fn resource_race(m: BugMethod, points: Vec<ResourceScope>, read: u64, write
 
 // Only a complete key suffices, including *every* component of a composite
 // index. The schema adapter excludes partial, expression and nullable keys.
-priv fn resource_unique(m: BugMethod, indexes: Vec<BugIndex>, read: u64, hash: u64, write: u64, mut out: Vec<BugFinding>) -> bool {
+priv fn resource_unique(m: BugMethod, data: BugInput, points: Vec<ResourceScope>, read: u64, hash: u64, write: u64, mut out: Vec<BugFinding>) -> bool {
+    if resource_block(m, read) != 0 || resource_block(m, write) != 0 { return false }
     let receiver = m.nodes[bug_arg(m, read, 0)]
-    for index in indexes {
+    for index in data.indexes {
         let model = receiver.kind == "const" && (receiver.name == index.model || receiver.name == "::${index.model}")
         let association = receiver.kind == "call" && receiver.args.len() == 1 && receiver.name == index.table
         if !model && !association { continue }
+        if schema_resolve(data.table_names, index.model).is_some() { continue }
+        if association {
+            for link in data.associations {
+                if link.name == receiver.name && link.target != index.model { return false }
+            }
+        }
         let covered = for column in index.columns {
             if resource_key(m, hash, column) == 0 { break false }
         } else { true }
         if !covered { continue }
+        if m.nodes[read].name == "find_or_initialize_by" {
+            let tuple = SchemaTuple { fixed: index.columns.clone() }
+            if !schema_preserved(m, points, read, write, index.model, data, mut tuple) { continue }
+        }
         let f = bug_finding(m, write, "unique-index", "A unique index on ${index.table} excludes two committed rows with this key. The second insert can still fail.")
         f.verdict = "PROVED"
         f.trace.push("L${m.nodes[read].line}: assuming ${receiver.name} maps to ${index.table} by Rails convention")
@@ -156,19 +167,33 @@ priv fn resource_insert(m: BugMethod, data: BugInput, points: Vec<ResourceScope>
         let b = resource_key(m, attributes, key.name)
         if b == 0 || !resource_same(m, resource_value(m, points, a), resource_value(m, points, b)) { return }
     }
-    if resource_unique(m, data.indexes, read, hash, write, mut out) { return }
+    if resource_unique(m, data, points, read, hash, write, mut out) { return }
     let field = if keys.args.len() == 1 { m.nodes[bug_arg(m, keys.args[0], 0)].name.clone() } else { "composite" }
     let value = resource_value(m, points, bug_arg(m, keys.args[0], 1))
     let scalar = bug_integer(m, value)
     let param = m.nodes[value].kind == "read" && m.params.contains(m.nodes[value].name)
-    let exact = direct && m.nodes[n.args[0]].kind == "const" && keys.args.len() == 1 && field != "id" &&
+    let exact = direct && data.plain_tables.is_empty() && m.nodes[n.args[0]].kind == "const" && keys.args.len() == 1 && field != "id" &&
         m.nodes[attributes].args.len() == 1 && n.args.len() == 2 && (param || scalar.is_some())
     let .Some(f) = resource_race(m, points, read, write, field, true, exact, scalar ?? 1) else { return }
-    if !direct { schema_insert_witness(m, data, points, read, write, mut f) }
+    schema_insert_witness(m, data, points, read, write, mut f)
+    let tx = points[read].transaction
+    if tx != 0 && f.verdict == "COUNTEREXAMPLE" {
+        // Even an ordinary DELETE can hold a row lock until commit. We do
+        // not know whether both workers affected overlapping rows.
+        for i in 1..read {
+            let op = m.nodes[i]
+            if points[i].transaction != tx || op.kind != "call" || !(op.name is "delete_all" | "update_all") { continue }
+            f.verdict = "REVIEW"
+            f.inputs.clear()
+            f.detail = "The earlier ${op.name} might serialize the two lookups. Check which rows it locks."
+            f.evidence = "Candidate schedule only: L${op.line} ${op.name} can hold row locks until commit. Verify both transactions can reach the lookup before either commits."
+            break
+        }
+    }
     out.push(move f)
 }
 
-priv fn resource_update(m: BugMethod, points: Vec<ResourceScope>, id: u64, key: u64, value: u64, mut out: Vec<BugFinding>) {
+priv fn resource_update(m: BugMethod, data: BugInput, points: Vec<ResourceScope>, id: u64, key: u64, value: u64, mut out: Vec<BugFinding>) {
     let field = m.nodes[key]
     if field.kind != "sym" || field.name == "lock_version" { return }
     let recv = bug_arg(m, id, 0)
@@ -195,40 +220,72 @@ priv fn resource_update(m: BugMethod, points: Vec<ResourceScope>, id: u64, key: 
     let exact = snapshot && increment && m.nodes[row].kind == "read" && m.params.contains(m.nodes[row].name)
     let .Some(f) = resource_race(m, points, read, id, field.name, false, exact, 1) else { return }
     if !snapshot && recv == 0 && op.kind == "str" && op.name.starts_with("#nonblank:") {
-        resource_guard_witness(m, points, read, id, field.name, mut f)
+        resource_guard_witness(m, data, id, field.name, mut f)
     }
     out.push(move f)
 }
 
-// With an initially nil field, both workers pass the guard. After the
-// first nonblank write the second worker's original guard no longer holds.
-priv fn resource_guard_witness(m: BugMethod, points: Vec<ResourceScope>, read: u64, write: u64, field: str, mut f: BugFinding) {
+// Return the literal write following `return if field.present?`, either
+// directly or in an ordinary transaction started after the observation.
+priv fn resource_guard_write(m: BugMethod, field: str) -> u64 {
     let body = m.nodes[m.root]
-    if body.kind != "seq" || body.args.len() != 2 || points[write].guard != 0 { return }
+    if body.kind != "seq" || body.args.len() != 2 || m.method.starts_with("self.") { return 0 }
     let guard = m.nodes[body.args[0]]
-    let predicate = points[write].predicate
-    let check = m.nodes[predicate]
-    if guard.kind != "if" || guard.args[0] != predicate || guard.args[2] != 0 ||
-        m.nodes[col_expr(m, guard.args[1])].kind != "return" || check.kind != "call" ||
-        check.name != "present?" || check.args.len() != 1 || check.args[0] != read || m.nodes[read].name != field { return }
-    let op = m.nodes[write]
-    if op.args.len() != 2 || m.nodes[op.args[1]].args.len() != 1 { return }
-    if body.args[1] != write {
-        let tx = m.nodes[body.args[1]]
-        if tx.kind != "call" || tx.name != "transaction" || tx.args.len() != 2 || tx.args[0] != 0 { return }
-        let block = m.nodes[bug_arg(m, col_block(m, body.args[1]), 0)]
-        if block.kind != "seq" || !block.args.contains(write) { return }
+    if guard.kind != "if" || guard.args[2] != 0 || m.nodes[col_expr(m, guard.args[1])].kind != "return" { return 0 }
+    let check = m.nodes[guard.args[0]]
+    if check.kind != "call" || check.name != "present?" || check.args.len() != 1 { return 0 }
+    let read = m.nodes[check.args[0]]
+    if read.kind != "call" || read.name != field || read.args.len() != 1 || read.args[0] != 0 { return 0 }
+    let write = body.args[1]
+    let tx = m.nodes[write]
+    if tx.kind == "call" && tx.name == "transaction" && tx.args.len() == 2 && tx.args[0] == 0 {
+        let block = m.nodes[bug_arg(m, resource_block(m, write), 0)]
+        if block.kind != "seq" { return 0 }
         for child in block.args {
-            if child == write { break }
             let call = m.nodes[child]
-            if call.kind != "call" || call.args.len() != 1 || call.args[0] != 0 ||
-                (call.name is "lock!" | "reload" | "raise" | "fail" | "abort") { return }
+            if write != body.args[1] {
+                // A registered post-commit callback cannot roll back the
+                // decision. Arbitrary trailing statements can.
+                let owner = m.nodes[bug_arg(m, child, 0)]
+                if call.kind != "call" || call.name != "after_all_transactions_commit" || call.args.len() != 2 ||
+                    owner.kind != "const" || owner.name != "ActiveRecord" || resource_block(m, child) == 0 { return 0 }
+                continue
+            }
+            if call.kind != "call" || call.args[0] != 0 { return 0 }
+            if call.name is "update" | "update!" | "update_columns" { write = child; continue }
+            if call.args.len() != 1 || (call.name is "lock!" | "reload" | "raise" | "fail" | "abort") { return 0 }
         }
+    }
+    let op = m.nodes[write]
+    if op.kind != "call" || !(op.name is "update" | "update!" | "update_columns") || op.args.len() != 2 ||
+        op.args[0] != 0 || m.nodes[op.args[1]].args.len() != 1 { return 0 }
+    let value = m.nodes[resource_key(m, op.args[1], field)]
+    if value.kind == "str" && value.name.starts_with("#nonblank:") { write } else { 0 }
+}
+
+priv fn resource_guard_witness(m: BugMethod, data: BugInput, write: u64, field: str, mut f: BugFinding) {
+    if resource_guard_write(m, field) != write { return }
+    if schema_table_for(data, m.scope) is .Some(i) && data.plain_tables[i].columns.contains("lock_version") {
+        f.evidence = "Candidate schedule only: ${data.plain_tables[i].name}.lock_version can reject the second stale update. Check whether optimistic locking is enabled."
+        return
     }
     f.verdict = "COUNTEREXAMPLE"
     f.inputs = [0, 1]
-    f.trace.push("L${check.line} both see nil; after A commits, ${field}.present? is true but B has already passed the guard")
-    f.evidence = "Inputs are row versions before and after A’s nonblank write. Assumes two instances of one row, ordinary present?, successful writes and no lock, recheck or callback changing $field. The guard is stale even if both write the same value."
+    f.trace.push("L${m.nodes[m.nodes[m.root].args[0]].line} both see nil; after A commits, ${field}.present? is true but B has already passed the guard")
+    f.evidence = "Inputs are row versions before and after A’s nonblank write. Assumes two instances of one row, ordinary present?, successful writes and no lock, version check, recheck or callback changing $field. The guard is stale even if both write the same value."
+    let value = m.nodes[resource_key(m, m.nodes[write].args[1], field)]
+    if m.scope.is_empty() || !value.name.starts_with("#nonblank:tag:") { return }
+    for peer in data.methods {
+        if peer.scope != m.scope || peer.method == m.method { continue }
+        let other = resource_guard_write(peer, field)
+        if other == 0 { continue }
+        let literal = peer.nodes[resource_key(peer, peer.nodes[other].args[1], field)]
+        if !literal.name.starts_with("#nonblank:tag:") || literal.name == value.name { continue }
+        f.trace.push("${peer.file}:${peer.nodes[other].line} ${peer.method} can also take A’s turn: same guard, different literal. B’s ${m.method} overwrites that decision.")
+        f.evidence = "Inputs are the original and first committed row versions. Assumes two instances of one row, ordinary present?, distinct stored values for the two literals, successful commits and no lock, version check or intervening recheck."
+        f.detail = "Both ${peer.method} and ${m.method} can pass the same stale $field guard and commit different values. Recheck under one lock or use a conditional update."
+        break
+    }
 }
 
 priv fn resource_db_call(m: BugMethod, data: BugInput, points: Vec<ResourceScope>, id: u64, mut out: Vec<BugFinding>) {
@@ -240,10 +297,10 @@ priv fn resource_db_call(m: BugMethod, data: BugInput, points: Vec<ResourceScope
             let attrs = m.nodes[bug_arg(m, id, 1)]
             if attrs.kind != "hash" { return }
             for pair in attrs.args {
-                resource_update(m, points, id, bug_arg(m, pair, 0), bug_arg(m, pair, 1), mut out)
+                resource_update(m, data, points, id, bug_arg(m, pair, 0), bug_arg(m, pair, 1), mut out)
             }
         },
-        "update_column" => resource_update(m, points, id, bug_arg(m, id, 1), bug_arg(m, id, 2), mut out),
+        "update_column" => resource_update(m, data, points, id, bug_arg(m, id, 1), bug_arg(m, id, 2), mut out),
         _ => {},
     }
 }

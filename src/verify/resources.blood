@@ -200,6 +200,13 @@ priv fn resource_begin(m: BugMethod, site: ResourceSite, id: u64, s: ResourcePat
     }
 }
 
+priv fn resource_raises(m: BugMethod, id: u64) -> bool {
+    let n = m.nodes[id]
+    if !(n.name is "raise" | "fail") { return false }
+    let recv = m.nodes[n.args[0]]
+    n.args[0] == 0 || (recv.kind == "const" && (recv.name is "Kernel" | "::Kernel"))
+}
+
 priv fn resource_call(m: BugMethod, site: ResourceSite, id: u64, path: ResourcePath, mut out: Vec<ResourcePath>) {
     let n = m.nodes[id]
     let s = path
@@ -214,8 +221,11 @@ priv fn resource_call(m: BugMethod, site: ResourceSite, id: u64, path: ResourceP
     let recv = n.args[0]
     let block = resource_block(m, id)
     let tap = n.name == "tap" || n.name == "then" || n.name == "yield_self"
-    let raises = bug_interactor_exit(m, id) || (recv == 0 && (n.name == "raise" || n.name == "fail"))
+    let raises = bug_interactor_exit(m, id) || resource_raises(m, id)
     if site.reader != 0 {
+        // Treat a bare input accessor as a supplied value, not an arbitrary
+        // chain of URL builders whose successful return is unestablished.
+        if id < site.id && (recv != 0 || n.args.len() != 1) { return }
         // Replay one straight-line normal execution. No row block runs at
         // EOF. CSV.parse without a block, unlike CSV#each, ensures close.
         if id == site.reader {
@@ -401,18 +411,26 @@ priv fn resource_wrapper(m: BugMethod, reader: u64, tail: u64, mut site: Resourc
     true
 }
 
+// Mode strings are redacted in the projection. Do not invent a successful
+// read for a possibly write-only open.
+priv fn resource_readable_open(m: BugMethod, id: u64) -> bool {
+    let open = m.nodes[id]
+    let input = m.nodes[bug_arg(m, id, 1)]
+    if !(input.kind is "read" | "call" | "ivar" | "const" | "str" | "dstr") { return false }
+    if open.args.len() == 2 { return true }
+    if open.args.len() != 3 || !(m.nodes[open.args[0]].name is "URI" | "::URI") { return false }
+    let headers = m.nodes[open.args[2]]
+    if headers.kind != "hash" { return false }
+    for pair in headers.args {
+        if m.nodes[pair].kind != "pair" || m.nodes[bug_arg(m, pair, 0)].kind != "str" ||
+            m.nodes[bug_arg(m, pair, 1)].kind != "str" { return false }
+    }
+    true
+}
+
 priv fn resource_reader(m: BugMethod, mut site: ResourceSite, mut f: BugFinding) -> bool {
     if m.method.starts_with("<") { return false }
-    let open = m.nodes[site.id]
-    if open.args.len() != 2 {
-        if open.args.len() != 3 || !(m.nodes[open.args[0]].name is "URI" | "::URI") { return false }
-        let headers = m.nodes[open.args[2]]
-        if headers.kind != "hash" { return false }
-        for pair in headers.args {
-            if m.nodes[pair].kind != "pair" || m.nodes[bug_arg(m, pair, 0)].kind != "str" ||
-                m.nodes[bug_arg(m, pair, 1)].kind != "str" { return false }
-        }
-    }
+    let uri = m.nodes[bug_arg(m, site.id, 0)].name is "URI" | "::URI"
     let body = m.root
     if m.nodes[body].kind == "begin" && bug_arg(m, body, 2) == 0 && bug_arg(m, body, 3) == 0 {
         body = bug_arg(m, body, 0)
@@ -440,6 +458,7 @@ priv fn resource_reader(m: BugMethod, mut site: ResourceSite, mut f: BugFinding)
         }
         let block = resource_block(m, id)
         let count = n.args.len() - (if block == 0 { 0u64 } else { 1u64 })
+        let header_only = false
         if count == 3 {
             let options = m.nodes[n.args[2]]
             if options.kind != "hash" || options.args.len() != 1 { continue }
@@ -448,6 +467,7 @@ priv fn resource_reader(m: BugMethod, mut site: ResourceSite, mut f: BugFinding)
             let value = m.nodes[bug_arg(m, pair, 1)]
             if m.nodes[pair].kind != "pair" || key.kind != "sym" || key.name != "headers" ||
                 !(value.kind is "true" | "false") { continue }
+            header_only = uri && value.kind == "true"
         } else if count != 2 { continue }
         if n.name == "new" {
             if block != 0 { continue }
@@ -490,8 +510,17 @@ priv fn resource_reader(m: BugMethod, mut site: ResourceSite, mut f: BugFinding)
             f.trace.push("L${n.line} CSV.parse reads under ensure; CSV#close delegates to the stream")
         } else {
             f.verdict = "COUNTEREXAMPLE"
-            f.inputs = [0]
-            f.detail = "An empty CSV reaches EOF without closing the stream. Use the block form of open."
+            // OpenURI buffers small responses in StringIO. A header-only
+            // response above its 10 KiB threshold still yields zero rows.
+            if header_only {
+                f.inputs = [10241]
+                f.detail = "A header-only CSV reaches EOF without closing the stream. Use the block form of open."
+                f.evidence.push(" Input is 10240 ASCII x bytes and LF. OpenURI with a 10 KiB buffer spills this response to a Tempfile.")
+            } else {
+                f.inputs = [0]
+                f.detail = "An empty CSV reaches EOF without closing the stream. Use the block form of open."
+                f.evidence.push(" Input is an empty stream, possibly an in-memory StringIO.")
+            }
             if site.each != 0 {
                 f.trace.push("L${m.nodes[tail].line} Enumerator.new captures the reader; the caller requests to_a")
                 f.trace.push("L${m.nodes[site.each].line} CSV#each yields no rows; to_a returns [] without closing the stream")
@@ -502,11 +531,22 @@ priv fn resource_reader(m: BugMethod, mut site: ResourceSite, mut f: BugFinding)
                 f.trace.push("L$line $action without yielding any rows")
                 f.trace.push("normal exit without close or transfer")
             }
-            f.evidence.push(" Input is the stream length in bytes. An empty HTTP response can be a StringIO; this checks explicit close, not descriptor exhaustion.")
+            f.evidence.push(" Checks explicit close, not descriptor exhaustion or finalization.")
         }
         return true
     }
     false
+}
+
+priv fn resource_source_param(m: BugMethod, id: u64) -> bool {
+    let src = m.nodes[id]
+    if src.kind != "read" || !m.params.contains(src.name) { return false }
+    for i in 1..id {
+        let n = m.nodes[i]
+        // A prior read may have guarded against an already closed source.
+        if (n.kind is "read" | "set" | "block") && n.name == src.name { return false }
+    }
+    true
 }
 
 // Inject one failure at a specific send. In particular, a later keyword
@@ -526,7 +566,9 @@ priv fn resource_fault(m: BugMethod, mut site: ResourceSite, mut f: BugFinding) 
                     m.nodes[bug_arg(m, pair, 0)].kind != "sym" { continue }
                 let value = bug_arg(m, pair, 1)
                 let send = m.nodes[value]
-                if send.kind == "call" && send.args.len() == 1 && m.nodes[send.args[0]].kind == "const" {
+                // A getter can be a frozen value. Its name does not supply
+                // a failure contract.
+                if send.kind == "call" && send.args.len() == 1 && resource_raises(m, value) {
                     site.fault = value
                     break
                 }
@@ -543,19 +585,23 @@ priv fn resource_fault(m: BugMethod, mut site: ResourceSite, mut f: BugFinding) 
             let read = m.nodes[write.args[1]]
             if read.kind != "call" || read.name != "read" || read.args.len() != 1 { continue }
             let src = m.nodes[read.args[0]]
-            if !((src.kind == "call" && src.args.len() == 1 && src.args[0] == 0) ||
-                (src.kind == "read" && src.name != name) || src.kind == "ivar") { continue }
-            site.fault = write.args[1]
+            if resource_source_param(m, read.args[0]) && src.name != name {
+                site.fault = write.args[1]
+            } else if src.kind == "call" && src.args.len() == 1 && src.args[0] == 0 {
+                // The accessor need not return a failing IO. Inject only
+                // at the visible write to the freshly opened destination.
+                site.fault = body.args[0]
+            }
         } else if temp && n.kind == "seq" && n.args.len() >= 3 {
             for i in 2..n.args.len() {
                 let save = m.nodes[n.args[i - 2]]
                 let copy = m.nodes[n.args[i - 1]]
                 let close = m.nodes[n.args[i]]
-                if save.kind != "set" || save.args[0] != site.id || copy.kind != "call" || copy.name != "copy_to" ||
-                    copy.args.len() != 2 || !col_element(m, copy.args[1], save.name) || close.kind != "call" ||
+                if save.kind != "set" || save.args[0] != site.id || copy.kind != "call" || copy.name != "copy_stream" ||
+                    copy.args.len() != 3 || !col_element(m, copy.args[2], save.name) || close.kind != "call" ||
                     close.name != "close" || !col_element(m, close.args[0], save.name) { continue }
-                let src = m.nodes[copy.args[0]]
-                if src.kind == "read" && src.name != save.name && m.params.contains(src.name) && !site.slots.contains(src.name) {
+                let io = m.nodes[copy.args[0]]
+                if io.kind == "const" && (io.name is "IO" | "::IO") && resource_source_param(m, copy.args[1]) {
                     site.fault = n.args[i - 1]
                     break
                 }
@@ -573,19 +619,19 @@ priv fn resource_fault(m: BugMethod, mut site: ResourceSite, mut f: BugFinding) 
         f.verdict = "COUNTEREXAMPLE"
         f.inputs = [0]
         f.evidence = "Fault injection after successful acquisition. Assumes a normal prefix reaching this site and standard Ruby evaluation order. Checks explicit close, not finalization."
-        if m.nodes[fault.args[0]].kind == "const" {
+        if fault.name is "raise" | "fail" {
             f.detail = "A later hash value raises before the open handle can be handed off. Use the block form of open."
-            f.trace.push("L${fault.line} ${fault.name} raises before the hash is complete")
-            f.evidence.push(" Input is zero completed calls to the enclosing consumer. Assumes the independent getter raises; no consumer ownership contract is needed.")
+            f.trace.push("L${fault.line} Kernel.${fault.name} interrupts evaluation before the hash is complete")
+            f.evidence.push(" Input is zero completed handoffs. Assumes standard Kernel exception semantics.")
+        } else if fault.name == "write" {
+            f.detail = "A failed Tempfile write skips close before tap returns. Use a scoped block or ensure."
+            f.trace.push("L${fault.line} write raises Errno::ENOSPC before any bytes are written")
+            f.evidence.push(" Input is bytes written. Assumes read returns enough bytes to force a write during this call and the filesystem rejects the first write, not a later flush.")
         } else {
             f.detail = "A source failure skips the explicit Tempfile close. Use a scoped block or ensure."
             f.trace.push("L${fault.line} ${fault.name} raises IOError before any bytes are written")
             f.evidence.push(" Input is bytes copied before IOError.")
-            if fault.name == "copy_to" {
-                f.evidence.push(" Assumes the parameter implements HTTPX 1.8.3's in-memory copy_to contract: IO.copy_stream fails and the ensure closes only the source. The receiver type is not inferred.")
-            } else {
-                f.evidence.push(" Assumes an independent IO source whose read fails before write or tap returns.")
-            }
+            f.evidence.push(" The source parameter is a closed IO; the destination remains caller-owned.")
         }
         f.trace.push("exceptional exit without close or transfer")
         return true
@@ -621,7 +667,7 @@ priv fn resource_lifetime(m: BugMethod, id: u64, kind: ResourceKind, mut out: Ve
     // read only bytes escape; neither EOF nor returning bytes calls close.
     let owner = m.nodes[bug_arg(m, id, 0)]
     if kind == .Handle && m.nodes[id].name == "open" && (owner.name is "File" | "::File" | "URI" | "::URI") &&
-        id + 1 < m.nodes.len() {
+        id + 1 < m.nodes.len() && resource_readable_open(m, id) {
         if resource_reader(m, mut site, mut f) { out.push(move f); return }
         let use = m.nodes[id + 1]
         if use.kind == "call" && use.name == "read" && use.args.len() == 1 && use.args[0] == id {
@@ -630,10 +676,13 @@ priv fn resource_lifetime(m: BugMethod, id: u64, kind: ResourceKind, mut out: Ve
             for p in reads {
                 if p.exit != .Normal || !p.live || p.owns || p.aliases != 0 { continue }
                 f.verdict = "COUNTEREXAMPLE"
-                f.inputs = [0]
-                f.detail = "Reading an empty stream returns bytes without closing the handle. Use the block form of open."
-                f.trace.push("L${use.line} read returns an empty String; no local retains the open handle")
-                f.evidence = "Input is the stream length in bytes. Assumes a fresh IO-like stream and ordinary IO#read. This checks explicit close, not descriptor exhaustion or finalization."
+                f.detail = "Reading the stream returns bytes without closing the handle. Use the block form of open."
+                f.trace.push("L${use.line} read returns a String; no local retains the open handle")
+                f.evidence = "Input is the stream length in bytes. Assumes this expression is reached, a fresh readable stream and ordinary IO#read. Checks explicit close at the read, not subsequent processing or finalization."
+                if owner.name is "URI" | "::URI" {
+                    f.inputs = [10241]
+                    f.evidence.push(" OpenURI with a 10 KiB buffer spills a response of this size to a Tempfile.")
+                } else { f.inputs = [0] }
                 out.push(move f)
                 return
             }
