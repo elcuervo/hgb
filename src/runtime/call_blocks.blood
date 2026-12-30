@@ -2,16 +2,19 @@ namespace hgb
 
 priv fn ruby_arguments(mut vm: RubyVm, mut p: RubyCursor, scope: RubyScope, name: str) -> Vec<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     if ruby_take(mut p, .Open) { return ruby_values(mut vm, mut p, scope, .Close)? }
+    if ruby_command(p, name) { return ruby_values(mut vm, mut p, scope, .Eof)? }
+    []
+}
+
+priv fn ruby_command(p: RubyCursor, name: str) -> bool {
     let t = ruby_peek(p)
-    let command = match t.kind {
+    match t.kind {
         .Constant | .ArrayClass | .Argv | .Instance | .Number | .String | .True | .False => true,
         .Name => p.source[t.start..t.end] != "and",
         .Colon => t.end == p.tokens[p.pos + 1].start,
         .Amp => t.start > p.tokens[p.pos - 1].end && t.end == p.tokens[p.pos + 1].start && p.tokens[p.pos + 1].kind == .Name,
         _ => name is "require" | "require_relative" | "puts" | "extend" | "include" | "warn" | "autoload" | "autoload?",
     }
-    if command { return ruby_values(mut vm, mut p, scope, .Eof)? }
-    []
 }
 
 // A do block binds to the command, but braces on a command argument

@@ -151,16 +151,20 @@ priv fn profile_target(mut out: str, body: ProfileBody, call: ProfileCall, index
     out.push("file: ${profile_quote(body.file)}, start: ${body.start}, lines: [")
     for line in body.lines { out.push(profile_quote(line)); out.push(",") }
     out.push("], message: ${profile_quote(call.message)}, receiver: .$kind(${call.receiver}), klass: ${call.klass},\n")
-    let entry = if worker.argument is "Object" | "Symbol" { ".Route($index, ${worker.argument == "Symbol"})" } else { ".Pure(worker_$index)" }
+    let entry = if worker.argument.is_empty() { ".Dispatch($index), shape: ${profile_quote(call.shape)}" } else { ".Pure(worker_$index)" }
     out.push("class_name: ${profile_quote(call.class_name)}, depth: ${worker.depth}, arity: $arity, worker: $entry })\n")
 }
 
 priv fn profile_compile(body: ProfileBody, index: u64) -> (ProfileEmitter, u64) fails { CompileError } {
-    if (body.name is "<block>" | "handle") || profile_accessor(body.name) {
-        if (try profile_route(body, index)) is .Ok(route) { return move route }
+    if body.name != "<block>" {
+        if (try profile_program(body)) is .Ok(program) {
+            if (try profile_worker(body, program, index)) is .Ok(worker) {
+                return (move worker, program.functions[0].params.len())
+            }
+        }
+        if (try profile_wrapper(body, index)) is .Ok(wrapper) { return move wrapper }
     }
-    let program = profile_program(body) catch { CompileError { .. } => return profile_wrapper(body, index)? }
-    (profile_worker(body, program, index)?, program.functions[0].params.len())
+    profile_dispatch(body, index)?
 }
 
 priv fn profile_emit(data: RubyProfile, mut cases: str) -> str needs { std.sys.Stdio } {
@@ -171,11 +175,7 @@ priv fn profile_emit(data: RubyProfile, mut cases: str) -> str needs { std.sys.S
     for i in 0..data.observations.len() {
         let call = data.observations[i]
         if call.definition >= hot.len() || call.calls == 0 { continue }
-        // Per-request instances can each visit a hot top-level method just once.
-        let body = data.definitions[call.definition]
-        if call.calls >= 2 || call.backedges > 0 || (call.instance && profile_shared(body.owner, body.name)) {
-            hot[call.definition].push(i)
-        }
+        hot[call.definition].push(i)
     }
     for i in 0..data.definitions.len() {
         if hot[i].is_empty() { continue }
@@ -183,19 +183,24 @@ priv fn profile_emit(data: RubyProfile, mut cases: str) -> str needs { std.sys.S
         let first = data.observations[hot[i][0]]
         if hot[i].len() == 1 && first.calls == 1 && first.backedges == 0 { continue }
         let (worker, arity) = profile_compile(body, i) catch { CompileError { .. } => continue }
+        let dynamic = worker.argument.is_empty()
         let shape = ""
-        for j in 0..arity {
-            if j > 0 { shape.push(",") }
-            shape.push(worker.argument)
+        if !dynamic {
+            for j in 0..arity {
+                if j > 0 { shape.push(",") }
+                shape.push(worker.argument)
+            }
         }
         let compiled = false
         let classes = Set.new<str>()
         for j in hot[i] {
             let call = data.observations[j]
-            if call.shape != shape { continue }
-            if profile_shared(body.owner, body.name) && call.instance && !classes.insert("${call.klass}:${call.message}") { continue }
+            if !dynamic && call.shape != shape { continue }
+            if call.instance && (dynamic || body.owner == 0) {
+                if !classes.insert("${call.klass}:${call.message}:${call.shape}") { continue }
+            } else if call.calls == 1 && call.backedges == 0 { continue }
             if !compiled {
-                if worker.argument is "Object" | "Symbol" { cases.push("$i => route_$i(mut vm, receiver, args)?,\n") }
+                if dynamic { cases.push("$i => dispatch_$i(mut vm, receiver, args)?,\n") }
                 code.push(worker.code)
                 count += 1
                 compiled = true

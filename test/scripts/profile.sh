@@ -58,6 +58,28 @@ class Params
     @data[key]
   end
 end
+class Pipeline
+  def initialize(destination)
+    @destination = destination
+  end
+  def relay!(event, &callback)
+    event[:stage] = 'entered'
+    @destination.deliver(event, &callback)
+  end
+end
+class Sink
+  def deliver(event, &callback)
+    value = event[:message]
+    value = callback.call(value) if callback
+    if String === value
+      [event[:stage], value]
+    elsif value
+      [value]
+    else
+      []
+    end
+  end
+end
 REPORT = lambda do |query|
   next [404, ['missing']] unless query[:enabled] && query['data']
   text = rendered(query['data'][:count], query['divisor'])
@@ -85,6 +107,11 @@ puts REPORT.call({enabled: true, 'data' => {count: '9'}, 'divisor' => '2'}).insp
 puts REPORT.call({}).inspect
 puts Params.new({id: 'A'})[:id]
 puts Params.new({id: 'B'})[:id]
+pipe = Pipeline.new(Sink.new)
+upper = lambda { |s| s.upcase }
+puts pipe.relay!({message: 'one'}, &upper).inspect
+puts pipe.relay!({message: 7}).inspect
+puts pipe.relay!({}).inspect
 RUBY
 
 PATH='' "$hgb" run "$entry" --runtime blood --profile-out "$profile" > "$work/training"
@@ -104,6 +131,8 @@ PATH='' "$exe" --trace > "$work/out" 2> "$work/log"
 diff -u "$work/training" "$work/out"
 for method in sum saved add rem scale rendered ratio; do grep -q "^native $method " "$work/log"; done
 test "$(grep -c '^native <block> ' "$work/log")" = 2
+test "$(grep -c '^native relay! ' "$work/log")" = 3
+test "$(grep -c '^native deliver ' "$work/log")" = 3
 grep -q '^interpret cold ' "$work/log"
 test "$(grep -c '^interpret observe ' "$work/log")" = 4
 
@@ -216,6 +245,29 @@ test "$(grep -c '^native <block> ' "$work/log")" = 3
 test "$(grep -c '^native \[\] ' "$work/log")" = 1
 test "$(grep -c '^interpret \[\] ' "$work/log")" = 3
 test "$(grep -c '^native ratio ' "$work/log")" = 1
+
+# Dispatch must use the current receiver, block and method table.
+cat > "$entry" <<'RUBY'
+require_relative 'definitions'
+pipe = Pipeline.new(Sink.new)
+event = {message: 'LIVE'}
+lower = lambda { |s| s.downcase }
+reply = pipe.relay!(event, &lower)
+puts reply.inspect
+puts event[:stage]
+class Sink
+  def deliver(event, &callback)
+    callback.call('changed')
+  end
+end
+upper = lambda { |s| s.upcase }
+reply = pipe.relay!({}, &upper)
+puts reply
+RUBY
+compare
+test "$(grep -c '^native relay! ' "$work/log")" = 2
+test "$(grep -c '^native deliver ' "$work/log")" = 1
+grep -q '^interpret deliver ' "$work/log"
 
 # Arguments belong to this invocation, not to training or code generation.
 cat > "$entry" <<'RUBY'

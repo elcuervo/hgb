@@ -30,17 +30,27 @@ test "decimal adapters only forward locals proven to be integers" {
     assert (try profile_wrapper(body, 0)).is_err()
 }
 
-test "handler compilation rejects partial bodies and unbound locals" {
+test "native dispatch accepts implicit sends and refuses conditional local initialization" {
     let body = ProfileBody {
-        version: 4, owner: 2, name: "handle", file: "show.rb", start: 5,
-        lines: ["def handle(req, res)", "  value = lookup(req.params[:id])", "  res.body = value || 'none'", "end"],
+        version: 4, owner: 2, name: "publish!", file: "queue.rb", start: 5,
+        lines: ["def publish!(item, sink)", "  value = lookup(source.data[:id])", "  sink.body = value || item", "end"],
     }
-    let (_, arity) = profile_route(body, 1)?
+    let (_, arity) = profile_dispatch(body, 1)?
     assert arity == 2
-    body.lines[1] = "  value = lookup(other.params[:id])"
-    assert (try profile_route(body, 1)).is_err()
-    body.lines[1] = "  value = lookup(req.params[:id]) if allowed"
-    assert (try profile_route(body, 1)).is_err()
+    body.lines[1] = "  value = lookup(item[:id]) if allowed"
+    assert (try profile_dispatch(body, 1)).is_err()
+    body.lines[1] = "  value = lookup(item[:id])"
+    body.lines[2] = "  sink.body = value while allowed"
+    assert (try profile_dispatch(body, 1)).is_err()
+}
+
+test "native dispatch distinguishes a trailing block from a positional Proc" {
+    assert profile_matches("Object,Proc", 1, true, [.Object(1), .Block(2)])
+    assert profile_matches("Object", 1, true, [.Object(1)])
+    assert !profile_matches("Object,Proc", 1, true, [.Object(1), .Lambda(2)])
+    assert !profile_matches("Proc", 1, false, [.Block(2)])
+    assert !profile_matches("Keyword", 1, false, [.Keyword(1)])
+    assert !profile_matches("Object,String", 2, false, [.Object(1), .Symbol(2)])
 }
 
 test "profile shapes name each runtime value kind" {

@@ -68,14 +68,14 @@ priv fn profile_build(profile: str, path: str, rails: bool, output: str) -> u8 n
         std.sys.Fs.write(dir.join(source_file.to)?, source)?
     }
     // Blood's stored function pointers cannot carry effects. Link the generated
-    // route calls directly so Ruby sends retain their capabilities and errors.
+    // calls directly so Ruby sends retain their capabilities and errors.
     let cases = ""
     let main = profile_emit(data, mut cases)
     let runtime = std.sys.Fs.read_text(std.path.join(src, "profile/profile.blood")) catch {
         std.Malformed { .. } => { std.sys.Stdio.eprintln("invalid profile runtime source"); return 2 },
         _ => ?,
     }
-    let marker = "// Generated route cases"
+    let marker = "// Generated dispatch cases"
     if !runtime.contains(marker) { std.sys.Stdio.eprintln("incompatible profile runtime source"); return 2 }
     std.sys.write_text(dir.join("profile.blood")?, runtime.replace(marker, cases))?
     std.sys.write_text(dir.join("main.blood")?, main)?

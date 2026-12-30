@@ -13,6 +13,16 @@ priv fn ruby_message(mut p: RubyCursor) -> str fails { CompileError } {
     name
 }
 
+priv fn ruby_forward_block(mut args: Vec<Value>, block: Value, at: Token) fails { CompileError } {
+    if block is .Lambda(id) { args.push(.Block(id)) }
+    else if block != .Nil { fail diagnostic(at, "expected a Proc for block forwarding") }
+}
+
+priv fn ruby_splat(vm: RubyVm, mut args: Vec<Value>, value: Value) {
+    if value is .List(i) { args.append_copy(vm.arrays[i]) }
+    else if value != .Nil { args.push(value) }
+}
+
 priv fn ruby_values(mut vm: RubyVm, mut p: RubyCursor, scope: RubyScope, close: Kind) -> Vec<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let args: Vec<Value> = []
     if ruby_peek(p).kind != close {
@@ -20,13 +30,11 @@ priv fn ruby_values(mut vm: RubyVm, mut p: RubyCursor, scope: RubyScope, close: 
             if close != .RightBracket && ruby_take(mut p, .Amp) {
                 let at = ruby_peek(p)
                 let block = ruby_expr(mut vm, mut p, scope, 1)?
-                if block is .Lambda(id) { args.push(.Block(id)) }
-                else if block != .Nil { fail diagnostic(at, "expected a Proc for block forwarding") }
+                ruby_forward_block(mut args, block, at)?
                 break
             } else if ruby_take(mut p, .Op(.Star)) {
                 let value = ruby_expr(mut vm, mut p, scope, 1)?
-                if value is .List(i) { args.append_copy(vm.arrays[i]) }
-                else if value != .Nil { args.push(value) }
+                ruby_splat(vm, mut args, value)
             } else if ruby_peek(p).kind == .Name && p.tokens[p.pos + 1].kind == .Colon && ruby_peek(p).end == p.tokens[p.pos + 1].start {
                 let label = ruby_peek(p)
                 let name = ruby_word(p, label)

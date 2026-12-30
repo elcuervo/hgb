@@ -26,6 +26,7 @@ def execute(dir, command, timed: false, workers: nil)
       counts[Regexp.last_match(1).to_i] += Regexp.last_match(2).to_i
       ''
     end
+    sample[:native_versions] = counts
     sample[:native_calls] = workers.transform_values { |worker| counts[worker[:version]] }
     return [result, nil] unless sample[:native_calls] == workers.transform_values { |worker| worker[:calls] }
   end

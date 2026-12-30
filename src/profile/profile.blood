@@ -42,19 +42,43 @@ priv struct Recorder {
     data: RubyProfile = RubyProfile { format: "hgb-profile-v1" }
 }
 
+priv fn profile_kind(arg: Value) -> str {
+    match arg {
+        .Int(_) => "Integer", .Bool(_) => "bool", .Nil => "nil", .Text(_) => "String",
+        .List(_) => "Array", .Set(_) => "Set", .Path(_) => "Pathname", .Version(_) => "Version",
+        .Symbol(_) => "Symbol", .Keyword(_) => "Keyword", .Space(_) => "Module",
+        .Object(_) => "Object", .Missing(_) => "LoadError", .Lambda(_) | .Block(_) => "Proc",
+        .Regex(_) => "Regexp", .Bound(_) => "Method",
+    }
+}
+
 priv fn profile_shape(args: Vec<Value>) -> str {
     let shape = ""
     for arg in args {
         if !shape.is_empty() { shape.push(",") }
-        shape.push(match arg {
-            .Int(_) => "Integer", .Bool(_) => "bool", .Nil => "nil", .Text(_) => "String",
-            .List(_) => "Array", .Set(_) => "Set", .Path(_) => "Pathname", .Version(_) => "Version",
-            .Symbol(_) => "Symbol", .Keyword(_) => "Keyword", .Space(_) => "Module",
-            .Object(_) => "Object", .Missing(_) => "LoadError", .Lambda(_) | .Block(_) => "Proc",
-            .Regex(_) => "Regexp", .Bound(_) => "Method",
-        })
+        shape.push(profile_kind(arg))
     }
     shape
+}
+
+// Compare the stored shape without allocating a string per send. A trailing
+// block is not a positional Proc, even though profiles spell both "Proc".
+priv fn profile_matches(shape: str, arity: u64, block: bool, args: Vec<Value>) -> bool {
+    if args.len() != arity && !(block && args.len() == arity + 1 && args[arity] is .Block(_)) { return false }
+    let pos: u64 = 0
+    for i in 0..arity {
+        if args[i] is .Block(_) | .Keyword(_) { return false }
+        if i > 0 {
+            if pos == shape.len() || shape.byte(pos) != ',' { return false }
+            pos += 1
+        }
+        let kind = profile_kind(args[i])
+        let end = pos + kind.len()
+        if end > shape.len() || shape[pos..end] != kind { return false }
+        pos = end
+    }
+    if args.len() == arity { pos == shape.len() }
+    else { shape[pos..] == (if arity == 0 { "Proc" } else { ",Proc" }) }
 }
 
 priv fn profile_observe(mut vm: RubyVm, method: u64, message: str, receiver: Value, args: Vec<Value>) -> u64 {
@@ -97,13 +121,7 @@ priv enum NativeResult {
 @derive(Copy)
 priv enum NativeWorker {
     Pure(fn(Vec<Value>, Vec<str>, mut NativeResult) -> ()),
-    Route(u64, bool),
-}
-
-priv fn profile_accessor(name: str) -> bool { name is "[]" | "convert_key" }
-
-priv fn profile_shared(owner: u64, name: str) -> bool {
-    owner == 0 || name == "<block>" || profile_accessor(name)
+    Dispatch(u64),
 }
 
 priv struct NativeTarget {
@@ -120,6 +138,7 @@ priv struct NativeTarget {
     depth: u64
     arity: u64
     worker: NativeWorker
+    shape: str = ""
     calls: u64 = 0
 }
 
@@ -127,7 +146,7 @@ priv struct NativeTarget {
 // never evidence that a slot in a new VM contains the same program.
 priv fn profile_bind(mut vm: RubyVm, method: u64) {
     let body = vm.bodies[method]
-    if !body.defaults.is_empty() || !body.named.is_empty() || !body.rest.is_empty() || !body.block.is_empty() { return }
+    if !body.defaults.is_empty() || !body.named.is_empty() || !body.rest.is_empty() { return }
     let file = vm.files[body.file]
     let matches: Vec<u64> = []
     for i in 0..vm.targets.len() {
@@ -147,32 +166,30 @@ priv fn profile_enter(mut vm: RubyVm, method: u64, message: str, receiver: Value
     for j in 0..vm.bodies[method].targets.len() {
         let i = vm.bodies[method].targets[j]
         let target = vm.targets[i]
-        if target.message != message || target.arity != args.len() || vm.stack.len() + target.depth >= 128 { continue }
-        // Shared workers read fields and send messages on the live receiver.
-        if target.receiver != receiver && !(profile_shared(target.owner, target.name) && target.receiver is .Object(_) && receiver is .Object(_)) { continue }
+        if target.message != message || vm.stack.len() + target.depth >= 128 { continue }
+        // Dispatch workers use only live fields and sends, never a captured object.
+        let shared = target.owner == 0 || target.worker is .Dispatch(_)
+        if target.receiver != receiver && !(shared && target.receiver is .Object(_) && receiver is .Object(_)) { continue }
         let klass = match receiver { .Object(id) => vm.objects[id].klass, .Space(id) => id, _ => continue }
         if klass != target.klass || vm.spaces[klass].name != target.class_name { continue }
-        if target.worker is .Route(index, symbols) {
-            let matches = for arg in args {
-                if symbols { if !(arg is .Symbol(_)) { break false } }
-                else if !(arg is .Object(_)) { break false }
-            } else { true }
-            if !matches { continue }
+        if target.worker is .Dispatch(index) {
+            if !profile_matches(target.shape, target.arity, !vm.bodies[method].block.is_empty(), args) { continue }
             let caller = RubyFrame { file: vm.file, line: vm.line }
             vm.stack.push(caller)
             vm.file = vm.bodies[method].file
             if vm.features.trace { std.sys.Stdio.eprintln("native $message version=$method") }
-            // Count entry, including a Sinatra halt that exits through catch.
+            // A throw can leave the worker through the caller's catch.
             vm.targets[i].calls += 1
             let value: Value = match index {
-                // Generated route cases
-                _ => fail CompileError { line: vm.line, column: 1, message: "unbound native route" },
+                // Generated dispatch cases
+                _ => fail CompileError { line: vm.line, column: 1, message: "unbound native worker" },
             }
             let _ = vm.stack.try_pop()
             vm.file = caller.file
             vm.line = caller.line
             return .Some(value)
         }
+        if target.arity != args.len() { continue }
         let .Pure(run) = target.worker else { continue }
         let result: NativeResult = .ShapeMiss
         run(args, vm.strings, mut result)
