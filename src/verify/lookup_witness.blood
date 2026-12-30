@@ -37,6 +37,41 @@ priv fn lookup_immediate(m: BugMethod, source: u64, send: u64) -> bool {
     false
 }
 
+// Between a saved instance field and its first use allow only independent
+// option parsing, not another read, repair, early exit or arbitrary callback.
+priv fn lookup_saved_field(m: BugMethod, source: u64, send: u64) -> bool {
+    let use = m.nodes[send]
+    if use.kind != "call" || use.args.len() != 1 || m.nodes[use.args[0]].kind != "ivar" { return false }
+    let seq = m.nodes[m.root]
+    if seq.kind != "seq" { return false }
+    let store = 0u64
+    for id in seq.args {
+        let n = m.nodes[id]
+        if store == 0 {
+            if n.kind == "iset" && n.name == m.nodes[use.args[0]].name && n.args[0] == source { store = id }
+            continue
+        }
+        if id >= send {
+            let expr = if n.kind == "set" { n.args[0] } else { id }
+            return lookup_receiver(m, expr, send)
+        }
+        if n.kind != "set" { return false }
+        for i in (store + 1)..id {
+            let part = m.nodes[i]
+            if part.kind is "read" | "str" | "sym" | "int" | "const" | "true" | "false" | "if" | "seq" { continue }
+            if part.kind != "call" { return false }
+            if part.name == "params" && part.args.len() == 1 && part.args[0] == 0 { continue }
+            if part.name == "fetch" && part.args.len() == 3 && m.nodes[part.args[0]].name == "params" { continue }
+            if part.name == "to_i" && part.args.len() == 1 && m.nodes[part.args[0]].name == "fetch" { continue }
+            if part.name == "==" && part.args.len() == 2 && m.nodes[part.args[0]].kind == "read" { continue }
+            if part.args.len() == 1 && m.nodes[part.args[0]].kind == "const" && site_field(part.name) { continue }
+            return false
+        }
+        store = id
+    }
+    false
+}
+
 // An empty Enumerable runs no predicate, so its match list is empty too.
 // Reject class-level search DSLs, literal nonempty receivers, custom
 // defaults and calls that could have a count argument.
@@ -57,14 +92,17 @@ priv fn lookup_empty(m: BugMethod, id: u64, receiver: u64, mut f: BugFinding) ->
         contract = "Active Record: no matching rows"
     } else {
         if r.kind == "call" {
-            if r.args.len() != 1 || r.name.ends_with("!") || r.name == "itself" { return .None }
             let base = m.nodes[r.args[0]]
+            let queue = r.name == "new" && base.kind == "const" && (base.name is "Sidekiq::Queue" | "::Sidekiq::Queue") &&
+                r.args.len() == 2 && col_block(m, receiver) == 0 && (n.name is "find" | "detect")
+            if !queue && (r.args.len() != 1 || r.name.ends_with("!") || r.name == "itself") { return .None }
+            if queue { contract = "Sidekiq::Queue with no jobs; " }
             if !(base.kind is "none" | "read" | "call" | "ivar" | "const" | "self") { return .None }
         } else if r.kind != "array" || !r.args.is_empty() { return .None }
         if n.name is "find" | "detect" {
             let block = col_block(m, id)
             if n.args.len() != 2 || block == 0 || m.nodes[block].name.is_empty() { return .None }
-            contract = "empty Enumerable: predicate never runs"
+            contract.push("empty Enumerable: predicate never runs")
         } else if (n.name is "first" | "last") && n.args.len() == 1 {
             contract = "empty Array"
         } else { return .None }
@@ -222,7 +260,9 @@ priv fn lookup_summary(methods: Vec<BugMethod>, g: SummaryGraph, caller: BugMeth
     cached: u64, mut f: BugFinding) {
     let via = source.via
     let getter = methods[source.owner]
-    if cached == 0 && lookup_parameter(caller, send, source, getter, mut f) { return }
+    if cached == 0 && (lookup_parameter(caller, send, source, getter, mut f) ||
+        split_summary(caller, send, source, getter, mut f) ||
+        lookup_missing_input(caller, send, source, getter, g, mut f)) { return }
     if !lookup_immediate(caller, via, send) { return }
     let body = summary_single(getter, getter.root)
     if cached != 0 {

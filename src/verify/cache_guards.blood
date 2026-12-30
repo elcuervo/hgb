@@ -1,0 +1,67 @@
+namespace hgb
+
+// A truthy result of a || b implies at least one truthy arm. Every arm
+// must have sent its predicate through the same safe receiver.
+priv fn cache_requires_hit(m: BugMethod, targets: Vec<u64>, id: u64, getter: u64) -> bool {
+    let n = m.nodes[id]
+    if n.kind == "or" {
+        return cache_requires_hit(m, targets, n.args[0], getter) && cache_requires_hit(m, targets, n.args[1], getter)
+    }
+    if n.kind != "safe" || n.args.len() != 1 || !n.name.ends_with("?") || targets[n.args[0]] != getter { return false }
+    let read = m.nodes[n.args[0]]
+    read.kind == "call" && read.args.len() == 1 && read.args[0] == 0
+}
+
+// A nil? test alone isn't enough for ||= (false is retried). Restrict
+// this longer-lived fact to a successful URI parse or a rescued nil.
+priv fn cache_parse_guard(m: BugMethod, via: u64, getter: BugMethod, cached: u64) -> u64 {
+    let root = getter.nodes[summary_single(getter, getter.root)]
+    if root.kind != "begin" || root.args[2] != 0 || root.args[3] != 0 || summary_single(getter, root.args[0]) != cached { return 0 }
+    let handler = getter.nodes[root.args[1]]
+    if handler.kind != "rescue" || handler.args[1] != 0 || getter.nodes[summary_single(getter, handler.args[0])].kind != "nil" { return 0 }
+    let rhs = getter.nodes[bug_arg(getter, bug_arg(getter, cached, 1), 0)]
+    if rhs.kind != "call" || rhs.name != "parse" || rhs.args.len() != 2 || getter.nodes[rhs.args[0]].kind != "const" ||
+        getter.nodes[rhs.args[0]].name != "URI" { return 0 }
+    for node in getter.nodes { if node.kind is "unknown" | "return" | "block" { return 0 } }
+    let body = m.nodes[m.root]
+    if body.kind != "seq" || body.args.len() < 2 || body.args[0] >= via { return 0 }
+    let branch = m.nodes[body.args[0]]
+    if branch.kind != "if" || branch.args[2] != 0 || m.nodes[summary_single(m, branch.args[1])].kind != "return" { return 0 }
+    let check = m.nodes[branch.args[0]]
+    if check.kind != "call" || check.name != "nil?" || check.args.len() != 1 || !resource_same(m, check.args[0], via) { return 0 }
+    for i in (body.args[0] + 1)..via {
+        let n = m.nodes[i]
+        if n.kind is "iset" | "unknown" | "block" | "begin" | "lambda" | "safe" { return 0 }
+        if n.kind != "call" || resource_same(m, i, via) { continue }
+        if n.args.len() == 1 && resource_same(m, n.args[0], via) && (n.name is "scheme" | "path" | "userinfo" | "fragment" | "hostname") { continue }
+        if !(n.name is "errors" | "add" | "include?" | "!" | "!=" | "==" | "blank?" | "present?") { return 0 }
+    }
+    check.args[0]
+}
+
+priv fn cache_extended_guard(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, via: u64, target: u64, cached: u64) -> u64 {
+    let m = methods[owner]
+    let getter = methods[target]
+    if m.nodes[via].args.len() != 1 || bug_arg(m, via, 0) != 0 { return 0 }
+    if summary_single(getter, getter.root) != cached { return cache_parse_guard(m, via, getter, cached) }
+    let query = getter.nodes[bug_arg(getter, bug_arg(getter, cached, 1), 0)]
+    if query.kind != "call" || query.name != "find_by" || query.args.len() != 2 { return 0 }
+    let body = m.root
+    if m.nodes[body].kind == "begin" { body = bug_arg(m, body, 0) }
+    let first = if m.nodes[body].kind == "seq" { bug_arg(m, body, 0) } else { body }
+    let branch = m.nodes[first]
+    if branch.kind != "if" || via <= branch.args[0] || via > branch.args[1] { return 0 }
+    let check = branch.args[0]
+    let predicate = g.targets[owner][check]
+    if predicate == methods.len() || m.nodes[check].kind != "call" || m.nodes[check].args.len() != 1 || bug_arg(m, check, 0) != 0 { return 0 }
+    let helper = methods[predicate]
+    if !helper.params.is_empty() || !cache_requires_hit(helper, g.targets[predicate], summary_single(helper, helper.root), target) { return 0 }
+    // The read must precede effects inside the selected branch.
+    for node in getter.nodes { if node.kind is "return" | "block" | "unknown" | "begin" { return 0 } }
+    for i in (check + 1)..via {
+        let n = m.nodes[i]
+        if n.kind == "call" && n.name == "context" && n.args.len() == 1 && n.args[0] == 0 { continue }
+        if !(n.kind is "read" | "set" | "self" | "ivar") { return 0 }
+    }
+    check
+}

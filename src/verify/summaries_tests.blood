@@ -16,10 +16,10 @@ test "recursive summaries need a concrete exit before a caller inherits a miss" 
         ] }
     ]
     let out: Vec<BugFinding> = []
-    bug_summaries(methods, mut out)
+    bug_summaries(methods, [], mut out)
     assert out.is_empty()
     methods[2].root = 4
-    bug_summaries(methods, mut out)
+    bug_summaries(methods, [], mut out)
     assert out.len() == 1 && out[0].kind == "nil-return" && out[0].line == 3
     assert out[0].trace[1].contains("calls next_step") && out[0].trace[2].contains("steps.rb:L7")
 }

@@ -1,0 +1,40 @@
+namespace hgb
+
+test "separator-only reader input reaches the send, not arbitrary methods or overrides" {
+    let r = bp_analyze_example("class Entry\n attr_accessor :path\n attr_reader :label\n def label = 'fixed'\n def declared\n  field = path.split('/').last\n  return if !field.match?(PATTERN)\n end\n def unknown = external.split('/').last.strip\n def overridden = label.split('/').last.strip\n def repaired\n  field = path.split('/').last\n  field ||= 'fixed'\n  field.strip\n end\nend")
+    let found = 0u64
+    for f in r.findings {
+        if f.kind != "empty-split" { continue }
+        if f.method == "declared" {
+            assert f.verdict == "COUNTEREXAMPLE" && f.line == 7 && f.evidence.contains("reader")
+        } else { assert (f.method is "unknown" | "overridden") && f.verdict == "REVIEW" }
+        found += 1
+    }
+    assert found == 3
+}
+
+test "split return witness checks both index alternatives and caller continuation" {
+    let r = bp_analyze_example("class Labels\n def pick(text)\n  parts = text.split('.')\n  KEYS.include?(parts.first) ? parts[1] : parts.first\n end\n def other(text)\n  parts = text.split('.')\n  KEYS.include?(parts.first) ? 'fixed' : parts.first\n end\n def format(text)\n  part = pick(text)\n  data = { 'key' => VALUE }\n  \"#{part.downcase} #{data}\"\n end\n def different(text) = other(text).downcase\n def intervening(text)\n  part = pick(text)\n  notify\n  part.downcase\n end\nend")
+    let found = 0u64
+    for f in r.findings {
+        if f.kind != "nil-return" { continue }
+        if f.method == "format" {
+            assert f.verdict == "COUNTEREXAMPLE" && f.trace[2].contains("both branches")
+        } else { assert f.verdict == "REVIEW" }
+        found += 1
+    }
+    assert found == 3
+}
+
+test "nonempty capture witness needs a static single character class without captures" {
+    let r = bp_analyze_example("class Upload\n def base(text) = text.split(/[,:]/).last\n def keep(text) = text.split(/([,:])/).last\n def save(line)\n  if line\n   value = line[/(.+)/, 1]\n   file = base(value)\n  else\n   file = 'none'\n  end\n  file = file + '-' unless file.end_with?('-')\n end\n def captured(text) = keep(text).downcase\nend")
+    let found = 0u64
+    for f in r.findings {
+        if f.kind != "nil-return" { continue }
+        if f.method == "save" {
+            assert f.verdict == "COUNTEREXAMPLE" && f.evidence.contains("first regexp capture")
+        } else { assert f.verdict == "REVIEW" }
+        found += 1
+    }
+    assert found == 2
+}

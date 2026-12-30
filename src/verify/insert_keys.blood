@@ -1,0 +1,116 @@
+namespace hgb
+
+// fixed: equal for both lookups; ids: non-null when the referenced records
+// are persisted; assigned: supplied only for insertion, not part of lookup.
+priv struct SchemaTuple { fixed: Vec<str> = [], ids: Vec<str> = [], assigned: Vec<str> = [] }
+
+priv fn schema_column(data: BugInput, model: str, name: str) -> str {
+    if schema_resolve(data.belongs_to, "$model#$name") is .Some(i) {
+        if i == data.belongs_to.len() { return "" }
+        return data.belongs_to[i].target.clone()
+    }
+    name.clone()
+}
+
+priv fn schema_attributes(m: BugMethod, hash: u64, table: BugTable, model: str, data: BugInput, lookup: bool, mut tuple: SchemaTuple) -> bool {
+    if m.nodes[hash].kind != "hash" { return false }
+    for pair in m.nodes[hash].args {
+        let key = m.nodes[bug_arg(m, pair, 0)]
+        if m.nodes[pair].kind != "pair" || key.kind != "sym" || key.name == "id" { return false }
+        let col = schema_column(data, model, key.name)
+        if !table.columns.contains(col) || tuple.fixed.contains(col) || tuple.assigned.contains(col) { return false }
+        let value = m.nodes[bug_arg(m, pair, 1)]
+        if value.kind is "unknown" | "nil" | "splat" { return false }
+        if lookup {
+            if col != key.name || (col.ends_with("_id") && value.kind == "call" && value.name == "id" && value.args.len() == 1) {
+                tuple.ids.push(col.clone())
+            }
+            tuple.fixed.push(move col)
+        } else { tuple.assigned.push(move col) }
+    }
+    true
+}
+
+priv fn schema_assignment(data: BugInput, model: str, name: str, mut tuple: SchemaTuple) -> bool {
+    let col = schema_column(data, model, name)
+    if !site_field(col) || col == "id" || tuple.fixed.contains(col) { return false }
+    tuple.assigned.push(move col)
+    true
+}
+
+// An initialization block or a later save must not replace the lookup
+// attributes. Account for writes before deciding whether an index applies.
+priv fn schema_preserved(m: BugMethod, points: Vec<ResourceScope>, read: u64, write: u64, model: str, data: BugInput, mut tuple: SchemaTuple) -> bool {
+    let block = resource_block(m, read)
+    if block == 0 && read == write { return true }
+    let param = m.nodes[block].name
+    if block != 0 && !site_field(param) { return false }
+    for i in (bug_arg(m, read, 1) + 1)..write {
+        let n = m.nodes[i]
+        if n.kind == "unknown" || n.kind == "safe" { return false }
+        if n.kind != "call" || i == read { continue }
+        let recv = m.nodes[n.args[0]]
+        let row = if i < read { recv.kind == "read" && recv.name == param } else { resource_value(m, points, n.args[0]) == read }
+        if !row { continue }
+        if n.name == "assign_attributes" && n.args.len() == 2 {
+            let attrs = m.nodes[n.args[1]]
+            if attrs.kind == "hash" {
+                for pair in attrs.args {
+                    let key = m.nodes[bug_arg(m, pair, 0)]
+                    if m.nodes[pair].kind != "pair" || key.kind != "sym" || !schema_assignment(data, model, key.name, mut tuple) { return false }
+                }
+            } else if attrs.kind == "call" && attrs.name == "slice" {
+                for j in 1..attrs.args.len() {
+                    let key = m.nodes[attrs.args[j]]
+                    if key.kind != "sym" || !schema_assignment(data, model, key.name, mut tuple) { return false }
+                }
+            } else { return false }
+        } else if n.name.ends_with("=") && n.args.len() == 2 {
+            let field = n.name[0..n.name.len() - 1].clone()
+            if !schema_assignment(data, model, field, mut tuple) { return false }
+        } else if n.args.len() != 1 || !site_field(n.name) || (n.name is "save" | "reload" | "delete" | "destroy") { return false }
+    }
+    true
+}
+
+// Check the same pair of symbolic rows against *all* unique constraints.
+// A single covered key excludes the pair. To exhibit two commits each
+// other key must have a concrete, independently variable component.
+priv fn schema_keys(table: BugTable, tuple: SchemaTuple, model: str, read: u64, mut f: BugFinding) -> bool {
+    let free: Vec<str> = []
+    let possible = true
+    for key in table.keys {
+        let covered = for col in key.columns {
+            if !tuple.fixed.contains(col) || (!table.required.contains(col) && !tuple.ids.contains(col)) { break false }
+        } else { true }
+        if covered && !tuple.fixed.contains(key.null_field) && !tuple.assigned.contains(key.null_field) {
+            f.verdict = "PROVED"
+            f.detail = "A unique index on ${table.name} excludes two committed inserts with this scoped key. The second insert can still fail."
+            f.trace.clear()
+            f.trace.push("L$read: same lookup on $model fixes ${std.json.encode(tuple.fixed)}")
+            if !key.null_field.is_empty() { f.trace.push("Both new rows leave ${key.null_field} at its NULL default, so the partial index applies") }
+            if key.expression { f.trace.push("Equal non-null input columns give identical deterministic index expressions") }
+            f.trace.push("db/schema.rb:${key.line}: unique key on ${std.json.encode(key.columns)} rejects a second matching row at L${f.line}")
+            f.evidence = "Assumes the stated Rails mapping, persisted records with non-null IDs, and no changes to key or predicate columns before commit."
+            return true
+        }
+        let distinct = for col in key.columns {
+            if col == "id" && !key.expression { break true }
+            if !key.expression && table.strings.contains(col) && !tuple.fixed.contains(col) && !tuple.assigned.contains(col) {
+                if !free.contains(col) { free.push(col.clone()) }
+                break true
+            }
+        } else { false }
+        if !distinct { possible = false }
+    }
+    if !possible { return false }
+    if !table.keys.is_empty() {
+        f.detail = "The modeled unique keys on ${table.name} allow two commits with the same lookup values under READ COMMITTED."
+        f.trace.push("db/schema.rb:${table.line} ${table.name}: distinct generated IDs and independent string values '1' and '2' for ${std.json.encode(free)} satisfy all unique keys")
+    }
+    f.inputs = [1, 2]
+    f.verdict = "COUNTEREXAMPLE"
+    f.evidence = "Inputs are distinct generated IDs for $model. The two commits satisfy the primary key but duplicate the lookup tuple. Assumes the stated Rails mapping, identical valid attributes, successful inserts under READ COMMITTED and no extra constraints, callbacks or serialization."
+    if !free.is_empty() { f.evidence = "Inputs distinguish both generated IDs and independently populated ${std.json.encode(free)}. Assumes those strings can differ as shown, identical valid lookup values, the stated table mapping, successful READ COMMITTED inserts and no other constraints or serialization." }
+    true
+}

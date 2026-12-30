@@ -49,7 +49,7 @@ priv fn schema_flag(p: BugSyntax, start: u64, end: u64, flag: str, value: str) -
 
 // A missing usable unique index is not evidence that duplicates can
 // commit. Admit only literal dumps with an ordinary generated id, known
-// columns and plain, non-unique secondary indexes.
+// columns and accounted-for secondary indexes.
 priv fn schema_plain_options(p: BugSyntax, start: u64, end: u64, table: bool) -> bool {
     let i = start
     while i < end {
@@ -71,6 +71,78 @@ priv fn schema_plain_options(p: BugSyntax, start: u64, end: u64, table: bool) ->
     true
 }
 
+@derive(std.Json)
+priv struct SchemaKey { columns: Vec<str>, line: u64, null_field: str = "", expression: bool = false }
+
+// Equal non-null source tuples give equal results for these deterministic
+// expressions. No converse (injectivity) is needed or assumed.
+priv fn schema_expression(text: str, fields: Vec<str>, mut columns: Vec<str>) -> bool {
+    for part in std.text.split(text, ",") {
+        let term = part.trim()
+        let start = 0u64
+        let end = term.len()
+        for op in ["md5(", "lower(", "upper("] {
+            if term.starts_with(op) && term.ends_with(")") && end > op.len() + 1 {
+                start = op.len()
+                end -= 1
+                if term[start..end].starts_with("(") && term[start..end].ends_with(")::text") && end > start + 8 {
+                    start += 1
+                    end -= 7
+                }
+                break
+            }
+        }
+        if !fields.contains(term[start..end]) { return false }
+        columns.push(term[start..end].clone())
+    }
+    !columns.is_empty()
+}
+
+priv fn schema_index(p: BugSyntax, source: str, first: u64, end: u64, fields: Vec<str>, nullable: Vec<str>, mut keys: Vec<SchemaKey>) -> bool {
+    let i = bp_next(p, first)
+    let unique = false
+    let predicate = ""
+    while i < end {
+        if i + 3 >= end || p.words[i] != "," || p.words[i + 2] != ":" { return false }
+        let key = p.words[i + 1]
+        i += 3
+        let t = p.tokens[i]
+        if key == "unique" && !unique && p.words[i] == "true" { unique = true }
+        else if key == "name" && t.kind == .String {}
+        else if key == "where" && predicate.is_empty() && t.kind == .String && t.end > t.start + 2 {
+            predicate = source[t.start + 1..t.end - 1].clone()
+        } else if key == "order" && p.words[i] == "{" && p.close[i] == i + 5 && bp_name(p, i + 1) &&
+            p.words[i + 2] == ":" && p.words[i + 3] == ":" && (p.words[i + 4] is "asc" | "desc") {}
+        else { return false }
+        i = bp_next(p, i)
+    }
+    let t = p.tokens[first]
+    let index = SchemaKey { columns: [], line: t.line }
+    if p.words[first] == "[" {
+        let j = first + 1
+        while j < p.close[first] {
+            let stop = j
+            while stop < p.close[first] && p.words[stop] != "," { stop = bp_next(p, stop) }
+            let col = schema_identifier(p, source, j, stop)
+            if col != "id" && !fields.contains(col) { return false }
+            if unique { index.columns.push(move col) }
+            j = stop + 1
+        }
+    } else if t.kind == .String && t.end > t.start + 2 {
+        if !schema_expression(source[t.start + 1..t.end - 1], fields, mut index.columns) { return false }
+        index.expression = true
+    } else { return false }
+    if !unique { return true }
+    if index.columns.is_empty() { return false }
+    if !predicate.is_empty() {
+        if !predicate.starts_with("(") || !predicate.ends_with(" IS NULL)") || predicate.len() <= 10 { return false }
+        index.null_field = predicate[1..predicate.len() - 9].clone()
+        if !nullable.contains(index.null_field) { return false }
+    }
+    keys.push(move index)
+    true
+}
+
 priv fn schema_table(p: BugSyntax, source: str, start: u64, stop: u64, mut data: BugInput) {
     let block = start + 1
     while block < stop && p.words[block] != "do" { block = bp_next(p, block) }
@@ -83,12 +155,16 @@ priv fn schema_table(p: BugSyntax, source: str, start: u64, stop: u64, mut data:
     let required: Vec<str> = []
     let plain = schema_plain_options(p, arg, block, true)
     let fields: Vec<str> = []
+    let strings: Vec<str> = []
+    let nullable: Vec<str> = []
+    let keys: Vec<SchemaKey> = []
     let i = bp_start(p, block + 4, stop - 1)
     while i < stop - 1 {
         let end = bp_line_end(p, i, stop - 1)
         if i + 3 < end && p.words[i] == param && p.words[i + 1] == "." {
             let name = p.words[i + 2]
             let first = i + 3
+            if name == "index" { plain = plain && schema_index(p, source, first, end, fields, nullable, mut keys) }
             if name == "index" && p.words[first] == "[" && schema_flag(p, bp_next(p, first), end, "unique", "true") {
                 let columns: Vec<str> = []
                 let j = first + 1
@@ -103,29 +179,34 @@ priv fn schema_table(p: BugSyntax, source: str, start: u64, stop: u64, mut data:
                 if !columns.is_empty() {
                     data.indexes.push(BugIndex { table: table.clone(), model: schema_model(table), columns: move columns, line: p.tokens[i].line })
                 }
-                plain = false
-            } else if name == "index" && p.words[first] == "[" {
-                plain = plain && schema_plain_options(p, bp_next(p, first), end, false)
-                let j = first + 1
-                while plain && j < p.close[first] {
-                    if p.tokens[j].kind != .String || (j + 1 < p.close[first] && p.words[j + 1] != ",") { plain = false }
-                    j += 2
-                }
-            } else if name is "string" | "integer" | "bigint" | "uuid" | "text" | "date" | "datetime" | "boolean" | "decimal" | "binary" | "jsonb" {
+            } else if name is "string" | "integer" | "bigint" | "uuid" | "text" | "date" | "datetime" | "boolean" | "decimal" | "binary" | "jsonb" | "float" {
                 let comma = first
                 while comma < end && p.words[comma] != "," { comma = bp_next(p, comma) }
                 let field = schema_identifier(p, source, first, comma)
                 plain = plain && !field.is_empty() && field != "id" && schema_plain_options(p, comma, end, false)
-                if plain { fields.push(field.clone()) }
+                if plain {
+                    fields.push(field.clone())
+                    if (name == "string" || name == "text") && (comma == end ||
+                        (comma + 4 == end && p.words[comma + 1] == "null" && p.words[comma + 3] == "false")) { strings.push(field.clone()) }
+                    let unset = true
+                    let option = comma
+                    while option < end {
+                        let flag = p.words[option + 1]
+                        if flag == "default" || (flag == "null" && p.words[option + 3] != "true") { unset = false; break }
+                        option = bp_next(p, option + 3)
+                    }
+                    if unset { nullable.push(field.clone()) }
+                }
                 if name != "jsonb" && !field.is_empty() && schema_flag(p, comma, end, "null", "false") {
                     required.push(move field)
                 }
-            } else { plain = false }
+            } else if name != "index" { plain = false }
         } else { plain = false }
         i = bp_start(p, end + 1, stop - 1)
     }
     if plain && !fields.is_empty() {
-        data.plain_tables.push(BugTable { name: table.clone(), model: schema_model(table), columns: move fields, line: p.tokens[start].line })
+        data.plain_tables.push(BugTable { name: table.clone(), model: schema_model(table), columns: move fields, line: p.tokens[start].line,
+            required: move required, strings: move strings, keys: move keys })
     }
 }
 

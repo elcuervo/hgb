@@ -154,6 +154,7 @@ priv fn bp_signature(p: BugSyntax, first: u64, end: u64, params: Vec<str>) -> Bu
         if at + 2 == end {
             if p.words[at + 1] is "nil" | "true" | "false" { signature.fallback = p.words[at + 1].clone() }
             else if bp_default_number(p, at + 1) is .Some(n) { signature.fallback = "$n" }
+            else if p.tokens[at + 1].kind == .Instance { signature.default_field = p.words[at + 1].clone() }
         } else if at + 3 == end && p.words[at + 1] == ":" && bp_name(p, at + 2) {
             signature.fallback = ":${p.words[at + 2]}"
         }
@@ -349,6 +350,7 @@ priv fn bp_declarations(p: BugSyntax, file: str, scope: str, singleton: bool, fi
     let body: Vec<u64> = []
     let start = data.methods.len()
     let interactor = 0u64
+    let readers = Map.new<str, bool>()
     while i < end {
         if bp_separator(p, i) { i += 1; continue }
         if p.words[i] == "def" && p.close[i] > i {
@@ -392,7 +394,34 @@ priv fn bp_declarations(p: BugSyntax, file: str, scope: str, singleton: bool, fi
                 body.push(bp_expr(p, mut main, i, stop, 0))
             }
         } else {
+            if singleton && p.words[i] == "include" && i + 1 < stop && !scope.contains("<") {
+                let name = ""
+                for j in (i + 1)..stop {
+                    if (j - i) % 2 == 1 {
+                        if !bp_name(p, j) || !std.text.is_ascii_upper(p.words[j].byte(0)) { name = ""; break }
+                    } else if p.words[j] != "::" { name = ""; break }
+                    name.push(p.words[j])
+                }
+                if !name.is_empty() {
+                    data.singleton_mixins.push(BugMapping { name: scope.clone(), target: move name, file: file.clone(), line: p.tokens[i].line })
+                }
+            }
             if !singleton && !scope.contains("<") {
+                if p.words[i] is "attr_reader" | "attr_accessor" {
+                    let at = i + 1
+                    while at + 1 < stop && p.words[at] == ":" && p.tokens[at].end == p.tokens[at + 1].start && bp_name(p, at + 1) {
+                        at += 2
+                        if at == stop || p.words[at] != "," { break }
+                        at += 1
+                    }
+                    if at == stop {
+                        let j = i + 2
+                        while j < stop {
+                            readers.insert(p.words[j].clone(), true)
+                            j += 3
+                        }
+                    }
+                }
                 if p.words[i] == "include" && ((stop == i + 2 && p.words[i + 1] == "Interactor") ||
                     (stop == i + 3 && p.words[i + 1] == "::" && p.words[i + 2] == "Interactor")) {
                     interactor = p.tokens[i].line
@@ -402,6 +431,21 @@ priv fn bp_declarations(p: BugSyntax, file: str, scope: str, singleton: bool, fi
             bp_handlers(p, file, scope, i, stop, depth, mut data)
         }
         i = stop + 1
+    }
+    if !readers.is_empty() {
+        for j in start..data.methods.len() {
+            let m = data.methods[j]
+            if m.scope == scope && readers.contains(m.method) { readers.insert(m.method.clone(), false) }
+        }
+        for j in start..data.methods.len() {
+            if data.methods[j].scope != scope || data.methods[j].method.starts_with("self.") { continue }
+            for id in 1..data.methods[j].nodes.len() {
+                let n = data.methods[j].nodes[id]
+                if n.kind == "call" && n.args.len() == 1 && n.args[0] == 0 && readers.lookup(n.name) == .Some(true) {
+                    data.methods[j].reader_calls.push(id)
+                }
+            }
+        }
     }
     if interactor != 0 {
         for j in start..data.methods.len() {

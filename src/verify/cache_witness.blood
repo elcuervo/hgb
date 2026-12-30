@@ -126,7 +126,7 @@ priv fn cache_witness(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, id: 
     if summary_single(getter, getter.root) != cached { return }
     if target == source.owner {
         lookup_summary(methods, g, caller, id, source, cached, mut f)
-        if f.verdict != "REVIEW" { return }
+        if f.verdict != "REVIEW" || cache_missing_key(caller, id, source.via, g, target, getter, cached, mut f) { return }
     }
     if owner == source.owner || owner == target || !cache_first_use(caller, g.targets[owner], methods.len(), source.via, id) { return }
     let body = bug_arg(getter, bug_arg(getter, cached, 1), 0)

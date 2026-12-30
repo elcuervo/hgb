@@ -1,5 +1,10 @@
 namespace hgb
 
+@derive(std.Json)
+priv struct SchemaAssociation {
+    owner: str, name: str, target: str, foreign: str, polymorphic: bool, file: str, line: u64
+}
+
 // Capture declarations, never string contents from arbitrary calls. An
 // unsupported mapping shadows convention rather than falling back to it.
 priv fn schema_mapping(p: BugSyntax, file: str, scope: str, i: u64, end: u64, mut data: BugInput) {
@@ -9,18 +14,25 @@ priv fn schema_mapping(p: BugSyntax, file: str, scope: str, i: u64, end: u64, mu
         data.table_names.push(BugMapping { name: scope.clone(), target: move target, file: file.clone(), line })
         return
     }
-    if i + 2 >= end || !(p.words[i] is "has_many" | "belongs_to") || p.words[i + 1] != ":" { return }
+    if i + 2 >= end || !(p.words[i] is "has_many" | "belongs_to" | "enum") || p.words[i + 1] != ":" { return }
     let name = p.words[i + 2]
     if !site_field(name) { return }
-    if p.words[i] == "belongs_to" {
-        if end == i + 3 || (end == i + 7 && p.words[i + 3] == "," && p.words[i + 4] == "class_name" &&
-            p.words[i + 5] == ":" && p.tokens[i + 6].kind == .String) {
-            data.belongs_to.push("$scope#$name")
+    let j = i + 3
+    if p.words[i] == "enum" {
+        if j + 1 >= end || p.words[j] != "," || p.words[j + 1] != "{" || bp_next(p, j + 1) != end { return }
+        j = bp_start(p, j + 2, end - 1)
+        while j + 2 < end - 1 && site_field(p.words[j]) && p.words[j + 1] == ":" && p.tokens[j + 2].kind == .Number {
+            data.enum_scopes.push(BugMapping { name: "$scope#${p.words[j]}", target: name.clone(), file: file.clone(), line })
+            j += 3
+            if p.words[j] != "," { break }
+            j = bp_start(p, j + 1, end - 1)
         }
         return
     }
+    let many = p.words[i] == "has_many"
     let target = schema_model(name)
-    let j = i + 3
+    let foreign = ""
+    let polymorphic = false
     let named = false
     while j < end {
         if j + 3 >= end || p.words[j] != "," || p.words[j + 2] != ":" { target = ""; break }
@@ -28,20 +40,35 @@ priv fn schema_mapping(p: BugSyntax, file: str, scope: str, i: u64, end: u64, mu
         j += 3
         if key == "class_name" && !named && p.tokens[j].kind == .String {
             let t = p.tokens[j]
-            target = p.source[t.start + 1..t.end - 1].clone()
-            named = true
-            for part in std.text.split(target, "::") {
-                if part.is_empty() || !std.text.is_ascii_upper(part.byte(0)) { target = ""; break }
-                for k in 1..part.len() {
-                    if !std.text.is_ascii_alpha(part.byte(k)) && !std.text.is_ascii_digit(part.byte(k)) && part.byte(k) != '_' { target = ""; break }
+            if many {
+                target = p.source[t.start + 1..t.end - 1].clone()
+                for part in std.text.split(target, "::") {
+                    if part.is_empty() || !std.text.is_ascii_upper(part.byte(0)) { target = ""; break }
+                    for k in 1..part.len() {
+                        if !std.text.is_ascii_alpha(part.byte(k)) && !std.text.is_ascii_digit(part.byte(k)) && part.byte(k) != '_' { target = ""; break }
+                    }
                 }
             }
+            named = true
             j += 1
-        } else if (key is "dependent" | "foreign_key") && j + 1 < end && p.words[j] == ":" && site_field(p.words[j + 1]) {
+        } else if (key is "dependent" | "foreign_key" | "as") && j + 1 < end && p.words[j] == ":" && site_field(p.words[j + 1]) {
+            if key != "dependent" {
+                if !foreign.is_empty() || (!many && key == "as") { target = ""; break }
+                polymorphic = key == "as"
+                foreign = if polymorphic { "${p.words[j + 1]}_id" } else { p.words[j + 1].clone() }
+            }
             j += 2
         } else { target = ""; break }
     }
-    data.associations.push(BugMapping { name: name.clone(), target: move target, file: file.clone(), line })
+    if !many {
+        if !target.is_empty() {
+            if foreign.is_empty() { foreign = "${name}_id" }
+            data.belongs_to.push(BugMapping { name: "$scope#$name", target: move foreign, file: file.clone(), line })
+        }
+        return
+    }
+    data.associations.push(SchemaAssociation { owner: scope.clone(), name: name.clone(), target: move target,
+        foreign: move foreign, polymorphic, file: file.clone(), line })
 }
 
 priv fn schema_resolve(mappings: Vec<BugMapping>, name: str) -> Option<u64> {
@@ -54,24 +81,63 @@ priv fn schema_resolve(mappings: Vec<BugMapping>, name: str) -> Option<u64> {
     found
 }
 
-// Work at the find_or_create_by boundary. Both actors receive the same
-// evaluated lookup tuple. Check its columns, not application argument values.
-priv fn schema_attributes(m: BugMethod, hash: u64, table: BugTable, model: str, data: BugInput) -> bool {
-    if m.nodes[hash].kind != "hash" { return false }
-    for pair in m.nodes[hash].args {
-        let key = m.nodes[bug_arg(m, pair, 0)]
-        if m.nodes[pair].kind != "pair" || key.kind != "sym" || key.name == "id" { return false }
-        if !table.columns.contains(key.name) &&
-            !(table.columns.contains("${key.name}_id") && data.belongs_to.contains("$model#${key.name}")) { return false }
-        let value = bug_arg(m, pair, 1)
-        if (m.nodes[value].kind is "unknown" | "nil" | "splat") || resource_key(m, hash, key.name) != value { return false }
+priv fn schema_association(data: BugInput, name: str, owner: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..data.associations.len() {
+        let link = data.associations[i]
+        if link.name != name || (!owner.is_empty() && link.owner != owner) { continue }
+        if found.is_some() { return .None }
+        found = .Some(i)
     }
-    true
+    found
 }
 
-priv fn schema_insert_witness(m: BugMethod, data: BugInput, points: Vec<ResourceScope>, id: u64, mut f: BugFinding) {
-    let n = m.nodes[id]
-    if data.plain_tables.is_empty() || !(n.name is "find_or_create_by" | "find_or_create_by!") || n.args.len() != 2 { return }
+// A namespaced external model may use a table prefix not derived from its
+// namespace. Require an explicit class reference and a unique suffix match;
+// report the mapping as an assumption, never as a declared table name.
+priv fn schema_table_for(data: BugInput, model: str) -> Option<u64> {
+    if model.is_empty() { return .None }
+    if schema_resolve(data.table_names, model) is .Some(i) {
+        if i == data.table_names.len() { return .None }
+        for j in 0..data.plain_tables.len() {
+            if data.plain_tables[j].name == data.table_names[i].target { return .Some(j) }
+        }
+        return .None
+    }
+    for j in 0..data.plain_tables.len() {
+        if data.plain_tables[j].model == model { return .Some(j) }
+    }
+    if !model.contains("::") { return .None }
+    let referenced = for link in data.associations { if link.target == model { break true } } else { false }
+    if !referenced { return .None }
+    let parts = std.text.split(model, "::")
+    let leaf = parts[parts.len() - 1]
+    let found: Option<u64> = .None
+    for j in 0..data.plain_tables.len() {
+        let table = data.plain_tables[j]
+        if !table.model.ends_with(leaf) { continue }
+        let matches = for k in 0..table.name.len() {
+            if table.name.byte(k) == '_' && schema_model(table.name[k + 1..table.name.len()]) == leaf { break true }
+        } else { false }
+        if !matches { continue }
+        if found.is_some() { return .None }
+        found = .Some(j)
+    }
+    found
+}
+
+priv fn schema_owner_key(link: SchemaAssociation, table: BugTable) -> str {
+    if !link.foreign.is_empty() { return link.foreign.clone() }
+    for col in table.columns {
+        if col.ends_with("_id") && schema_model("${col[0..col.len() - 3]}s") == link.owner { return col.clone() }
+    }
+    ""
+}
+
+priv fn schema_insert_witness(m: BugMethod, data: BugInput, points: Vec<ResourceScope>, read: u64, write: u64, mut f: BugFinding) {
+    let n = m.nodes[read]
+    if data.plain_tables.is_empty() || n.args.len() < 2 || (n.args.len() != 2 && (n.args.len() != 3 || resource_block(m, read) == 0)) { return }
+    if read != write && m.nodes[write].args.len() != 1 { return }
     let receiver = n.args[0]
     let defaults = 0u64
     let chain = m.nodes[receiver]
@@ -81,33 +147,87 @@ priv fn schema_insert_witness(m: BugMethod, data: BugInput, points: Vec<Resource
     }
     let recv = m.nodes[receiver]
     let model = recv.name.clone()
-    let association = ""
-    if recv.kind == "call" && recv.args.len() == 1 {
-        let owner = m.nodes[resource_value(m, points, recv.args[0])]
-        if owner.kind == "call" && (owner.name is "new" | "create" | "create!" | "build") { return }
-        let .Some(i) = schema_resolve(data.associations, recv.name) else { return }
-        if i == data.associations.len() { return }
-        let link = data.associations[i]
-        model = link.target.clone()
-        association = "${link.file}:${link.line} assuming the same owner and has_many :${recv.name} → $model"
-    } else if recv.kind != "const" { return }
-    if model.is_empty() { return }
-    let mapping = schema_resolve(data.table_names, model)
-    for table in data.plain_tables {
-        if mapping is .Some(i) {
-            if i == data.table_names.len() || data.table_names[i].target != table.name { continue }
-        } else if table.model != model { continue }
-        if !schema_attributes(m, n.args[1], table, model, data) ||
-            (defaults != 0 && !schema_attributes(m, defaults, table, model, data)) { return }
-        if !association.is_empty() { f.trace.push(move association) }
-        if mapping is .Some(i) {
-            let link = data.table_names[i]
-            f.trace.push("${link.file}:${link.line} $model maps to ${table.name}")
+    let association = data.associations.len()
+    let fresh = 0u64
+    let scope_field = ""
+    if receiver == 0 || recv.kind == "self" {
+        if !m.method.starts_with("self.") { return }
+        model = m.scope.clone()
+    } else if recv.kind == "call" && recv.args.len() == 1 {
+        let source = resource_value(m, points, recv.args[0])
+        let owner = m.nodes[source]
+        if owner.kind == "const" {
+            model = owner.name.clone()
+            let .Some(i) = schema_resolve(data.enum_scopes, "$model#${recv.name}") else { return }
+            if i == data.enum_scopes.len() { return }
+            scope_field = data.enum_scopes[i].target.clone()
+        } else {
+            let owner_model = ""
+            if source == 0 || owner.kind == "self" { owner_model = m.scope.clone() }
+            if owner.kind == "call" && (owner.name is "create" | "create!" | "find_or_initialize_by" | "find_or_create_by" | "find_or_create_by!") {
+                let base = m.nodes[owner.args[0]]
+                if base.kind == "const" { owner_model = base.name.clone() }
+                else if (owner.args[0] == 0 || base.kind == "self") && m.method.starts_with("self.") { owner_model = m.scope.clone() }
+                if owner.name == "create" || owner.name == "create!" {
+                    if owner_model.is_empty() || resource_block(m, source) != 0 || resource_key(m, bug_arg(m, source, 1), "id") != 0 { return }
+                    fresh = source
+                }
+            } else if owner.kind == "call" && (owner.name is "new" | "build") { return }
+            let .Some(i) = schema_association(data, recv.name, owner_model) else { return }
+            association = i
+            let link = data.associations[i]
+            model = link.target.clone()
+            if model.is_empty() { return }
+            let nested = "${link.owner}::$model"
+            if schema_resolve(data.table_names, nested).is_some() { model = move nested }
         }
+    } else if recv.kind != "const" { return }
+    let .Some(t) = schema_table_for(data, model) else { return }
+    let table = data.plain_tables[t]
+    let tuple = SchemaTuple {}
+    if !schema_attributes(m, n.args[1], table, model, data, true, mut tuple) ||
+        (defaults != 0 && !schema_attributes(m, defaults, table, model, data, false, mut tuple)) { return }
+    if !scope_field.is_empty() {
+        if !table.columns.contains(scope_field) || tuple.fixed.contains(scope_field) { return }
+        tuple.fixed.push(scope_field.clone())
+    }
+    let owner_key = ""
+    if association < data.associations.len() {
+        let link = data.associations[association]
+        owner_key = schema_owner_key(link, table)
+        if !owner_key.is_empty() && table.columns.contains(owner_key) {
+            if tuple.fixed.contains(owner_key) { return }
+            tuple.fixed.push(owner_key.clone())
+            tuple.ids.push(owner_key.clone())
+            if link.polymorphic {
+                let tag = "${owner_key[0..owner_key.len() - 3]}_type"
+                if !table.columns.contains(tag) || tuple.fixed.contains(tag) { return }
+                tuple.fixed.push(move tag)
+            }
+        } else if fresh != 0 || !table.keys.is_empty() { return }
+    }
+    if !schema_preserved(m, points, read, write, model, data, mut tuple) { return }
+    if fresh != 0 {
+        let owner = data.associations[association].owner
+        let .Some(parent) = schema_table_for(data, owner) else { return }
+        f.trace.clear()
+        f.verdict = "PROVED"
+        f.detail = "Two fresh $owner rows cannot share this association key. This does not protect repeated calls on an existing owner."
+        f.trace.push("L${m.nodes[fresh].line}: distinct generated IDs for two successful inserts into ${data.plain_tables[parent].name} (db/schema.rb:${data.plain_tables[parent].line})")
+        f.trace.push("L${n.line}: equality of the scoped keys would require equal ${table.name}.$owner_key values (db/schema.rb:${table.line})")
+        f.evidence = "Assumes generated primary keys, one lookup per new owner, and an unchanged association foreign key."
+    } else if !schema_keys(table, tuple, model, n.line, mut f) { return }
+    if association < data.associations.len() {
+        let link = data.associations[association]
+        let identity = if fresh != 0 { "distinct owners" } else { "the same owner" }
+        f.trace.push("${link.file}:${link.line} assuming $identity and has_many :${recv.name} → $model")
+    }
+    if !scope_field.is_empty() { f.trace.push("L${recv.line}: ${recv.name} fixes enum column $scope_field") }
+    if schema_resolve(data.table_names, model) is .Some(i) {
+        let link = data.table_names[i]
+        f.trace.push("${link.file}:${link.line} $model maps to ${table.name}")
+    } else if table.model != model { f.trace.push("Assuming $model maps to ${table.name} by its unique table suffix") }
+    if f.verdict == "COUNTEREXAMPLE" && table.keys.is_empty() {
         f.trace.push("db/schema.rb:${table.line} ${table.name}: generated id is the only unique key in the modeled dump")
-        f.inputs = [1, 2]
-        f.verdict = "COUNTEREXAMPLE"
-        f.evidence = "Inputs are distinct generated IDs for $model. The two commits satisfy the primary key but duplicate the lookup tuple. Assumes the stated Rails mapping, identical valid attributes, successful inserts under READ COMMITTED and no extra constraints, callbacks or serialization."
-        return
     }
 }

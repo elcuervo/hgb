@@ -41,6 +41,17 @@ test "redundancy respects operand order and separates branch arms" {
     assert out.is_empty()
 }
 
+test "projection equality covers literal keyed text and fetch but not arbitrary intervening dispatch" {
+    let r = bp_analyze_example("class Export\n def words(row)\n  [row['title'].split[0], row['title'].split]\n end\n def scores(row)\n  [row.fetch(:prices)[DEFAULT], row.fetch(:prices)]\n end\n def effect(row)\n  [row.fetch(:prices), row.include?(:other), row.fetch(:prices)]\n end\n def dynamic(text, sep)\n  [text.split(sep), text.split(sep)]\n end\nend")
+    assert r.findings.len() == 4
+    for f in r.findings {
+        assert f.kind == "common-subexpression"
+        if f.method is "words" | "scores" {
+            assert f.verdict == "PROVED" && !f.evidence.is_empty() && f.detail.contains("normal return")
+        } else { assert f.verdict == "REVIEW" }
+    }
+}
+
 test "redundancy visits RHS reads before killing a binding" {
     let m = redundancy_case()
     m.nodes[8].name = "net"

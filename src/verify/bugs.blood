@@ -8,9 +8,9 @@ priv struct BugNode { kind: str, name: str = "", line: u64 = 0, column: u64 = 0,
 @derive(std.Json)
 priv struct BugDefault { name: str, value: i64 }
 
-// Simple positional bindings and, if known, the last parameter's literal default.
+// Simple bindings and a trailing literal or instance-variable default.
 @derive(std.Json)
-priv struct BugSignature { positional: u64 = 0, fallback: str = "" }
+priv struct BugSignature { positional: u64 = 0, fallback: str = "", default_field: str = "" }
 
 @derive(std.Json)
 priv struct BugMethod {
@@ -18,13 +18,17 @@ priv struct BugMethod {
     interactor: bool = false, defaults: Vec<BugDefault> = []
     interactor_line: u64 = 0
     signature: BugSignature = BugSignature {}
+    reader_calls: Vec<u64> = []
 }
 
 @derive(std.Json)
 priv struct BugIndex { table: str, model: str, columns: Vec<str>, line: u64 }
 
 @derive(std.Json)
-priv struct BugTable { name: str, model: str, columns: Vec<str>, line: u64 }
+priv struct BugTable {
+    name: str, model: str, columns: Vec<str>, line: u64
+    required: Vec<str> = [], strings: Vec<str> = [], keys: Vec<SchemaKey> = []
+}
 
 @derive(std.Json)
 priv struct BugMapping { name: str, target: str, file: str, line: u64 }
@@ -34,8 +38,9 @@ priv struct BugInput {
     base: str, files: u64, single: bool, methods: Vec<BugMethod> = [], partitions: Vec<PartitionInput> = []
     writes: Vec<WriteSite> = [], skipped: Vec<str> = [], issues: Vec<str> = []
     indexes: Vec<BugIndex> = []
-    plain_tables: Vec<BugTable> = [], table_names: Vec<BugMapping> = [], associations: Vec<BugMapping> = []
-    belongs_to: Vec<str> = []
+    plain_tables: Vec<BugTable> = [], table_names: Vec<BugMapping> = [], associations: Vec<SchemaAssociation> = []
+    belongs_to: Vec<BugMapping> = [], enum_scopes: Vec<BugMapping> = []
+    singleton_mixins: Vec<BugMapping> = []
     handlers: Vec<BugMethod> = []
 }
 

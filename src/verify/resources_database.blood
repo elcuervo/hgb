@@ -164,7 +164,7 @@ priv fn resource_insert(m: BugMethod, data: BugInput, points: Vec<ResourceScope>
     let exact = direct && m.nodes[n.args[0]].kind == "const" && keys.args.len() == 1 && field != "id" &&
         m.nodes[attributes].args.len() == 1 && n.args.len() == 2 && (param || scalar.is_some())
     let .Some(f) = resource_race(m, points, read, write, field, true, exact, scalar ?? 1) else { return }
-    if read == write { schema_insert_witness(m, data, points, write, mut f) }
+    if !direct { schema_insert_witness(m, data, points, read, write, mut f) }
     out.push(move f)
 }
 

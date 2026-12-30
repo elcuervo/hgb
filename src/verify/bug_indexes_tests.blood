@@ -57,6 +57,61 @@ test "association witnesses require an unambiguous mapping and a shared owner" {
     }
 }
 
+priv fn schema_rows(body: str, code: str) -> BugReport {
+    let data = BugInput { base: "app", files: 1, single: false }
+    bug_schema("ActiveRecord::Schema.define do\n $body\nend", mut data)
+    bug_project_source(code.clone(), "rows.rb", mut data)
+    bug_analyze(move data)
+}
+
+test "unrelated unique keys need independent values outside all supplied attributes" {
+    let schema = "create_table 'auth_tickets' do |t|\n t.string 'code'\n t.string 'serial', null: false\n t.string 'nonce'\n t.datetime 'expired_at'\n t.index ['serial'], unique: true\n t.index ['nonce'], unique: true\n t.index ['serial'], where: '(expired_at IS NULL)'\nend"
+    let code = "class Reader\n has_many :tickets, class_name: 'Vendor::Ticket'\n def issue(code)\n Vendor::Ticket.find_or_create_by(code: code)\n end\n def pinned(code)\n Vendor::Ticket.create_with(serial: 'x').find_or_create_by(code: code)\n end\nend"
+    let r = schema_rows(schema, code)
+    assert r.findings.len() == 2
+    assert r.findings[0].verdict == "COUNTEREXAMPLE" && r.findings[0].trace[4].contains("nonce")
+    assert r.findings[1].verdict == "REVIEW"
+    let ambiguous = schema_rows("$schema\ncreate_table 'other_tickets' do |t|\n t.string 'code'\nend", code)
+    assert ambiguous.findings[0].verdict == "REVIEW"
+}
+
+test "generated owner ids separate associations and persisted ids cover nullable composite keys" {
+    let schema = "create_table 'accounts' do |t|\n t.string 'name'\nend\ncreate_table 'entries' do |t|\n t.integer 'account_id'\n t.integer 'item_id'\n t.index ['account_id', 'item_id'], unique: true\nend"
+    let code = "class Account\n has_many :entries\n def self.attach(item)\n account = create!\n account.entries.find_or_create_by!(item_id: item.id)\n end\n def keep(item)\n entries.find_or_create_by(item_id: item.id)\n end\n def uncertain(value)\n entries.find_or_create_by(item_id: value)\n end\nend\nclass Owner\n has_many :entries\nend"
+    let r = schema_rows(schema, code)
+    assert r.findings.len() == 3
+    assert r.findings[0].verdict == "PROVED" && r.findings[0].trace[0].contains("generated IDs")
+    assert r.findings[1].verdict == "PROVED" && r.findings[1].trace[0].contains("account_id")
+    assert r.findings[2].verdict == "REVIEW"
+}
+
+test "a saved implicit lookup fixes the inputs to a deterministic expression index" {
+    let schema = "create_table 'entries' do |t|\n t.integer 'region', null: false\n t.string 'code', null: false\n t.float 'rating'\n t.index 'region, md5((code)::text)', unique: true\nend"
+    let code = "class Entry\n def self.store(attrs)\n row = find_or_initialize_by(region: attrs.fetch(:region), code: attrs.fetch(:code))\n row.rating ||= 1\n row.assign_attributes(attrs.slice(:rating))\n row.save!\n end\n def self.change(code)\n row = find_or_initialize_by(region: 1, code: code)\n row.code = other\n row.save!\n end\nend"
+    let r = schema_rows(schema, code)
+    assert r.findings.len() == 2
+    assert r.findings[0].line == 6 && r.findings[0].kind == "check-then-insert" && r.findings[0].verdict == "PROVED"
+    assert r.findings[0].trace[1].contains("deterministic")
+    assert r.findings[1].verdict == "REVIEW"
+}
+
+test "partial uniqueness requires both new rows to leave the predicate at its null default" {
+    let schema = "create_table 'entries' do |t|\n t.integer 'item_id', null: false\n t.datetime 'closed_at', precision: nil\n t.index ['item_id'], unique: true, where: '(closed_at IS NULL)'\nend"
+    let code = "class Entry\n belongs_to :product, foreign_key: :item_id\nend\ndef add(item)\n row = Entry.find_or_initialize_by(product: item) do |r|\n r.assign_attributes(flag: true)\n end\n row.save\nend\ndef closed(item)\n Entry.find_or_create_by(product: item) { |r| r.closed_at = Time.current }\nend"
+    let r = schema_rows(schema, code)
+    assert r.findings.len() == 2 && r.findings[0].verdict == "PROVED"
+    assert r.findings[0].trace[1].contains("partial index")
+    assert r.findings[1].verdict == "REVIEW"
+}
+
+test "enum scopes and polymorphic collections bind known columns without guessing arbitrary scopes" {
+    let schema = "create_table 'entries' do |t|\n t.string 'code'\n t.integer 'state'\n t.integer 'parent_id'\n t.string 'parent_type'\n t.index ['parent_id', 'id'], order: { id: :desc }\nend"
+    let code = "class Entry\n enum :state, { open: 1, closed: 2 }\nend\nclass Folder\n has_many :entries, as: :parent\nend\nclass Box\n has_many :entries, as: :parent\nend\ndef add(code)\n Entry.open.find_or_create_by(code: code)\nend\ndef other(code)\n Entry.custom.find_or_create_by(code: code)\nend\ndef member(code)\n folder = Folder.find_or_initialize_by(code: code)\n folder.entries.find_or_create_by(code: code)\nend"
+    let r = schema_rows(schema, code)
+    assert r.findings.len() == 3 && r.findings[0].verdict == "COUNTEREXAMPLE"
+    assert r.findings[1].verdict == "REVIEW" && r.findings[2].verdict == "COUNTEREXAMPLE"
+}
+
 test "both writes can pass a present guard only on the initial snapshot" {
     let r = bp_analyze_example("def approve\n return if status.present?\n transaction do\n  prepare!\n  update!(status: 'approved')\n end\nend\ndef dynamic(value)\n return if status.present?\n update!(status: value)\nend\ndef blank\n return if status.present?\n update!(status: ' ')\nend")
     assert r.findings.len() == 3 && r.findings[0].verdict == "COUNTEREXAMPLE"

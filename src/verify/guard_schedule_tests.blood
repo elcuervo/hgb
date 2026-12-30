@@ -1,0 +1,83 @@
+namespace hgb
+
+priv fn guard_example(reader: str, write: str, extra: str) -> BugReport {
+    let data = BugInput { base: ".", files: 2, single: false }
+    bug_project_source("module Config::Mode\n def locked?\n locked\n end\n def locked(value = nil)\n return @locked if value.nil?\n $write\n end\nend", "mode.rb", mut data)
+    bug_project_source("class Entry\n class << self\n include Config::Mode\n $extra\n def save(force: false)\n return if $reader\n batch(force: force) { |rows| rows << 1 }.first\n end\n def batch(force: false, retrying: false)\n return if locked?\n rows = []\n yield rows\n rows\n end\n end\nend", "entry.rb", mut data)
+    bug_analyze(move data)
+}
+
+test "a concurrent mode setter changes the second guard before yield" {
+    let r = guard_example("locked?", "@locked = !!value", "")
+    assert r.findings.len() == 1 && r.findings[0].verdict == "COUNTEREXAMPLE"
+    let f = r.findings[0]
+    assert f.inputs == [0, 1] && f.trace[2].contains("mode.rb:L7") && f.trace[3].contains("returns nil")
+    for write in ["@other = !!value", "@locked = false", "@locked = !value"] {
+        assert guard_example("locked?", write, "").findings[0].verdict == "REVIEW"
+    }
+    assert guard_example("paused?", "@locked = !!value", "").findings[0].verdict == "REVIEW"
+    assert guard_example("locked?", "@locked = !!value", "def locked?; local_flag; end").findings[0].verdict == "REVIEW"
+}
+
+test "an empty external input must reach the actual missing guard and first dispatch" {
+    let hash = "def user\n return unless params[:user]\n lookup!\nrescue NotFound\n abort\nend\ndef show\n user.id\nend\n"
+    let r = bp_analyze_example(hash.clone())
+    assert r.findings.len() == 1 && r.findings[0].verdict == "COUNTEREXAMPLE" && r.findings[0].trace[1].contains("params[:user]")
+    let provided = bp_analyze_example("${hash}def params\n {user: 4}\nend")
+    assert provided.findings[0].verdict == "REVIEW"
+    let getter = "def file\n return nil if context.upload.nil?\n context.upload[:file]\nend\n"
+    for expr in ["context.url || context.path", "context.url || backup", "context.url || 'fixed'"] {
+        let result = bp_analyze_example("${getter}def input\n $expr || file.read\nend")
+        if expr == "context.url || context.path" {
+            assert result.findings.len() == 1 && result.findings[0].verdict == "COUNTEREXAMPLE"
+        } else { for f in result.findings { assert f.verdict == "REVIEW" } }
+    }
+}
+
+test "a parameter bound through an instance default misses before count, not on the cached continuation" {
+    for field in ["@view", "@other"] {
+        let r = bp_analyze_example("def listing\n @view = params[:view]\n @n = rows.count\n @result = rows.take(5)\nend\ndef rows(kind = $field)\n base = scope(all_rows)\n @rows ||= case kind\n when 'all' then base\n when 'some' then base.compact\n end\nend")
+        assert r.findings.len() == 2
+        if field == "@view" {
+            assert r.findings[0].verdict == "COUNTEREXAMPLE" && r.findings[0].inputs == [0]
+            assert r.findings[1].verdict == "PROVED" && r.findings[1].detail.contains("count first")
+        } else { for f in r.findings { assert f.verdict == "REVIEW" } }
+    }
+}
+
+test "the missing case key is checked before a later condition, not after a dominating guard" {
+    for alternative in ["nil", "fallback", "42"] {
+        let r = bp_analyze_example("def user\n @user ||= case params[:type]\n when 'user' then User.find_by(id: 1)\n else $alternative\n end\nend\ndef allowed\n Config.enabled && @app.trusted? && user.admin? && params[:type] == 'user'\nend")
+        assert r.findings.len() == 1 && (r.findings[0].verdict == "COUNTEREXAMPLE") == (alternative == "nil")
+    }
+    let r = bp_analyze_example("def user\n @user ||= case params[:type]\n when 'user' then User.find_by(id: 1)\n else nil\n end\nend\ndef allowed\n params[:type] == 'user' && user.admin?\nend")
+    assert r.findings.len() == 1 && r.findings[0].verdict == "REVIEW"
+}
+
+test "an empty queue and saved model miss require a known consumer and no intervening repair" {
+    for owner in ["Sidekiq::Queue", "Queries"] {
+        let r = bp_analyze_example("def drop(name)\n queue = $owner.new(name.strip)\n queue.find { |job| job.id == 1 }.delete\nend")
+        assert r.findings.len() == 1 && (r.findings[0].verdict == "COUNTEREXAMPLE") == (owner == "Sidekiq::Queue")
+    }
+    for step in ["page = params.fetch(:page, 1).to_i", "page = repair", "page = @row.name"] {
+        let r = bp_analyze_example("def show\n @row = Record.find_by(code: code)\n $step\n title = @row.title.strip\nend")
+        assert r.findings.len() == 1
+        if step.ends_with("to_i") { assert r.findings[0].verdict == "COUNTEREXAMPLE" }
+        if step.ends_with("repair") { assert r.findings[0].verdict == "REVIEW" }
+        if step.ends_with("name") { assert r.findings[0].line == 3 }
+    }
+}
+
+test "cache proof needs a safe receiver on every truthy predicate path" {
+    for arm in ["row&.waiting?", "enabled?", "other&.waiting?"] {
+        let r = bp_analyze_example("def row\n @row ||= feed.rows.find_by(code: code)\nend\ndef ready?\n row&.ready? || $arm\nend\ndef run\n return context.value = row.title if ready?\n fetch\nrescue Failed\n false\nend")
+        assert r.findings.len() == 1 && (r.findings[0].verdict == "PROVED") == (arm == "row&.waiting?")
+    }
+}
+
+test "a rescued parse hit persists across component checks but not explicit resets" {
+    for step in ["errors.add(:url) if url.scheme != 'https'", "@url = nil", "clear_cache"] {
+        let r = bp_analyze_example("def url\n @url ||= URI.parse(@input.to_s)\nrescue URI::InvalidURIError\n nil\nend\ndef validate\n return errors.add(:url) if url.nil?\n $step\n url.path\nend")
+        assert r.findings.len() == 1 && (r.findings[0].verdict == "PROVED") == step.starts_with("errors")
+    }
+}

@@ -43,6 +43,7 @@ priv fn bp_literal(p: BugSyntax, mut b: BugProjection, at: u64, symbol: bool, de
     }
     let kind = if regex { "regexp" } else if symbol || text.starts_with("%s") { if first.is_some() { "dsym" } else { "sym" } }
         else if first.is_some() { "dstr" } else { "str" }
-    let value = bug_node(mut b.builder, t, kind, "#literal:${t.start}", move args)
+    let name = if regex && first.is_none() && split_character_class(text) { "#class:${t.start}" } else { "#literal:${t.start}" }
+    let value = bug_node(mut b.builder, t, kind, name, move args)
     if command { bug_node(mut b.builder, t, "call", "<xstring>", [0, value]) } else { value }
 }

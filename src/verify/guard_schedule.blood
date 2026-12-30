@@ -1,0 +1,92 @@
+namespace hgb
+
+// Resolve just the predicate and accessor on the singleton, not every
+// unqualified call in a class that happens to include a module.
+priv fn guard_mixin(g: SummaryGraph, scope: str, name: str) -> Option<u64> {
+    if g.index.contains("$scope\0self.$name") { return .None }
+    let found: Option<u64> = .None
+    for link in g.mixins {
+        if link.name != scope || !g.index.contains("${link.target}\0$name") { continue }
+        if found.is_some() { return .None }
+        found = .Some(g.index.lookup("${link.target}\0$name") ?? g.facts.len())
+    }
+    if found == .Some(g.facts.len()) { return .None }
+    found
+}
+
+priv fn guard_return(m: BugMethod) -> u64 {
+    let seq = m.nodes[m.root]
+    if seq.kind != "seq" || seq.args.len() < 2 { return 0 }
+    let branch = m.nodes[seq.args[0]]
+    if branch.kind != "if" || branch.args[2] != 0 { return 0 }
+    let exit = m.nodes[summary_single(m, branch.args[1])]
+    let check = m.nodes[branch.args[0]]
+    if exit.kind != "return" || !exit.args.is_empty() || check.kind != "call" || check.args.len() != 1 || check.args[0] != 0 { return 0 }
+    branch.args[0]
+}
+
+// A default-nil getter plus a Boolean setter gives the second worker an
+// actual operation that can invalidate the first worker's test.
+priv fn guard_flag(m: BugMethod) -> u64 {
+    if m.signature.positional != 1 || m.signature.fallback != "nil" { return 0 }
+    let seq = m.nodes[m.root]
+    if seq.kind != "seq" || seq.args.len() != 2 { return 0 }
+    let branch = m.nodes[seq.args[0]]
+    let store = m.nodes[seq.args[1]]
+    if branch.kind != "if" || branch.args[2] != 0 || store.kind != "iset" { return 0 }
+    let check = m.nodes[branch.args[0]]
+    let ret = m.nodes[summary_single(m, branch.args[1])]
+    if check.kind != "call" || check.name != "nil?" || check.args.len() != 1 || !col_element(m, check.args[0], m.params[0]) ||
+        ret.kind != "return" || ret.args.len() != 1 { return 0 }
+    let read = m.nodes[ret.args[0]]
+    if read.kind != "ivar" || read.name != store.name { return 0 }
+    let value = store.args[0]
+    for _ in 0..2 {
+        let op = m.nodes[value]
+        if op.kind != "call" || op.name != "!" || op.args.len() != 1 { return 0 }
+        value = op.args[0]
+    }
+    if col_element(m, value, m.params[0]) { seq.args[1] } else { 0 }
+}
+
+priv fn summary_toggle(methods: Vec<BugMethod>, g: SummaryGraph, caller: BugMethod, send: u64, source: SummarySite,
+    mut f: BugFinding) -> bool {
+    let m = methods[source.owner]
+    if !caller.method.starts_with("self.") || caller.scope != m.scope || !m.method.starts_with("self.") { return false }
+    let first = guard_return(caller)
+    let second = guard_return(m)
+    if first == 0 || second == 0 || caller.nodes[first].name != m.nodes[second].name { return false }
+    let guard = m.nodes[m.nodes[m.root].args[0]]
+    if summary_single(m, guard.args[1]) != source.id || caller.nodes[caller.root].args[1] != send ||
+        caller.nodes[send].args.len() != 1 || bug_arg(caller, send, 0) != source.via { return false }
+    let call = caller.nodes[source.via]
+    if call.kind != "call" || call.args[0] != 0 { return false }
+    for i in 1..call.args.len() {
+        let arg = caller.nodes[call.args[i]]
+        if arg.kind == "block" { continue }
+        if arg.kind != "hash" { return false }
+        for item in arg.args {
+            let key = caller.nodes[bug_arg(caller, item, 0)]
+            let value = caller.nodes[bug_arg(caller, item, 1)]
+            if caller.nodes[item].kind != "pair" || key.kind != "sym" || !m.params.contains(key.name) ||
+                value.kind != "read" || !caller.params.contains(value.name) { return false }
+        }
+    }
+    let name = m.nodes[second].name
+    let .Some(target) = guard_mixin(g, m.scope, name) else { return false }
+    let predicate = methods[target]
+    let access = predicate.nodes[summary_single(predicate, predicate.root)]
+    if !predicate.params.is_empty() || access.kind != "call" || access.args.len() != 1 || access.args[0] != 0 { return false }
+    let .Some(writer) = guard_mixin(g, m.scope, access.name) else { return false }
+    let flag = methods[writer]
+    let store = guard_flag(flag)
+    if store == 0 || flag.scope != predicate.scope { return false }
+    f.inputs = [0, 1]
+    f.verdict = "COUNTEREXAMPLE"
+    f.detail = "A concurrent ${access.name}(true) between the two $name checks makes ${m.method} return nil before .${caller.nodes[send].name}."
+    f.trace.push("${summary_location(caller, first)} A reads $name = false via ${predicate.file}:L${predicate.line}")
+    f.trace.push("${summary_location(flag, store)} B sets ${flag.nodes[store].name} = true on the same class")
+    f.trace.push("${summary_location(m, second)} A reads $name = true and returns nil before the body")
+    f.evidence = "Inputs are the initial and written Boolean flag (0, 1). Assumes ordinary mixin dispatch, successful argument binding, and a concurrent caller allowed to change this class setting. A fixed flag excludes this schedule."
+    true
+}

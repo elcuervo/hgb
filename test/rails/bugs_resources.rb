@@ -6,6 +6,7 @@ require 'open3'
 require 'rubygems' # CSV ships as a bundled gem on Ruby 4.
 require 'csv'
 require 'stringio'
+require 'tempfile'
 
 Dir.mktmpdir('hgb-resources') do |root|
   Dir.mkdir("#{root}/app")
@@ -164,6 +165,47 @@ Dir.mktmpdir('hgb-resources') do |root|
         CSV.parse(io, headers: true) { |row| io.close }
       end
 
+      def generated(path)
+        io = URI.open(path)
+        csv = CSV.new(io, headers: true)
+        Enumerator.new do |y|
+          csv.each { |row| y << row }
+        end
+      end
+
+      def batched(path)
+        io = URI.open(path)
+        MaintenanceTasks::BatchCsvCollectionBuilder::BatchCsv.new(
+          csv: CSV.new(io, headers: true),
+          batch_size: 1
+        )
+      end
+
+      def counted(path)
+        io = URI.open(path, 'Accept' => 'application/json')
+        Oj.load(io).count
+      rescue IOError
+        0
+      end
+
+      def cached(source)
+        @file ||= Tempfile.new('out').tap do |f|
+          f.write(source.read)
+          f.close
+        end
+      end
+
+      def copied(source)
+        dest = Tempfile.open('out')
+        source.copy_to(dest)
+        dest.close
+        dest
+      end
+
+      def arguments(client, path)
+        client.put_object(body: File.open(path), bucket: Config.bucket)
+      end
+
       def wrapped_reader(path)
         Batch.new(csv: CSV.new(URI.open(path)))
       end
@@ -282,7 +324,7 @@ Dir.mktmpdir('hgb-resources') do |root|
   by_kind = report.fetch('findings').group_by { |f| f.fetch('kind') }
   expected = {
     'resource-lifetime' => %w[upload early exceptional locked named_lock rescue_handle overwritten wrong_pool conditional rescued
-                              reader table filter parse_rows wrapped_reader],
+                              reader table filter parse_rows wrapped_reader generated batched counted cached copied arguments],
     'check-then-insert' => %w[create_once create_on_miss initialize_save convenience],
     'stale-write' => %w[stale released late_guard]
   }
@@ -293,12 +335,16 @@ Dir.mktmpdir('hgb-resources') do |root|
   end
   resources = by_kind['resource-lifetime'].to_h { |f| [f.fetch('method'), f] }
   # Compare the reduced stream model with CSV itself, never the application.
-  %w[filter parse_rows].each do |name|
+  %w[filter parse_rows generated].each do |name|
     finding = resources.fetch(name)
     raise finding.inspect unless finding.values_at('verdict', 'inputs') == ['COUNTEREXAMPLE', [0]]
     io = StringIO.new('x' * finding.fetch('inputs').first)
     if name == 'filter'
       rows = CSV.new(io, headers: true).select { raise 'unexpected row' }
+      raise finding.inspect unless rows == []
+    elsif name == 'generated'
+      csv = CSV.new(io, headers: true)
+      rows = Enumerator.new { |y| csv.each { |row| y << row } }.to_a
       raise finding.inspect unless rows == []
     else
       CSV.parse(io, headers: true) { io.close }
@@ -314,7 +360,59 @@ Dir.mktmpdir('hgb-resources') do |root|
   io = StringIO.new("key\nvalue\n")
   CSV.parse(io, headers: true)
   raise resources.inspect unless resources.fetch('table')['verdict'] == 'PROVED' && io.closed?
-  reviews = resources.except('reader', 'table', 'filter', 'parse_rows')
+  # The maintenance_tasks 2.17.0 value type, independent of Rails.
+  batch = Struct.new(:csv, :batch_size, keyword_init: true)
+  io = StringIO.new("key\nvalue\n")
+  result = batch.new(csv: CSV.new(io, headers: true), batch_size: 1)
+  raise resources.inspect unless resources.fetch('batched')['verdict'] == 'PROVED' && !io.closed?
+  result.csv.close
+  raise resources.inspect unless io.closed?
+
+  # Exercise the borrowed-input protocol with the standard JSON reader.
+  counted = resources.fetch('counted')
+  io = StringIO.new('[]')
+  raise counted.inspect unless counted.values_at('verdict', 'inputs') == ['COUNTEREXAMPLE', [io.size]]
+  raise counted.inspect unless JSON.load(io).count.zero? && !io.closed?
+  io.close
+
+  %w[cached copied].each do |name|
+    finding = resources.fetch(name)
+    source = StringIO.new('x')
+    source.close
+    dest = name == 'cached' ? Tempfile.new('out') : Tempfile.open('out')
+    begin
+      if name == 'cached'
+        dest.tap { |f| f.write(source.read); f.close }
+      else
+        # In-memory copy_to delegates to copy_stream, closing only its source.
+        begin
+          IO.copy_stream(source, dest)
+        ensure
+          source.close
+        end
+        dest.close
+      end
+      raise 'expected a read failure'
+    rescue IOError
+      raise finding.inspect if dest.closed? || finding.values_at('verdict', 'inputs') != ['COUNTEREXAMPLE', [dest.size]]
+    ensure
+      dest.close!
+    end
+  end
+
+  finding = resources.fetch('arguments')
+  calls = 0
+  consume = ->(**) { calls += 1 }
+  begin
+    consume.call(body: (io = File.open(__FILE__)), bucket: Kernel.raise)
+  rescue RuntimeError
+    raise finding.inspect if io.closed? || calls != 0 || finding.values_at('verdict', 'inputs') != ['COUNTEREXAMPLE', [calls]]
+  ensure
+    io.close
+  end
+
+  reviews = resources.except('reader', 'table', 'filter', 'parse_rows', 'generated', 'batched', 'counted',
+                             'cached', 'copied', 'arguments')
   raise reviews.inspect unless reviews.values.all? { |f| f.fetch('verdict') == 'REVIEW' }
   { 'upload' => 'normal exit', 'early' => 'early return', 'exceptional' => 'exceptional exit',
     'locked' => 'unlock', 'wrong_pool' => 'checkin', 'rescued' => 'early return' }.each do |name, reason|

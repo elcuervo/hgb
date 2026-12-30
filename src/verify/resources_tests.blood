@@ -74,6 +74,42 @@ test "empty CSV skips row cleanup but not an enclosing ensure" {
     assert r.findings[0].verdict == "COUNTEREXAMPLE" && r.findings[0].trace[1].contains("L4 ")
 }
 
+test "empty generator skips row cleanup, not cleanup after each or a shadowed reader" {
+    let r = bp_analyze_example("def rows(path)\n io = URI.open(path)\n csv = CSV.new(io, headers: true)\n Enumerator.new do |y|\n csv.each { |row| io.close; y << row }\n end\nend\ndef nested(path)\n io = File.open(path)\n csv = CSV.new(io)\n Enumerator.new { |csv| csv.each { |row| emit(row) } }\nend\ndef cleanup(path)\n io = File.open(path)\n csv = CSV.new(io)\n Enumerator.new { |y| csv.each { |row| y << row }; io.close }\nend")
+    assert r.findings.len() == 3
+    assert r.findings[0].verdict == "COUNTEREXAMPLE" && r.findings[0].trace[2].contains("L5 ")
+    assert r.findings[1].verdict == "REVIEW" && r.findings[2].verdict == "REVIEW"
+}
+
+test "only the returned keyword batch Struct hands the CSV reader to the caller" {
+    let r = bp_analyze_example("def batches(path)\n io = URI.open(path)\n MaintenanceTasks::BatchCsvCollectionBuilder::BatchCsv.new(csv: CSV.new(io, headers: true), batch_size: SIZE)\nend\ndef discarded(path)\n io = URI.open(path)\n MaintenanceTasks::BatchCsvCollectionBuilder::BatchCsv.new(csv: CSV.new(io), batch_size: 1)\n nil\nend")
+    assert r.findings.len() == 2
+    assert r.findings[0].verdict == "PROVED" && r.findings[0].detail.contains(".csv.close")
+    assert r.findings[1].verdict == "REVIEW"
+}
+
+test "successful JSON count leaves the input open despite a rescue, but a different loader is opaque" {
+    let r = bp_analyze_example("def count(path)\n url = encode(path)\n io = URI.open(url, 'Accept' => 'application/json')\n Oj.load(io).count\nrescue IOError\n 0\nend\ndef other(path)\n io = File.open(path)\n Loader.load(io).count\nend")
+    assert r.findings.len() == 2
+    assert r.findings[0].verdict == "COUNTEREXAMPLE" && r.findings[0].inputs[0] == 2
+    assert r.findings[1].verdict == "REVIEW"
+}
+
+test "a failing later argument precedes dispatch, not a literal or an earlier argument" {
+    let r = bp_analyze_example("def later(path)\n send_data(body: File.open(path), bucket: Config.bucket)\nend\ndef earlier(path)\n send_data(bucket: Config.bucket, body: File.open(path))\nend\ndef literal(path)\n send_data(body: File.open(path), bucket: 'test')\nend")
+    assert r.findings.len() == 3
+    assert r.findings[0].verdict == "COUNTEREXAMPLE" && r.findings[0].trace[1].contains("bucket raises")
+    assert r.findings[1].verdict == "REVIEW" && r.findings[2].verdict == "REVIEW"
+}
+
+test "Tempfile source faults bypass close before tap returns and before a copied file is handed off" {
+    let r = bp_analyze_example("def cached\n @file ||= Tempfile.new('out', binmode: true).tap do |f|\n f.write(io.read)\n f.close\n end\nend\ndef copied(source, raw)\n if raw\n source.to_s\n else\n dest = Tempfile.open('out')\n source.copy_to(dest)\n dest.close\n dest\n end\nend\ndef protected_copy(source)\n dest = Tempfile.open('out')\n source.copy_to(dest)\nensure\n dest&.close\nend\ndef opaque(source)\n dest = Tempfile.open('out')\n source.accept(dest)\n dest.close\nend")
+    assert r.findings.len() == 3
+    assert r.findings[0].verdict == "COUNTEREXAMPLE" && r.findings[0].trace[1].contains("L3 read raises")
+    assert r.findings[1].verdict == "COUNTEREXAMPLE" && r.findings[1].trace[1].contains("L12 copy_to raises")
+    assert r.findings[2].method == "opaque" && r.findings[2].verdict == "REVIEW"
+}
+
 test "unknown CSV consumers, extra aliases and nonliteral options remain reviews" {
     let r = bp_analyze_example("def wrapped(path)\n io = URI.open(path)\n Batch.new(csv: CSV.new(io, headers: true))\nend\ndef shared(path)\n io = File.open(path)\n retain(io)\n CSV.parse(io) { |r| emit(r) }\nend\ndef options(path, opts)\n CSV.new(File.open(path), **opts)\nend")
     assert r.findings.len() == 3
