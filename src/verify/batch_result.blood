@@ -1,12 +1,27 @@
 namespace hgb
 
+// Permit literal assignments and interpolated SQL over the yielded values,
+// not calls or control transfers that can change what the iterator returns.
+priv fn batch_update_value(m: BugMethod, root: u64, params: Vec<str>) -> bool {
+    let n = m.nodes[summary_single(m, root)]
+    if n.kind is "int" | "str" | "sym" | "true" | "false" | "nil" { return true }
+    if n.kind == "read" { return params.contains(n.name) }
+    if n.kind == "call" {
+        if !(n.name == "to_s" && n.args.len() == 1) && !(n.name == "+" && n.args.len() == 2) { return false }
+    } else if !(n.kind is "hash" | "pair" | "dstr") || n.args.is_empty() { return false }
+    for arg in n.args { if !batch_update_value(m, arg, params) { return false } }
+    true
+}
+
 // transaction returns its block result on commit. Array#each and
 // each_with_index return the array, not the final update_all count.
 priv fn batch_discarded_update(m: BugMethod) -> u64 {
     if m.params.len() != 1 { return 0 }
     let call = summary_single(m, m.root)
     if m.nodes[call].kind == "call" && m.nodes[call].name == "transaction" && bug_arg(m, call, 0) == 0 {
-        call = summary_single(m, bug_arg(m, col_block(m, call), 0))
+        let transaction = col_block(m, call)
+        if m.nodes[call].args.len() != 2 || !m.nodes[transaction].name.is_empty() { return 0 }
+        call = summary_single(m, bug_arg(m, transaction, 0))
     }
     let loop_node = m.nodes[call]
     if loop_node.kind != "call" || !(loop_node.name is "each" | "each_with_index") || loop_node.args.len() != 2 ||
@@ -17,9 +32,24 @@ priv fn batch_discarded_update(m: BugMethod) -> u64 {
     if m.nodes[update].kind != "call" || m.nodes[update].name != "update_all" || m.nodes[update].args.len() != 2 ||
         m.nodes[query].kind != "call" || m.nodes[query].name != "where" || m.nodes[query].args.len() != 2 { return 0 }
     let params = std.text.split(m.nodes[block].name, ",")
-    let id = resource_key(m, bug_arg(m, query, 1), "id")
-    if params.is_empty() || !col_element(m, id, params[0]) { return 0 }
+    let filter = bug_arg(m, query, 1)
+    let id = resource_key(m, filter, "id")
+    let assignment = bug_arg(m, update, 1)
+    if params.is_empty() || params.len() > 2 || (params.len() == 2 && loop_node.name != "each_with_index") ||
+        !col_element(m, id, params[0]) || bug_arg(m, query, 0) != 0 || m.nodes[filter].args.len() != 1 ||
+        !(m.nodes[assignment].kind is "hash" | "str" | "dstr") || !batch_update_value(m, assignment, params) { return 0 }
     update
+}
+
+// Choose a singleton only at a method input or a direct params lookup.
+// An arbitrary receiver (even a literal []) need not admit that sample.
+priv fn batch_mapped_input(m: BugMethod, map: u64) -> bool {
+    let source = m.nodes[bug_arg(m, map, 0)]
+    if source.kind == "read" { return m.params.contains(source.name) }
+    if source.kind != "call" || source.name != "[]" || source.args.len() != 2 ||
+        !(m.nodes[source.args[1]].kind is "str" | "sym") { return false }
+    let params = m.nodes[source.args[0]]
+    params.kind == "call" && params.name == "params" && params.args.len() == 1 && params.args[0] == 0
 }
 
 priv fn batch_result(methods: Vec<BugMethod>, m: BugMethod, branch: u64, index: Map<str, u64>, mut out: Vec<BugFinding>) {
@@ -30,17 +60,22 @@ priv fn batch_result(methods: Vec<BugMethod>, m: BugMethod, branch: u64, index: 
     if recv.kind != "read" { return }
     // Adjacent statements in the same list only. A rebind, branch, or even
     // an intervening call can change which collection is being tested.
-    for seq in m.nodes {
+    for seq_id in 1..m.nodes.len() {
+        let seq = m.nodes[seq_id]
         if seq.kind != "seq" { continue }
         for i in 1..seq.args.len() {
+            let direct = seq_id == m.root && i == 2
             if seq.args[i] != branch {
                 // The first statement of a yielded block also sees the outer
                 // binding, unless a block parameter shadows it.
                 let invocation = m.nodes[seq.args[i]]
                 if invocation.kind != "call" || invocation.args.len() != 2 || invocation.args[0] != 0 { continue }
                 let block = invocation.args[1]
-                if m.nodes[block].kind != "block" || bug_arg(m, bug_arg(m, block, 0), 0) != branch { continue }
-                if std.text.split(m.nodes[block].name, ",").contains(recv.name) { return }
+                let body = bug_arg(m, block, 0)
+                if m.nodes[block].kind != "block" || m.nodes[body].kind != "seq" || bug_arg(m, body, 0) != branch { continue }
+                let names = m.nodes[block].name
+                if std.text.split(names, ",").contains(recv.name) { return }
+                if !names.is_empty() && !site_field(names) { direct = false }
             }
             let store = seq.args[i - 1]
             let call = m.nodes[bug_arg(m, store, 0)]
@@ -60,12 +95,26 @@ priv fn batch_result(methods: Vec<BugMethod>, m: BugMethod, branch: u64, index: 
             let update = batch_discarded_update(helper)
             if update == 0 { return }
             let f = bug_finding(m, condition, "batch-result", "${receiver.name}.${call.name} returns the input collection, not the affected row count. any? can report success with zero updates.")
-            let accepted = ruby_array_any([.Int(0)])
-            f.inputs = [0, 0]
-            f.trace = ["L${m.nodes[map].line}: assume one ID converted to 0, not in the table",
-                "${helper.file}:L${helper.nodes[update].line} update_all returns 0; the iterator discards it",
-                "L${check.line}: [0].any? is $accepted. The false branch is impossible for a nonempty array of integers after a normal return."]
-            f.evidence = "Assumes the named class method, ordinary Array iteration, Active Record updates and a successful commit. Check whether success requires a matched row."
+            let at = m.nodes[map]
+            let location = "${helper.file}:L${helper.nodes[update].line}"
+            if direct && batch_mapped_input(m, map) {
+                let token = Token { kind: .String, line: at.line, column: at.column, start: 0, end: 0 }
+                let .Ok(.Int(id)) = try ruby_decimal("0", token) else { return }
+                let stored = 1i64
+                let affected = if id == stored { 1i64 } else { 0i64 }
+                let accepted = ruby_array_any([.Int(id)])
+                if affected != 0 || !accepted { return }
+                f.verdict = "COUNTEREXAMPLE"
+                f.inputs = [id, affected]
+                f.trace = ["L${at.line}: sample [\"0\"].map(&:to_i) = [$id]; table IDs [$stored]",
+                    "$location where(id: $id).update_all returns $affected; the iterator discards it and returns [$id]",
+                    "L${check.line}: [$id].any? is $accepted despite $affected matched rows"]
+                f.evidence = "Reduced model only; no database queried. Assume the sample array, named class method, ordinary Array iteration, valid Active Record update, successful commit and control reaching the test."
+            } else {
+                f.trace = ["L${at.line}: map(&:to_i)", "$location the iterator discards update_all counts",
+                    "L${check.line}: any? tests the returned collection"]
+                f.evidence = "Check that a nonempty integer array can reach this test after a normal return with no matching rows."
+            }
             out.push(move f)
             return
         }

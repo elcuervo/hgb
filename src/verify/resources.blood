@@ -344,6 +344,27 @@ priv fn resource_lifetime(m: BugMethod, id: u64, kind: ResourceKind, mut out: Ve
     let f = bug_finding(m, id, "resource-lifetime", "$exit can bypass $action; use a scoped block or ensure unless ownership transfers")
     f.evidence = "One successful acquisition; calls may raise, loops and yielding blocks are projected at most once."
     f.trace.push("L${m.nodes[id].line} ${m.nodes[id].name} succeeds")
+    // In open(...).read the handle has no other binding. On a normal
+    // read only bytes escape; neither EOF nor returning bytes calls close.
+    let owner = m.nodes[bug_arg(m, id, 0)]
+    if kind == .Handle && m.nodes[id].name == "open" && (owner.name is "File" | "::File" | "URI" | "::URI") &&
+        id + 1 < m.nodes.len() {
+        let use = m.nodes[id + 1]
+        if use.kind == "call" && use.name == "read" && use.args.len() == 1 && use.args[0] == id {
+            let reads: Vec<ResourcePath> = []
+            resource_eval(m, site, id + 1, ResourcePath {}, mut reads)
+            for p in reads {
+                if p.exit != .Normal || !p.live || p.owns || p.aliases != 0 { continue }
+                f.verdict = "COUNTEREXAMPLE"
+                f.inputs = [0]
+                f.detail = "Reading an empty stream returns bytes without closing the handle. Use the block form of open."
+                f.trace.push("L${use.line} read returns an empty String; no local retains the open handle")
+                f.evidence = "Input is the stream length in bytes. Assumes a fresh IO-like stream and ordinary IO#read. This checks explicit close, not descriptor exhaustion or finalization."
+                out.push(move f)
+                return
+            }
+        }
+    }
     if best.exit == .Raise {
         let at = m.nodes[best.origin]
         f.trace.push("L${at.line} ${at.name} raises")

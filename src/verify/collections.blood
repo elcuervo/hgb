@@ -185,6 +185,12 @@ priv fn col_send(m: BugMethod, mut path: ColPath, send: u64, mut out: Vec<BugFin
     if guarded { return }
     let f = bug_finding(m, send, "nil-lookup", "${lookup.name} can return nil before .${n.name}; check the miss path.")
     col_lookup_input(m, path, source, send, mut f)
+    let collection = bug_arg(m, source, 0)
+    if f.trace.is_empty() && lookup_immediate(m, source, send) && !col_excluded(m, path, collection, true) &&
+        contract_stable(m, path, collection, false) && col_empty_input(m, path, collection, source) &&
+        lookup_empty(m, source, col_origin(m, path, collection), mut f) is .Some(.Nil) {
+        lookup_confirm(mut f)
+    }
     if f.trace.is_empty() { f.trace.push("L${lookup.line}: no matching row → nil") }
     f.trace.push("L${n.line}: nil.${n.name}")
     out.push(move f)

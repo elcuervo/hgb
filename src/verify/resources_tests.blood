@@ -51,3 +51,10 @@ test "read committed allows two matching inserts and a write from an old snapsho
         else { assert f.trace[3].ends_with("version 0 over version 1") }
     }
 }
+
+test "direct read loses the open handle but passing it to a consumer has unknown ownership" {
+    let r = bp_analyze_example("def read(path)\n URI.open(path).read\nend\ndef transfer(path)\n consume(File.open(path))\nend\ndef scoped(path)\n File.open(path) { |f| f.read }\nend")
+    assert r.findings.len() == 2
+    assert r.findings[0].verdict == "COUNTEREXAMPLE" && r.findings[0].inputs[0] == 0
+    assert r.findings[1].verdict == "REVIEW" && r.findings[1].method == "transfer"
+}

@@ -215,7 +215,7 @@ priv fn run_instruction(mut vm: RubyVm, mut regs: Vec<Value>, mut children: Vec<
         .Read(slot, sub) => {
             let .List(id) = regs[slot] else { fail diagnostic(inst.at, "expected Array") }
             let .Int(n) = regs[sub] else { fail diagnostic(inst.at, "unsupported method '[]'") }
-            regs[dst] = ruby_array_load(vm, id, n)
+            regs[dst] = ruby_array_load(vm.arrays[id], n)
         },
     }
     0

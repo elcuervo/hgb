@@ -1,0 +1,25 @@
+namespace hgb
+
+test "partition collisions require equal keys and distinct selected groups" {
+    let site = PartitionInput { file: "batch.rb", line: 3, group_line: 4, group: 2,
+        key: [TupleField { slot: 0, whole: true }, TupleField { slot: 1, whole: true }] }
+    let inputs = partition_witness(site, [])
+    assert inputs.len() == 3 && inputs[0] == 2 && inputs[1] != inputs[2]
+    site.key[1].slot = 2
+    assert partition_witness(site, []).is_empty()
+    site.key[1].slot = 32
+    assert partition_witness(site, []).is_empty()
+    site.key[1] = TupleField { slot: 1, whole: false }
+    assert partition_witness(site, []).is_empty()
+}
+
+test "only one verified lookup into a payload can use the default hash witness" {
+    let valid = bp_analyze_example("def groups(rows)\n  rows.uniq { |owner, item| [item[:id], item] }.group_by { |row| row[0] }\nend\n")
+    assert valid.findings.len() == 1
+    let f = valid.findings[0]
+    assert f.kind == "partition" && f.verdict == "COUNTEREXAMPLE" && f.replay == "partition"
+    let nested = bp_analyze_example("def groups(rows)\n  rows.uniq { |row| row[1][:data][:id] }.group_by { |row| row[0] }\nend\n")
+    assert nested.findings.len() == 1
+    let g = nested.findings[0]
+    assert g.kind == "partition" && g.verdict == "REVIEW" && g.inputs.is_empty() && g.replay.is_empty()
+}

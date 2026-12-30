@@ -23,8 +23,52 @@ test "adjacent windows share an endpoint only when both iterations run" {
 test "disjoint id windows do not establish distinctness on a different key" {
     let r = batch_example("11", "x + width - 1", "id between ? and ?", ".select(:author_id).distinct")
     assert r.findings.len() == 1 && r.findings[0].kind == "batch-distinct"
+    assert r.findings[0].verdict == "COUNTEREXAMPLE" && r.findings[0].trace[4].contains("[10, 19] counts 1; sum 2 vs global 1")
     assert r.findings[0].inputs[0] == 1 && r.findings[0].inputs[1] == 11
     assert batch_example("11", "x + width - 1", "id BETWEEN ? AND ?", ".select(:id).distinct").findings.is_empty()
+}
+
+test "last id supplies its own qualifying row, not a free iteration bound" {
+    let r = batch_example("::Item.last&.id", "x + width", "id BETWEEN ? AND ?", ".active.select(:author_id).distinct")
+    assert r.findings.len() == 2 && r.issues.is_empty() && r.skipped.is_empty()
+    let overlap = r.findings[0]
+    let repeated = r.findings[1]
+    assert overlap.verdict == "COUNTEREXAMPLE" && overlap.trace[3].contains("::Item.last&.id = 11; 0...11 admits 0 and 10")
+    assert overlap.trace[4].contains("[10, 11]") && overlap.trace[4].contains("sum 3 vs global 2")
+    assert repeated.verdict == "COUNTEREXAMPLE" && repeated.trace[4].contains("[1, 11]") && repeated.trace[4].contains("sum 2 vs global 1")
+    assert repeated.evidence.contains("same non-null")
+}
+
+test "unrelated or constrained last expressions do not establish a batch witness" {
+    for high in ["Other.last&.id", "Item.first&.id", "Item.last(2)&.id", "Item.last&.code", "Item.last&.id, stop: 1"] {
+        let r = batch_example(high, "x + width", "id BETWEEN ? AND ?", ".select(:author_id).distinct")
+        for f in r.findings { assert f.verdict != "COUNTEREXAMPLE" }
+    }
+    let other = batch_example("Item.last&.id", "x + width", "sequence BETWEEN ? AND ?", "")
+    assert other.findings[0].verdict == "REVIEW"
+    let empty = batch_example("Item.last&.id", "x + width", "id BETWEEN ? AND ?", ".none")
+    assert empty.findings[0].verdict == "REVIEW"
+    assert batch_example("Item.last&.id, width: 9223372036854775807", "x + width", "id BETWEEN ? AND ?", "").findings.is_empty()
+    let guarded = bp_analyze_example("def batches(last:)\n (0...last).step(4).sum { |x| yield(x, x + 4) }\nend\ndef total\n return unless ready?\n batches(last: Item.last&.id) { |a, b| Item.where('id BETWEEN ? AND ?', a, b).count }\nend")
+    assert guarded.findings.len() == 1 && guarded.findings[0].verdict == "REVIEW"
+}
+
+priv fn batch_update_example(source: str, body: str) -> BugReport {
+    bp_analyze_example("class Item\n def self.move(ids)\n  transaction do\n   ids.each_with_index do |id, n|\n    $body\n   end\n  end\n end\nend\ndef change(values)\n ids = $source.map(&:to_i)\n result = Item.move(ids)\n if result&.any?\n  success\n end\nend")
+}
+
+test "an integer mapped from params passes any even when the supplied id misses" {
+    let update = "where(id: id).update_all(\"position = #{n + 1}\")"
+    let r = batch_update_example("params['ids']", update)
+    assert r.findings.len() == 1 && r.skipped.is_empty()
+    let f = r.findings[0]
+    assert f.kind == "batch-result" && f.verdict == "COUNTEREXAMPLE" && f.line == 13
+    assert f.inputs[0] == 0 && f.inputs[1] == 0 && f.trace[1].contains("case.rb:L5")
+    assert f.trace[2].contains("[0].any? is true") && f.evidence.contains("successful commit")
+    let unknown = batch_update_example("fetch_ids", update)
+    assert unknown.findings[0].verdict == "REVIEW" && unknown.findings[0].inputs.is_empty()
+    assert batch_update_example("values", "return where(id: id).update_all(position: n)").findings.is_empty()
+    assert batch_update_example("values", "where(id: n).update_all(position: n)").findings.is_empty()
 }
 
 test "a nonempty array can be false under any but integer zero is truthy" {

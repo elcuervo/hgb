@@ -196,11 +196,11 @@ priv fn ruby_array_any(items: Vec<Value>) -> bool {
     false
 }
 
-priv fn ruby_array_load(vm: RubyVm, id: u64, index: i64) -> Value {
-    let length = vm.arrays[id].len().to_i64()
+priv fn ruby_array_load(items: Vec<Value>, index: i64) -> Value {
+    let length = items.len().to_i64()
     let slot = if index < 0 { index + length } else { index }
     if slot < 0 || slot >= length { return .Nil }
-    vm.arrays[id][slot.to_u64()]
+    items[slot.to_u64()]
 }
 
 priv fn ruby_array_mutable(vm: RubyVm, id: u64, at: Token) fails { CompileError } {
@@ -608,12 +608,11 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
         }
         if (name == "first" || name == "last" || name == "pop") && args.len() <= 1 {
             if name == "pop" { ruby_array_mutable(vm, i, at)? }
-            let length = vm.arrays[i].len()
             if args.is_empty() {
                 if name == "pop" { return vm.arrays[i].try_pop() ?? .Nil }
-                if length == 0 { return .Nil }
-                return vm.arrays[i][if name == "first" { 0 } else { length - 1 }]
+                return ruby_array_load(vm.arrays[i], if name == "first" { 0 } else { -1 })
             }
+            let length = vm.arrays[i].len()
             let .Int(count) = args[0] else { fail diagnostic(at, "expected Integer count") }
             if count < 0 { fail diagnostic(at, "negative array size") }
             let size = std.num.min(length, count.to_u64())
@@ -630,7 +629,7 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
         if name == "any?" && args.is_empty() { return .Bool(ruby_array_any(vm.arrays[i])) }
         if (name == "length" || name == "size") && args.is_empty() { return .Int(vm.arrays[i].len().to_i64()) }
         if (name == "[]" || name == "at") && args.len() == 1 && args[0] is .Int(n) {
-            return ruby_array_load(vm, i, n)
+            return ruby_array_load(vm.arrays[i], n)
         }
         if name == "include?" && args.len() == 1 {
             for item in vm.arrays[i] {

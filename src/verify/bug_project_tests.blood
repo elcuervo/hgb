@@ -43,5 +43,6 @@ test "native projection resolves ensure and fallback writes only in the same sco
     assert r.skipped.is_empty() && r.findings.len() == 1
     let f = r.findings[0]
     assert f.kind == "masked-fallback" && f.scope == "Billing" && f.detail.contains("Catalog.create!")
-    assert f.trace[1].contains("Catalog.search") && f.trace[2].contains("L8")
+    assert f.verdict == "COUNTEREXAMPLE" && f.trace[1].contains("Catalog.search")
+    assert f.trace[2].contains("rows unassigned") && f.trace[3].contains("L8")
 }

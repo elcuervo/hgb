@@ -1,0 +1,139 @@
+namespace hgb
+
+// The operand is a collection response, not an argument to the application.
+// Require an immediate use: a dominating check, repair or earlier send on a
+// saved result needs a path model, not just a miss at the producer.
+priv fn lookup_immediate(m: BugMethod, source: u64, send: u64) -> bool {
+    let n = m.nodes[send]
+    if n.kind != "call" || n.args.len() != 1 { return false }
+    let recv = n.args[0]
+    if recv == source { return true }
+    if recv != source + 2 || m.nodes[recv].kind != "read" { return false }
+    let store = m.nodes[source + 1]
+    if store.kind != "set" || store.name != m.nodes[recv].name || store.args[0] != source { return false }
+    for seq in m.nodes {
+        if seq.kind != "seq" { continue }
+        for i in 1..seq.args.len() {
+            if seq.args[i - 1] == source + 1 && seq.args[i] == send { return true }
+        }
+    }
+    false
+}
+
+// An empty Enumerable runs no predicate, so its match list is empty too.
+// Reject class-level search DSLs, literal nonempty receivers, custom
+// defaults and calls that could have a count argument.
+priv fn lookup_empty(m: BugMethod, id: u64, receiver: u64, mut f: BugFinding) -> Option<Value> {
+    let n = m.nodes[id]
+    if n.kind != "call" || receiver == 0 { return .None }
+    let r = m.nodes[receiver]
+    let contract = ""
+    if n.name == "find_by" {
+        let attrs = m.nodes[bug_arg(m, id, 1)]
+        if r.kind != "const" || n.args.len() != 2 || attrs.kind != "hash" || attrs.args.is_empty() { return .None }
+        for pair in attrs.args {
+            if m.nodes[pair].kind != "pair" || m.nodes[bug_arg(m, pair, 0)].kind != "sym" { return .None }
+            let value = m.nodes[bug_arg(m, pair, 1)]
+            if !(value.kind is "str" | "int" | "sym" | "read" | "ivar" | "nil" | "true" | "false" | "call") { return .None }
+            if value.kind == "call" && (value.name is "first" | "last") { return .None }
+        }
+        contract = "Active Record: no matching rows"
+    } else {
+        if r.kind == "call" {
+            if r.args.len() != 1 || r.name.ends_with("!") || r.name == "itself" { return .None }
+            let base = m.nodes[r.args[0]]
+            if !(base.kind is "none" | "read" | "call" | "ivar" | "const" | "self") { return .None }
+        } else if r.kind != "array" || !r.args.is_empty() { return .None }
+        if n.name is "find" | "detect" {
+            let block = col_block(m, id)
+            if n.args.len() != 2 || block == 0 || m.nodes[block].name.is_empty() { return .None }
+            contract = "empty Enumerable: predicate never runs"
+        } else if (n.name is "first" | "last") && n.args.len() == 1 {
+            contract = "empty Array"
+        } else { return .None }
+    }
+    let result = ruby_array_load([], if n.name == "last" { -1 } else { 0 })
+    f.inputs.push(0)
+    f.trace.push("${summary_location(m, id)} $contract → ${n.name} returns nil")
+    .Some(result)
+}
+
+// A miss in just one alternative is not a witness for `find || find`.
+priv fn lookup_result(m: BugMethod, root: u64, targets: Vec<u64>, missing: u64, mut f: BugFinding) -> Option<Value> {
+    let id = summary_single(m, root)
+    let n = m.nodes[id]
+    if n.kind == "or" {
+        let .Some(left) = lookup_result(m, n.args[0], targets, missing, mut f) else { return .None }
+        if ruby_truthy(left) { return .Some(left) }
+        return lookup_result(m, n.args[1], targets, missing, mut f)
+    }
+    let recv = bug_arg(m, id, 0)
+    if targets[recv] != missing { return .None }
+    lookup_empty(m, id, recv, mut f)
+}
+
+priv fn lookup_confirm(mut f: BugFinding) {
+    f.verdict = "COUNTEREXAMPLE"
+    f.evidence = "Inputs are response sizes in evaluation order. Assumes the stated lookup contracts and normal argument evaluation. The model starts at the lookup, not at application entry."
+}
+
+// Replay a literal case on a fresh positional argument. Use integer zero
+// only if every === test rejects it and there is no else arm.
+priv fn lookup_case(caller: BugMethod, via: u64, m: BugMethod, body: u64, mut f: BugFinding) -> bool {
+    let seq = m.nodes[body]
+    if seq.kind != "seq" || seq.args.len() != 2 || m.params.len() != 1 || caller.nodes[via].args.len() != 2 { return false }
+    let saved = m.nodes[seq.args[0]]
+    if saved.kind != "set" || !col_element(m, bug_arg(m, seq.args[0], 0), m.params[0]) { return false }
+    let arg = caller.nodes[via].args[1]
+    let input = caller.nodes[arg]
+    if input.kind != "read" || !caller.params.contains(input.name) { return false }
+    for i in 1..arg {
+        if (caller.nodes[i].kind is "read" | "set") && caller.nodes[i].name == input.name { return false }
+    }
+    let branch = seq.args[1]
+    if branch == 0 { return false }
+    let count = 0u64
+    while branch != 0 {
+        let arm = m.nodes[branch]
+        if arm.kind != "if" { return false }
+        let comparison = m.nodes[arm.args[0]]
+        if comparison.kind != "call" || comparison.name != "===" || comparison.args.len() != 2 ||
+            !col_element(m, comparison.args[1], saved.name) { return false }
+        let pattern = m.nodes[comparison.args[0]]
+        if pattern.kind == "int" {
+            let .Some(n) = bug_integer(m, comparison.args[0]) else { return false }
+            if n == 0 { return false }
+        } else if !(pattern.kind is "str" | "sym" | "nil" | "false" | "true") { return false }
+        branch = arm.args[2]
+        count += 1
+    }
+    f.inputs = [0]
+    f.trace.push("${summary_location(m, body)} ${m.params[0]} = 0 misses $count literal patterns; no else → nil")
+    f.evidence = "Input is the case argument. Assumes built-in literal === and no upstream restriction on ${input.name}."
+    f.verdict = "COUNTEREXAMPLE"
+    true
+}
+
+priv fn lookup_summary(methods: Vec<BugMethod>, g: SummaryGraph, caller: BugMethod, send: u64, source: SummarySite,
+    cached: u64, mut f: BugFinding) {
+    let via = source.via
+    if !lookup_immediate(caller, via, send) { return }
+    let getter = methods[source.owner]
+    let body = summary_single(getter, getter.root)
+    if cached != 0 {
+        if body != cached { return }
+        // An earlier read could already have populated the cache.
+        for i in 1..via { if resource_same(caller, i, via) { return } }
+        let store = bug_arg(getter, cached, 1)
+        body = bug_arg(getter, store, 0)
+    }
+    if lookup_case(caller, via, getter, body, mut f) { return }
+    let start = f.trace.len()
+    if lookup_result(getter, body, g.targets[source.owner], methods.len(), mut f) is .Some(.Nil) {
+        lookup_confirm(mut f)
+        if cached != 0 { f.evidence.push(" The cache starts unset; ||= stores nil and retries on the next read.") }
+    } else {
+        f.trace.truncate(start)
+        f.inputs.clear()
+    }
+}

@@ -36,8 +36,8 @@ Dir.mktmpdir('hgb-returns') do |dir|
           Pick.create_with(entry_id: candidate).find_or_create_by(group: result.group)
         end
       end
-      def limit(param)
-        param.to_i || 20
+      def limit
+        params[:limit].to_i || 20
       end
     end
   RUBY
@@ -49,22 +49,35 @@ Dir.mktmpdir('hgb-returns') do |dir|
   raise report.inspect unless report.map { |f| f['kind'] }.sort == kinds
   guard = report.find { |f| f['kind'] == 'row-count-guard' }
   raise guard.inspect unless guard.values_at('method', 'scope', 'line') == ['<put block>', 'Catalog', 6]
+  by_kind = report.to_h { |f| [f.fetch('kind'), f] }
+  %w[row-count-guard unreachable-default].each do |kind|
+    raise by_kind[kind].inspect unless by_kind.fetch(kind).fetch('verdict') == 'PROVED'
+  end
+  { 'unchanged-array' => [0], 'missing-id' => [0], 'create-only' => [1, 2] }.each do |kind, inputs|
+    raise by_kind[kind].inspect unless by_kind.fetch(kind).values_at('verdict', 'inputs') == ['COUNTEREXAMPLE', inputs]
+  end
   fixed = source.sub('if rows.update_all(seen: true)', 'rows.update_all(seen: true)')
                 .sub(/ +else\n +status 422\n +end\n/, '')
                 .sub('lines.reject!', 'lines.reject')
                 .sub('candidate = result.items.first&.key.to_i', "item = result.items.first\n      next unless item")
                 .sub('Pick.create_with(entry_id: candidate).find_or_create_by(group: result.group)',
                      'Pick.upsert({ group: result.group, entry_id: item.key }, unique_by: :group)')
-                .sub('param.to_i || 20', '(param || 20).to_i')
+                .sub('params[:limit].to_i || 20', '(params[:limit] || 20).to_i')
   File.write(after, fixed)
   changes = scan.call(after, '--against', before)
   raise changes.inspect unless changes.map { |f| f['kind'] }.sort == kinds && changes.all? { |f| f['revision'] == 'removed' }
 
   # CRuby exercises the actual Array and safe-navigation contracts; Blood
   # evaluates the reduced return values without loading application code.
-  lines = ['app.rb:1']
-  rejected = lines.reject! { |line| line.empty? }
-  raise unless rejected.nil? && lines == ['app.rb:1']
+  [Array.new(by_kind['unchanged-array'].fetch('inputs').first), ['app.rb:1']].each do |lines|
+    original = lines.dup
+    rejected = lines.reject! { |line| line.empty? }
+    raise unless rejected.nil? && lines == original
+  end
+  row = {}
+  old, current = by_kind['create-only'].fetch('inputs')
+  [old, current].each { |id| row[:fixed] ||= id }
+  raise unless row[:fixed] == old && row[:fixed] != current
   affected = guard.fetch('inputs').first
   expected = [affected ? 204 : 422, affected.positive?, [].first&.key.to_i, nil.to_i || 20]
   raise expected.inspect unless expected == [204, false, 0, 0]

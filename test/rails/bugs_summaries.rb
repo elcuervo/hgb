@@ -396,4 +396,107 @@ Dir.mktmpdir('hgb-summaries') do |root|
       # The write is skipped.
     end
   end
+
+  source = <<~'RUBY'
+    class Catalog
+      def initialize(rows)
+        @rows = rows
+      end
+
+      def selected
+        @rows.items.find { |item| item.primary? } || @rows.items.detect { |item| item.secondary? }
+      end
+      def show
+        selected.title
+      end
+      def current
+        @current ||= @rows.items.first
+      end
+      def cached
+        current.title
+      end
+      def choice
+        @choice ||= @rows.items.first
+      end
+      def guarded
+        return unless choice
+        choice.title
+      end
+      def labels(kind)
+        case kind
+        when :daily then [1]
+        when :weekly then [2]
+        end
+      end
+      def list(kind)
+        labels(kind).reverse
+      end
+      def lookup
+        records = Directory.search.to_a
+      ensure
+        return records&.first
+      end
+      def register
+        lookup || Directory.create
+      end
+      def download(path)
+        File.open(path).read
+      end
+    end
+    class Directory
+      def self.search = raise(IOError)
+      def self.create = :created
+    end
+  RUBY
+  fixture = File.join(root, 'witnesses.rb')
+  File.write(fixture, source)
+  env = { 'PATH' => '', 'HGB_RAILS_RUBY' => '/no/ruby', 'HGB_RAILS_FRONTEND' => '/no/prism' }
+  raw, err, status = Open3.capture3(env, ARGV.fetch(0), 'verify', fixture, '--bugs', '--runtime', 'blood', '--json')
+  raise "#{raw}\n#{err}" unless status.success?
+  cases = JSON.parse(raw).fetch('findings').to_h { |f| [f.fetch('method'), f] }
+  sandbox = Module.new
+  sandbox.module_eval(source, fixture)
+  catalog = sandbox.const_get(:Catalog)
+  proof = cases.fetch('choice')
+  raise proof.inspect unless proof['verdict'] == 'PROVED' && proof['trace'].last.include?('nil excluded')
+  values = Struct.new(:items).new([])
+  example = catalog.new(values)
+  raise proof.inspect unless example.guarded.nil?
+  values.items << Struct.new(:title).new('cached')
+  raise proof.inspect unless example.guarded == 'cached'
+  values.items.clear
+  raise proof.inspect unless example.guarded == 'cached'
+  %w[show current list register download].each do |name|
+    f = cases.fetch(name)
+    raise f.inspect unless f['verdict'] == 'COUNTEREXAMPLE' && !f['evidence'].empty?
+    inputs = f.fetch('inputs')
+    rows = Struct.new(:items).new([])
+    subject = catalog.new(rows)
+    case name
+    when 'show', 'current', 'list'
+      if name == 'list'
+        raise f.inspect unless inputs.size == 1
+      else
+        raise f.inspect unless inputs == [rows.items.size] * (name == 'show' ? 2 : 1)
+      end
+      begin
+        name == 'list' ? subject.list(*inputs) : subject.public_send(name == 'show' ? :show : :cached)
+        raise f.inspect
+      rescue NoMethodError => e
+        raise unless e.receiver.nil? && e.name == (name == 'list' ? :reverse : :title)
+      end
+      if name == 'current'
+        rows.items << Struct.new(:title).new('found')
+        raise f.inspect unless subject.cached == 'found'
+      end
+    when 'register'
+      raise f.inspect unless subject.register == :created && f['trace'].join.include?('IOError')
+    when 'download'
+      path = File.join(root, 'empty')
+      File.write(path, '')
+      File.open(path) do |io|
+        raise f.inspect unless inputs == [io.size] && io.read == '' && !io.closed?
+      end
+    end
+  end
 end

@@ -33,3 +33,47 @@ test "nil guard drops a masked nil but keeps a masked false on its non-nil edge"
     assert summary_filter(v, 6).masked.id == 1
     assert summary_filter(v, 4).masked.id == 0
 }
+
+test "every fallback must miss and an unknown alternative leaves no partial witness" {
+    let r = bp_analyze_example("def selected\n feed.items.find { |x| x.primary? } || feed.items.detect { |x| x.secondary? }\nend\ndef show\n selected.title\nend\ndef uncertain\n feed.items.first || defaults.first\nend\ndef defaults\n [1]\nend\ndef other\n uncertain.title\nend")
+    assert r.findings.len() == 2
+    let f = r.findings[0]
+    assert f.method == "show" && f.verdict == "COUNTEREXAMPLE" && f.inputs.len() == 2
+    assert f.trace[1].contains("find returns nil") && f.trace[2].contains("detect returns nil")
+    let other = r.findings[1]
+    assert other.method == "other" && other.verdict == "REVIEW" && other.inputs.is_empty()
+    for step in other.trace { assert !step.contains("empty Array") }
+}
+
+test "case counterexample rejects a matching literal, a known argument and nonliteral patterns" {
+    for pattern in [":weekly", "0", "Integer"] {
+        let r = bp_analyze_example("def labels(kind)\n case kind\n when :daily then [1]\n when $pattern then [2]\n end\nend\ndef select(kind)\n labels(kind).reverse\nend\ndef fixed\n labels(:daily).reverse\nend")
+        assert r.findings.len() == 2
+        assert (r.findings[0].verdict == "COUNTEREXAMPLE") == (pattern == ":weekly")
+        assert r.findings[1].verdict == "REVIEW"
+    }
+}
+
+test "a successful memoized read protects only the next receiver and not a different use" {
+    let getter = "def current\n @current ||= feed.items.first\nend\n"
+    let guarded = "def show\n return if !current\n current.title.upcase\nend\n"
+    let unguarded = "def edit\n current.title\nend\n"
+    let r = bp_analyze_example("$getter$guarded")
+    assert r.findings.len() == 1 && r.findings[0].verdict == "PROVED"
+    for body in ["$guarded$unguarded", "$unguarded$guarded"] {
+        let mixed = bp_analyze_example("$getter$body")
+        assert mixed.findings.len() == 1 && mixed.findings[0].verdict == "COUNTEREXAMPLE"
+        assert mixed.findings[0].inputs.len() == 1
+    }
+    let reset = bp_analyze_example("${getter}def show\n return unless current\n @current = nil\n current.title\nend")
+    assert reset.findings.len() == 1 && reset.findings[0].verdict == "REVIEW"
+}
+
+test "failure before a store cannot assume nil after an earlier assignment or matching rescue" {
+    for init in ["rows = prior", ""] {
+        let rescue = if init.is_empty() { "IOError" } else { "NotFound" }
+        let r = bp_analyze_example("def save\n load_rows || Catalog.create!\nend\ndef load_rows\n $init\n rows = Catalog.search.to_a\nrescue $rescue\n rows = backup\nensure\n return rows&.first\nend")
+        assert r.findings.len() == 1 && r.findings[0].kind == "masked-fallback"
+        assert r.findings[0].verdict == "REVIEW"
+    }
+}

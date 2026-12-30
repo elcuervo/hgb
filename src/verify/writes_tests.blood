@@ -28,3 +28,25 @@ test "lease replacement respects strict and inclusive cutoff comparisons" {
     let (inclusive, _) = verify_writes(move site, .{})
     assert inclusive.trace.len() == 6 && inclusive.trace[2].action == "Timeout passed"
 }
+
+test "write replay rejects disabled actions, incomplete commits and serial increments" {
+    let site = counter_site()
+    let trace: Vec<WriteStep> = []
+    assert write_replay(site, [.ReadA, .ReadB, .WriteB], mut trace).is_none()
+    assert write_replay(site, [.ReadA, .ReadB, .WriteA, .WriteA, .WriteB], mut trace).is_none()
+    assert write_replay(site, [.ReadB, .WriteB, .ReadA, .WriteA], mut trace).is_none()
+    let .Some(state) = write_replay(site, [.ReadB, .ReadA, .WriteB, .WriteA], mut trace) else { assert false; return }
+    assert state.total == 1
+    let (bounded, _, failure) = checked_writes(move site, .{ max_states: .Some(1) })
+    assert bounded.verdict == "UNKNOWN" && failure.is_none()
+}
+
+test "lease witnesses require legal reclamation and failure after completion" {
+    let site = WriteSite { file: "worker.rb", method: "run", kind: "lease", field: "state", line: 11, read: 4, guard: 3, success: 9 }
+    let trace: Vec<WriteStep> = []
+    assert write_replay(site, [.ReadA, .Advance, .ReadB, .WriteB, .WriteA], mut trace).is_none()
+    assert write_replay(site, [.ReadA, .Advance, .Advance, .ReadB, .WriteA, .WriteB], mut trace).is_none()
+    let (report, _, failure) = checked_writes(move site, .{ name: "workers" })
+    let .Some(state) = failure else { assert false; return }
+    assert state.status == .Failed && state.age == .Past && report.trace[2].line == 3
+}

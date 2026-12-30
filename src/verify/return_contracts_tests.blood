@@ -5,21 +5,41 @@ test "grouped route bodies are isolated, located, and not methods" {
     assert r.issues.is_empty() && r.skipped.is_empty() && r.methods == 1 && r.findings.len() == 1
     let f = r.findings[0]
     assert f.scope == "Store::API" && f.method == "<put block>" && f.line == 7 && f.kind == "row-count-guard"
-    assert f.inputs[0] == 0 && f.trace[2].contains("L10:")
+    assert f.verdict == "PROVED" && f.inputs[0] == 0 && f.trace[2].contains("L10:")
 }
 
 test "only normal row-count returns exclude the falsy branch" {
     let r = bp_analyze_example("def remove(input)\n  rows = Item.where(id: input)\n  fail unless rows.delete_all\nend\ndef mark(user, all)\n  rows = all ? user.items.active : user.items.active.where(valid: true)\n  if !rows.update_all(touched: true)\n    warn\n  end\nend\n")
     assert r.findings.len() == 2 && r.findings[0].line == 3 && r.findings[1].line == 7
+    assert r.findings[0].verdict == "PROVED" && r.findings[1].verdict == "PROVED"
     assert r.findings[1].detail.contains("truthy branch")
     let safe = bp_analyze_example("def remove(service)\n  rows = Item.where(old: true)\n  fail unless rows.delete_all.positive?\n  fail unless rows&.delete_all\n  rows = service\n  fail unless rows.update_all(done: true)\nend")
     assert safe.findings.is_empty()
 }
 
+test "a dynamic receiver or a conditional replacement cannot inherit a relation proof" {
+    let r = bp_analyze_example("def run(client, replace)\n  warn unless client.where(id: 1).delete_all\n  rows = Item.where(old: true)\n  rows = client if replace\n  warn unless rows.update_all(done: true)\n  client.where(old: true).count || 0\nend")
+    assert r.findings.len() == 3
+    for f in r.findings { assert f.verdict == "REVIEW" }
+}
+
+test "a normal return excludes the full falsy domain only for known conversions" {
+    let r = bp_analyze_example("def page\n  params[:page].to_i || 2\nend\ndef tags\n  params[:item][:tags].split(',').map(&:strip) || []\nend\ndef custom(obj)\n  obj.to_i || 10\nend")
+    assert r.findings.len() == 3
+    for f in r.findings {
+        if f.method == "custom" { assert f.verdict == "REVIEW" }
+        else { assert f.verdict == "PROVED" }
+    }
+}
+
 test "no default after a normal conversion but safe conversions still admit nil" {
     let r = bp_analyze_example("def page(input)\n  (input.to_i || 1).clamp(1, 9)\nend\ndef keywords(text)\n  text.split(',').map(&:strip) || []\nend\ndef size\n  Item.where(old: true).count || 0\nend\ndef fallback(text)\n  text&.to_i || 2\n  text&.split(',')&.map(&:strip) || []\n  text.split(',').map { break nil } || []\nend")
     assert r.findings.len() == 3
-    for f in r.findings { assert f.kind == "unreachable-default" && f.method != "fallback" }
+    for f in r.findings {
+        assert f.kind == "unreachable-default" && f.method != "fallback"
+        if f.method == "size" { assert f.verdict == "PROVED" }
+        else { assert f.verdict == "REVIEW" }
+    }
     let div = bp_analyze_example("def evaluate(n)\n  return unless n.nil?\n  10 / n.to_i\nend")
     assert div.findings.len() == 1 && div.findings[0].kind == "zero-divisor"
 }
@@ -28,6 +48,17 @@ test "handler keeps backtrace receiver separate from a destructive filter's retu
     let r = bp_analyze_example("module API\n included do\n  rescue_from :all do |error|\n   lines = error.backtrace\n   lines.reject! { |line| line.empty? }.join(',') if short\n  end\n end\nend\ndef clean(a)\n  a.reject!.each\n  a.select!(&:valid?)&.join(',')\n  a.reject! { |x| x.nil? }\n  a.join(',')\n  b = a.uniq!\n  b.first if b\n  a.compact!.size\nend")
     assert r.findings.len() == 2 && r.findings[0].kind == "unchanged-array" && r.findings[0].line == 16
     assert r.findings[1].line == 5 && r.findings[1].method == "<rescue_from block>"
+    assert r.findings[0].verdict == "REVIEW" && r.findings[1].verdict == "COUNTEREXAMPLE"
+    assert r.findings[1].inputs[0] == 0
+}
+
+test "empty array witness requires a real block, a nil-unsafe send and no refill" {
+    let r = bp_analyze_example("def clean(proc)\n  [].reject! { break 1 }.join(',')\n  [].reject!(&proc).join(',')\n  a = []\n  a << nil\n  a.compact!.size\n  [].compact!&.size\nend")
+    assert r.findings.len() == 3
+    for f in r.findings {
+        if f.line == 2 { assert f.verdict == "COUNTEREXAMPLE" }
+        else { assert f.verdict == "REVIEW" }
+    }
 }
 
 test "a destructive clear invalidates an earlier guard, but not a check after the mutation" {
@@ -57,10 +88,26 @@ test "a missing endpoint and an unchanged lookup key are independent" {
     let stale = 0u64
     let miss = 0u64
     for f in r.findings {
-        if f.kind == "create-only" { stale += 1 }
-        if f.kind == "missing-id" { miss += 1; assert f.line == 3 && f.inputs[0] == 0 && f.detail.contains("item_id") }
+        if f.kind == "create-only" {
+            stale += 1
+            assert f.verdict == "COUNTEREXAMPLE" && f.inputs[0] == 1 && f.inputs[1] == 2
+        }
+        if f.kind == "missing-id" {
+            miss += 1
+            assert f.verdict == "COUNTEREXAMPLE" && f.line == 3 && f.inputs[0] == 0 && f.detail.contains("item_id")
+        }
     }
     assert stale == 2 && miss == 1
+}
+
+test "changing lookup keys, conflicting guards and unknown writes do not validate the proposed IDs" {
+    let r = bp_analyze_example("def run(rows, service)\n  id = rows.first&.id.to_i\n  service.create(item_id: id)\n  Row.create_with(item_id: id).find_or_create_by(other_id: id)\n  return if !id.zero?\n  Row.create_with(item_id: id).find_or_create_by(group: 1)\nend")
+    let stale = 0u64
+    for f in r.findings {
+        if f.kind == "create-only" { stale += 1; assert f.verdict == "REVIEW" }
+        if f.kind == "missing-id" && f.line == 3 { assert f.verdict == "REVIEW" }
+    }
+    assert stale == 2
 }
 
 test "absence guards, reassignments and unrelated numeric defaults do not fabricate zero IDs" {

@@ -68,3 +68,12 @@ test "split endpoint replay requires a scalar endpoint and an unsafe send" {
     bug_collections(m, mut safe)
     assert safe.is_empty()
 }
+
+test "direct misses exclude custom find, mutated inputs, intervening control and safe sends" {
+    let r = bp_analyze_example("def direct\n Row.find_by(id: 1).title\nend\ndef adjacent\n row = Row.find_by(id: 2)\n row.title\nend\ndef custom\n Index.find { query }.title\nend\ndef changed\n rows = feed.items\n rows << item\n rows.detect { |x| true }.title\nend\ndef controlled\n row = Row.find_by(id: 2)\n report unless row\n row.title\nend\ndef safe\n Row.find_by(id: 3)&.title\nend")
+    assert r.findings.len() == 5
+    for f in r.findings {
+        assert f.kind == "nil-lookup"
+        assert (f.verdict == "COUNTEREXAMPLE") == (f.method == "direct" || f.method == "adjacent")
+    }
+}

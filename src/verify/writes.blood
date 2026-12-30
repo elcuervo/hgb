@@ -24,9 +24,12 @@ priv enum WritePhase { Idle, ReadZero, ReadOne, Done }
 priv enum LeaseAge { Fresh, Boundary, Past }
 
 @derive(Copy, Eq, Hash)
+priv enum LeaseStatus { Available, Claimed, Completed, Failed }
+
+@derive(Copy, Eq, Hash)
 priv struct WriteState {
     a: WritePhase = .Idle, b: WritePhase = .Idle, age: LeaseAge = .Fresh
-    total: u64 = 0, stale: bool = false
+    total: u64 = 0, status: LeaseStatus = .Available
 }
 
 @derive(Copy, Eq, Hash)
@@ -55,6 +58,7 @@ impl verify.Model<WriteState, WriteAction> for WriteSite {
     fn step(m: Self, s: WriteState, a: WriteAction) -> Option<WriteState> {
         let next = s
         let snapshot = if s.total == 0 { WritePhase.ReadZero } else { WritePhase.ReadOne }
+        if m.kind == "lease" && (a == .ReadA || a == .ReadB) { next.status = .Claimed }
         match a {
             .ReadA => next.a = snapshot,
             .ReadB => next.b = snapshot,
@@ -62,7 +66,7 @@ impl verify.Model<WriteState, WriteAction> for WriteSite {
             .WriteA | .WriteB => {
                 let read = if a == .WriteA { s.a } else { s.b }
                 if a == .WriteA { next.a = .Done } else { next.b = .Done }
-                if m.kind == "lease" { next.stale = a == .WriteA && s.b == .Done }
+                if m.kind == "lease" { next.status = if a == .WriteA { LeaseStatus.Failed } else { LeaseStatus.Completed } }
                 else if m.kind == "atomic" { next.total += 1 }
                 else { next.total = if read == .ReadZero { 1 } else { 2 } }
             },
@@ -71,7 +75,8 @@ impl verify.Model<WriteState, WriteAction> for WriteSite {
     }
 
     fn check(m: Self, s: WriteState, mut broken: Vec<verify.FailureId>) {
-        if s.stale || (m.kind != "lease" && s.a == .Done && s.b == .Done && s.total != 2) {
+        if s.a != .Done || s.b != .Done { return }
+        if s.status == .Failed || (m.kind != "lease" && s.total != 2) {
             broken.push(verify.FailureId.invariant(m.field, .Custom("preserve both writes")))
         }
     }
@@ -92,24 +97,48 @@ priv fn write_step(m: WriteSite, s: WriteState, a: WriteAction, next: WriteState
     WriteStep { line: m.line, action: "$actor writes ${next.total}" }
 }
 
-priv fn verify_writes(move site: WriteSite, options: verify.ExploreOptions) -> (WriteReport, u64) {
+// step applies an action; only actions checks whether it is enabled. Replay
+// from the sole initial row and require both commits and the reported failure.
+priv fn write_replay(m: WriteSite, steps: Vec<WriteAction>, mut trace: Vec<WriteStep>) -> Option<WriteState> {
+    let state = WriteState {}
+    let enabled: Vec<WriteAction> = []
+    for action in steps {
+        enabled.clear()
+        m.actions(state, mut enabled)
+        if !enabled.contains(action) { return .None }
+        if m.kind == "lease" && action == .WriteA && state.status != .Completed { return .None }
+        let .Some(next) = m.step(state, action) else { return .None }
+        trace.push(write_step(m, state, action, next))
+        state = next
+    }
+    if state.a != .Done || state.b != .Done { return .None }
+    if m.kind == "snapshot" && state.total == 1 { return .Some(state) }
+    if m.kind == "lease" && state.status == .Failed && state.age != .Fresh { return .Some(state) }
+    .None
+}
+
+priv fn checked_writes(move site: WriteSite, options: verify.ExploreOptions) -> (WriteReport, u64, Option<WriteState>) {
     let spec = verify.spec<WriteSite, WriteState, WriteAction>(move site)
     let run = spec.try_explore(options)
     let m = spec.model
     let report = WriteReport { file: m.file.clone(), method: m.method.clone(), kind: m.kind.clone(), field: m.field.clone(), line: m.line }
-    if run.verdict is .Violated { witness, .. } && witness is .Trace { steps, .. } {
+    let failure: Option<WriteState> = .None
+    if run.verdict is .Violated { id, witness, .. } && witness is .Trace { steps, root } &&
+        (root ?? 0) == 0 && id.op == m.field && id.kind == verify.FailureKind.Custom("preserve both writes") {
+        failure = write_replay(m, steps, mut report.trace)
         report.verdict = "REVIEW"
         report.detail = if m.kind == "lease" { "An expired owner can overwrite a completed row. Check ownership at settlement." }
             else { "Two increments can leave 1 instead of 2. Check row locking or an atomic increment." }
-        let state = WriteState {}
-        for action in steps {
-            let .Some(next) = m.step(state, action) else { break }
-            report.trace.push(write_step(m, state, action, next))
-            state = next
-        }
+        if failure.is_none() { report.trace.clear() }
     } else if run.verdict is .Proved { .. } && m.kind == "atomic" {
         report.verdict = "PROVED"
         report.detail = "Two atomic increments preserve both updates."
     } else { report.detail = "No complete write proof or counterexample" }
-    (move report, run.space.states_len())
+    (move report, run.space.states_len(), failure)
+}
+
+// --flow reports schedules for review, not --bugs model verdicts.
+priv fn verify_writes(move site: WriteSite, options: verify.ExploreOptions) -> (WriteReport, u64) {
+    let (report, count, _) = checked_writes(move site, options)
+    (move report, count)
 }

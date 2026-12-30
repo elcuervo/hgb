@@ -31,6 +31,9 @@ Dir.mktmpdir('hgb-blood-bugs') do |root|
             .group_by { |id, _| id }
             .map { |id, items| [id, items.size] }
         end
+        def bump(row)
+          row.update!(count: row.count + 1)
+        end
         def reorder
           rows = Entry.all
           return unless rows.size == @ids.length
@@ -100,10 +103,10 @@ Dir.mktmpdir('hgb-blood-bugs') do |root|
   raise result.inspect unless result['files'] == 1 && result['skipped'].empty? && result['issues'].empty?
   findings = result.fetch('findings')
   expected = {
-    'unreachable-guard' => ['level', 'PROVED'], 'partition' => ['count', 'REVIEW'],
+    'unreachable-guard' => ['level', 'PROVED'], 'partition' => ['count', 'COUNTEREXAMPLE'],
     'collection-membership' => ['reorder', 'COUNTEREXAMPLE'], 'collection-duplicates' => ['reorder', 'COUNTEREXAMPLE'],
-    'empty-split' => ['label', 'COUNTEREXAMPLE'], 'masked-fallback' => ['register', 'REVIEW'],
-    'write-lease' => ['self.run', 'REVIEW']
+    'empty-split' => ['label', 'COUNTEREXAMPLE'], 'masked-fallback' => ['register', 'COUNTEREXAMPLE'],
+    'write-lease' => ['self.run', 'COUNTEREXAMPLE'], 'write-snapshot' => ['bump', 'COUNTEREXAMPLE']
   }
   expected.each do |kind, match|
     found = findings.select { |f| f['kind'] == kind }
@@ -113,10 +116,16 @@ Dir.mktmpdir('hgb-blood-bugs') do |root|
   end
   lease = findings.find { |f| f['kind'] == 'write-lease' }
   raise lease.inspect unless lease['trace'].last.include?('over B') && source.lines[lease['line'] - 1].include?('status: :pending')
+  raise lease.inspect unless lease['inputs'] == [0, 1, 1] && lease['evidence'].include?('claim time > cutoff')
+  snapshot = findings.find { |f| f['kind'] == 'write-snapshot' }
+  raise snapshot.inspect unless snapshot['inputs'] == [0, 1, 1] && snapshot['evidence'].include?('ends at 1, not 2')
+  partition = findings.find { |f| f['kind'] == 'partition' }
+  raise partition.inspect unless partition['inputs'] == [0, 1, 2] && partition['evidence'].include?('[1, 2] become [1]')
   raise findings.inspect unless findings.find { |f| f['kind'] == 'collection-duplicates' }['inputs'] == [2, 1, 1]
   fixed = File.join(root, 'revised.rb')
   File.write(fixed, source.sub("'high' if value > 70", "'high'")
                           .sub("row[1]['item']", "[row[0], row[1]['item']]")
+                          .sub('row.update!(count: row.count + 1)', 'row.with_lock { row.update!(count: row.count + 1) }')
                           .sub('rows.size == @ids.length', 'rows.map(&:id).sort == @ids.sort')
                           .sub('input.match?', 'input&.match?')
                           .sub('ensure', 'else')
@@ -124,6 +133,7 @@ Dir.mktmpdir('hgb-blood-bugs') do |root|
   diff = run.call(fixed, '--json', '--against', file)
   removed = diff.fetch('findings').select { |f| f['revision'] == 'removed' }.map { |f| f['kind'] }
   raise diff.inspect unless (expected.keys - removed).empty?
+  raise diff.inspect unless diff['findings'].any? { |f| f.values_at('kind', 'revision', 'verdict') == %w[partition added PROVED] }
   raise unless run.call(file).include?('Shop::Batch#count') && run.call(file, '--html').include?('masked-fallback')
   # Compare the projected guards and arithmetic witnesses with CRuby on
   # isolated inputs. The verifier still runs with no Ruby on PATH.

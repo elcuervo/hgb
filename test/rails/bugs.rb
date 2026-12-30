@@ -65,6 +65,11 @@ Dir.mktmpdir('hgb-bugs') do |root|
       end
     end
   RUBY
+  static = run.call('verify').fetch('findings').to_h { |f| [f['kind'], f] }
+  group = static.fetch('partition')
+  raise group.inspect unless group.values_at('verdict', 'inputs', 'replay') == ['COUNTEREXAMPLE', [0, 1, 2], 'partition']
+  snapshot = static.fetch('write-snapshot')
+  raise snapshot.inspect unless snapshot.values_at('verdict', 'inputs', 'replay') == ['COUNTEREXAMPLE', [0, 1, 1], 'snapshot']
   replay = run.call('verify', '--replay')
   findings = replay.fetch('findings')
   group = findings.find { |f| f['kind'] == 'partition' }
@@ -72,7 +77,7 @@ Dir.mktmpdir('hgb-bugs') do |root|
   raise replay.inspect unless findings.select { |f| f['kind'] == 'write-snapshot' }.map { |f| f['method'] } == ['bump']
   raise replay.inspect unless findings.any? { |f| f['method'] == 'label' && f['evidence'].include?('NoMethodError') && f['verdict'] == 'REPRODUCED' }
   raise replay.inspect if findings.any? { |f| f['method'] == 'network' && f['verdict'] == 'REPRODUCED' }
-  raise replay.inspect unless findings.any? { |f| f['method'] == 'bump' && f['evidence'].include?('reduced model only') }
+  raise replay.inspect unless findings.any? { |f| f['method'] == 'bump' && f['verdict'] == 'COUNTEREXAMPLE' && f['evidence'].include?('reduced model only') }
 
   File.write(file, <<~'RUBY')
     class Templates
