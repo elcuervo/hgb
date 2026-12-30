@@ -110,7 +110,7 @@ priv fn cache_response(methods: Vec<BugMethod>, g: SummaryGraph, m: BugMethod, c
 // Bind the actual miss to the initializer and re-evaluate the whole method.
 // A nil exit somewhere in its summary is not evidence for this argument.
 priv fn cache_nested(methods: Vec<BugMethod>, g: SummaryGraph, target: u64, body: u64, source: SummarySite,
-    mut f: BugFinding) -> bool {
+    first_use: bool, mut f: BugFinding) -> bool {
     let getter = methods[target]
     let init = getter.nodes[body]
     if init.kind != "call" || init.args.len() != 2 || init.args[0] != 0 || g.targets[target][body] != source.owner { return false }
@@ -125,13 +125,16 @@ priv fn cache_nested(methods: Vec<BugMethod>, g: SummaryGraph, target: u64, body
     if !cache_starts_empty(methods, g, supplier, cached) { return false }
     let rhs = bug_arg(supplier, bug_arg(supplier, cached, 1), 0)
     let fetch = supplier.nodes[rhs]
+    let block_fetch = fetch.kind == "call" && fetch.name == "fetch" && fetch.args.len() >= 3 && fetch.args[0] == 0 &&
+        col_block(supplier, rhs) != 0 && g.targets[inner][rhs] == methods.len()
+    if block_fetch && cache_miss_proof(methods, g, inner, rhs, getter, origin, source.id, mut f) { return false }
+    if !first_use { return false }
     let discard: Vec<BugFinding> = []
     let local = SummaryScope { owner: source.owner, emit: false }
     summary_bind(origin, mut local, param, SummaryValue { bits: 1 })
     let result = summary_eval(methods, g, mut local, origin.root, mut discard)
     if result.value.bits != 0 || result.returned.bits != 1 || result.returned.absent.id != source.id { return false }
-    if fetch.kind == "call" && fetch.name == "fetch" && fetch.args.len() >= 3 && fetch.args[0] == 0 &&
-        col_block(supplier, rhs) != 0 && g.targets[inner][rhs] == methods.len() {
+    if block_fetch {
         // Only a Hash receiver gives the fixture control over a stored
         // value. A cache wrapper may always populate with non-nil data.
         if supplier.method.starts_with("self.") || g.index.contains("${supplier.scope}\0fetch") { return false }
@@ -197,16 +200,18 @@ priv fn cache_witness(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, id: 
     let getter = methods[target]
     if summary_single(getter, getter.root) != cached || !cache_starts_empty(methods, g, getter, cached) { return }
     if target == source.owner && cache_missing_key(methods, owner, id, source.via, g, target, cached, mut f) { return }
-    if owner == source.owner || owner == target || !cache_first_use(caller, g.targets[owner], methods.len(), source.via, id) { return }
+    let first_use = owner != source.owner && owner != target &&
+        cache_first_use(caller, g.targets[owner], methods.len(), source.via, id)
     let body = bug_arg(getter, bug_arg(getter, cached, 1), 0)
     if target == source.owner {
+        if !first_use { return }
         if cache_lookup_input(getter, g, target, body) { lookup_summary(methods, g, caller, id, source, cached, mut f) }
         if f.verdict == "COUNTEREXAMPLE" {
             f.detail = "On an empty lookup, ${caller.method} sends .${caller.nodes[id].name} to nil at L${caller.nodes[id].line}. Later uses need not run."
             return
         }
         if !cache_response(methods, g, getter, cached, body, source.id, mut f) { return }
-    } else if !cache_nested(methods, g, target, body, source, mut f) { return }
+    } else if !cache_nested(methods, g, target, body, source, first_use, mut f) { return }
     f.verdict = "COUNTEREXAMPLE"
     f.detail = "With ${getter.method} uncached, ${caller.method} sends .${caller.nodes[id].name} to nil at L${caller.nodes[id].line}. Other uses are listed for review."
     f.evidence.push(" Assumes normal evaluation of independent arguments. The outer ||= stores nil and retries on the next read.")

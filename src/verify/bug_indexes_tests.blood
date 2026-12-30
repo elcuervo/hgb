@@ -98,6 +98,59 @@ test "a nil initializer cannot supply a mandatory value" {
     }
 }
 
+test "a declared validation can supply independent random strings through a collision loop" {
+    let schema = "create_table 'entries' do |t|\n t.string 'handle', null: false\n t.string 'code'\n t.integer 'size', null: false\n t.index ['handle'], unique: true\nend"
+    let store = "class Entry\n include Labelled\nend\ndef store(code)\n Entry.find_or_create_by!(code: code) do |r|\n r.size = 3\n end\nend"
+    let body = "def label\n return if handle.present?\n text = Labels.random\n while self.class.unscoped.exists?(handle: text)\n text = Labels.random\n end\n self.handle = text\n end"
+    for hook in ["before_validation :label", "before_validation :label, if: :enabled?", "before_save :label", "before_validation :other"] {
+        let concern = "module Labelled\n extend ActiveSupport::Concern\n included do\n validates :handle, uniqueness: true\n $hook\n end\n $body\nend"
+        for generator in ["SecureRandom.urlsafe_base64(8)", "SecureRandom.urlsafe_base64(0)", "'constant'"] {
+            let r = schema_rows(schema, "$concern\nmodule Labels\n def self.random\n $generator\n end\nend\n$store")
+            assert r.findings.len() == 1
+            let f = r.findings[0]
+            if hook == "before_validation :label" && generator.ends_with("(8)") {
+                assert f.verdict == "COUNTEREXAMPLE" && f.inputs[0] != f.inputs[1] && f.trace[5].contains("SecureRandom")
+            } else { assert f.verdict == "REVIEW" && f.evidence.contains("entries.handle") }
+        }
+    }
+}
+
+test "a stale materialized selection permits an empty offset delete, not a count-guarded insertion" {
+    let schema = "create_table 'summaries' do |t|\n t.integer 'owner_id', null: false\n t.integer 'group_id', null: false\n t.integer 'total', default: 0\nend"
+    let models = "class Owner\n has_many :summaries\nend\nclass Summary\n def add(count)\n update_columns(total: self.total += count)\n end\nend"
+    for guard in ["", "next if count.zero?"] {
+        let job = "class Sweep\n def groups(owner)\n owner.items.group(:group_id).pluck(:group_id)\n end\n def perform(owner)\n groups(owner).each do |group_id|\n ActiveRecord::Base.transaction do\n base = owner.items.where(group_id: group_id)\n count = base.offset(2).delete_all\n $guard\n row = owner.summaries.find_or_create_by(group_id: group_id)\n row.add(count)\n end\n end\n end\nend"
+        let r = schema_rows(schema, "$models\n$job")
+        assert r.findings.len() == 1
+        let f = r.findings[0]
+        if guard.is_empty() {
+            assert f.verdict == "COUNTEREXAMPLE" && f.trace[2].contains("no row lock") && f.trace[6].ends_with("rows = 2")
+        } else { assert f.verdict == "REVIEW" && f.inputs.is_empty() }
+    }
+}
+
+test "a defaulted false feature bypasses the guarded helper only on the distinct create route" {
+    for value in ["false", "true", "ENV.fetch('FLAG')", "false if local"] {
+        for fresh in ["Entry.create!(code: code)", "fetch(code)"] {
+            let data = BugInput { base: "app", files: 1, single: false }
+            bug_schema("ActiveRecord::Schema.define do\n create_table 'entries' do |t|\n t.string 'code'\n t.string 'serial', null: false\n end\nend", mut data)
+            bug_project_source("class Issuer\n class << self\n def issue(code)\n return fetch(code) if FLAG\n fresh(code)\n end\n def fetch(code)\n Entry.find_or_create_by(code: code)\n end\n def fresh(code)\n $fresh\n end\n end\nend", "issuer.rb", mut data)
+            let flags = Map.new<str, bool>()
+            flags.insert("FLAG", true)
+            let providers = Map.new<str, bool>()
+            schema_mode_aliases("FLAG = Settings.reuse?", "flags.rb", flags, mut data.links, mut providers)
+            schema_mode_values("Settings.define('Modes') do |opt|\n opt.boolean :reuse, $value\nend", "settings.rb", "Settings", mut data.links)
+            let r = bug_analyze(move data)
+            assert r.findings.len() == 1
+            let f = r.findings[0]
+            if value == "false" && fresh.starts_with("Entry.") {
+                assert f.verdict == "PROVED" && f.proof_scope == "declared-default"
+                assert f.evidence.contains("no override") && f.trace[0].contains("Settings.reuse?")
+            } else { assert f.verdict == "REVIEW" && f.evidence.contains("entries.serial") }
+        }
+    }
+}
+
 test "a conventional index cannot discharge a remapped lookup or a changed key" {
     let schema = "create_table 'entries' do |t|\n t.string 'code', null: false\n t.index ['code'], unique: true\nend\ncreate_table 'records' do |t|\n t.string 'code'\nend"
     let mapped = schema_rows(schema, "class Entry\n self.table_name = 'records'\n def store(code)\n Entry.find_or_create_by(code: code)\n end\nend")

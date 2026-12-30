@@ -17,7 +17,7 @@ priv struct ResourcePath {
 
 priv struct ResourceSite {
     id: u64, kind: ResourceKind, slots: Map<str, u64> = Map.new()
-    reader: u64 = 0, wrapper: u64 = 0, each: u64 = 0, fault: u64 = 0
+    reader: u64 = 0, wrapper: u64 = 0, each: u64 = 0, fault: u64 = 0, url: u64 = 0
 }
 
 priv fn resource_block(m: BugMethod, id: u64) -> u64 {
@@ -225,7 +225,7 @@ priv fn resource_call(m: BugMethod, site: ResourceSite, id: u64, path: ResourceP
     if site.reader != 0 {
         // Treat a bare input accessor as a supplied value, not an arbitrary
         // chain of URL builders whose successful return is unestablished.
-        if id < site.id && (recv != 0 || n.args.len() != 1) { return }
+        if id < site.id && (recv != 0 || n.args.len() != 1) && id != site.url && id != bug_arg(m, site.url, 1) { return }
         // Replay one straight-line normal execution. No row block runs at
         // EOF. CSV.parse without a block, unlike CSV#each, ensures close.
         if id == site.reader {
@@ -428,6 +428,23 @@ priv fn resource_readable_open(m: BugMethod, id: u64) -> bool {
     true
 }
 
+// URI.encode may not exist. Split on dispatch instead of assuming a Ruby
+// version or treating arbitrary URL builders as successful calls.
+priv fn resource_encoded_url(m: BugMethod, open: u64, body: u64) -> u64 {
+    let root = m.nodes[body]
+    if root.kind != "seq" || root.args.len() != 3 || bug_arg(m, root.args[1], 0) != open { return 0 }
+    let binding = m.nodes[root.args[0]]
+    if binding.kind != "set" || !col_element(m, bug_arg(m, open, 1), binding.name) { return 0 }
+    let add = m.nodes[binding.args[0]]
+    if add.kind != "call" || add.name != "+" || add.args.len() != 2 ||
+        !(m.nodes[add.args[0]].kind is "str" | "const" | "read") { return 0 }
+    let send = m.nodes[add.args[1]]
+    if send.kind != "call" || send.name != "encode" || send.args.len() != 2 ||
+        !(m.nodes[send.args[1]].kind is "read" | "ivar" | "str") { return 0 }
+    let uri = m.nodes[send.args[0]]
+    if uri.kind == "const" && (uri.name is "URI" | "::URI") { binding.args[0] } else { 0 }
+}
+
 priv fn resource_reader(m: BugMethod, mut site: ResourceSite, mut f: BugFinding) -> bool {
     if m.method.starts_with("<") { return false }
     let uri = m.nodes[bug_arg(m, site.id, 0)].name is "URI" | "::URI"
@@ -476,12 +493,30 @@ priv fn resource_reader(m: BugMethod, mut site: ResourceSite, mut f: BugFinding)
                 last.args[0] == id && resource_block(m, tail) != 0) && !resource_wrapper(m, id, tail, mut site) { continue }
         }
         site.reader = id
+        if uri && n.name == "load" { site.url = resource_encoded_url(m, site.id, body) }
         let runs: Vec<ResourcePath> = []
         resource_eval(m, site, body, ResourcePath {}, mut runs)
         if runs.len() != 1 || runs[0].exit != .Normal { return false }
         let p = runs[0]
         if n.name == "load" {
             if !p.live || p.owns { return false }
+            if site.url != 0 {
+                let send = bug_arg(m, site.url, 1)
+                let unavailable = ResourceSite { id: site.id, kind: site.kind, fault: send }
+                let missing: Vec<ResourcePath> = []
+                resource_eval(m, unavailable, body, ResourcePath {}, mut missing)
+                if missing.len() != 1 || missing[0].exit != .Raise || missing[0].origin != send || missing[0].live { return false }
+                let encode = m.nodes[send]
+                f.verdict = "PROVED"
+                f.proof_scope = "conditional-ownership"
+                f.detail = "A missing URI.encode stops this attempt before open. If encoding and opening succeed, returning the count leaves a borrowed stream open."
+                f.trace.clear()
+                f.trace.push("L${encode.line} missing URI.encode raises NoMethodError before URI.open")
+                f.trace.push("L${m.nodes[site.id].line} only on successful URL construction: URI.open supplies the stream")
+                f.trace.push("L${n.line} Oj.load borrows it; Array#count returns an integer without close or transfer")
+                f.evidence = "Checks two cases, not availability of URI.encode or reachability of the open: ordinary missing-method dispatch, or a successful open and normal Oj.load of a JSON array with borrowed input. Does not cover parser errors or finalization."
+                return true
+            }
             f.verdict = "COUNTEREXAMPLE"
             f.inputs = [2]
             f.detail = "Parsing [] and returning its count leaves the input stream open. Use the block form of open."
@@ -536,6 +571,67 @@ priv fn resource_reader(m: BugMethod, mut site: ResourceSite, mut f: BugFinding)
         return true
     }
     false
+}
+
+// Aws::ParamConverter#ensure_open enrolls a file in close_opened_files
+// only if it had to reopen it. The response can retain the request context,
+// so require the caller to discard it rather than return it.
+priv fn resource_upload(m: BugMethod, site: ResourceSite, paths: Vec<ResourcePath>, mut f: BugFinding) -> bool {
+    let root = m.nodes[m.root]
+    if root.kind != "seq" || root.args.len() < 3 || m.method.starts_with("<") || m.nodes[site.id].args.len() != 2 { return false }
+    let end = root.args.len()
+    let save = m.nodes[root.args[end - 3]]
+    let send = m.nodes[root.args[end - 2]]
+    if save.kind != "set" || send.kind != "call" || send.name != "put_object" || send.args.len() != 2 ||
+        !col_element(m, send.args[0], save.name) || !(m.nodes[root.args[end - 1]].kind is "str" | "dstr" | "nil") { return false }
+    let client = m.nodes[save.args[0]]
+    if client.kind != "call" || client.name != "new" || client.args.len() != 1 { return false }
+    let owner = m.nodes[client.args[0]]
+    if owner.kind != "const" || !(owner.name is "Aws::S3::Client" | "::Aws::S3::Client") { return false }
+    let args = send.args[1]
+    if m.nodes[args].args.len() != 3 || resource_key(m, args, "body") != site.id { return false }
+    for key in ["bucket", "key"] {
+        let value = m.nodes[resource_key(m, args, key)]
+        if value.kind is "read" | "str" | "const" { continue }
+        if value.kind != "call" || value.args.len() != 1 || m.nodes[value.args[0]].kind != "const" { return false }
+    }
+    for p in paths {
+        if p.exit != .Normal || !p.live || p.owns || p.aliases != 0 { continue }
+        f.verdict = "COUNTEREXAMPLE"
+        f.inputs = [0]
+        f.detail = "The S3 request borrows the open file. Discarding its response leaves the file open. Scope the request inside File.open."
+        f.trace.push("L${send.line} put_object receives an open File; ensure_open does not add it to the converter's cleanup list")
+        f.trace.push("request completes; close_opened_files skips the caller's file")
+        f.trace.push("L${m.nodes[root.args[end - 1]].line} response discarded; normal exit without close or transfer")
+        f.evidence = "Input is an empty file (bytes). Assumes valid key and bucket, normal completion, standard Aws::S3::Client with Aws::ParamConverter closing only files it reopens, and a borrowing transport without custom handlers. Checks explicit close, not finalization."
+        return true
+    }
+    false
+}
+
+// Choose a response with an in-memory body only when the same parameter
+// supplies the destination encoding and performs the copy. A bare copy_to
+// has no such protocol. A disk-backed HTTPX buffer can use FileUtils.mv.
+priv fn resource_response_copy(m: BugMethod, site: ResourceSite, seq: u64, i: u64) -> bool {
+    let steps = m.nodes[seq].args
+    let copy = m.nodes[steps[i - 1]]
+    let input = m.nodes[copy.args[0]]
+    let open = m.nodes[site.id]
+    if i < 3 || input.kind != "read" || !m.params.contains(input.name) || open.name != "open" ||
+        !(open.args.len() is 3 | 4) { return false }
+    let options = open.args[open.args.len() - 1]
+    let saved = m.nodes[steps[i - 3]]
+    if saved.kind != "set" || m.nodes[options].args.len() != 1 ||
+        !col_element(m, resource_key(m, options, "encoding"), saved.name) { return false }
+    let enc = m.nodes[saved.args[0]]
+    if enc.kind != "call" || enc.name != "encoding" || enc.args.len() != 1 { return false }
+    let body = m.nodes[enc.args[0]]
+    if body.kind != "call" || body.name != "body" || body.args.len() != 1 || !col_element(m, body.args[0], input.name) { return false }
+    for id in 1..steps[i - 1] {
+        let n = m.nodes[id]
+        if (n.kind is "set" | "block") && n.name == input.name { return false }
+    }
+    true
 }
 
 priv fn resource_source_param(m: BugMethod, id: u64) -> bool {
@@ -597,11 +693,16 @@ priv fn resource_fault(m: BugMethod, mut site: ResourceSite, mut f: BugFinding) 
                 let save = m.nodes[n.args[i - 2]]
                 let copy = m.nodes[n.args[i - 1]]
                 let close = m.nodes[n.args[i]]
-                if save.kind != "set" || save.args[0] != site.id || copy.kind != "call" || copy.name != "copy_stream" ||
-                    copy.args.len() != 3 || !col_element(m, copy.args[2], save.name) || close.kind != "call" ||
-                    close.name != "close" || !col_element(m, close.args[0], save.name) { continue }
+                if save.kind != "set" || save.args[0] != site.id || copy.kind != "call" || close.kind != "call" ||
+                    close.name != "close" || close.args.len() != 1 || !col_element(m, close.args[0], save.name) { continue }
                 let io = m.nodes[copy.args[0]]
-                if io.kind == "const" && (io.name is "IO" | "::IO") && resource_source_param(m, copy.args[1]) {
+                if copy.name == "copy_to" && copy.args.len() == 2 && col_element(m, copy.args[1], save.name) &&
+                    resource_response_copy(m, site, id, i) {
+                    site.fault = n.args[i - 1]
+                    break
+                }
+                if copy.name == "copy_stream" && copy.args.len() == 3 && col_element(m, copy.args[2], save.name) &&
+                    io.kind == "const" && (io.name is "IO" | "::IO") && resource_source_param(m, copy.args[1]) {
                     site.fault = n.args[i - 1]
                     break
                 }
@@ -623,6 +724,12 @@ priv fn resource_fault(m: BugMethod, mut site: ResourceSite, mut f: BugFinding) 
             f.detail = "A later hash value raises before the open handle can be handed off. Use the block form of open."
             f.trace.push("L${fault.line} Kernel.${fault.name} interrupts evaluation before the hash is complete")
             f.evidence.push(" Input is zero completed handoffs. Assumes standard Kernel exception semantics.")
+        } else if fault.name == "copy_to" {
+            f.inputs = [32768, 0]
+            f.detail = "A response copy can hit the file size limit and skip the destination's close. Use a scoped Tempfile or ensure."
+            f.trace.push("L${fault.line} copy_to uses IO.copy_stream from a memory buffer; the first write raises Errno::EFBIG")
+            f.trace.push("the response closes its source in ensure, not the destination; the following close is skipped")
+            f.evidence.push(" Inputs are buffered bytes and the process file size limit in bytes. Supplies an HTTPX::Response with a binary StringIO-backed body below the spill threshold, copy_to delegating to IO.copy_stream, normal source cleanup and SIGXFSZ ignored. Not a claim about arbitrary copy_to implementations.")
         } else if fault.name == "write" {
             f.detail = "A failed Tempfile write skips close before tap returns. Use a scoped block or ensure."
             f.trace.push("L${fault.line} write raises Errno::ENOSPC before any bytes are written")
@@ -668,6 +775,7 @@ priv fn resource_lifetime(m: BugMethod, id: u64, kind: ResourceKind, mut out: Ve
     let owner = m.nodes[bug_arg(m, id, 0)]
     if kind == .Handle && m.nodes[id].name == "open" && (owner.name is "File" | "::File" | "URI" | "::URI") &&
         id + 1 < m.nodes.len() && resource_readable_open(m, id) {
+        if (owner.name is "File" | "::File") && resource_upload(m, site, paths, mut f) { out.push(move f); return }
         if resource_reader(m, mut site, mut f) { out.push(move f); return }
         let use = m.nodes[id + 1]
         if use.kind == "call" && use.name == "read" && use.args.len() == 1 && use.args[0] == id {

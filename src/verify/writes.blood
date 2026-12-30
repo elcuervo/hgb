@@ -4,6 +4,7 @@ namespace hgb
 priv struct WriteSite {
     file: str, method: str, kind: str, field: str, line: u64, read: u64
     guard: u64 = 0, success: u64 = 0, strict: bool = false, scope: str = "", review: str = ""
+    settlement: u64 = 0
 }
 
 @derive(std.Json)

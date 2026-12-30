@@ -2,8 +2,13 @@ namespace hgb
 
 // --flow reports leads. Only a replayed violation or a checked pair of
 // tuples supplies a counterexample for --bugs.
-priv fn bug_batch(move writes: Vec<WriteSite>, move partitions: Vec<PartitionInput>, methods: Vec<BugMethod>, mut report: BugReport) {
+priv fn bug_batch(move writes: Vec<WriteSite>, move partitions: Vec<PartitionInput>, methods: Vec<BugMethod>, mut report: BugReport) -> Vec<WriteSite> {
+    let deferred: Vec<WriteSite> = []
     for site in move writes {
+        if site.kind == "lease" && !site.review.is_empty() && site.settlement != 0 {
+            deferred.push(move site)
+            continue
+        }
         let scope = site.scope.clone()
         let strict = site.strict
         let (w, _, failure) = checked_writes(move site, .{ name: "overlapping writes", max_states: .Some(256) })
@@ -49,6 +54,7 @@ priv fn bug_batch(move writes: Vec<WriteSite>, move partitions: Vec<PartitionInp
         }
         report.findings.push(move f)
     }
+    move deferred
 }
 
 priv fn bug_body(m: BugMethod, data: BugInput, mut out: Vec<BugFinding>) {
@@ -64,12 +70,12 @@ priv fn bug_analyze(move data: BugInput) -> BugReport {
     if data.files == 0 { report.issues.push("no Ruby files") }
     let writes = std.mem.replace(mut data.writes, [])
     let partitions = std.mem.replace(mut data.partitions, [])
-    bug_batch(move writes, move partitions, data.methods, mut report)
+    let leases = bug_batch(move writes, move partitions, data.methods, mut report)
     for m in data.methods { bug_body(m, data, mut report.findings) }
     // A handler is an isolated lexical body, never a callable Ruby method.
     for m in data.handlers { bug_body(m, data, mut report.findings) }
     data.links.collections = std.mem.replace(mut data.associations, [])
-    bug_summaries(data.methods, move data.singleton_mixins, move data.links, mut report.findings)
+    bug_summaries(data.methods, move data.singleton_mixins, move data.links, leases, mut report.findings)
     report.skipped = move data.skipped
     for issue in move data.issues { report.issues.push(move issue) }
     move report

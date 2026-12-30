@@ -183,6 +183,7 @@ priv fn resource_insert(m: BugMethod, data: BugInput, points: Vec<ResourceScope>
         for i in 1..read {
             let op = m.nodes[i]
             if points[i].transaction != tx || op.kind != "call" || !(op.name is "delete_all" | "update_all") { continue }
+            if schema_empty_delete(m, data, tx, i, read, mut f) { break }
             f.verdict = "REVIEW"
             f.inputs.clear()
             f.detail = "The earlier ${op.name} might serialize the two lookups. Check which rows it locks."

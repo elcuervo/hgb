@@ -182,6 +182,7 @@ priv fn site_failure(m: BugMethod, arm: u64, row: str, stamp: str, success: u64,
         let result = site.clone()
         result.field = field.clone()
         result.line = m.nodes[failure].line
+        result.settlement = failure
         writes.push(move result)
     }
 }

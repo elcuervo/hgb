@@ -10,7 +10,10 @@ priv struct BugDefault { name: str, value: i64 }
 
 // Simple bindings and a trailing literal or instance-variable default.
 @derive(std.Json)
-priv struct BugSignature { positional: u64 = 0, fallback: str = "", default_field: str = "", rest_only: bool = false }
+priv struct BugSignature {
+    positional: u64 = 0, fallback: str = "", default_field: str = "", rest_only: bool = false
+    true_keywords: Vec<str> = [], false_keywords: Vec<str> = []
+}
 
 @derive(std.Json)
 priv struct BugMethod {
@@ -40,6 +43,8 @@ priv struct BugLinks {
     ranges: Vec<BugMapping> = [], booleans: Vec<BugMapping> = []
     scopes: Vec<BugMapping> = [], collections: Vec<SchemaAssociation> = []
     stages: Vec<BugMapping> = []
+    validations: Vec<BugMapping> = [], generators: Vec<BugMapping> = [], dispatches: Vec<BugMapping> = []
+    defaults: Vec<BugMapping> = []
     factories: Vec<BugMapping> = [], contexts: Vec<BugMapping> = [], copies: Vec<BugMapping> = []
     custom_new: Vec<str> = []
     transports: Vec<BugMapping> = []
@@ -62,6 +67,7 @@ priv struct BugInput {
 priv struct BugFinding {
     file: str, scope: str, method: str, line: u64, column: u64, kind: str, verdict: str = "REVIEW", detail: str
     trace: Vec<str> = [], inputs: Vec<i64> = [], replay: str = "", revision: str = "current", evidence: str = ""
+    proof_scope: str = ""
 }
 
 @derive(std.Json)

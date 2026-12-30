@@ -40,7 +40,9 @@ test "existence excludes an empty first only for the same association and an ord
 test "a guarded parent, a callback and an earlier stage do not establish direct entry" {
     for key in ["user", "other"] {
         let r = bp_analyze_example("def user\n return unless params[:user]\n lookup!\nend\ndef label = user.id\ndef render(hash)\n if params[:$key]\n hash[:id] = label\n end\nend")
-        assert r.findings.len() == 1 && (r.findings[0].verdict == "REVIEW") == (key == "user")
+        assert r.findings.len() == 1
+        if key == "user" { assert r.findings[0].verdict == "PROVED" && r.findings[0].proof_scope == "guarded-entries" }
+        else { assert r.findings[0].verdict == "COUNTEREXAMPLE" }
     }
     let flow = bp_analyze_example("class Pipeline\n organize Validate, Read\n class Read\n def file\n return nil if context.upload.nil?\n context.upload[:file]\n end\n def read = context.url || file.read\n end\nend\nclass Import\n before :validate\n def pick = feed.rows.first\n def name = pick.name\nend")
     assert flow.findings.len() == 2

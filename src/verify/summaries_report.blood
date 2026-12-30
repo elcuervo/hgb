@@ -236,6 +236,16 @@ priv fn summary_earlier_fault(methods: Vec<BugMethod>, g: SummaryGraph, owner: u
     true
 }
 
+priv fn summary_protected_use(m: BugMethod, id: u64, scope: str) -> str {
+    let reason = match scope {
+        "cache-miss" => "on a successful cache miss the initializer guard cannot supply nil",
+        "guarded-entries" => "the missing-input exit is excluded through the guarded calls",
+        "organizer" => "the empty context cannot reach this stage through the organizer",
+        _ => "nil excluded",
+    }
+    "${summary_location(m, id)}:${m.nodes[id].column} $reason before .${m.nodes[id].name}"
+}
+
 priv fn summary_nil_send(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, id: u64,
     source: SummarySite, mut out: Vec<BugFinding>) {
     let caller = methods[owner]
@@ -262,13 +272,27 @@ priv fn summary_nil_send(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, i
             let prior = out[i]
             if prior.kind == "nil-cache" && prior.file == getter.file && prior.scope == getter.scope &&
                 prior.method == getter.method && prior.line == getter.nodes[cached].line {
-                if guard == 0 && hook == 0 && prior.verdict == "PROVED" {
-                    out[i].verdict = "REVIEW"
-                    out[i].detail = "${getter.method} can return nil on a cache miss. Check the unguarded uses."
-                    out[i].evidence = ""
-                }
-                if guard == 0 && hook == 0 && out[i].verdict == "REVIEW" {
+                // A producer proof applies to every consumer. An entry
+                // guard applies only to the use whose callers were checked.
+                if prior.proof_scope == "cache-miss" {
+                    use = summary_protected_use(caller, id, prior.proof_scope)
+                } else if guard == 0 && hook == 0 && prior.verdict != "COUNTEREXAMPLE" {
+                    let unresolved = prior.verdict == "REVIEW"
+                    if !unresolved {
+                        out[i].verdict = "REVIEW"
+                        out[i].proof_scope = ""
+                        out[i].detail = "${getter.method} can return nil on a cache miss. Check the unguarded uses."
+                        out[i].evidence = ""
+                    }
                     cache_witness(methods, g, owner, id, source, cached, mut out[i])
+                    if out[i].verdict == "PROVED" {
+                        use = summary_protected_use(caller, id, out[i].proof_scope)
+                        if unresolved && out[i].proof_scope != "cache-miss" {
+                            out[i].verdict = "REVIEW"
+                            out[i].proof_scope = ""
+                            out[i].detail = "The guard covers this use of ${getter.method}, not every listed use."
+                        }
+                    }
                 }
                 out[i].trace.push(move use)
                 return
@@ -302,6 +326,7 @@ priv fn summary_nil_send(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, i
         }
     } else if cached != 0 {
         cache_witness(methods, g, owner, id, source, cached, mut finding)
+        if finding.verdict == "PROVED" { use = summary_protected_use(caller, id, finding.proof_scope) }
     } else if target == source.owner {
         let earlier = summary_earlier_fault(methods, g, owner, id, source.via, mut finding)
         if !earlier && !missing_scope(caller, owner, id, g, source, getter, mut finding) &&
@@ -320,7 +345,7 @@ priv fn summary_nil_send(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, i
         if earlier {
             use = "${summary_location(caller, id)}:${caller.nodes[id].column} cannot dispatch .$name on that nil"
         } else if finding.verdict == "PROVED" {
-            use = "${summary_location(caller, id)}:${caller.nodes[id].column} nil excluded before .$name"
+            use = summary_protected_use(caller, id, finding.proof_scope)
         } else if finding.verdict == "REVIEW" && !finding.evidence.is_empty() {
             use = "${summary_location(caller, id)}:${caller.nodes[id].column} would dispatch .$name if reached"
         }

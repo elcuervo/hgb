@@ -282,9 +282,10 @@ Dir.mktmpdir('hgb-blood-bugs') do |root|
     end
   RUBY
   File.write(fixed, guarded)
-  reviews = run.call(fixed, '--json').fetch('findings').select { |f| f['kind'] == 'nil-cache' }
-  raise reviews.inspect unless reviews.map { |f| f['method'] }.sort == %w[data member] &&
-                               reviews.all? { |f| f['verdict'] == 'REVIEW' && f['inputs'].empty? }
+  grouped = run.call(fixed, '--json').fetch('findings').select { |f| f['kind'] == 'nil-cache' }
+  raise grouped.inspect unless grouped.map { |f| f.values_at('method', 'verdict') }.sort == [%w[data REVIEW], %w[member PROVED]]
+  member = grouped.find { |f| f['method'] == 'member' }
+  raise member.inspect unless member['proof_scope'] == 'guarded-entries' && member['trace'].last.include?('guarded calls')
   sandbox.module_eval(guarded)
   channel = sandbox.const_get(:Channel).new({})
   raise unless channel.deliver == :skip && sandbox.const_get(:Envelope).new.tag == 1

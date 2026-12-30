@@ -1,0 +1,148 @@
+namespace hgb
+
+// The two attempts see one event but different committed rows. The first
+// read can miss, or it can return an older value of a compared field.
+priv struct LeaseRows {
+    handler: str, lookup: str, comparison: str, failure: str, field: str, gate: str, other: str
+}
+
+priv fn lease_raise(m: BugMethod, arm: u64, clause: u64) -> bool {
+    let call = m.nodes[col_expr(m, arm)]
+    let rescue = m.nodes[clause]
+    call.kind == "call" && call.name == "raise" && call.args.len() >= 2 && call.args[0] == 0 &&
+        m.nodes[call.args[1]].kind == "const" && rescue.kind == "rescue" && rescue.args[1] == 0 && rescue.name == m.nodes[call.args[1]].name
+}
+
+// Match the actual forwarded keyword and context slot. A notifier may
+// suppress failure or use a different default; neither is a witness.
+priv fn lease_flag(methods: Vec<BugMethod>, g: SummaryGraph, scope: str, m: BugMethod, clause: u64, slot: str, expected: bool) -> str {
+    let call = col_expr(m, bug_arg(m, clause, 0))
+    let send = m.nodes[call]
+    if send.kind != "call" || send.args[0] != 0 || send.args.len() < 2 || send.args.len() > 3 || m.nodes[send.args[1]].kind != "read" { return "" }
+    let owner = hook_method(g, scope, send.name) ?? methods.len()
+    if owner == methods.len() { return "" }
+    let helper = methods[owner]
+    let exit = hook_exit(helper, m, call)
+    let body = helper.nodes[helper.root]
+    if exit == 0 || body.args.len() < 2 { return "" }
+    let setter = helper.nodes[bug_arg(helper, body.args[body.args.len() - 2], 0)]
+    if setter.kind != "call" || setter.name != "[]=" || setter.args.len() != 3 { return "" }
+    let recv = helper.nodes[setter.args[0]]
+    let key = helper.nodes[setter.args[1]]
+    let value = helper.nodes[bug_arg(helper, setter.args[2], 0)]
+    if !lease_local(recv) || recv.name != "context" || key.kind != "sym" || key.name != slot ||
+        helper.nodes[setter.args[2]].kind != "set" || value.kind != "read" || !helper.signature.false_keywords.contains(value.name) { return "" }
+    for n in helper.nodes { if n.kind == "set" && n.name == value.name { return "" } }
+    let attrs = bug_arg(m, call, 2)
+    let flag = resource_key(m, attrs, value.name)
+    if expected {
+        if m.nodes[flag].kind != "true" { return "" }
+    } else if attrs != 0 { return "" }
+    "${summary_location(m, call)} ${send.name} → ${summary_location(helper, exit)} context.fail! with :$slot = $expected"
+}
+
+priv fn lease_lookup(m: BugMethod, id: u64) -> bool {
+    let n = m.nodes[id]
+    if n.kind == "or" { return lease_lookup(m, n.args[0]) && lease_lookup(m, n.args[1]) }
+    n.kind == "call" && n.name == "find_by" && n.args.len() == 2 && m.nodes[n.args[0]].kind == "const" && m.nodes[n.args[1]].kind == "hash"
+}
+
+priv fn lease_rows(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, slot: str, missing: bool) -> Option<LeaseRows> {
+    let m = methods[owner]
+    if !m.interactor && !context_provider(g.links, m.scope).is_some() { return .None }
+    if g.index.contains("${m.scope}\0self.call") || hook_method(g, m.scope, "context").is_some() || !m.params.is_empty() { return .None }
+    for hook in g.links.hooks { if hook.name == m.scope { return .None } }
+    let root = m.nodes[col_expr(m, m.root)]
+    if root.kind != "begin" || root.args[2] != 0 || root.args[3] != 0 { return .None }
+    let active = m.nodes[col_expr(m, root.args[0])]
+    if active.kind != "if" || active.args[2] != 0 || !lease_local(m.nodes[active.args[0]]) { return .None }
+    let gate = g.targets[owner][active.args[0]]
+    if gate == methods.len() { return .None }
+    let predicate = methods[gate].nodes[col_expr(methods[gate], methods[gate].root)]
+    if predicate.kind != "call" || predicate.name != "intersect?" || predicate.args.len() != 2 { return .None }
+    let seq = m.nodes[active.args[1]]
+    if seq.kind != "seq" || seq.args.len() != 3 || !lease_local(m.nodes[seq.args[0]]) { return .None }
+    let fetch = hook_method(g, m.scope, m.nodes[seq.args[0]].name) ?? methods.len()
+    if fetch == methods.len() { return .None }
+    let load = methods[fetch]
+    let block = load.nodes[col_expr(load, load.root)]
+    if block.kind != "begin" || block.args[2] != 0 || block.args[3] != 0 || !load.params.is_empty() { return .None }
+    let body = load.nodes[block.args[0]]
+    if body.kind != "seq" || body.args.len() != 3 { return .None }
+    let store = load.nodes[body.args[0]]
+    let absent = load.nodes[body.args[1]]
+    let assign = load.nodes[body.args[2]]
+    if store.kind != "set" || !lease_lookup(load, store.args[0]) || absent.kind != "if" || absent.args[1] != 0 ||
+        !col_element(load, absent.args[0], store.name) || !lease_raise(load, absent.args[2], block.args[1]) ||
+        assign.kind != "call" || assign.args.len() != 2 || !lease_local(load.nodes[assign.args[0]]) || load.nodes[assign.args[0]].name != "context" { return .None }
+    let selected = load.nodes[assign.args[1]]
+    if !col_element(load, assign.args[1], store.name) && !(selected.kind == "if" && col_element(load, selected.args[2], store.name) &&
+        load.nodes[selected.args[0]].name == "is_a?" && col_element(load, bug_arg(load, selected.args[0], 0), store.name)) { return .None }
+
+    let side = m.nodes[seq.args[1]]
+    let guard = m.nodes[seq.args[2]]
+    if side.kind != "if" || side.args[2] != 0 || !lease_local(m.nodes[col_expr(m, side.args[1])]) ||
+        guard.kind != "if" || guard.args[2] != 0 || !lease_raise(m, guard.args[1], root.args[1]) { return .None }
+    let diff = g.targets[owner][guard.args[0]]
+    let compare = g.targets[owner][side.args[0]]
+    if diff == methods.len() || compare == methods.len() || !lease_local(m.nodes[guard.args[0]]) || !lease_local(m.nodes[side.args[0]]) { return .None }
+    let condition = methods[diff]
+    let either = condition.nodes[col_expr(condition, condition.root)]
+    if either.kind != "or" || g.targets[diff][either.args[0]] != compare || !lease_local(condition.nodes[either.args[0]]) ||
+        !lease_local(condition.nodes[either.args[1]]) { return .None }
+    let other = g.targets[diff][either.args[1]]
+    if other != methods.len() && (g.facts[other].value.bits & 3) == 0 { return .None }
+    let predicate = methods[compare]
+    let ne = predicate.nodes[col_expr(predicate, predicate.root)]
+    if ne.kind != "call" || ne.name != "!=" || ne.args.len() != 2 { return .None }
+    let left = predicate.nodes[ne.args[0]]
+    let right = predicate.nodes[ne.args[1]]
+    if left.kind != "call" || left.args.len() != 1 || right.kind != "call" || right.args.len() != 1 || left.name != right.name { return .None }
+    let actual = predicate.nodes[right.args[0]]
+    let input = predicate.nodes[left.args[0]]
+    if !lease_local(input) || !lease_local(actual) || input.name == actual.name || assign.name != "${actual.name}=" { return .None }
+    let failure = if missing { lease_flag(methods, g, m.scope, load, block.args[1], slot, true) }
+        else { lease_flag(methods, g, m.scope, m, root.args[1], slot, false) }
+    if failure.is_empty() { return .None }
+    .Some(LeaseRows { handler: m.scope.clone(), lookup: summary_location(load, body.args[0]), comparison: summary_location(predicate, ne.args[0]),
+        failure: move failure, field: left.name.clone(), gate: m.nodes[active.args[0]].name.clone(), other: condition.nodes[either.args[1]].name.clone() })
+}
+
+// Scalar IDs stand for distinct field values. No row, an old value, and
+// the event's own value exercise different edges of the same handler.
+@derive(Copy)
+priv enum LeaseResult { Missing, Different, Matched }
+
+priv fn lease_read(rows: Vec<Value>, expected: Value) -> LeaseResult {
+    let value = ruby_array_load(rows, 0)
+    if value == .Nil { .Missing } else if value != expected { .Different } else { .Matched }
+}
+
+priv fn lease_replay(site: WriteSite, rows: LeaseRows, missing: bool, mut f: BugFinding) {
+    let old = -1i64
+    for candidate in [0i64, 1i64, 2i64] {
+        let before: Vec<Value> = if candidate == 0 { [] } else { [Value.Int(candidate)] }
+        let a = lease_read(before, .Int(2))
+        if (missing && a is .Missing) || (!missing && a is .Different) { old = candidate; break }
+    }
+    if old < 0 || !(lease_read([Value.Int(2)], .Int(2)) is .Matched) { return }
+    let model = site.clone()
+    model.review = ""
+    let (report, _, failure) = checked_writes(move model, .{ name: "overlapping settlements", max_states: .Some(256) })
+    let .Some(state) = failure else { return }
+    let reclaim = if state.age == .Boundary { 1i64 } else { 2i64 }
+    let reason = if missing { "all find_by lookups miss" } else { "${rows.field} differs (1 != 2)" }
+    f.inputs = [0, 1, reclaim, old, 2]
+    f.verdict = "COUNTEREXAMPLE"
+    f.detail = "${site.field}: A stale ${rows.handler} failure can overwrite completion after a row changes. Check ownership at settlement."
+    for step in report.trace {
+        f.trace.push("L${step.line} ${step.action}")
+        if step.line == site.read && f.trace.len() == 1 {
+            f.trace.push("${rows.lookup} A: $reason")
+            f.trace.push(rows.failure.clone())
+        } else if step.line == site.read {
+            f.trace.push("${rows.comparison} B finds a row with matching ${rows.field} (2 == 2)")
+        }
+    }
+    f.evidence = "Inputs: claim time, timeout, reclaim time, old row value (0 = absent), event and new row value. Same dispatch and lookup key; an external commit changes the row between attempts. Assumes ${rows.gate} true, ${rows.other} false, ordinary ${rows.field} comparison between the event and first matching row, context delegation, standard Interactor failure propagation, transparent wrapper and normal ancillary calls. A remains live after expiry; both writes commit without ownership checks. Worker deadlines and database contents are not checked."
+}

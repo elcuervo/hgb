@@ -133,7 +133,7 @@ priv fn schema_keys(table: BugTable, tuple: SchemaTuple, model: str, read: u64, 
     if !possible { return false }
     if !table.keys.is_empty() {
         f.detail = "The modeled unique keys on ${table.name} allow two commits with the same lookup values under READ COMMITTED."
-        f.trace.push("db/schema.rb:${table.line} ${table.name}: distinct generated IDs and independent string values '1' and '2' for ${std.json.encode(free)} satisfy all unique keys")
+        f.trace.push("db/schema.rb:${table.line} ${table.name}: distinct generated IDs and independent string values for ${std.json.encode(free)} satisfy all unique keys")
     }
     f.inputs = [1, 2]
     f.verdict = "COUNTEREXAMPLE"

@@ -175,7 +175,8 @@ priv fn bp_signature(p: BugSyntax, first: u64, end: u64, params: Vec<str>) -> Bu
     BugSignature {}
 }
 
-priv fn bp_params(p: BugSyntax, first: u64, end: u64, mut params: Vec<str>, mut defaults: Vec<BugDefault>) -> bool {
+priv fn bp_params(p: BugSyntax, first: u64, end: u64, mut params: Vec<str>, mut defaults: Vec<BugDefault>,
+    mut signature: BugSignature) -> bool {
     let i = bp_start(p, first, end)
     while i < end {
         if p.words[i] is "*" | "**" | "&" | "..." {
@@ -189,8 +190,12 @@ priv fn bp_params(p: BugSyntax, first: u64, end: u64, mut params: Vec<str>, mut 
         params.push(p.words[i].clone())
         let name = i
         while i < end && p.words[i] != "," { i = bp_next(p, i) }
-        if i == name + 3 && p.words[name + 1] == ":" && bp_default_number(p, name + 2) is .Some(value) {
-            defaults.push(BugDefault { name: p.words[name].clone(), value })
+        if i == name + 3 && p.words[name + 1] == ":" {
+            if p.words[name + 2] == "true" { signature.true_keywords.push(p.words[name].clone()) }
+            else if p.words[name + 2] == "false" { signature.false_keywords.push(p.words[name].clone()) }
+            else if bp_default_number(p, name + 2) is .Some(value) {
+                defaults.push(BugDefault { name: p.words[name].clone(), value })
+            }
         }
         i = bp_start(p, i + 1, end)
     }
@@ -225,11 +230,14 @@ priv fn bp_method(p: BugSyntax, file: str, scope: str, singleton: bool, start: u
     let parens = args < header && p.words[args] == "("
     let first = if parens { args + 1 } else { args }
     let last = if parens { header - 1 } else { header }
-    if (parens && bp_next(p, args) != header) || !bp_params(p, first, last, mut params, mut defaults) {
+    let flags = BugSignature {}
+    if (parens && bp_next(p, args) != header) || !bp_params(p, first, last, mut params, mut defaults, mut flags) {
         data.skipped.push("$file:$line $method: unsupported parameters")
         return stop + 1
     }
     let signature = bp_signature(p, first, last, params)
+    signature.true_keywords = move flags.true_keywords
+    signature.false_keywords = move flags.false_keywords
     let b = BugProjection { locals: params.clone() }
     let body = bp_start(p, header + 1, stop)
     let root = bp_begin(p, mut b, body, stop, 0, 0)
@@ -445,6 +453,7 @@ priv fn bp_declarations(p: BugSyntax, file: str, scope: str, singleton: bool, fi
                 }
             }
             if !singleton && !scope.contains("<") {
+                site_dispatches(p, file, scope, i, stop, mut data.links.dispatches)
                 if p.words[i] == "delegate_missing_to" && stop == i + 3 && p.words[i + 1] == ":" && bp_name(p, i + 2) {
                     data.links.delegates.push(BugMapping { name: scope.clone(), target: p.words[i + 2].clone(), file: file.clone(), line: p.tokens[i].line })
                 }
@@ -461,14 +470,16 @@ priv fn bp_declarations(p: BugSyntax, file: str, scope: str, singleton: bool, fi
                     let stage = i + 1
                     while stage < stop && p.tokens[stage].kind == .Constant && (stage + 1 == stop || p.words[stage + 1] == ",") {
                         if stage > i + 1 {
-                            data.links.stages.push(BugMapping { name: "${scope}::${p.words[stage]}", target: p.words[stage - 2].clone(),
+                            data.links.stages.push(BugMapping { name: "${scope}::${p.words[stage]}", target: "${scope}::${p.words[stage - 2]}",
                                 file: file.clone(), line: p.tokens[stage].line })
                         }
                         stage += 2
                     }
                 }
                 if p.words[i] == "before" {
-                    let hook = if stop == i + 4 && p.words[i + 1] == "{" && bp_name(p, i + 2) && p.words[i + 3] == "}" {
+                    let symbol = stop == i + 3 && p.words[i + 1] == ":" && p.tokens[i + 1].end == p.tokens[i + 2].start
+                    let block = stop == i + 4 && p.words[i + 1] == "{" && p.words[i + 3] == "}"
+                    let hook = if (symbol || block) && bp_name(p, i + 2) {
                         p.words[i + 2].clone()
                     } else { "" }
                     data.links.hooks.push(BugMapping { name: scope.clone(), target: move hook, file: file.clone(), line: p.tokens[i].line })

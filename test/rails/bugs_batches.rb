@@ -125,6 +125,130 @@ Dir.mktmpdir('hgb-batch-witness') do |dir|
   proof = scan.call('partition').fetch(0)
   raise proof.inspect unless proof['verdict'] == 'PROVED' && proof['inputs'].empty?
 
+  lease_source = <<~'RUBY'
+    module Store
+      module Loader
+        def load_row
+          row = Entry.find_by(id: job.id) || Backup.find_by(id: job.id)
+          raise Gone unless row
+          context.entry = row.is_a?(Backup) ? row.original : row
+        rescue Gone => e
+          report(e, message: "missing", terminal: true)
+        end
+      end
+      module Reporter
+        def report(error, message: error.message, abort_job: true, terminal: false, &block)
+          Logger.warn(message)
+          return if !abort_job
+          context[:final] = terminal
+          context.fail!(message: message)
+        end
+      end
+      module Tasks
+        class Sync
+          include Interactor
+          include Store::Loader
+          include Store::Reporter
+          def call
+            if relevant?
+              load_row
+              persist if changed?
+              raise Conflict if mismatch?
+            end
+          rescue Conflict => e
+            report(e)
+          end
+          def relevant?
+            job.keys.intersect?(FIELDS)
+          end
+          def changed?
+            job.code != entry.code
+          end
+          def mismatch?
+            changed? || different_owner?
+          end
+        end
+      end
+      class Worker
+        ROUTES = {
+          'sync' => Tasks::Sync
+        }.freeze
+        class << self
+          def choose(key)
+            ROUTES[key] or raise Unknown.new(key), 'no route'
+          end
+          def clock(key, &block)
+            Metrics.time(key, &block)
+          end
+          def take(job)
+            row = Token.find_by(id: job.id)
+            row.with_lock do
+              raise Busy if row.at > LIMIT.ago
+              row.update!(state: :running, at: Time.current)
+            end
+            row
+          end
+          def run(job)
+            row = take(job)
+            begin
+              answer = clock(job.kind) do
+                choose(job.kind).call(job: job)
+              end
+              if answer.respond_to?(:failure?) && answer.failure?
+                if answer[:final]
+                  row.update!(state: :halted, at: nil)
+                else
+                  row.update!(state: :ready, at: nil)
+                  raise Retry
+                end
+              else
+                row.update!(state: :done, finished: Time.current, at: nil)
+              end
+            rescue Unknown => e
+              row.update!(state: :halted, at: nil)
+            end
+          end
+        end
+      end
+    end
+  RUBY
+  File.write(models, lease_source)
+  leases = scan.call('write-lease')
+  proof, races = leases.partition { |f| f['verdict'] == 'PROVED' }
+  raise leases.inspect unless proof.one? && proof.first['detail'].include?('Unknown') && races.size == 2
+  # Pure CRuby reduction: the same route sees an insert or a correction.
+  routes = { 'sync' => lambda do |rows, code|
+    row = rows.find { |r| r[:id] == 1 }
+    next :halted unless row
+    row[:code] != code ? :ready : :done
+  end }.freeze
+  choose = ->(key) { routes[key] or raise KeyError }
+  2.times do
+    begin
+      choose.call('absent')
+      raise 'unexpected dispatch'
+    rescue KeyError
+      # A fixed miss cannot become a hit when the lease expires.
+    end
+  end
+  races.each do |race|
+    raise race.inspect unless race['verdict'] == 'COUNTEREXAMPLE'
+    claim, timeout, reclaim, old, code = race.fetch('inputs')
+    before = old.zero? ? [] : [{ id: 1, code: old }]
+    stale_result = choose.call('sync').call(before, code)
+    fresh_result = choose.call('sync').call([{ id: 1, code: code }], code)
+    line = lease_source.lines.fetch(race.fetch('line') - 1)
+    raise race.inspect unless claim <= reclaim - timeout && fresh_result == :done &&
+                              stale_result != :done && line.include?("state: :#{stale_result}")
+  end
+  File.write(models, lease_source.sub('terminal: true', 'terminal: false'))
+  mutated = scan.call('write-lease')
+  raise mutated.inspect unless mutated.count { |f| f['verdict'] == 'REVIEW' } == 1 &&
+                               mutated.one? { |f| f['inputs'][3] == 1 }
+  File.write(models, lease_source.sub('}.freeze', '}'))
+  mutable = scan.call('write-lease')
+  raise mutable.inspect unless mutable.size == 3 && mutable.all? { |f| f['verdict'] == 'REVIEW' }
+
   # Execute only a reduction of the witness, not the Rails file. Compare
   # against actual Enumerable return values and Range#cover? in CRuby.
   lo, mid, hi = overlap['inputs']

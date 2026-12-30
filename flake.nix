@@ -10,15 +10,15 @@
       releases = {
         aarch64-darwin = {
           host = "macos-arm64";
-          hash = "sha256-0FepiXMal11o2jIqXO5Ua3Lf9aBVOumn3wvzzb4r8Cg=";
+          hash = "sha256-ZwN/SxPW6OrP2fMg2sKgL59v45MmO+0G0CuigdstnuE=";
         };
         aarch64-linux = {
           host = "linux-arm64";
-          hash = "sha256-Xft1E8lRuAaqMsr2wr/t79B+UJVxY0Yk9fJwYq0hmHA=";
+          hash = "sha256-ZXYQ82osCwQUimUfLxMI9Y7zBOEfKZGkt+CtIgfbG84=";
         };
         x86_64-linux = {
           host = "linux-x86_64";
-          hash = "sha256-SNhVlUCDERKuNdVpnbmQ7sUXZWbu6OOsKVBf005iweY=";
+          hash = "sha256-ZyL0jsBAcBdZXAU5aCB3EyOFYHcQ8WV+N2aISmSDNls=";
         };
       };
       forEachSystem = nixpkgs.lib.genAttrs (builtins.attrNames releases);
@@ -31,7 +31,7 @@
             owner = "anomalyco";
             repo = "blood";
             tag = "v${version}";
-            hash = "sha256-HQdj0UvUekbx+k2jWiTTFpbZkV0RNyBfunzKDUxFvcw=";
+            hash = "sha256-zrrGGLIhVESmj6Yd/4zyQJtJrrpoHn4gO2+DwNsaMEE=";
           };
           # Blood's workspace reader needs regular files, not symlinks into the store.
           sdk = pkgs.runCommand "blood-packages-${version}" { } ''

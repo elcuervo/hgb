@@ -28,11 +28,40 @@ test "a fetch hit cannot witness the setter when an earlier argument could deref
     assert r.findings[0].detail.contains("direct sends .[]=") && r.findings[0].evidence.contains("stored nil")
 }
 
+priv fn cache_miss_example(builder: str, transform: str, extra: str, tail: str) -> BugReport {
+    let wrapper = "module Store\n def fetch(key, **options)\n Monitor[name: 'read'] do\n Rails.cache.fetch(key, options) do\n pack { yield }.tap { |v| measure(v) } if block_given?\n end\n end\n end\n def pack\n $transform\n end\nend\n"
+    let reader = "def raw\n @raw ||= fetch(:item, ttl: 3) { build }\nend\ndef build\n $builder\nend\ndef copy(row)\n return unless row\n @data = row.slice(:id)\n $tail\nend\n"
+    let uses = "def data\n @data ||= copy(raw)\nend\ndef title\n data[:title]\nend\ndef label\n data[:label] = 1\nend\n"
+    bp_analyze_example("${wrapper}class Page\n include Store\n $reader$uses$extra\nend")
+}
+
+test "only a successful miss excludes the initializer guard for every use" {
+    let codec = "MessagePack.load(MessagePack.dump(yield))"
+    let r = cache_miss_example("url = path\n { id: url }", codec, "", "@data")
+    assert r.findings.len() == 1 && r.skipped.is_empty()
+    let f = r.findings[0]
+    assert f.verdict == "PROVED" && f.proof_scope == "cache-miss" && f.inputs.is_empty()
+    assert f.detail.contains("Cache hits are not covered") && f.evidence.contains("Monitor.[]")
+    for other in ["def fetch(key, **opts) = nil", "def pack = nil", "def build = nil", "def block_given? = false",
+        "end\nmodule Monitor\n def self.[](tags) = nil", "include Alternate\nend\nmodule Alternate\n def pack = nil"] {
+        let bad = cache_miss_example("{}", codec, other, "@data")
+        assert bad.findings.len() == 1 && bad.findings[0].verdict == "REVIEW"
+    }
+    for altered in ["nil", "return nil if stale?\n {}", "{} if ready?"] {
+        let bad = cache_miss_example(altered, codec, "", "@data")
+        assert bad.findings.len() == 1 && bad.findings[0].verdict == "REVIEW"
+    }
+    let changed = cache_miss_example("{}", "MessagePack.load(MessagePack.dump(nil))", "", "@data")
+    assert changed.findings.len() == 1 && changed.findings[0].verdict == "REVIEW"
+    let reset = cache_miss_example("{}", codec, "", "@data = nil\n @data")
+    assert reset.findings.len() == 1 && reset.findings[0].verdict == "REVIEW"
+}
+
 test "a caller that already required a cache hit excludes the missing-key entry" {
     let helper = "def member\n @member ||= case params[:mode]\n when 'enabled' then Account.find_by(id: 1)\n else nil\n end\nend\ndef allowed?\n Config.enabled && @client.trusted? && member.active? && params[:mode] == 'enabled'\nend\n"
     let entry = "def issue\n if ready? && member\n raise Denied if allowed?\n end\nrescue Denied\n nil\nend\n"
     let guarded = bp_analyze_example("$helper$entry")
-    assert guarded.findings.len() == 1 && guarded.findings[0].verdict == "REVIEW" && guarded.findings[0].inputs.is_empty()
+    assert guarded.findings.len() == 1 && guarded.findings[0].verdict == "PROVED" && guarded.findings[0].inputs.is_empty()
     assert guarded.findings[0].detail.contains("guarded calls")
     let bypass = bp_analyze_example("${helper}${entry}def other\n allowed?\nend")
     assert bypass.findings.len() == 1 && bypass.findings[0].verdict == "COUNTEREXAMPLE" && bypass.findings[0].inputs == [0]

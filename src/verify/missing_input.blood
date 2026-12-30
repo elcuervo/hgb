@@ -55,6 +55,7 @@ priv fn lookup_missing_input(methods: Vec<BugMethod>, caller: BugMethod, send: u
         f.trace.push("${summary_location(m, condition)} context.${m.nodes[test_node.args[0]].name} is nil; the guard returns nil")
         for stage in g.links.stages {
             if stage.name != caller.scope { continue }
+            if stage_excludes_empty(methods, g, caller, fallback.args[0], m.nodes[test_node.args[0]].name, stage, mut f) { return true }
             f.trace.push("${stage.file}:L${stage.line} ${stage.target} runs before this stage in the organizer")
             f.evidence = "Direct entry with an empty context fails, but no such context has been established after the preceding stage."
             return true
@@ -137,8 +138,8 @@ priv fn missing_conjunct(m: BugMethod, root: u64, send: u64, slot: str) -> bool 
 // A helper's standalone miss is not an input to a caller which already
 // tested the input. Visibility and dynamic entries are unknown.
 priv fn missing_guarded_entry(methods: Vec<BugMethod>, g: SummaryGraph, helper: u64, getter: u64, key: str, mut f: BugFinding) -> bool {
-    let parent = methods.len()
-    let check = 0u64
+    let steps: Vec<str> = []
+    let condition = if key.is_empty() { methods[getter].method } else { key }
     for i in 0..methods.len() {
         let m = methods[i]
         if m.scope != methods[helper].scope { continue }
@@ -172,15 +173,16 @@ priv fn missing_guarded_entry(methods: Vec<BugMethod>, g: SummaryGraph, helper: 
                 }
             }
             if hit == 0 { return false }
-            parent = i
-            check = hit
+            steps.push("${summary_location(m, hit)} requires a truthy $condition before ${methods[helper].method}")
         }
     }
-    if parent == methods.len() { return false }
-    let condition = if key.is_empty() { methods[getter].method } else { key }
-    f.trace.push("${summary_location(methods[parent], check)} requires a truthy $condition before ${methods[helper].method}")
-    f.detail = "A missing key cannot reach ${methods[helper].method} through the guarded calls. Check for independent entries."
-    f.evidence = "Every resolved entry tests the same input first. Assumes ordinary dispatch and no intervening mutation. Direct or dynamic calls are not covered."
+    if steps.is_empty() { return false }
+    for step in move steps { f.trace.push(move step) }
+    f.verdict = "PROVED"
+    f.proof_scope = "guarded-entries"
+    f.detail = if key.is_empty() { "On the guarded calls, $condition must already be truthy and cached before ${methods[helper].method}." }
+        else { "On the guarded calls, a missing $key cannot reach ${methods[helper].method}." }
+    f.evidence = "Only the missing-input path through resolved callers. Assumes standard Hash lookup, ordinary dispatch and no intervening mutation. Independent calls, dynamic entries and other nil exits are not covered."
     true
 }
 

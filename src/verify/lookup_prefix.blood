@@ -112,6 +112,7 @@ priv fn lookup_prefix(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, send
     }
     for hook in g.links.hooks {
         if hook.name != m.scope { continue }
+        if lookup_hook_guard(methods, g, owner, send, source, mut f) { return true }
         f.verdict = "REVIEW"
         f.trace.push("${hook.file}:L${hook.line} before callback; entry with this empty response is not established")
         f.evidence = "The lookup would fail on direct entry. The empty response is not established through the registered callbacks."

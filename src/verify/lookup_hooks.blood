@@ -1,0 +1,186 @@
+namespace hgb
+
+// Only the empty witness is shared. The select and find predicates need
+// not agree, and nothing here excludes a miss on a nonempty collection.
+priv fn hook_empty_source(getter: BugMethod, find: u64, helper: BugMethod) -> u64 {
+    let body = helper.nodes[helper.root]
+    if !helper.params.is_empty() || body.kind != "seq" || body.args.is_empty() { return 0 }
+    let last = body.args[body.args.len() - 1]
+    let select = helper.nodes[last]
+    if select.kind != "call" || select.name != "select" || select.args.len() != 2 || col_block(helper, last) == 0 { return 0 }
+    for id in 1..last {
+        if helper.nodes[id].kind is "return" | "unknown" | "begin" | "break" { return 0 }
+    }
+    let left = bug_arg(getter, find, 0)
+    let right = select.args[0]
+    while left != 0 {
+        let a = getter.nodes[left]
+        let b = helper.nodes[right]
+        if a.kind != "call" || b.kind != "call" || a.name != b.name || a.args.len() != 1 || b.args.len() != 1 { return 0 }
+        left = a.args[0]
+        right = b.args[0]
+    }
+    if right == 0 { last } else { 0 }
+}
+
+// Resolve one local or directly included definition. Do not choose between
+// competing mixins or guess the winner of a reopened definition.
+priv fn hook_method(g: SummaryGraph, scope: str, name: str) -> Option<u64> {
+    let missing = g.facts.len()
+    let found = g.index.lookup("$scope\0$name")
+    for link in g.links.includes {
+        if link.name != scope { continue }
+        let target = g.index.lookup("${link.target}\0$name")
+        if (try std.text.rsplit_once(scope, "::")) is .Ok(parts) {
+            if g.index.lookup("${parts.before}::${link.target}\0$name") is .Some(sibling) {
+                if target.is_some() { return .Some(missing) }
+                target = .Some(sibling)
+            }
+        }
+        if !target.is_some() { continue }
+        if found.is_some() { return .Some(missing) }
+        found = target
+    }
+    found
+}
+
+// A reporting helper may opt out of failure. Account for the actual
+// keyword binding before treating its final context.fail! as mandatory.
+priv fn hook_exit(helper: BugMethod, guard: BugMethod, call: u64) -> u64 {
+    let body = helper.nodes[helper.root]
+    if body.kind != "seq" || body.args.is_empty() { return 0 }
+    let tail = body.args[body.args.len() - 1]
+    if !context_call(helper, tail) || helper.nodes[tail].name != "fail!" { return 0 }
+    let allowed = 0u64
+    for id in body.args {
+        let branch = helper.nodes[id]
+        if branch.kind != "if" || branch.args[2] != 0 { continue }
+        let exit = summary_single(helper, branch.args[1])
+        if helper.nodes[exit].kind != "return" || !helper.nodes[exit].args.is_empty() { continue }
+        let neg = helper.nodes[branch.args[0]]
+        if neg.kind != "call" || neg.name != "!" || neg.args.len() != 1 { return 0 }
+        let flag = helper.nodes[neg.args[0]]
+        if flag.kind != "read" || !helper.signature.true_keywords.contains(flag.name) { return 0 }
+        for n in helper.nodes { if n.kind == "set" && n.name == flag.name { return 0 } }
+        for i in 1..guard.nodes[call].args.len() {
+            let arg = guard.nodes[guard.nodes[call].args[i]]
+            if arg.kind == "read" { continue }
+            if arg.kind != "hash" { return 0 }
+            for pair in arg.args {
+                let key = guard.nodes[bug_arg(guard, pair, 0)]
+                if guard.nodes[pair].kind != "pair" || key.kind != "sym" || !site_field(key.name) || key.name == flag.name { return 0 }
+            }
+        }
+        allowed = exit
+    }
+    for i in 1..helper.nodes.len() {
+        let kind = helper.nodes[i].kind
+        if (kind == "return" && i != allowed) || (kind is "begin" | "unknown" | "block" | "yield") { return 0 }
+    }
+    tail
+}
+
+priv fn hook_excludes(methods: Vec<BugMethod>, g: SummaryGraph, validator: u64, getter: BugMethod, find: u64, mut f: BugFinding) -> bool {
+    let guard = methods[validator]
+    let root = guard.nodes[summary_single(guard, guard.root)]
+    if !guard.params.is_empty() || root.kind != "begin" || root.args[2] != 0 || root.args[3] != 0 { return false }
+    let rescue = guard.nodes[root.args[1]]
+    if rescue.kind != "rescue" || rescue.args[1] != 0 { return false }
+    let call = summary_single(guard, rescue.args[0])
+    let report = guard.nodes[call]
+    if report.kind != "call" || report.args[0] != 0 || col_block(guard, call) != 0 { return false }
+    let body = guard.nodes[root.args[0]]
+    for i in 1..body.args.len() {
+        let store = guard.nodes[body.args[i - 1]]
+        let branch = guard.nodes[body.args[i]]
+        if store.kind != "set" || branch.kind != "if" || branch.args[2] != 0 { continue }
+        let check = guard.nodes[branch.args[0]]
+        let failure = summary_single(guard, branch.args[1])
+        let raise = guard.nodes[failure]
+        if check.kind != "call" || check.name != "empty?" || check.args.len() != 1 || !col_element(guard, check.args[0], store.name) ||
+            raise.kind != "call" || raise.name != "raise" || raise.args[0] != 0 || raise.args.len() < 2 ||
+            guard.nodes[raise.args[1]].kind != "const" || guard.nodes[raise.args[1]].name != rescue.name { continue }
+        for id in 1..guard.nodes.len() {
+            if id > failure && id <= root.args[0] { continue }
+            if guard.nodes[id].kind is "return" | "unknown" | "block" | "yield" { return false }
+        }
+        let target = g.targets[validator][store.args[0]]
+        if target == methods.len() || guard.nodes[store.args[0]].args.len() != 1 || bug_arg(guard, store.args[0], 0) != 0 { return false }
+        let selected = hook_empty_source(getter, find, methods[target])
+        if selected == 0 { return false }
+        let handler = hook_method(g, guard.scope, report.name) ?? methods.len()
+        if handler == methods.len() { return false }
+        let exit = hook_exit(methods[handler], guard, call)
+        if exit == 0 { return false }
+        f.trace.push("${summary_location(methods[target], selected)} select on the same empty response returns []")
+        f.trace.push("${summary_location(guard, failure)} ${store.name}.empty? raises ${rescue.name}")
+        f.trace.push("${summary_location(guard, call)} rescue calls ${report.name}")
+        let helper = methods[handler]
+        for id in helper.nodes[helper.root].args {
+            let n = helper.nodes[id]
+            if n.kind != "if" || helper.nodes[summary_single(helper, n.args[1])].kind != "return" { continue }
+            let keyword = helper.nodes[bug_arg(helper, n.args[0], 0)].name
+            f.trace.push("${summary_location(helper, id)} $keyword defaults to true; !$keyword cannot select the early return")
+        }
+        f.trace.push("${summary_location(methods[handler], exit)} context.fail! aborts the hook chain")
+        return true
+    }
+    false
+}
+
+// Earlier callbacks can call a reader indirectly, even when the reader
+// itself isn't registered. Follow local calls in both the hook and call.
+priv fn hook_reaches(g: SummaryGraph, start: u64, owner: u64) -> bool {
+    let seen: Vec<u64> = [start]
+    let i = 0u64
+    while i < seen.len() {
+        if seen[i] == owner { return true }
+        for target in g.targets[seen[i]] {
+            if target != g.facts.len() && !seen.contains(target) { seen.push(target) }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn lookup_hook_guard(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, send: u64, source: SummarySite, mut f: BugFinding) -> bool {
+    let m = methods[owner]
+    let getter = methods[source.owner]
+    if !(getter.nodes[source.id].name is "find" | "detect") || getter.scope != m.scope || m.method.starts_with("self.") { return false }
+    let .Some(provider) = context_provider(g.links, m.scope) else { return false }
+    let copy = g.links.copies[provider]
+    if hook_method(g, m.scope, "context").is_some() || hook_method(g, m.scope, "raise").is_some() ||
+        schema_resolve(g.links.contexts, "${copy.name}::Context#fail!").is_some() ||
+        schema_resolve(g.links.contexts, "Interactor::Context#fail!").is_some() { return false }
+    let entry = g.index.lookup("${m.scope}\0call") ?? methods.len()
+    if entry == methods.len() { return false }
+    let covered = hook_reaches(g, entry, owner)
+    let previous = 0u64
+    let limit = g.links.hooks.len()
+    for i in 0..g.links.hooks.len() {
+        let hook = g.links.hooks[i]
+        if hook.name != m.scope { continue }
+        if hook.file != m.file || hook.line <= previous { return false }
+        previous = hook.line
+        if limit != g.links.hooks.len() { continue }
+        let target = g.index.lookup("${m.scope}\0${hook.target}") ?? methods.len()
+        if target == methods.len() || hook_reaches(g, target, owner) {
+            limit = i
+            if target != methods.len() { covered = true }
+        }
+    }
+    if !covered { return false }
+    let guard = 0u64
+    for i in 0..limit {
+        let hook = g.links.hooks[i]
+        if hook.name != m.scope { continue }
+        let target = g.index.lookup("${m.scope}\0${hook.target}") ?? methods.len()
+        if hook_excludes(methods, g, target, getter, source.id, mut f) { guard = hook.line; break }
+    }
+    if guard == 0 { return false }
+    f.verdict = "PROVED"
+    f.proof_scope = "hooked-entry"
+    f.detail = "On hooked entry, the before guard at L$guard excludes the empty response before ${m.method} dispatches .${m.nodes[send].name}."
+    f.evidence = "Assumes ${copy.name} (${copy.file}:L${copy.line}) runs Interactor hooks in declaration order, context.fail! raises, normal dispatch and argument binding, and one unchanged Enumerable. Direct calls, re-entry and nonempty misses are not covered."
+    true
+}

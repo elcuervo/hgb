@@ -207,6 +207,29 @@ Dir.mktmpdir('hgb-resources') do |root|
         dest
       end
 
+      def encoded(query)
+        url = BASE + URI.encode(query)
+        io = URI.open(url)
+        Oj.load(io).count
+      rescue OpenURI::HTTPError
+        0
+      end
+
+      def send_file(file)
+        key = file[:name]
+        client = Aws::S3::Client.new
+        client.put_object key: key, body: File.open(file[:path]), bucket: Settings.bucket
+        "#{Settings.bucket}/#{key}"
+      end
+
+      def save_response(response, dir)
+        enc = response.body.encoding
+        dest = Tempfile.open('out', dir, encoding: enc)
+        response.copy_to(dest)
+        dest.close
+        dest
+      end
+
       def arguments(client, path)
         client.put_object(body: File.open(path), bucket: Kernel.raise)
       end
@@ -329,7 +352,8 @@ Dir.mktmpdir('hgb-resources') do |root|
   by_kind = report.fetch('findings').group_by { |f| f.fetch('kind') }
   expected = {
     'resource-lifetime' => %w[upload early exceptional locked named_lock rescue_handle overwritten wrong_pool conditional rescued
-                              reader table bytes filter parse_rows wrapped_reader generated batched counted cached copied arguments],
+                              reader table bytes filter parse_rows wrapped_reader generated batched counted cached copied arguments
+                              encoded send_file save_response],
     'check-then-insert' => %w[create_once create_on_miss initialize_save convenience],
     'stale-write' => %w[stale released late_guard]
   }
@@ -386,6 +410,60 @@ Dir.mktmpdir('hgb-resources') do |root|
   raise counted.inspect unless JSON.load(io).count.zero? && !io.closed?
   io.close
 
+  encoded = resources.fetch('encoded')
+  raise encoded.inspect unless encoded['verdict'] == 'PROVED'
+  # The installed URI determines which prefix is runnable. Never fetch a URL.
+  begin
+    url = 'prefix/' + URI.encode('item')
+    raise encoded.inspect unless url == 'prefix/item'
+  rescue NoMethodError => e
+    raise unless e.receiver == URI && e.name == :encode && encoded.fetch('trace').first.include?('NoMethodError')
+  end
+
+  # Reduce the parameter converter to its File branch. Check both an
+  # already-open input and a file the converter actually has to reopen.
+  upload = resources.fetch('send_file')
+  raise upload.inspect unless upload['verdict'] == 'COUNTEREXAMPLE'
+  path = File.join(root, 'body')
+  File.binwrite(path, 'x' * upload.fetch('inputs').first)
+  file = File.open(path)
+  [false, true].each do |closed|
+    file.close if closed
+    opened = []
+    body = file.closed? ? File.open(file.path, 'rb').tap { |io| opened << io } : file
+    IO.copy_stream(body, StringIO.new)
+    opened.each(&:close)
+    raise upload.inspect unless body.closed? == closed
+  end
+
+  # Exercise the memory-buffer branch of response copy_to. The file size
+  # limit and signal disposition must not affect other checks.
+  copy = resources.fetch('save_response')
+  raise copy.inspect unless copy['verdict'] == 'COUNTEREXAMPLE'
+  _, err, status = Open3.capture3(RbConfig.ruby, '-rtempfile', '-rstringio', '-e', <<~'RUBY', *copy.fetch('inputs').map(&:to_s))
+    bytes, limit = ARGV.map(&:to_i)
+    source = StringIO.new('x'.b * bytes)
+    dest = Tempfile.open('out', encoding: source.external_encoding)
+    bounds = Process.getrlimit(:FSIZE)
+    Signal.trap('XFSZ', 'IGNORE')
+    Process.setrlimit(:FSIZE, limit, bounds.last)
+    begin
+      begin
+        IO.copy_stream(source, dest)
+      ensure
+        source.close
+      end
+    rescue Errno::EFBIG
+      raise unless source.closed? && !dest.closed? && dest.stat.size.zero?
+    else
+      raise 'copy completed despite file size limit'
+    ensure
+      Process.setrlimit(:FSIZE, *bounds)
+      dest.close!
+    end
+  RUBY
+  raise "#{copy.inspect}\n#{err}" unless status.success?
+
   %w[cached copied].each do |name|
     finding = resources.fetch(name)
     source = StringIO.new('x')
@@ -418,7 +496,7 @@ Dir.mktmpdir('hgb-resources') do |root|
   end
 
   reviews = resources.except('reader', 'table', 'bytes', 'filter', 'parse_rows', 'generated', 'batched', 'counted',
-                             'cached', 'copied', 'arguments')
+                             'cached', 'copied', 'arguments', 'encoded', 'send_file', 'save_response')
   raise reviews.inspect unless reviews.values.all? { |f| f.fetch('verdict') == 'REVIEW' }
   { 'upload' => 'normal exit', 'early' => 'early return', 'exceptional' => 'exceptional exit',
     'locked' => 'unlock', 'wrong_pool' => 'checkin', 'rescued' => 'early return' }.each do |name, reason|

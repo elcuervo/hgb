@@ -9,6 +9,7 @@ priv struct SchemaAssociation {
 // unsupported mapping shadows convention rather than falling back to it.
 priv fn schema_mapping(p: BugSyntax, file: str, scope: str, i: u64, end: u64, mut data: BugInput) {
     let line = p.tokens[i].line
+    if p.words[i] == "included" { schema_validation(p, file, scope, i, end, mut data.links); return }
     if i + 3 < end && p.words[i] == "self" && p.words[i + 1] == "." && p.words[i + 2] == "table_name" && p.words[i + 3] == "=" {
         let target = schema_identifier(p, p.source, i + 4, end)
         data.table_names.push(BugMapping { name: scope.clone(), target: move target, file: file.clone(), line })
@@ -223,7 +224,19 @@ priv fn schema_insert_witness(m: BugMethod, data: BugInput, points: Vec<Resource
         f.trace.push("L${m.nodes[fresh].line}: distinct generated IDs for two successful inserts into ${data.plain_tables[parent].name} (db/schema.rb:${data.plain_tables[parent].line})")
         f.trace.push("L${n.line}: equality of the scoped keys would require equal ${table.name}.$owner_key values (db/schema.rb:${table.line})")
         f.evidence = "Assumes generated primary keys, one lookup per new owner, and an unchanged association foreign key."
-    } else if !schema_keys(table, tuple, model, n.line, mut f) { return }
+    } else {
+        let supplied = tuple.assigned.len()
+        if !data.links.validations.is_empty() && !table.mandatory.is_empty() {
+            schema_generated_key(data, table, model, mut tuple, mut f)
+        }
+        if !schema_keys(table, tuple, model, n.line, mut f) {
+            schema_mode_exclusion(m, data, read, mut f)
+            return
+        }
+        if f.verdict == "COUNTEREXAMPLE" && supplied != tuple.assigned.len() {
+            f.evidence.push(" Uses the declared concern and ordinary SecureRandom with two possible distinct byte streams, not a guarantee of collision freedom.")
+        }
+    }
     if association < data.associations.len() {
         let link = data.associations[association]
         let identity = if fresh != 0 { "distinct owners" } else { "the same owner" }

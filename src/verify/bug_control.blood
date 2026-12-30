@@ -184,7 +184,8 @@ priv fn bp_lambda(p: BugSyntax, mut b: BugProjection, start: u64, block: u64, de
     let args = start + 1
     let parens = args < block && p.words[args] == "(" && bp_next(p, args) == block
     let defaults: Vec<BugDefault> = []
-    if !bp_params(p, if parens { args + 1 } else { args }, if parens { block - 1 } else { block }, mut b.locals, mut defaults) {
+    let signature = BugSignature {}
+    if !bp_params(p, if parens { args + 1 } else { args }, if parens { block - 1 } else { block }, mut b.locals, mut defaults, mut signature) {
         b.locals.truncate(saved)
         return bp_unknown(p, mut b, start)
     }

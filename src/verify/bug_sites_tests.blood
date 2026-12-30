@@ -57,6 +57,49 @@ test "only the independent exception yields a replayable stale lease schedule" {
     assert later
 }
 
+priv fn lease_case(table: str, lookup: str, handler: str) -> BugReport {
+    let claim = "def take(job)\n row = Item.find_by(id: job.id)\n row.with_lock do\n  raise Busy if row.held_at > LIMIT.ago\n  row.update!(state: :running, held_at: Time.current)\n end\n row\nend\n"
+    let run = "def run(job)\n row = take(job)\n begin\n  answer = time(job.kind) do\n   choose(job.kind).call(job: job)\n  end\n  if answer.respond_to?(:failure?) && answer.failure?\n   if answer[:stop]\n    row.update!(state: :halted, held_at: nil)\n   else\n    row.update!(state: :ready, held_at: nil)\n   end\n  else\n   row.update!(state: :done, finished_at: Time.current, held_at: nil)\n  end\n rescue Unhandled\n  row.update!(state: :halted, held_at: nil)\n end\nend\n"
+    bp_analyze_example("class Runner\n ROUTES = $table\n def time(key, &work)\n  Clock.measure(key, &work)\n end\n def choose(key)\n  $lookup or raise Unhandled.new(key), 'unknown kind'\n end\n$claim$run\nend\n$handler")
+}
+
+test "only the frozen fixed-key lookup excludes a mixed dispatch miss and completion" {
+    for table in ["{'one' => Perform}.freeze", "{'one' => Perform}"] {
+        for lookup in ["ROUTES[key]", "ROUTES[next_key]"] {
+            let report = lease_case(table, lookup, "")
+            let seen = 0u64
+            for f in report.findings {
+                if f.kind != "write-lease" { continue }
+                seen += 1
+                if f.detail.contains("Unhandled") && table.ends_with(".freeze") && lookup == "ROUTES[key]" {
+                    assert f.verdict == "PROVED" && f.proof_scope == "fixed-dispatch-key"
+                    assert f.evidence.contains("Other sources") && f.trace[0].contains("ROUTES")
+                } else { assert f.verdict == "REVIEW" && f.trace.is_empty() }
+            }
+            assert seen == 3
+        }
+    }
+}
+
+test "a changing row can select either failure arm but changing the compared field invalidates both witnesses" {
+    let fetch = "def fetch\n row = Entry.find_by(id: job.id)\n raise Absent unless row\n context.entry = row\nrescue Absent => e\n reject(e, final: true)\nend\n"
+    let reject = "def reject(error, fatal: true, final: false)\n return if !fatal\n context[:stop] = final\n context.fail!(message: error.message)\nend\n"
+    let run = "def call\n if relevant?\n  fetch\n  publish if changed?\n  raise Stale if mismatch?\n end\nrescue Stale => e\n reject(e)\nend\n"
+    for field in ["code", "other"] {
+        let handler = "class Perform\n include Interactor\n$fetch$reject$run\n def relevant?\n  job.keys.intersect?(FIELDS)\n end\n def changed?\n  job.code != entry.$field\n end\n def mismatch?\n  changed? || other_change?\n end\nend"
+        let report = lease_case("{'one' => Perform}.freeze", "ROUTES[key]", handler)
+        let arms = 0u64
+        for f in report.findings {
+            if f.kind != "write-lease" || f.verdict == "PROVED" { continue }
+            if field == "code" {
+                assert f.verdict == "COUNTEREXAMPLE" && f.inputs[4] == 2 && f.trace[2].contains("fail!")
+                arms += if f.inputs[3] == 0 { 1u64 } else { 2u64 }
+            } else { assert f.verdict == "REVIEW" && f.inputs.is_empty() }
+        }
+        assert arms == (if field == "code" { 3u64 } else { 0u64 })
+    }
+}
+
 test "a permanent exclusion of the claimed state blocks reclamation" {
     let r = site_lease_example("row.working? || row.done?", ">", "result.failed?")
     for f in r.findings { assert f.kind != "write-lease" }

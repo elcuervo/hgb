@@ -18,6 +18,7 @@ priv fn bp_constant(p: BugSyntax, start: u64, end: u64) -> str {
 
 // Record non-matches too: a second definition must invalidate a contract.
 priv fn bug_link_method(m: BugMethod, mut links: BugLinks) {
+    schema_generator_links(m, mut links)
     if m.method is "self.perform_later" | "perform" | "map" | "self.perform_now" {
         let target = if job_tuple_method(m) { "tuple" } else { "" }
         links.transports.push(BugMapping { name: "${m.scope}\0${m.method}", target, file: m.file.clone(), line: m.line })

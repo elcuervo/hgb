@@ -500,7 +500,8 @@ priv fn summary_target(m: BugMethod, id: u64, index: Map<str, u64>, missing: u64
     index.lookup("${m.scope}\0$prefix${n.name}") ?? missing
 }
 
-priv fn bug_summaries(methods: Vec<BugMethod>, move mixins: Vec<BugMapping>, move links: BugLinks, mut out: Vec<BugFinding>) {
+priv fn bug_summaries(methods: Vec<BugMethod>, move mixins: Vec<BugMapping>, move links: BugLinks, writes: Vec<WriteSite>,
+    mut out: Vec<BugFinding>) {
     let count = methods.len()
     let index = Map.new<str, u64>()
     for i in 0..count {
@@ -553,6 +554,12 @@ priv fn bug_summaries(methods: Vec<BugMethod>, move mixins: Vec<BugMapping>, mov
         if g.facts[i] == prior { continue }
         for caller in callers[i] {
             if !queued[caller] && !callers[caller].is_empty() { work.push(caller); queued[caller] = true }
+        }
+    }
+    lease_outcomes(methods, g, writes, mut out)
+    for i in 0..out.len() {
+        if out[i].kind == "nil-lookup" && out[i].verdict == "REVIEW" {
+            summary_caught_lookup(methods, g, callers, mut out[i])
         }
     }
     // Emit only after convergence; partial summaries could otherwise report
