@@ -123,6 +123,13 @@ Dir.mktmpdir('hgb-rack') do |root|
   out, err, status = Open3.capture3(env, *cmd)
   raise "#{err}\n#{out} vs #{expected}" unless status.success? && out == expected && err.empty?
 
+  # A local library with the same feature name must execute its own source.
+  Dir.mkdir("#{root}/rack")
+  File.write("#{root}/rack/utils.rb", "puts 'local utils'\n")
+  File.write(entry, "require 'rack/utils'\n")
+  out, err, status = Open3.capture3(loaders, *cmd)
+  raise "#{err}\n#{out}" unless status.success? && err.empty? && out == "local utils\n"
+
   # Optional: run unmodified Rack middleware, not just a Rack-shaped app.
   if ARGV[1]
     loaders['RUBYLIB'] = File.expand_path(ARGV[1])
@@ -143,6 +150,30 @@ Dir.mktmpdir('hgb-rack') do |root|
     out, err, status = Open3.capture3(loaders, *cmd, '--get', '/orders')
     raise "#{err}\n#{out} vs #{expected}" unless status.success? && err.empty? &&
       JSON.parse(out).values_at('status', 'headers', 'body') == [code, headers, body.join]
+
+    File.write(entry, <<~'RUBY')
+      require 'rack'
+      require 'rack/mock'
+      endpoint = lambda do |env|
+        request = Rack::Request.new(env)
+        match = %r{\A/reports/(\d+)\z}.match(request.path_info)
+        next [404, {}, ['unknown']] unless request.get? && match
+        params = request.params
+        count = Integer(params['count'], 10, exception: false)
+        status = count&.between?(1, 10) ? 200 : 422
+        [status, {'X-Record' => match[1]}, [params['user']['name'], ':', count.to_s]]
+      end
+      client = Rack::MockRequest.new(endpoint)
+      paths = ['/reports/07?user[name]=A+B&count=2&count=10', '/reports/8?user[name]=C%2BD&count=2x', '/reports/8x']
+      paths.each do |path|
+        response = client.get(path)
+        puts [response.status, response['x-record'], response.body, response.body, response.errors].inspect
+      end
+    RUBY
+    expected, err, status = Open3.capture3(loaders, RbConfig.ruby, entry)
+    raise err unless status.success?
+    out, err, status = Open3.capture3(loaders, *cmd)
+    raise "#{err}\n#{out} vs #{expected}" unless status.success? && err.empty? && out == expected
   end
 
   File.write(entry, "require 'bundler/setup' if File.exist?(ENV.fetch('BUNDLE_GEMFILE', nil))\n")

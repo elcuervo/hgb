@@ -6,6 +6,15 @@ test "right justification truncates repeated padding at a character boundary" {
     assert (try ruby_rjust("x", 1, "", at)).is_err()
 }
 
+test "array comparison checks nested values after finding a cycle" {
+    let vm = RubyVm { features: Features { cwd: "." } }
+    let a = ruby_array(mut vm, [.List(0), .Int(1)])
+    let b = ruby_array(mut vm, [.List(1), .Int(1)])
+    assert ruby_equal(vm, a, b)
+    vm.arrays[1][1] = .Int(2)
+    assert !ruby_equal(vm, a, b)
+}
+
 test "runtime integer operators use floor semantics and checked overflow" {
     let at = Token { kind: .Eof, start: 0, end: 0, line: 1, column: 1 }
     assert ruby_integer_op(7, 3, .Plus, at)? == 10

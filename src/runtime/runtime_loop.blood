@@ -41,7 +41,8 @@ priv fn RubyLoop.emit_op(mut plan: RubyLoop, op: RubyOp, at: Token) -> u64 {
 
 priv fn ruby_runtime_keyword(name: str) -> bool {
     name is "self" | "nil" | "raise" | "super" | "__FILE__" | "__dir__" | "private" | "public" | "begin" |
-        "class" | "module" | "attr_reader" | "alias_method" | "alias" | "undef" | "unless" | "private_constant" | "and"
+        "class" | "module" | "attr_reader" | "attr_writer" | "attr_accessor" | "protected" | "elsif" |
+        "alias_method" | "alias" | "undef" | "unless" | "private_constant" | "and"
 }
 
 priv fn RubyLoop.local(mut plan: RubyLoop, scope: RubyScope, name: str, at: Token) -> u64 fails { CompileError } {

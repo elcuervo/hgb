@@ -38,6 +38,46 @@ Dir.mktmpdir do |dir|
   end
 
   compare.call <<~'RUBY'
+    module Fallback
+      def value; 8; end
+    end
+    class Box
+      include Fallback
+      attr_accessor :label
+      def value
+        @value ||= super
+      end
+      def read(log)
+        return [label, value]
+      ensure
+        log << 'closed'
+      end
+    end
+    b = Box.new
+    prefix = 'o'
+    b.label = lambda { |suffix| prefix + suffix }
+    b.label = b.label.call('k')
+    log = []
+    text, number = b.read(log)
+    puts [text, number, *log].inspect
+    puts [[text, number]] == [['ok', 8]]
+    puts [[text, 9]] == [['ok', 8]]
+    puts nil&.between?(1 / 0, 5) ? 'bad' : 'skipped'
+    puts (true ? 1 : 1 / 0)
+    puts /ab+c/.match?('abbc')
+    puts %r{\A/(\w+)/(\d+)\z}.match('/items/17')[2]
+    puts Integer(' +1_2 ', 10, exception: false)
+    puts Integer('2x', 10, exception: false).nil?
+    puts Integer(nil, 10, exception: false).nil?
+    puts [1, 3, 5].sum { |n| n * n }
+    begin
+      raise 'failed'
+    rescue => error
+      puts error.message
+    end
+  RUBY
+
+  compare.call <<~'RUBY'
     version = '1.1.1'
     same = version
     version.freeze
@@ -299,7 +339,9 @@ Dir.mktmpdir do |dir|
     '-9223372036854775808 / -1' => 'integer overflow',
     '1 << 63' => 'integer overflow',
     '2 >> -64' => 'integer overflow',
-    'r = /ab+c/' => 'unsupported regexp literal'
+    'r = /ab+c' => 'unterminated regexp literal',
+    'Integer("1__0", 10)' => 'invalid value for Integer',
+    'Integer("9223372036854775808", 10, exception: false)' => 'integer overflow'
   }.each do |source, message|
     _, errors, status = run.call("#{source}\n")
     abort "#{source}: #{errors}" if status.success? || !errors.include?(message)

@@ -49,7 +49,13 @@ An endpoint can also be a multiline `APP = lambda do |env|` with fixed positiona
 ruby --disable-gems test/rails/rack.rb ./hgb "$GEM_HOME/gems/rack-3.2.9/lib"
 ```
 
-This exercises Rack's entry point and one middleware, not the full `Rack::Request` or `Rack::MockRequest` stack.
+The test also runs `Rack::MockRequest` through a second endpoint with path captures, nested query parameters, case-insensitive headers and a multi-chunk body. To run all 105 GETs from the project testbed without a Ruby executable on `PATH`:
+
+```sh
+BUNDLE_GEMFILE="$PWD/bench/projects/Gemfile" PATH='' ./hgb run bench/projects/rack_app.rb --runtime blood
+```
+
+The interpreter loads Rack's request, response, mock and header classes from the installed gem. It supplies a limited Blood implementation of `Rack::Utils` and `Rack::QueryParser` for the pinned 3.2.9 sources, plus the URI, StringIO and time operations used by this path. `--trace` lists these as built-ins. This is not full Rack compatibility: multipart parsing, cookie handling and arbitrary regular expressions are outside the tested GET path.
 
 ## Offline native regions
 

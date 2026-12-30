@@ -139,15 +139,16 @@ priv fn Features.resolve(f: Features, name: str, from: str, relative: bool, at: 
 }
 
 priv fn ruby_require(mut vm: RubyVm, name: str, relative: bool, at: Token) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
-    if !relative && (name == "bundler/setup" || name == "pathname" || name == "securerandom" || name == "thread") {
+    if !relative && (name == "bundler/setup" || name == "pathname" || name == "securerandom" || name == "thread" ||
+        name == "uri" || name == "stringio" || name == "time") {
         if vm.features.loaded.contains(name) { return .Bool(false) }
         if name == "bundler/setup" { vm.features.bundle(at)? }
         else if name == "pathname" { ruby_namespace_for(mut vm, "Pathname", true, at)? }
         else if name == "securerandom" { ruby_namespace_for(mut vm, "SecureRandom", false, at)? }
-        else {
+        else if name == "thread" {
             ruby_namespace_for(mut vm, "Thread", true, at)?
             ruby_namespace_for(mut vm, "Mutex", true, at)?
-        }
+        } else { ruby_library_install(mut vm, name, at)? }
         vm.features.loaded.insert(name.clone(), true)
         if vm.features.trace { std.sys.Stdio.eprintln("builtin $name") }
         return .Bool(true)
@@ -159,6 +160,22 @@ priv fn ruby_require(mut vm: RubyVm, name: str, relative: bool, at: Token) -> Va
 priv fn ruby_load_file(mut vm: RubyVm, move path: str, at: Token) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
     if vm.features.loaded.contains(path) { return .Bool(false) }
     let source = feature_source(path, at)?
+    // Rack 3.2.9 utility API. Do not intercept a modified or local namesake.
+    if path.ends_with("/rack/utils.rb") && std.enc.hex_32(std.crypto.sha256(source)) == "82ab7360295a67ebfe3a9dd0502eba3377dc453bf2b9bf778f5dd2a6bd4db18e" {
+        let parser = vm.features.resolve("query_parser", path, true, at)?
+        let dependency = feature_source(parser, at)?
+        if std.enc.hex_32(std.crypto.sha256(dependency)) != "a3dfc18a990d58d010f0fa310ca2d425214cc8821d65ce176c6705d6c354a543" {
+            fail diagnostic(at, "unsupported Rack query parser revision: $parser")
+        }
+        ruby_library_install(mut vm, "rack/utils", at)?
+        if vm.features.trace {
+            std.sys.Stdio.eprintln("builtin rack/utils ($path)")
+            std.sys.Stdio.eprintln("builtin rack/query_parser ($parser)")
+        }
+        vm.features.loaded.insert(move parser, true)
+        vm.features.loaded.insert(move path, true)
+        return .Bool(true)
+    }
     if vm.features.trace { std.sys.Stdio.eprintln("load $path") }
     vm.features.loaded.insert(path.clone(), true)
     let lines = std.text.lines(source)

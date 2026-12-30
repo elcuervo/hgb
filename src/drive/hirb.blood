@@ -3,17 +3,16 @@ namespace hgb
 priv struct HirbPending {
     expected: Vec<Kind> = []
     loop_header: bool = false
-    words: str = ""
+    literal: str = ""
 }
 
-// Match the runtime's physical-line lexer. Only a %w(...) literal needs
-// re-lexing across lines; keep the originals for the evaluator's locations.
+// Re-lex multiline word lists and regexps; retain the original lines for diagnostics.
 priv fn hirb_more(mut pending: HirbPending, line: str) -> bool {
-    if pending.words.is_empty() { return hirb_scan(mut pending, line) }
-    pending.words.push(" ")
-    pending.words.push(line)
-    if !line.contains(")") { return true }
-    let source = std.mem.replace(mut pending.words, "")
+    if pending.literal.is_empty() { return hirb_scan(mut pending, line) }
+    pending.literal.push("\n")
+    pending.literal.push(line)
+    if !line.contains(")") && !line.contains("/") && !line.contains("}") { return true }
+    let source = std.mem.replace(mut pending.literal, "")
     hirb_scan(mut pending, source)
 }
 
@@ -22,8 +21,8 @@ priv fn hirb_more(mut pending: HirbPending, line: str) -> bool {
 priv fn hirb_scan(mut pending: HirbPending, source: str) -> bool {
     let tokens = lex_tokens(source, true) catch {
         CompileError { message, .. } => {
-            if message != "unterminated word list" { return false }
-            pending.words = source.clone()
+            if message != "unterminated word list" && message != "unterminated regexp literal" { return false }
+            pending.literal = source.clone()
             return true
         },
     }
@@ -102,7 +101,7 @@ pub fn hirb(interactive: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
             pending = HirbPending {}
             continue
         }
-        if pending.words.is_empty() && (command.is_empty() || command.starts_with("#")) { continue }
+        if pending.literal.is_empty() && (command.is_empty() || command.starts_with("#")) { continue }
         let more = hirb_more(mut pending, line)
         lines.push(move line)
         if more { continue }

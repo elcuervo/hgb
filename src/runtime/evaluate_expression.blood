@@ -3,9 +3,13 @@ namespace hgb
 priv fn ruby_word(p: Parser, t: Token) -> str { p.source[t.start..t.end].clone() }
 
 priv fn ruby_message(mut p: Parser) -> str fails { CompileError } {
-    let t = token_expect(mut p, .Name, "expected a method name")?
+    let t = token_peek(p)
+    if !(t.kind is .Name | .Constant | .Puts) { fail diagnostic(t, "expected a method name") }
+    p.pos += 1
     let name = ruby_word(p, t)
-    if token_take(mut p, .Bang) { name.push("!") } else if token_take(mut p, .Predicate) { name.push("?") }
+    if token_peek(p).start == t.end {
+        if token_take(mut p, .Bang) { name.push("!") } else if token_take(mut p, .Predicate) { name.push("?") }
+    }
     name
 }
 
@@ -13,7 +17,11 @@ priv fn ruby_values(mut vm: RubyVm, mut p: Parser, scope: RubyScope, close: Kind
     let args: Vec<Value> = []
     if token_peek(p).kind != close {
         loop {
-            if token_peek(p).kind == .Name && p.tokens[p.pos + 1].kind == .Colon {
+            if token_take(mut p, .Op(.Star)) {
+                let value = ruby_expr(mut vm, mut p, scope, 1)?
+                if value is .List(i) { args.append_copy(vm.arrays[i]) }
+                else if value != .Nil { args.push(value) }
+            } else if token_peek(p).kind == .Name && p.tokens[p.pos + 1].kind == .Colon && token_peek(p).end == p.tokens[p.pos + 1].start {
                 let name = ruby_word(p, token_peek(p))
                 p.pos += 2
                 let value = ruby_expr(mut vm, mut p, scope, 1)?
@@ -116,6 +124,8 @@ priv fn ruby_atom(mut vm: RubyVm, mut p: Parser, scope: RubyScope) -> Value need
         p.pos += 1
         return ruby_symbol(mut vm, ruby_word(p, t))
     }
+    if token_take(mut p, .Regex) { return ruby_pattern(mut vm, ruby_word(p, at), scope, at)? }
+    if token_take(mut p, .Character) { return ruby_text(mut vm, p.source[at.start + 1..at.end].clone()) }
     if token_take(mut p, .Words) {
         let words: Vec<Value> = []
         for word in std.text.split_whitespace(p.source[at.start + 3..at.end - 1]) {
@@ -145,8 +155,20 @@ priv fn ruby_atom(mut vm: RubyVm, mut p: Parser, scope: RubyScope) -> Value need
     if token_take(mut p, .True) || token_take(mut p, .False) { return .Bool(at.kind == .True) }
     if token_take(mut p, .Instance) {
         let name = token_expect(mut p, .Name, "expected an instance variable")?
-        let .Object(obj) = scope.receiver else { fail diagnostic(at, "expected instance receiver") }
-        return vm.objects[obj].fields.lookup(ruby_word(p, name)) ?? .Nil
+        let key = ruby_word(p, name)
+        let old = ruby_field(vm, scope.receiver, key) ?? .Nil
+        let assign = token_peek(p)
+        if !(assign.kind is .Assign | .Update(_) | .OrAssign) { return old }
+        p.pos += 1
+        if assign.kind == .OrAssign && ruby_truthy(old) { skip_operand(mut p, 1)?; return old }
+        let rhs = ruby_expr(mut vm, mut p, scope, 1)?
+        let value = if assign.kind is .Update(op) { ruby_operation(mut vm, old, rhs, op, assign)? } else { rhs }
+        return ruby_set_field(mut vm, scope.receiver, move key, value, at)?
+    }
+    if at.kind == .Constant && ruby_word(p, at) == "Integer" && p.tokens[p.pos + 1].kind == .Open {
+        p.pos += 2
+        let args = ruby_values(mut vm, mut p, scope, .Close)?
+        return ruby_integer(vm, args, at)?
     }
     if at.kind is .Scope | .Constant | .ArrayClass | .Argv {
         let value = ruby_constant(mut vm, mut p, scope.owner, false)?
@@ -167,7 +189,9 @@ priv fn ruby_atom(mut vm: RubyVm, mut p: Parser, scope: RubyScope) -> Value need
             if exception is .Missing(i) {
                 fail MissingFeature { line: at.line, column: at.column, message: vm.errors[i].message.clone() }
             }
-            fail diagnostic(at, ruby_string_of(vm, exception, at)?)
+            let message = ruby_string_of(vm, exception, at)?
+            vm.raised = true
+            fail diagnostic(at, move message)
         }
         if name == "super" {
             if token_peek(p).kind is .Eof | .RightBrace | .Close { return ruby_super(mut vm, scope, scope.arguments, at)? }
@@ -177,7 +201,10 @@ priv fn ruby_atom(mut vm: RubyVm, mut p: Parser, scope: RubyScope) -> Value need
         }
         if name == "defined?" {
             let _ = token_expect(mut p, .Open, "expected '('")?
-            let value = ruby_constant(mut vm, mut p, scope.owner, true)?
+            let value: Value = if token_take(mut p, .Instance) {
+                let t = token_expect(mut p, .Name, "expected instance variable")?
+                if ruby_field(vm, scope.receiver, ruby_word(p, t)) is .Some(_) { ruby_text(mut vm, "instance-variable") } else { .Nil }
+            } else { ruby_constant(mut vm, mut p, scope.owner, true)? }
             let _ = token_expect(mut p, .Close, "expected ')'")?
             return value
         }
@@ -185,7 +212,7 @@ priv fn ruby_atom(mut vm: RubyVm, mut p: Parser, scope: RubyScope) -> Value need
         if name == "__FILE__" { return ruby_text(mut vm, vm.files[vm.file].path.clone()) }
         if token_peek(p).kind != .Open && ruby_local(vm, scope, name) is .Some(value) { return value }
         let args = if token_take(mut p, .Open) { ruby_values(mut vm, mut p, scope, .Close)? }
-            else if name == "require" || name == "require_relative" || name == "puts" || name == "extend" || name == "include" || name == "warn" || name == "autoload" || name == "autoload?" { ruby_values(mut vm, mut p, scope, .Eof)? }
+            else if name == "require" || name == "require_relative" || name == "puts" || name == "extend" || name == "include" || name == "warn" || name == "autoload" || name == "autoload?" || token_peek(p).kind == .Constant { ruby_values(mut vm, mut p, scope, .Eof)? }
             else { [] }
         if name == "require" || name == "require_relative" {
             if args.len() != 1 { fail diagnostic(at, "expected one feature name") }
@@ -207,7 +234,6 @@ priv fn ruby_atom(mut vm: RubyVm, mut p: Parser, scope: RubyScope) -> Value need
         }
         return ruby_send(mut vm, scope.receiver, name, args, at, .None)?
     }
-    if at.kind == .Op(.Div) { fail diagnostic(at, "unsupported regexp literal") }
     if token_take(mut p, .Op(.Minus)) && (token_peek(p).kind != .Number || token_peek(p).start != at.end ||
         (p.tokens[p.pos + 1].kind is .Power | .Dot)) {
         let rhs = ruby_expr(mut vm, mut p, scope, precedence(.Star) + 1)?
@@ -225,6 +251,12 @@ priv fn ruby_operation(mut vm: RubyVm, left: Value, right: Value, op: Operator, 
         ruby_array_push(mut vm, id, right, at)?
         return left
     }
+    if left is .Text(i) && right is .Text(j) && op == .Left {
+        if vm.frozen_strings.contains(i) { fail diagnostic(at, "cannot modify frozen String") }
+        let chunk = vm.strings[j].clone()
+        vm.strings[i].push(chunk)
+        return left
+    }
     if left is .Text(i) && right is .Text(j) && op == .Plus {
         let combined = "${vm.strings[i]}${vm.strings[j]}"
         return ruby_text(mut vm, move combined)
@@ -237,6 +269,10 @@ priv fn ruby_operation(mut vm: RubyVm, left: Value, right: Value, op: Operator, 
     if op is .Eq | .Ne {
         let same = ruby_equal(vm, left, right)
         return .Bool(same == (op == .Eq))
+    }
+    if left is .Text(i) && right is .Text(j) && (op is .Lt | .Le | .Gt | .Ge) {
+        let order = std.Ord.cmp(vm.strings[i], vm.strings[j])
+        return .Bool(match op { .Lt => order == .Less, .Le => order != .Greater, .Gt => order == .Greater, _ => order != .Less })
     }
     if left is .Space(child) && right is .Space(parent) && op == .Lt {
         if child == parent { return .Bool(false) }
@@ -301,8 +337,18 @@ priv fn ruby_integer_op(a: i64, b: i64, op: Operator, at: Token) -> i64 fails { 
 priv fn skip_operand(mut p: Parser, min: u64) fails { CompileError } {
     let first = p.pos
     let depth: u64 = 0
+    let ternaries: u64 = 0
     while token_peek(p).kind != .Eof {
         let t = token_peek(p)
+        if depth == 0 && p.pos > first && t.start > p.tokens[p.pos - 1].end {
+            if t.kind == .Predicate {
+                if min > 1 { break }
+                ternaries += 1
+            } else if t.kind == .Colon && p.tokens[p.pos + 1].start != t.end {
+                if ternaries == 0 { break }
+                ternaries -= 1
+            }
+        }
         if depth == 0 && ((t.kind is .Close | .RightBracket | .RightBrace | .Comma | .Rocket) ||
             (t.kind == .Or && min > 1) || (t.kind == .And && min > 2) ||
             (t.kind == .Name && ruby_word(p, t) == "and")) { break }
@@ -337,9 +383,28 @@ priv fn ruby_expr(mut vm: RubyVm, mut p: Parser, scope: RubyScope, min: u64) -> 
             value = old
             continue
         }
+        let safe = token_peek(p).kind == .Amp && p.tokens[p.pos + 1].kind == .Dot
+        if safe { p.pos += 1 }
         if !token_take(mut p, .Dot) { break }
         let at = token_peek(p)
         let name = ruby_message(mut p)?
+        if safe && value == .Nil {
+            if token_take(mut p, .Open) {
+                if !token_take(mut p, .Close) {
+                    loop {
+                        skip_operand(mut p, 1)?
+                        if !token_take(mut p, .Comma) { break }
+                    }
+                    let _ = token_expect(mut p, .Close, "expected ')'")?
+                }
+            }
+            continue
+        }
+        if token_take(mut p, .Assign) {
+            let rhs = ruby_expr(mut vm, mut p, scope, 1)?
+            let _ = ruby_send(mut vm, value, "$name=", [rhs], at, .None)?
+            return rhs
+        }
         if name == "method_defined?" && token_take(mut p, .Open) {
             let .Space(owner) = value else { fail diagnostic(at, "expected module") }
             let method = method_symbol(mut p)?
@@ -347,8 +412,8 @@ priv fn ruby_expr(mut vm: RubyVm, mut p: Parser, scope: RubyScope, min: u64) -> 
             value = .Bool(ruby_dispatch(mut vm, owner, false, method, at).method is .Some(_))
             continue
         }
-        if name == "map" && value is .List(id) && token_take(mut p, .LeftBrace) {
-            value = ruby_map(mut vm, mut p, scope, id)?
+        if (name == "map" || name == "sum") && value is .List(id) && token_take(mut p, .LeftBrace) {
+            value = ruby_map(mut vm, mut p, scope, id, name == "sum")?
             continue
         }
         if name == "synchronize" && token_take(mut p, .LeftBrace) {
@@ -360,7 +425,7 @@ priv fn ruby_expr(mut vm: RubyVm, mut p: Parser, scope: RubyScope, min: u64) -> 
             .Some(ruby_visible_target(mut vm, klass, name, at)?)
         } else { .None }
         let args = if token_take(mut p, .Open) { ruby_values(mut vm, mut p, scope, .Close)? }
-            else if token_peek(p).kind is .Constant | .ArrayClass | .Number | .String | .Colon || (token_peek(p).kind == .Name && ruby_word(p, token_peek(p)) != "and") { ruby_values(mut vm, mut p, scope, .Eof)? }
+            else if token_peek(p).kind is .Constant | .ArrayClass | .Number | .String || (token_peek(p).kind == .Colon && token_peek(p).end == p.tokens[p.pos + 1].start) || (token_peek(p).kind == .Name && ruby_word(p, token_peek(p)) != "and") { ruby_values(mut vm, mut p, scope, .Eof)? }
             else { [] }
         value = ruby_send(mut vm, value, name, args, at, checked)?
     }
@@ -386,7 +451,14 @@ priv fn ruby_expr(mut vm: RubyVm, mut p: Parser, scope: RubyScope, min: u64) -> 
         let at = token_peek(p)
         p.pos += 1
         let rhs = ruby_expr(mut vm, mut p, scope, precedence(op) + 1)?
-        value = ruby_operation(mut vm, value, rhs, op, at)?
+        if op == .Left && value is .Object(_) { value = ruby_send(mut vm, value, "<<", [rhs], at, .None)? }
+        else { value = ruby_operation(mut vm, value, rhs, op, at)? }
+    }
+    if min <= precedence(.Eq) && token_take(mut p, .CaseEq) {
+        let at = p.tokens[p.pos - 1]
+        let rhs = ruby_expr(mut vm, mut p, scope, precedence(.Eq) + 1)?
+        value = if value is .Space(_) { ruby_send(mut vm, rhs, "is_a?", [value], at, .None)? }
+            else { .Bool(ruby_equal(vm, value, rhs)) }
     }
     while token_peek(p).kind is .And | .Or {
         let both = token_peek(p).kind == .And
@@ -395,6 +467,12 @@ priv fn ruby_expr(mut vm: RubyVm, mut p: Parser, scope: RubyScope, min: u64) -> 
         p.pos += 1
         if both == (value is .Nil | .Bool(false)) { skip_operand(mut p, level + 1)? }
         else { value = ruby_expr(mut vm, mut p, scope, level + 1)? }
+    }
+    if min == 1 && token_take(mut p, .Predicate) {
+        let taken = ruby_truthy(value)
+        if taken { value = ruby_expr(mut vm, mut p, scope, 1)? } else { skip_operand(mut p, 1)? }
+        let _ = token_expect(mut p, .Colon, "expected ':' in conditional")?
+        if taken { skip_operand(mut p, 1)? } else { value = ruby_expr(mut vm, mut p, scope, 1)? }
     }
     if min == 1 && token_peek(p).kind == .Name && ruby_word(p, token_peek(p)) == "and" {
         p.pos += 1

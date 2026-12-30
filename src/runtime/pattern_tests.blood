@@ -1,0 +1,51 @@
+namespace hgb
+
+test "regexp routes capture the whole path and back off greedy word matches" {
+    let vm = RubyVm { features: Features { cwd: "." } }
+    let at = Token { kind: .Eof, start: 0, end: 0, line: 1, column: 1 }
+    let .Regex(id) = ruby_pattern(mut vm, "%r{\\A/files/(\\w+)(\\d+)\\.csv\\z}", RubyScope {}, at)? else { assert false; return }
+    let path = ruby_text(mut vm, "/files/a_53.csv")
+    let .List(list) = ruby_pattern_send(mut vm, id, "match", [path], at)? else { assert false; return }
+    assert ruby_equal(vm, vm.arrays[list][0], path)
+    assert ruby_string_of(vm, vm.arrays[list][1], at)? == "a_5"
+    assert ruby_string_of(vm, vm.arrays[list][2], at)? == "3"
+    for bad in ["/files/a.csv", "prefix/files/a_53.csv", "/files/a_53xcsv", "/files/a_53.csv\n"] {
+        let input = ruby_text(mut vm, bad.clone())
+        assert ruby_pattern_send(mut vm, id, "match", [input], at)? == .Nil
+        assert ruby_pattern_send(mut vm, id, "match?", [input], at)? == .Bool(false)
+    }
+}
+
+test "regexp unions preserve case flags, capture slots and leftmost search" {
+    let vm = RubyVm { features: Features { cwd: "." } }
+    let scope = RubyScope {}
+    let at = Token { kind: .Eof, start: 0, end: 0, line: 1, column: 1 }
+    let later = ruby_pattern(mut vm, "/(cat)/", scope, at)?
+    let part = ruby_pattern(mut vm, "/([a-z]+)\\//i", scope, at)?
+    scope.locals.insert("part", part)
+    let earlier = ruby_pattern(mut vm, "/#{part}(\\d*)/", scope, at)?
+    let .Regex(id) = ruby_pattern_union(mut vm, [later, earlier], at)? else { assert false; return }
+    let text = ruby_text(mut vm, "猫 DOG/42 cat")
+    assert ruby_pattern_send(mut vm, id, "match?", [text], at)? == .Bool(true)
+    let .List(list) = ruby_pattern_send(mut vm, id, "match", [text], at)? else { assert false; return }
+    assert ruby_string_of(vm, vm.arrays[list][0], at)? == "DOG/42"
+    assert vm.arrays[list][1] == .Nil
+    assert ruby_string_of(vm, vm.arrays[list][2], at)? == "DOG"
+    assert ruby_string_of(vm, vm.arrays[list][3], at)? == "42"
+}
+
+test "unsupported regexp constructs remain storable but never silently mismatch" {
+    let vm = RubyVm { features: Features { cwd: "." } }
+    let scope = RubyScope {}
+    let at = Token { kind: .Eof, start: 0, end: 0, line: 1, column: 1 }
+    let part = ruby_pattern(mut vm, "/[a-f]{2}\n :/x", scope, at)?
+    let other = ruby_pattern(mut vm, "/(ab|cd)+/", scope, at)?
+    let union = ruby_pattern_union(mut vm, [part, other], at)?
+    scope.locals.insert("parts", union)
+    let .Regex(id) = ruby_pattern(mut vm, "/\\A#{parts}\\z/", scope, at)? else { assert false; return }
+    assert ruby_pattern_text(vm, id).contains("[a-f]{2}\n :")
+    let text = ruby_text(mut vm, "ab")
+    assert (try ruby_pattern_send(mut vm, id, "match?", [text], at)).is_err()
+    let .Regex(look) = ruby_pattern(mut vm, "/xyz(?=abc)/", scope, at)? else { assert false; return }
+    assert (try ruby_pattern_send(mut vm, look, "match", [text], at)).is_err()
+}

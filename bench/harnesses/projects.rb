@@ -120,7 +120,7 @@ results = cases.to_h do |name, entry|
                ref[:launch_ms], candidate[:launch_ms], ratio, *[ref, candidate].map { |t| t[:request_us]&.round(2) || '-' }
       else
         actual = row[:actual]
-        failed = true unless engine == :blood && name != :shipping && actual[:exit] == 1
+        failed = true unless engine == :blood && !%i[shipping rack].include?(name) && actual[:exit] == 1
         lines = actual[:stderr].lines
         diagnostic = lines.find { |line| line.match?(/:\d+:\d+:/) } || lines.first
         printf "%-12s %-8s %-16s %s\n", name, engine, status, diagnostic&.strip

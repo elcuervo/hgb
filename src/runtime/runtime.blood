@@ -3,16 +3,28 @@ namespace hgb
 // Heap indices, not borrowed views: nested require and method calls can grow
 // the pools while their callers hold references to earlier Ruby objects.
 @derive(Copy, Eq)
-priv enum Value { Nil, Bool(bool), Int(i64), Text(u64), Path(u64), Version(u64), List(u64), Set(u64), Symbol(u64), Space(u64), Object(u64), Keyword(u64), Missing(u64), Lambda(u64) }
+priv enum Value { Nil, Bool(bool), Int(i64), Text(u64), Path(u64), Version(u64), List(u64), Set(u64), Symbol(u64), Space(u64), Object(u64), Keyword(u64), Missing(u64), Lambda(u64), Regex(u64), Bound(u64) }
+@derive(Copy)
+priv struct RubyBound { receiver: Value, method: u64 }
 priv struct RubySet { entries: Map<str, bool> = Map.new(), frozen: bool = false }
 priv struct Keyword { name: str, value: Value }
 priv struct NamedParam { name: str, default_expr: str }
 priv struct RubyFile { path: str, lines: Vec<str>, observed: Vec<u8> = [] }
-priv struct RubySpace { name: str, is_class: bool, outer: u64, base: u64 = 0, extensions: Vec<u64> = [], includes: Vec<u64> = [] }
+priv struct RubySpace {
+    name: str
+    is_class: bool
+    outer: u64
+    base: u64 = 0
+    extensions: Vec<u64> = []
+    includes: Vec<u64> = []
+    constructors: Vec<str> = []
+    fields: Map<str, Value> = Map.new()
+}
 priv struct RubyObject { klass: u64, fields: Map<str, Value> = Map.new(), frozen: bool = false, locked: bool = false }
 priv struct RubyBindings { locals: Map<str, Value>, parent: Option<u64> }
 priv struct RubyLambda {
     file: u64
+    expression: str = ""
     start: u64
     end: u64
     params: Vec<str>
@@ -49,6 +61,9 @@ priv struct RubyMethod {
     block: str
     hidden: bool
     reader: bool = false
+    writer: bool = false
+    expression: str = ""
+    cleanup: Option<u64> = .None
     series: Option<RubySeries> = .None
     targets: Vec<u64> = []
     warmup: u64 = METHOD_WARMUP
@@ -65,6 +80,9 @@ priv struct RubyVm {
     constants: Map<str, Value> = Map.new()
     autoloads: Map<str, u64> = Map.new()
     lambdas: Vec<RubyLambda> = []
+    patterns: Vec<RubyPattern> = []
+    bound: Vec<RubyBound> = []
+    raised: bool = false
     bindings: Vec<RubyBindings> = []
     private_constants: Map<str, bool> = Map.new()
     errors: Vec<MissingFeature> = []
@@ -119,17 +137,22 @@ priv fn ruby_install_core(mut vm: RubyVm, at: Token) fails { CompileError } {
     ruby_namespace_for(mut vm, "Exception", true, at)?
     ruby_namespace_for(mut vm, "StandardError", true, at)?
     vm.spaces[vm.spaces.len() - 1].base = vm.spaces.len() - 2
-    for name in ["NoMethodError", "ArgumentError", "RuntimeError"] {
+    for name in ["NoMethodError", "ArgumentError", "RuntimeError", "TypeError", "RangeError"] {
         ruby_namespace_for(mut vm, name, true, at)?
         let .Some(.Space(standard)) = vm.constants.lookup("StandardError") else { fail diagnostic(at, "expected StandardError") }
         vm.spaces[vm.spaces.len() - 1].base = standard
     }
     let engine = ruby_text(mut vm, "hgb")
     vm.constants.insert("RUBY_ENGINE", engine)
+    // Language target for version-gated definitions, not the host interpreter.
+    let version = ruby_text(mut vm, "4.0.0")
+    vm.constants.insert("RUBY_VERSION", version)
     ruby_namespace_for(mut vm, "ENV", false, at)?
     ruby_namespace_for(mut vm, "File", true, at)?
     ruby_namespace_for(mut vm, "Gem", false, at)?
     ruby_namespace_for(mut vm, "Gem::Version", true, at)?
+    ruby_namespace_for(mut vm, "String", true, at)?
+    ruby_namespace_for(mut vm, "Regexp", true, at)?
 }
 
 priv fn ruby_namespace_for(mut vm: RubyVm, name: str, is_class: bool, at: Token) fails { CompileError } {
@@ -212,8 +235,27 @@ priv fn ruby_hash(mut vm: RubyVm, move entries: Map<str, Value>, at: Token) -> V
 }
 
 priv fn ruby_equal(vm: RubyVm, left: Value, right: Value) -> bool {
+    if left == right { return true }
     if left is .Text(a) && right is .Text(b) { return vm.strings[a] == vm.strings[b] }
-    left == right
+    if !(left is .List(_) && right is .List(_)) { return false }
+    let pairs: Vec<(Value, Value)> = [(left, right)]
+    let next: u64 = 0
+    while next < pairs.len() {
+        let (x, y) = pairs[next]
+        next += 1
+        let .List(a) = x else { return false }
+        let .List(b) = y else { return false }
+        if vm.arrays[a].len() != vm.arrays[b].len() { return false }
+        for i in 0..vm.arrays[a].len() {
+            let l = vm.arrays[a][i]
+            let r = vm.arrays[b][i]
+            if l == r { continue }
+            if l is .List(_) && r is .List(_) {
+                if !pairs.contains((l, r)) { pairs.push((l, r)) }
+            } else if !ruby_equal(vm, l, r) { return false }
+        }
+    }
+    true
 }
 
 priv fn ruby_array(mut vm: RubyVm, move elements: Vec<Value>) -> Value {
@@ -285,6 +327,7 @@ priv fn ruby_string_of(vm: RubyVm, value: Value, at: Token) -> str fails { Compi
     match value {
         .Int(n) => "$n", .Bool(b) => "$b", .Nil => "",
         .Missing(i) => vm.errors[i].message.clone(),
+        .Regex(i) => ruby_pattern_text(vm, i),
         .Space(i) => vm.spaces[i].name.clone(),
         .Text(i) | .Path(i) | .Version(i) | .Symbol(i) => vm.strings[i].clone(),
         _ => fail diagnostic(at, "unsupported conversion to String"),
@@ -303,11 +346,45 @@ priv fn RubyVm.path(mut vm: RubyVm, move path: str) -> Value {
     .Path(i)
 }
 
+priv fn ruby_field(vm: RubyVm, receiver: Value, key: str) -> Option<Value> {
+    match receiver {
+        .Object(i) => vm.objects[i].fields.lookup(key),
+        .Space(i) => vm.spaces[i].fields.lookup(key),
+        _ => .None,
+    }
+}
+
+priv fn ruby_set_field(mut vm: RubyVm, receiver: Value, move key: str, value: Value, at: Token) -> Value fails { CompileError } {
+    if receiver is .Object(i) {
+        if vm.objects[i].frozen { fail diagnostic(at, "cannot modify frozen object") }
+        vm.objects[i].fields.insert(move key, value)
+    } else if receiver is .Space(i) { vm.spaces[i].fields.insert(move key, value) }
+    else { fail diagnostic(at, "expected instance receiver") }
+    value
+}
+
+priv fn ruby_inline(mut vm: RubyVm, file: u64, line: u64, move expression: str, mut scope: RubyScope) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+    if vm.stack.len() >= 128 { fail CompileError { line, column: 1, message: "Ruby call depth exceeded" } }
+    let caller = RubyFrame { file: vm.file, line: vm.line }
+    vm.stack.push(caller)
+    vm.file = file
+    vm.line = line
+    let result = ruby_evaluate(mut vm, move expression, mut scope, line)?
+    let _ = vm.stack.try_pop()
+    vm.file = caller.file
+    vm.line = caller.line
+    result
+}
+
 priv fn RubyVm.invoke(mut vm: RubyVm, method: u64, message: str, receiver: Value, args: Vec<Value>, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
     if vm.bodies[method].reader {
-        let .Object(id) = receiver else { fail diagnostic(at, "expected instance for attribute") }
         if !args.is_empty() { fail diagnostic(at, "attribute reader takes no arguments") }
-        return vm.objects[id].fields.lookup(vm.bodies[method].name) ?? .Nil
+        return ruby_field(vm, receiver, vm.bodies[method].name) ?? .Nil
+    }
+    if vm.bodies[method].writer {
+        if args.len() != 1 { fail diagnostic(at, "attribute writer takes one argument") }
+        let key = vm.bodies[method].name.clone()
+        return ruby_set_field(mut vm, receiver, move key, args[0], at)?
     }
     if !vm.targets.is_empty() {
         if profile_enter(mut vm, method, message, receiver, args)? is .Some(value) { return value }
@@ -322,7 +399,7 @@ priv fn RubyVm.invoke(mut vm: RubyVm, method: u64, message: str, receiver: Value
     let sample: Option<u64> = if vm.recorder.active && vm.bodies[method].start < vm.bodies[method].end {
         .Some(profile_observe(mut vm, method, message, receiver, args))
     } else { .None }
-    if vm.bodies[method].warmup > 0 {
+    if vm.bodies[method].warmup > 0 && vm.bodies[method].expression.is_empty() && vm.bodies[method].cleanup is .None {
         vm.bodies[method].warmup -= 1
         if vm.bodies[method].warmup == 0 {
             let file = vm.bodies[method].file
@@ -383,6 +460,11 @@ priv fn RubyVm.invoke(mut vm: RubyVm, method: u64, message: str, receiver: Value
     let file = vm.bodies[method].file
     let start = vm.bodies[method].start
     let end = vm.bodies[method].end
+    if !vm.bodies[method].expression.is_empty() {
+        let expression = vm.bodies[method].expression.clone()
+        return ruby_inline(mut vm, file, start, move expression, mut scope)?
+    }
+    if vm.bodies[method].cleanup is .Some(cleanup) { return ruby_ensured(mut vm, mut scope, file, start, cleanup, end)? }
     ruby_execute(mut vm, file, start, end, mut scope)?
 }
 
@@ -466,9 +548,30 @@ priv fn subclass_of(vm: RubyVm, id: u64, name: str) -> bool {
 priv fn ruby_super(mut vm: RubyVm, scope: RubyScope, args: Vec<Value>, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
     let .Some(method) = scope.method else { fail diagnostic(at, "super outside method") }
     let base = vm.spaces[scope.owner].base
+    if scope.receiver is .Object(id) {
+        let klass = vm.objects[id].klass
+        loop {
+            let found = klass == scope.owner
+            let n = vm.spaces[klass].includes.len()
+            for i in 0..n {
+                let mixin = vm.spaces[klass].includes[n - i - 1]
+                if found && vm.methods.lookup("$mixin#${vm.bodies[method].name}") is .Some(parent) {
+                    return vm.invoke(parent, "super", scope.receiver, args, at)?
+                }
+                if mixin == scope.owner { found = true }
+            }
+            if found { base = vm.spaces[klass].base; break }
+            if klass == 0 { break }
+            klass = vm.spaces[klass].base
+        }
+    }
     let (target, fill) = ruby_resolve(vm, base, false, vm.bodies[method].name, at)
     if fill is .Some(slot) { ruby_cache_dispatch(mut vm, slot, base, false, vm.bodies[method].name.clone(), target) }
     let .Some(parent) = target.method else {
+        if subclass_of(vm, base, "Hash") && scope.receiver is .Object(id) {
+            let name = vm.bodies[method].name.clone()
+            return ruby_hash_access(mut vm, id, name, args, at)?
+        }
         if subclass_of(vm, base, "Exception") && vm.bodies[method].name == "initialize" && args.len() == 1 && scope.receiver is .Object(obj) {
             vm.objects[obj].fields.insert("exception:message", args[0])
             return scope.receiver
@@ -476,6 +579,27 @@ priv fn ruby_super(mut vm: RubyVm, scope: RubyScope, args: Vec<Value>, at: Token
         fail diagnostic(at, "no superclass method ${vm.bodies[method].name}")
     }
     vm.invoke(parent, "super", scope.receiver, args, at)?
+}
+
+priv fn ruby_integer(vm: RubyVm, args: Vec<Value>, at: Token) -> Value fails { CompileError } {
+    let count = args.len()
+    let strict = true
+    if count > 0 && args[count - 1] is .Keyword(i) {
+        let kw = vm.keywords[i]
+        if kw.name != "exception" || !(kw.value is .Bool(_)) { fail diagnostic(at, "invalid Integer keyword") }
+        strict = kw.value == .Bool(true)
+        count -= 1
+    }
+    if count != 2 || args[1] != .Int(10) { fail diagnostic(at, "expected Integer(value, 10)") }
+    if args[0] is .Text(i) {
+        let s = std.text.trim_view(vm.strings[i])
+        let first: u64 = if s.starts_with("+") || s.starts_with("-") { 1 } else { 0 }
+        if first < s.len() && (try digit_end(s, first, 10, at)) is .Ok(end) && end == s.len() {
+            return ruby_decimal(s, at)?
+        }
+    }
+    if strict { fail diagnostic(at, "invalid value for Integer") }
+    .Nil
 }
 
 // String#to_i accepts a signed decimal prefix, including digit separators.
@@ -536,7 +660,52 @@ priv fn ruby_rjust(text: str, width: i64, pad: str, at: Token) -> str fails { Co
     move result
 }
 
+priv fn ruby_hash_access(mut vm: RubyVm, id: u64, name: str, args: Vec<Value>, at: Token) -> Value fails { CompileError } {
+    if !(((name is "[]" | "key?" | "has_key?" | "fetch") && args.len() == 1) || ((name is "[]=" | "fetch") && args.len() == 2)) {
+        fail diagnostic(at, "unsupported Hash#$name call")
+    }
+    let key = hash_key(vm, args[0], at)?
+    if name == "[]=" {
+        if vm.objects[id].frozen { fail diagnostic(at, "cannot modify frozen Hash") }
+        vm.objects[id].fields.insert(move key, args[1])
+        return args[1]
+    }
+    if name == "key?" || name == "has_key?" { return .Bool(vm.objects[id].fields.contains(key)) }
+    if vm.objects[id].fields.lookup(key) is .Some(value) { return value }
+    if name == "fetch" {
+        if args.len() == 1 { fail diagnostic(at, "key not found in Hash") }
+        return args[1]
+    }
+    .Nil
+}
+
+priv fn ruby_responds(vm: RubyVm, receiver: Value, args: Vec<Value>, at: Token) -> Value fails { CompileError } {
+    if args.is_empty() || args.len() > 2 { fail diagnostic(at, "expected method name") }
+    let index = match args[0] { .Symbol(i) | .Text(i) => i, _ => fail diagnostic(at, "expected method name") }
+    let name = vm.strings[index]
+    let owner = match receiver { .Object(i) => vm.objects[i].klass, .Space(i) => i, _ => 0 }
+    if owner != 0 && ruby_lookup(vm, owner, receiver is .Space(_), name) is .Some(id) {
+        return .Bool(!vm.bodies[id].hidden || (args.len() == 2 && ruby_truthy(args[1])))
+    }
+    if name is "inspect" | "to_s" | "nil?" | "respond_to?" { return .Bool(true) }
+    .Bool(match receiver {
+        .Text(_) => name is "to_str" | "bytesize" | "size" | "length" | "split" | "empty?" | "[]",
+        .List(_) => name is "each" | "map" | "size" | "length" | "empty?" | "[]" | "[]=" | "push" | "join",
+        .Lambda(_) | .Bound(_) => name is "call" | "[]",
+        .Space(i) => name == "new" && vm.spaces[i].is_class,
+        .Object(i) => subclass_of(vm, vm.objects[i].klass, "Hash") && (name is "each" | "merge" | "[]" | "[]=" | "size"),
+        _ => false,
+    })
+}
+
 priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, at: Token, checked: Option<RubyTarget>) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+    if name == "nil?" && args.is_empty() { return .Bool(receiver == .Nil) }
+    if name == "block_given?" && args.is_empty() { return .Bool(false) }
+    if receiver is .Bound(i) && (name == "call" || name == "[]") {
+        let binding = vm.bound[i]
+        let original = vm.bodies[binding.method].name.clone()
+        return vm.invoke(binding.method, original, binding.receiver, args, at)?
+    }
     if receiver is .Lambda(id) {
         if name == "lambda?" && args.is_empty() { return .Bool(true) }
         if name == "arity" && args.is_empty() { return .Int(vm.lambdas[id].params.len().to_i64()) }
@@ -551,6 +720,10 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
             let file = body.file
             let start = body.start
             let end = body.end
+            if !body.expression.is_empty() {
+                let expr = body.expression.clone()
+                return ruby_inline(mut vm, file, start, move expr, mut scope)?
+            }
             return ruby_execute(mut vm, file, start, end, mut scope)?
         }
     }
@@ -558,6 +731,33 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
         if name == "freeze" && args.is_empty() { vm.frozen_strings.insert(i, true); return receiver }
         if name == "frozen?" && args.is_empty() { return .Bool(vm.frozen_strings.contains(i)) }
         if name == "to_s" && args.is_empty() { return receiver }
+        if name == "empty?" && args.is_empty() { return .Bool(vm.strings[i].is_empty()) }
+        if name == "bytesize" && args.is_empty() { return .Int(vm.strings[i].len().to_i64()) }
+        if (name == "size" || name == "length") && args.is_empty() { return .Int(vm.strings[i].char_count().to_i64()) }
+        if name == "to_str" && args.is_empty() { return receiver }
+        if (name == "upcase" || name == "downcase") && args.is_empty() {
+            let text = if name == "upcase" { std.text.ascii_upper_str(vm.strings[i]) } else { std.text.ascii_lower_str(vm.strings[i]) }
+            return ruby_text(mut vm, move text)
+        }
+        if name == "b" && args.is_empty() {
+            let text = vm.strings[i].clone()
+            return ruby_text(mut vm, move text)
+        }
+        if name == "[]" && args.len() == 1 && args[0] is .Int(n) {
+            let mut_index = if n < 0 { vm.strings[i].char_count().to_i64() + n } else { n }
+            if mut_index < 0 { return .Nil }
+            let pos: u64 = 0
+            while pos < vm.strings[i].len() {
+                let next = pos + (std.bytes.utf8_step(vm.strings[i], pos) ?? 1)
+                if mut_index == 0 {
+                    let character = vm.strings[i][pos..next].clone()
+                    return ruby_text(mut vm, move character)
+                }
+                mut_index -= 1
+                pos = next
+            }
+            return .Nil
+        }
         if name == "split" && args.len() <= 1 { return ruby_split(mut vm, i, args, at)? }
         if name == "rjust" && (args.len() == 1 || args.len() == 2) {
             let .Int(width) = args[0] else { fail diagnostic(at, "expected Integer width") }
@@ -570,16 +770,19 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
         }
     }
     if name == "inspect" && args.is_empty() {
-        if receiver is .Symbol(i) { return ruby_text(mut vm, ":${vm.strings[i]}") }
-        if receiver is .Text(i) {
-            let escaped = vm.strings[i].replace("\\", "\\\\").replace("\"", "\\\"")
-            return ruby_text(mut vm, "\"$escaped\"")
-        }
+        let out = ""
+        let parents: Vec<Value> = []
+        ruby_inspect(vm, receiver, mut parents, mut out)
+        return ruby_text(mut vm, move out)
     }
     if name == "to_i" && args.is_empty() {
         if receiver is .Int(_) { return receiver }
         if receiver is .Nil { return .Int(RUBY_NIL_TO_I) }
         if receiver is .Text(i) { return ruby_decimal(vm.strings[i], at)? }
+    }
+    if receiver is .Regex(id) && name != "to_s" { return ruby_pattern_send(mut vm, id, name, args, at)? }
+    if receiver is .Int(n) && name == "between?" && args.len() == 2 && args[0] is .Int(lo) && args[1] is .Int(hi) {
+        return .Bool(lo <= n && n <= hi)
     }
     if receiver is .Int(n) && args.is_empty() {
         if name == "size" { return .Int(8) }
@@ -596,6 +799,7 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
                 owner = vm.spaces[owner].base
             }
         }
+        if vm.spaces[target].name == "String" { return .Bool(receiver is .Text(_)) }
         if vm.spaces[target].name == "Hash" { return .Bool(false) }
         if vm.spaces[target].name == "Array" { return .Bool(receiver is .List(_)) }
         fail diagnostic(at, "unsupported kind_of? operand")
@@ -604,6 +808,8 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
         if ruby_dispatch(mut vm, id, true, name, at).method is .Some(method) { return vm.invoke(method, name, receiver, args, at)? }
         if name == "autoload" || name == "autoload?" { return ruby_autoload(mut vm, id, name == "autoload?", args, at)? }
         let owner = vm.spaces[id].name.clone()
+        if owner == "Regexp" && name == "union" { return ruby_pattern_union(mut vm, args, at)? }
+        if ruby_library_send(mut vm, receiver, owner, name, args, at)? is .Some(result) { return result }
         if owner == "SecureRandom" { return secure_random(mut vm, name, args, at)? }
         if owner == "Thread" {
             if !args.is_empty() || (name != "current" && name != "main") {
@@ -642,7 +848,8 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
             let dir = if args.len() == 2 { std.path.join(vm.features.cwd, ruby_path_arg(vm, args[1], at)?) } else { vm.features.cwd.clone() }
             return ruby_text(mut vm, std.path.normalize(std.path.join(dir, path)))
         }
-        if name == "new" && vm.spaces[id].is_class {
+        if (name == "new" || vm.spaces[id].constructors.contains(name)) && vm.spaces[id].is_class {
+            if owner == "String" && args.is_empty() { return ruby_text(mut vm, "") }
             if owner == "Array" { return ruby_array_new(mut vm, args, at)? }
             if owner == "Pathname" || owner == "Gem::Version" {
                 if args.len() != 1 { fail diagnostic(at, "expected one string argument") }
@@ -660,6 +867,7 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
             return obj
         }
         if name == "name" && args.is_empty() { return ruby_text(mut vm, move owner) }
+        if name == "respond_to?" { return ruby_responds(vm, receiver, args, at)? }
         fail diagnostic(at, "undefined method $owner.$name")
     }
     if receiver is .Object(id) {
@@ -671,23 +879,31 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
         } else { ruby_dispatch(mut vm, klass, false, name, at) }
         if target.method is .Some(method) { return vm.invoke(method, name, receiver, args, at)? }
         if !vm.undefined.is_empty() && vm.undefined.contains("$klass#$name") { fail diagnostic(at, "undefined method '$name'") }
+        if name == "method" && args.len() == 1 && args[0] is .Symbol(key) {
+            let .Some(method) = ruby_lookup(vm, klass, false, vm.strings[key]) else { fail diagnostic(at, "undefined method ${vm.strings[key]}") }
+            vm.bound.push(RubyBound { method, receiver })
+            return .Bound(vm.bound.len() - 1)
+        }
+        let owner = vm.spaces[klass].name.clone()
+        if ruby_library_send(mut vm, receiver, owner, name, args, at)? is .Some(result) { return result }
+        if name == "respond_to?" { return ruby_responds(vm, receiver, args, at)? }
         if subclass_of(vm, klass, "Hash") {
             if name == "size" && args.is_empty() { return .Int(vm.objects[id].fields.len().to_i64()) }
-            if (name == "[]" || name == "key?" || name == "fetch") && args.len() == 1 || (name == "[]=" || name == "fetch") && args.len() == 2 {
-                let key = hash_key(vm, args[0], at)?
-                if name == "[]=" {
-                    if vm.objects[id].frozen { fail diagnostic(at, "cannot modify frozen Hash") }
-                    vm.objects[id].fields.insert(move key, args[1])
-                    return args[1]
+            if name == "merge" {
+                let fields = vm.objects[id].fields.clone()
+                for arg in args {
+                    if arg is .Keyword(k) {
+                        let kw = vm.keywords[k]
+                        fields.insert("y:${kw.name}", kw.value)
+                    } else if arg is .Object(other) && subclass_of(vm, vm.objects[other].klass, "Hash") {
+                        let keys = vm.objects[other].fields.keys_view()
+                        let values = vm.objects[other].fields.values_view()
+                        for i in 0..keys.len() { fields.insert(keys[i].clone(), values[i]) }
+                    } else { fail diagnostic(at, "expected Hash") }
                 }
-                if name == "key?" { return .Bool(vm.objects[id].fields.contains(key)) }
-                if vm.objects[id].fields.lookup(key) is .Some(value) { return value }
-                if name == "fetch" {
-                    if args.len() == 1 { fail diagnostic(at, "key not found in Hash") }
-                    return args[1]
-                }
-                return .Nil
+                return ruby_hash(mut vm, move fields, at)?
             }
+            if name is "[]" | "[]=" | "key?" | "has_key?" | "fetch" { return ruby_hash_access(mut vm, id, name, args, at)? }
         }
         if name == "message" && args.is_empty() && vm.objects[id].fields.lookup("exception:message") is .Some(msg) { return msg }
         if name == "class" && args.is_empty() { return .Space(klass) }
@@ -696,6 +912,7 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
         if vm.main_thread == .Some(id) && name == "alive?" && args.is_empty() { return .Bool(true) }
         fail diagnostic(at, "undefined method ${vm.spaces[klass].name}#$name")
     }
+    if name == "respond_to?" { return ruby_responds(vm, receiver, args, at)? }
     if name == "to_s" && args.is_empty() { return ruby_text(mut vm, ruby_string_of(vm, receiver, at)?) }
     if receiver is .Path(i) {
         let path = vm.strings[i].clone()

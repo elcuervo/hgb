@@ -1,0 +1,82 @@
+namespace hgb
+
+// Hash keys are encoded by hash_key. Ordinary instance variables share the
+// same fields map, but aren't part of a Hash's contents.
+priv fn ruby_inspect_object(vm: RubyVm, id: u64, mut parents: Vec<Value>, mut out: str) {
+    let object = vm.objects[id]
+    let hash = subclass_of(vm, object.klass, "Hash")
+    if hash { out.push("{") } else { out.push("#<${vm.spaces[object.klass].name}") }
+    let keys = object.fields.keys_view()
+    let values = object.fields.values_view()
+    let first = true
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if hash {
+            if key != "nil" && !key.contains(":") { continue }
+            if !first { out.push(", ") }
+            if key == "nil" { out.push("nil") }
+            else if key.starts_with("s:") { out.push(std.json.encode(key[2..])) }
+            else {
+                if key.starts_with("y:") { out.push(":") }
+                out.push(key[2..])
+            }
+            out.push("=>")
+        } else {
+            if key == "exception:message" { out.push(": ") }
+            else { out.push(if first { " @" } else { ", @" }); out.push(key); out.push("=") }
+        }
+        first = false
+        ruby_inspect(vm, values[i], mut parents, mut out)
+    }
+    out.push(if hash { "}" } else { ">" })
+}
+
+// Only ancestors are recursive: a shared array in sibling positions should
+// print twice. Bound deep acyclic graphs as well as handling direct cycles.
+priv fn ruby_inspect(vm: RubyVm, value: Value, mut parents: Vec<Value>, mut out: str) {
+    if parents.len() >= 128 { out.push("..."); return }
+    match value {
+        .Nil => out.push("nil"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Int(n) => std.text.push_i64(mut out, n),
+        .Text(i) => out.push(std.json.encode(vm.strings[i])),
+        .Symbol(i) => { out.push(":"); out.push(vm.strings[i]) },
+        .Space(i) => { if i == 0 { out.push("main") } else { out.push(vm.spaces[i].name) } },
+        .Path(i) => out.push("#<Pathname:${vm.strings[i]}>"),
+        .Version(i) => out.push("#<Gem::Version ${std.json.encode(vm.strings[i])}>"),
+        .Missing(i) => out.push("#<LoadError: ${vm.errors[i].message}>"),
+        .Regex(i) => out.push(ruby_pattern_inspect(vm, i)),
+        .Bound(i) => out.push("#<Method: ${vm.bodies[vm.bound[i].method].name}>"),
+        .Lambda(i) => out.push("#<Proc:${vm.files[vm.lambdas[i].file].path}:${vm.lambdas[i].start} (lambda)>"),
+        .Keyword(i) => {
+            out.push("${vm.keywords[i].name}: ")
+            ruby_inspect(vm, vm.keywords[i].value, mut parents, mut out)
+        },
+        .Set(i) => {
+            out.push("#<Set: {")
+            let keys = vm.sets[i].entries.keys_view()
+            for j in 0..keys.len() {
+                if j > 0 { out.push(", ") }
+                out.push(std.json.encode(keys[j]))
+            }
+            out.push("}>")
+        },
+        .List(i) => {
+            if parents.contains(value) { out.push("[...]"); return }
+            parents.push(value)
+            out.push("[")
+            for j in 0..vm.arrays[i].len() {
+                if j > 0 { out.push(", ") }
+                ruby_inspect(vm, vm.arrays[i][j], mut parents, mut out)
+            }
+            out.push("]")
+            let _ = parents.try_pop()
+        },
+        .Object(i) => {
+            if parents.contains(value) { out.push("{...}"); return }
+            parents.push(value)
+            ruby_inspect_object(vm, i, mut parents, mut out)
+            let _ = parents.try_pop()
+        },
+    }
+}

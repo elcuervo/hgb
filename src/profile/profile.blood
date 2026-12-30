@@ -51,6 +51,7 @@ priv fn profile_shape(args: Vec<Value>) -> str {
             .List(_) => "Array", .Set(_) => "Set", .Path(_) => "Pathname", .Version(_) => "Version",
             .Symbol(_) => "Symbol", .Keyword(_) => "Keyword", .Space(_) => "Module",
             .Object(_) => "Object", .Missing(_) => "LoadError", .Lambda(_) => "Proc",
+            .Regex(_) => "Regexp", .Bound(_) => "Method",
         })
     }
     shape
