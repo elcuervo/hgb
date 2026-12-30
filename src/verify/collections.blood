@@ -193,7 +193,7 @@ priv fn col_failure_guard(m: BugMethod, path: ColPath, source: u64, send: u64, m
     false
 }
 
-priv fn col_send(m: BugMethod, mut path: ColPath, send: u64, mut out: Vec<BugFinding>) {
+priv fn col_send(m: BugMethod, data: BugInput, mut path: ColPath, send: u64, mut out: Vec<BugFinding>) {
     let n = m.nodes[send]
     let recv = bug_arg(m, send, 0)
     if recv == 0 || !flow_review_receiver(n.name) { return }
@@ -224,6 +224,13 @@ priv fn col_send(m: BugMethod, mut path: ColPath, send: u64, mut out: Vec<BugFin
         return
     }
     let f = bug_finding(m, send, "nil-lookup", "${lookup.name} can return nil before .${n.name}; check the miss path.")
+    if contract_stable(m, path, recv, false) && (factory_result(data.links, m, source, mut f) ||
+        context_excludes_miss(data, m, source, send, mut f)) {
+        f.trace.push("L${n.line} nil excluded before .${n.name}")
+        out.push(move f)
+        path.reported.push(source)
+        return
+    }
     col_lookup_input(m, path, source, send, mut f)
     let collection = bug_arg(m, source, 0)
     if f.trace.is_empty() && (lookup_immediate(m, source, send) || lookup_saved_field(m, source, send)) &&
@@ -262,33 +269,33 @@ priv fn col_fill_miss(m: BugMethod, mut path: ColPath, id: u64) {
 
 // A true result means this arm cannot fall through. Only keep its opposite
 // as a dominating condition; ordinary branch-local bindings do not escape.
-priv fn col_walk(m: BugMethod, mut path: ColPath, id: u64, mut out: Vec<BugFinding>) -> bool {
+priv fn col_walk(m: BugMethod, data: BugInput, mut path: ColPath, id: u64, mut out: Vec<BugFinding>) -> bool {
     let n = m.nodes[id]
     match n.kind {
         "none" | "unknown" => return false,
         "seq" => {
-            for child in n.args { if col_walk(m, mut path, child, mut out) { return true } }
+            for child in n.args { if col_walk(m, data, mut path, child, mut out) { return true } }
         },
         "set" | "iset" => {
-            let exits = col_walk(m, mut path, n.args[0], mut out)
+            let exits = col_walk(m, data, mut path, n.args[0], mut out)
             path.bindings.push(id)
             return exits
         },
         "if" | "and" | "or" | "while" | "until" => {
             let condition = n.args[0]
-            if col_walk(m, mut path, condition, mut out) { return true }
+            if col_walk(m, data, mut path, condition, mut out) { return true }
             if n.kind == "if" { contract_write_guard(m, path, id, mut out) }
             let tests = path.tests.len()
             let bindings = path.bindings.len()
             let yes = n.kind != "or" && n.kind != "until"
             col_assume(m, mut path, condition, yes)
-            let first = col_walk(m, mut path, n.args[1], mut out)
+            let first = col_walk(m, data, mut path, n.args[1], mut out)
             path.tests.truncate(tests)
             path.bindings.truncate(bindings)
             let second = false
             if n.kind == "if" {
                 col_assume(m, mut path, condition, !yes)
-                second = col_walk(m, mut path, n.args[2], mut out)
+                second = col_walk(m, data, mut path, n.args[2], mut out)
                 path.tests.truncate(tests)
                 path.bindings.truncate(bindings)
             }
@@ -313,7 +320,7 @@ priv fn col_walk(m: BugMethod, mut path: ColPath, id: u64, mut out: Vec<BugFindi
             let tests = path.tests.len()
             let bindings = path.bindings.len()
             for child in n.args {
-                let _ = col_walk(m, mut path, child, mut out)
+                let _ = col_walk(m, data, mut path, child, mut out)
                 path.tests.truncate(tests)
                 path.bindings.truncate(bindings)
             }
@@ -324,10 +331,10 @@ priv fn col_walk(m: BugMethod, mut path: ColPath, id: u64, mut out: Vec<BugFindi
                     let tests = path.tests.len()
                     let bindings = path.bindings.len()
                     path.bindings.push(id)
-                    let _ = col_walk(m, mut path, child, mut out)
+                    let _ = col_walk(m, data, mut path, child, mut out)
                     path.tests.truncate(tests)
                     path.bindings.truncate(bindings)
-                } else if col_walk(m, mut path, child, mut out) { return true }
+                } else if col_walk(m, data, mut path, child, mut out) { return true }
             }
             if n.kind is "call" | "safe" {
                 if bug_interactor_exit(m, id) || ((n.name is "raise" | "fail") && bug_arg(m, id, 0) == 0) { return true }
@@ -339,7 +346,7 @@ priv fn col_walk(m: BugMethod, mut path: ColPath, id: u64, mut out: Vec<BugFindi
                 if n.kind == "call" && (n.name is "create" | "create!" | "update" | "update!" | "update_columns" | "find_or_create_by" | "find_or_create_by!") {
                     col_write_id(m, path, id, mut out)
                 }
-                col_send(m, mut path, id, mut out)
+                col_send(m, data, mut path, id, mut out)
             }
             return n.kind is "return" | "break" | "next"
         },
@@ -347,12 +354,12 @@ priv fn col_walk(m: BugMethod, mut path: ColPath, id: u64, mut out: Vec<BugFindi
     false
 }
 
-priv fn bug_collections(m: BugMethod, mut out: Vec<BugFinding>) {
+priv fn bug_collections(m: BugMethod, data: BugInput, mut out: Vec<BugFinding>) {
     for n in m.nodes {
         if n.kind == "call" && ((n.name is "find" | "find_by" | "detect" | "first" | "last" | "group_by" |
             "update_all" | "delete_all") || col_mutator(n.name)) {
             let path = ColPath {}
-            let _ = col_walk(m, mut path, m.root, mut out)
+            let _ = col_walk(m, data, mut path, m.root, mut out)
             return
         }
     }

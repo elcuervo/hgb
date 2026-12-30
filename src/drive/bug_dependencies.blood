@@ -1,0 +1,79 @@
+namespace hgb
+
+// Only constant components from literal declarations can become paths.
+// Inspect each directory before descending, just as for the app walk.
+priv fn bug_library_file(name: str) -> str {
+    let file = "lib"
+    for component in std.text.split(name, "::") {
+        if component.is_empty() || !std.text.is_ascii_upper(component.byte(0)) { return "" }
+        file.push("/")
+        for i in 0..component.len() {
+            let c = component.byte(i)
+            if std.text.is_ascii_upper(c) {
+                if i != 0 && (std.text.is_ascii_lower(component.byte(i - 1)) || std.text.is_ascii_digit(component.byte(i - 1)) ||
+                    (i + 1 < component.len() && std.text.is_ascii_lower(component.byte(i + 1)))) { file.push("_") }
+                let offset = (c - 'A').to_u64()
+                let alphabet = "abcdefghijklmnopqrstuvwxyz"
+                file.push(alphabet[offset..offset + 1])
+            } else if std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '_' { file.push_byte(c) }
+            else { return "" }
+        }
+    }
+    file.push(".rb")
+    move file
+}
+
+priv fn bug_dependency(root: str, file: str, mut remaining: u64, mut links: BugLinks) needs { std.sys.Fs } {
+    let path = root.clone()
+    let parts = std.text.split(file, "/")
+    for i in 0..(parts.len() - 1) {
+        path = std.path.join(path, parts[i])
+        let .Ok(info) = try std.sys.Fs.stat(path) else { return }
+        if info.kind != .Dir { return }
+    }
+    let full = std.path.join(root, file)
+    let .Ok(info) = try std.sys.Fs.stat(full) else { return }
+    if info.kind != .File { return }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(full, remaining) else { return }
+    remaining -= bytes.len()
+    let .Ok(source) = try std.bytes.Bytes.into_str(move bytes) else { return }
+    let dep = BugInput { base: file.clone(), files: 1, single: true }
+    bug_project_source(move source, file, mut dep)
+    if !dep.issues.is_empty() { return }
+    for link in move dep.links.factories { links.factories.push(move link) }
+    for scope in move dep.links.custom_new { links.custom_new.push(move scope) }
+    for link in move dep.links.contexts { links.contexts.push(move link) }
+    for link in move dep.links.copies { links.copies.push(move link) }
+}
+
+// Dependencies supply declarations, never extra analysis roots. A missing
+// or unsupported dependency leaves the original finding for review.
+priv fn blood_bug_dependencies(mut data: BugInput) needs { std.sys.Fs } {
+    let base = std.path.normalize(data.base)
+    if (std.path.file_name_in(std.path.host_flavor(), base) ?? "") != "app" { return }
+    let root = parent_dir(base)
+    let files = Map.new<str, bool>()
+    let remaining = 8u64 * 1024 * 1024
+    for m in data.methods {
+        for n in m.nodes {
+            if n.kind != "call" { continue }
+            let recv = m.nodes[n.args[0]]
+            if n.name == "find" && recv.kind == "const" {
+                let .Some(parent) = bug_unique(data.links.parents, recv.name) else { continue }
+                let file = bug_library_file(data.links.parents[parent].target)
+                if !file.is_empty() { files.insert(move file, true) }
+            } else if n.name.ends_with("!") && recv.kind == "call" && recv.name == "context" && recv.args.len() == 1 && recv.args[0] == 0 {
+                for link in data.links.includes {
+                    if link.name != m.scope { continue }
+                    let file = bug_library_file(link.target)
+                    if !file.is_empty() { files.insert(move file, true) }
+                }
+            }
+        }
+    }
+    if files.len() > 64 { return }
+    for file in files.keys() {
+        if remaining == 0 { break }
+        bug_dependency(root, file, mut remaining, mut data.links)
+    }
+}

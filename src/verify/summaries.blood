@@ -28,7 +28,7 @@ priv struct SummaryFlow {
 
 priv struct SummaryGraph {
     targets: Vec<Vec<u64>> = [], facts: Vec<SummaryFlow>
-    index: Map<str, u64>, mixins: Vec<BugMapping>
+    index: Map<str, u64>, mixins: Vec<BugMapping>, links: BugLinks
 }
 
 priv struct SummaryLocal { id: u64, value: SummaryValue }
@@ -500,7 +500,7 @@ priv fn summary_target(m: BugMethod, id: u64, index: Map<str, u64>, missing: u64
     index.lookup("${m.scope}\0$prefix${n.name}") ?? missing
 }
 
-priv fn bug_summaries(methods: Vec<BugMethod>, move mixins: Vec<BugMapping>, mut out: Vec<BugFinding>) {
+priv fn bug_summaries(methods: Vec<BugMethod>, move mixins: Vec<BugMapping>, move links: BugLinks, mut out: Vec<BugFinding>) {
     let count = methods.len()
     let index = Map.new<str, u64>()
     for i in 0..count {
@@ -508,7 +508,7 @@ priv fn bug_summaries(methods: Vec<BugMethod>, move mixins: Vec<BugMapping>, mut
         let target = if index.lookup(key) is .Some(_) { count } else { i }
         index.insert(move key, target)
     }
-    let g = SummaryGraph { facts: Vec.filled(count, SummaryFlow {}), index: move index, mixins: move mixins }
+    let g = SummaryGraph { facts: Vec.filled(count, SummaryFlow {}), index: move index, mixins: move mixins, links: move links }
     let callers: Vec<Vec<u64>> = Vec.filled(count, [])
     let work: Vec<u64> = []
     let emit: Vec<u64> = []

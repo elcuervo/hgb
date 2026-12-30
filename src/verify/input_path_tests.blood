@@ -1,0 +1,51 @@
+namespace hgb
+
+test "an unsaved range can be nil despite validation; guards and comparison arguments must be independent" {
+    let data = BugInput { base: "app", files: 1, single: false }
+    bug_schema("ActiveRecord::Schema.define do\n create_table 'offers' do |t|\n t.date 'window', array: true, null: false\n t.boolean 'enabled'\n end\nend", mut data)
+    bug_project_source("class Offer < ApplicationRecord\n validates :window, presence: true\n def opens = window&.first\n def future? = enabled && opens > Date.current\n def guarded? = window && opens > Date.current\n def opaque? = enabled && opens > clock.read\n def blocked? = disabled && opens > Date.current\n def disabled = false\nend", "offer.rb", mut data)
+    let r = bug_analyze(move data)
+    let found = 0u64
+    for f in r.findings {
+        if f.kind != "nil-return" { continue }
+        if f.method == "future?" {
+            assert f.verdict == "COUNTEREXAMPLE" && f.inputs == [1, 0] && f.detail.contains("unsaved")
+            assert f.trace[2].contains("window = nil") && f.trace[3].contains("Date.current")
+        } else { assert (f.method is "guarded?" | "opaque?") && f.verdict == "REVIEW" && f.inputs.is_empty() }
+        found += 1
+    }
+    assert found == 3
+    for extra in ["def window = 1..4", "def enabled = ready?", "def enabled = true\n def enabled = false"] {
+        let other = bp_analyze_example("class Trial < ApplicationRecord\n $extra\n def opens = window&.first\n def future? = enabled && opens > Date.current\nend")
+        assert other.findings.len() == 1 && other.findings[0].method == "future?" && other.findings[0].verdict == "REVIEW"
+    }
+}
+
+test "a delegated miss requires a fresh wrapper with an unshadowed query on the same parent" {
+    for extra in ["", "def first = 7", "delegate_missing_to :backup", "def self.new(obj) = nil", "def method_missing(name) = 7"] {
+        let data = BugInput { base: "app", files: 2, single: false }
+        bug_project_source("class Entry < ApplicationRecord\nend\nclass Catalog < ApplicationRecord\n def usable? = !archived? && featured.available?\n def featured = entries.first\n def entries\n @entries ||= Entries.new(self)\n end\nend", "catalog.rb", mut data)
+        bug_project_source("class Catalog\n class Entries\n delegate_missing_to :records\n $extra\n def initialize(parent)\n @catalog = parent\n end\n def records\n @rows ||= Entry.where(id: @catalog.entry_ids)\n end\n end\nend", "entries.rb", mut data)
+        let r = bug_analyze(move data)
+        assert r.findings.len() == 1
+        let f = r.findings[0]
+        assert f.kind == "nil-return" && f.method == "usable?"
+        if extra.is_empty() {
+            assert f.verdict == "COUNTEREXAMPLE" && f.inputs == [0, 0]
+            assert f.trace[3].contains("entries.rb:L3") && f.trace[4].contains("Entry.where(id: [])")
+        } else { assert f.verdict == "REVIEW" && f.inputs.is_empty() && f.evidence.is_empty() }
+    }
+}
+
+test "linked case misses establish only a nil argument, never normal return of the next helper" {
+    for pattern in ["Order", "NilClass", "Object", "Matcher"] {
+        let r = bp_analyze_example("class Order < ApplicationRecord\nend\nclass Job\n def run(id, tag)\n @tag = tag\n item = pick(id, tag)\n link = url(item)\n score = check(link)\n item.update(:score, score)\n end\n def pick(id, type)\n case type\n when 'order' then Order.find(id)\n end\n end\n def url(item)\n case item\n when $pattern then item.path\n end\n end\n def check(link)\n Service.new.fetch(url: link).score\n end\nend")
+        assert r.findings.len() == 1
+        let f = r.findings[0]
+        assert f.method == "run" && f.kind == "nil-return" && f.verdict == "REVIEW"
+        if pattern == "Order" {
+            assert f.inputs == [0] && f.trace[1].contains("tag = 0") && f.trace[2].contains("link = nil")
+            assert f.trace[3].contains("passes nil to check") && f.evidence.contains("not a later nil dispatch")
+        } else { assert f.inputs.is_empty() && f.evidence.is_empty() }
+    }
+}

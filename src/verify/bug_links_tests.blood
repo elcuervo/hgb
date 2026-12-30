@@ -1,0 +1,35 @@
+namespace hgb
+
+test "a builder is non-nil only with unique constructor dispatch and normal block completion" {
+    let r = bp_analyze_example("class Base\n def self.find(&block)\n Query.new(new, &block)\n end\nend\nclass Index < Base\nend\nclass Special < Base\n def self.find(&block)\n nil\n end\nend\nclass Task\n def ordinary\n Index.find { true }.run\n end\n def custom\n Special.find { true }.run\n end\n def stopped\n Index.find { break nil }.run\n end\nend")
+    assert r.findings.len() == 3
+    for f in r.findings {
+        assert (f.verdict == "PROVED") == (f.method == "ordinary")
+    }
+}
+
+test "an explicit nil constructor overrides the Class.new contract" {
+    let r = bp_analyze_example("class Query\n def self.new = nil\nend\nclass Index\n def self.find(&block) = Query.new\nend\ndef run\n Index.find { true }.run\nend")
+    assert r.findings.len() == 1 && r.findings[0].verdict == "REVIEW"
+}
+
+test "a nested conditional does not evaluate a skipped result field" {
+    let r = bp_analyze_example("class Index\n def self.find = Query.new\nend\ndef fetch\n Index.find.with(key: 1).first\nend\ndef render\n row = fetch\n { value: enabled? && row.title }\nend")
+    assert r.findings.len() == 1 && r.findings[0].verdict == "REVIEW"
+}
+
+test "a custom context must raise on a miss, not just have a bang name" {
+    for tail in ["raise Stop", "false", "return if flag\n raise Stop"] {
+        let r = bp_analyze_example("Task = Interactor.dup\nmodule Task\n class Context\n def halt!\n @halted = true\n $tail\n end\n end\nend\nclass Save\n include Task\n def lookup(row)\n return if row.blank?\n row.key\n end\n def call\n row = Row.find_by(id: 1)\n token = lookup(row)\n context.halt! if token.nil?\n row.process\n end\nend")
+        assert r.findings.len() == 1 && r.findings[0].kind == "nil-lookup"
+        assert (r.findings[0].verdict == "PROVED") == (tail == "raise Stop")
+    }
+}
+
+test "before hook excludes a cache miss only if failure aborts and every use stays covered" {
+    for extra in ["", "def reset\n @row = nil\n end", "def bypass\n finish\n end", "def context\n Other.new\n end"] {
+        let r = bp_analyze_example("Task = Interactor.dup\nclass Save\n include Task\n before { validate! }\n def validate!\n stop(404) unless row\n stop(422) if row.old?\n end\n def stop(status)\n context.status = status\n context.fail!\n end\n def row\n @row ||= Row.find_by(id: 1)\n end\n def call\n finish\n end\n def finish\n row.process\n end\n $extra\nend")
+        assert r.findings.len() == 1 && r.findings[0].kind == "nil-cache"
+        assert (r.findings[0].verdict == "PROVED") == extra.is_empty()
+    }
+}

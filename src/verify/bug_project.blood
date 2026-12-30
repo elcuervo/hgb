@@ -378,6 +378,10 @@ priv fn bp_declarations(p: BugSyntax, file: str, scope: str, singleton: bool, fi
                 }
                 if !nested.is_empty() { nested.push("::") }
                 while j < header && p.words[j] != "<" { nested.push(p.words[j]); j += 1 }
+                if j < header && !nested.contains("<") {
+                    data.links.parents.push(BugMapping { name: nested.clone(), target: bp_constant(p, j + 1, header),
+                        file: file.clone(), line: p.tokens[i].line })
+                }
             }
             if meta && (header != i + 3 || p.words[i + 2] != "self") {
                 if bp_scoped_methods(p, file, scope, i, stop + 1, depth, mut data) == i {
@@ -390,24 +394,33 @@ priv fn bp_declarations(p: BugSyntax, file: str, scope: str, singleton: bool, fi
         if (p.words[i] is "private" | "public" | "protected") && p.words[i + 1] == "def" { i += 1; continue }
         let stop = bp_line_end(p, i, end)
         if depth == 0 {
+            if stop == i + 5 && p.tokens[i].kind == .Constant && p.words[i + 1] == "=" && p.words[i + 2] == "Interactor" &&
+                p.words[i + 3] == "." && p.words[i + 4] == "dup" {
+                data.links.copies.push(BugMapping { name: p.words[i].clone(), target: "Interactor", file: file.clone(), line: p.tokens[i].line })
+            }
             if bp_scoped_methods(p, file, scope, i, stop, depth, mut data) == i {
                 body.push(bp_expr(p, mut main, i, stop, 0))
             }
         } else {
-            if singleton && p.words[i] == "include" && i + 1 < stop && !scope.contains("<") {
-                let name = ""
-                for j in (i + 1)..stop {
-                    if (j - i) % 2 == 1 {
-                        if !bp_name(p, j) || !std.text.is_ascii_upper(p.words[j].byte(0)) { name = ""; break }
-                    } else if p.words[j] != "::" { name = ""; break }
-                    name.push(p.words[j])
-                }
+            if p.words[i] == "include" && !scope.contains("<") {
+                let name = bp_constant(p, i + 1, stop)
                 if !name.is_empty() {
-                    data.singleton_mixins.push(BugMapping { name: scope.clone(), target: move name, file: file.clone(), line: p.tokens[i].line })
+                    let link = BugMapping { name: scope.clone(), target: move name, file: file.clone(), line: p.tokens[i].line }
+                    if singleton { data.singleton_mixins.push(move link) }
+                    else { data.links.includes.push(move link) }
                 }
             }
             if !singleton && !scope.contains("<") {
-                if p.words[i] is "attr_reader" | "attr_accessor" {
+                if p.words[i] == "delegate_missing_to" && stop == i + 3 && p.words[i + 1] == ":" && bp_name(p, i + 2) {
+                    data.links.delegates.push(BugMapping { name: scope.clone(), target: p.words[i + 2].clone(), file: file.clone(), line: p.tokens[i].line })
+                }
+                if p.words[i] == "before" {
+                    let hook = if stop == i + 4 && p.words[i + 1] == "{" && bp_name(p, i + 2) && p.words[i + 3] == "}" {
+                        p.words[i + 2].clone()
+                    } else { "" }
+                    data.links.hooks.push(BugMapping { name: scope.clone(), target: move hook, file: file.clone(), line: p.tokens[i].line })
+                }
+                if p.words[i] is "attr_reader" | "attr_accessor" | "store_accessor" {
                     let at = i + 1
                     while at + 1 < stop && p.words[at] == ":" && p.tokens[at].end == p.tokens[at + 1].start && bp_name(p, at + 1) {
                         at += 2
@@ -415,7 +428,8 @@ priv fn bp_declarations(p: BugSyntax, file: str, scope: str, singleton: bool, fi
                         at += 1
                     }
                     if at == stop {
-                        let j = i + 2
+                        // store_accessor names the backing column before its generated keys.
+                        let j = if p.words[i] == "store_accessor" { i + 5 } else { i + 2 }
                         while j < stop {
                             readers.insert(p.words[j].clone(), true)
                             j += 3
@@ -472,5 +486,6 @@ priv fn bug_project_source(move source: str, file: str, mut data: BugInput) {
     p.source = move source
     let first = data.methods.len()
     bp_declarations(p, file, "", false, 0, p.end, 0, mut data)
+    for i in first..data.methods.len() { bug_link_method(data.methods[i], mut data.links) }
     bug_native_sites(data.methods, first, mut data.writes, mut data.partitions)
 }

@@ -34,6 +34,14 @@ priv struct BugTable {
 priv struct BugMapping { name: str, target: str, file: str, line: u64 }
 
 @derive(std.Json)
+priv struct BugLinks {
+    parents: Vec<BugMapping> = [], delegates: Vec<BugMapping> = []
+    includes: Vec<BugMapping> = [], hooks: Vec<BugMapping> = []
+    factories: Vec<BugMapping> = [], contexts: Vec<BugMapping> = [], copies: Vec<BugMapping> = []
+    custom_new: Vec<str> = []
+}
+
+@derive(std.Json)
 priv struct BugInput {
     base: str, files: u64, single: bool, methods: Vec<BugMethod> = [], partitions: Vec<PartitionInput> = []
     writes: Vec<WriteSite> = [], skipped: Vec<str> = [], issues: Vec<str> = []
@@ -41,6 +49,7 @@ priv struct BugInput {
     plain_tables: Vec<BugTable> = [], table_names: Vec<BugMapping> = [], associations: Vec<SchemaAssociation> = []
     belongs_to: Vec<BugMapping> = [], enum_scopes: Vec<BugMapping> = []
     singleton_mixins: Vec<BugMapping> = []
+    links: BugLinks = BugLinks {}
     handlers: Vec<BugMethod> = []
 }
 

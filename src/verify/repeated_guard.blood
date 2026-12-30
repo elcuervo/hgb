@@ -1,0 +1,218 @@
+namespace hgb
+
+// Only an unconditional return on the true arm removes that input from
+// the continuation. Match the nil witness separately in the callee.
+priv fn repeated_exit(m: BugMethod, id: u64) -> u64 {
+    let n = m.nodes[id]
+    if n.kind != "if" || n.args[2] != 0 { return 0 }
+    let exit = summary_single(m, n.args[1])
+    if m.nodes[exit].kind == "return" { exit } else { 0 }
+}
+
+priv fn repeated_field(m: BugMethod, g: SummaryGraph, id: u64) -> bool {
+    let n = m.nodes[id]
+    if n.kind == "ivar" { return n.name.starts_with("@") && !n.name.starts_with("@@") }
+    m.reader_calls.contains(id) && !g.index.contains("${m.scope}\0${n.name}")
+}
+
+priv fn repeated_number(m: BugMethod, g: SummaryGraph, root: u64) -> bool {
+    let id = summary_single(m, root)
+    let n = m.nodes[id]
+    if (n.kind is "int" | "float") || repeated_field(m, g, id) { return true }
+    if n.kind != "call" { return false }
+    if n.name == "to_i" && n.args.len() == 1 { return repeated_number(m, g, n.args[0]) }
+    n.args.len() == 2 && (n.name is "+" | "-" | "*" | "/" | "%") &&
+        repeated_number(m, g, n.args[0]) && repeated_number(m, g, n.args[1])
+}
+
+// A false blank?/nil? is useful on the next execution only if even the
+// successful path of the first execution cannot change the tested field.
+priv fn repeated_scalar(caller: BugMethod, via: u64, m: BugMethod, g: SummaryGraph, field: u64) -> u64 {
+    let body = m.nodes[m.root].args
+    if !repeated_field(m, g, field) || !repeated_number(m, g, body[body.len() - 1]) { return 0 }
+    for i in 1..(body.len() - 1) {
+        let exit = m.nodes[repeated_exit(m, body[i])]
+        let predicate = m.nodes[bug_arg(m, body[i], 0)]
+        if exit.args.len() != 1 || !repeated_number(m, g, exit.args[0]) || predicate.kind != "call" ||
+            predicate.name != "zero?" || predicate.args.len() != 1 || !resource_same(m, field, predicate.args[0]) { return 0 }
+    }
+    for n in caller.nodes {
+        if n.kind != "or" || !split_first(caller, n.args[1], via) { continue }
+        let check = caller.nodes[n.args[0]]
+        if check.kind == "call" && (check.name is "blank?" | "nil?") && check.args.len() == 1 &&
+            resource_same(caller, check.args[0], via) { return n.args[0] }
+    }
+    0
+}
+
+// The prefix predicate is the sole nil exit. The remaining pipeline only
+// rebinds its own parameter to fresh Strings and splits without a block.
+priv fn repeated_split(m: BugMethod) -> bool {
+    let body = m.nodes[m.root].args
+    let param = m.params[0]
+    let separator = 0u64
+    for i in 1..(body.len() - 1) {
+        let store = m.nodes[body[i]]
+        if store.kind != "set" { return false }
+        let rhs = m.nodes[store.args[0]]
+        if store.name != param && rhs.kind == "regexp" && rhs.args.is_empty() { separator = body[i]; continue }
+        if store.name != param || rhs.kind != "call" || rhs.name != "gsub" || rhs.args.len() != 3 ||
+            !col_element(m, rhs.args[0], param) || m.nodes[rhs.args[1]].kind != "regexp" ||
+            !m.nodes[rhs.args[1]].args.is_empty() || m.nodes[rhs.args[2]].kind != "str" { return false }
+    }
+    let split = m.nodes[body[body.len() - 1]]
+    if split.kind != "call" || split.name != "split" || split.args.len() > 2 { return false }
+    if split.args.len() == 2 {
+        let arg = m.nodes[split.args[1]]
+        if !((arg.kind is "str" | "regexp") && arg.args.is_empty()) &&
+            (separator == 0 || !col_element(m, split.args[1], m.nodes[separator].name)) { return false }
+    }
+    let id = split.args[0]
+    while m.nodes[id].kind == "call" && (m.nodes[id].name is "downcase" | "squish" | "strip") && m.nodes[id].args.len() == 1 {
+        id = bug_arg(m, id, 0)
+    }
+    col_element(m, id, param)
+}
+
+// The projection may also miss on an empty Array. Only the reverse
+// implication is needed: nil from the splitter forces the caller to exit.
+priv fn repeated_endpoint(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, source: SummarySite) -> u64 {
+    let m = methods[owner]
+    let body = m.nodes[m.root]
+    if body.kind != "seq" || body.args.len() < 3 || body.args[1] >= source.via || repeated_exit(m, body.args[1]) == 0 { return 0 }
+    let store = m.nodes[body.args[0]]
+    let check = m.nodes[bug_arg(m, body.args[1], 0)]
+    if store.kind != "set" || check.kind != "call" || check.name != "nil?" || check.args.len() != 1 ||
+        !col_element(m, check.args[0], store.name) { return 0 }
+    let arg = bug_arg(m, source.via, 1)
+    let project = store.args[0]
+    let call = m.nodes[project]
+    let target = g.targets[owner][project]
+    if target == methods.len() || call.kind != "call" || call.args.len() != 2 || call.args[0] != 0 ||
+        m.params.len() != 1 || !col_element(m, arg, m.params[0]) || !resource_same(m, arg, call.args[1]) || store.name == m.params[0] { return 0 }
+    // No other read can leak the String to an intervening call. Exclude
+    // deferred or repeated evaluation, including a write after the send.
+    for i in 1..m.nodes.len() {
+        let n = m.nodes[i]
+        if n.kind is "unknown" | "block" | "lambda" | "while" | "until" | "begin" { return 0 }
+        if i < source.via && i != arg && i != call.args[1] && (n.kind is "read" | "set") && n.name == m.params[0] { return 0 }
+    }
+    let helper = methods[target]
+    if helper.params.len() != 1 || helper.signature.positional != 1 { return 0 }
+    let tail = summary_single(helper, helper.root)
+    let seq = helper.nodes[tail]
+    let input = 0u64
+    if seq.kind == "seq" {
+        if seq.args.len() != 2 { return 0 }
+        let binding = helper.nodes[seq.args[0]]
+        tail = seq.args[1]
+        if binding.kind != "set" || !col_element(helper, bug_arg(helper, tail, 0), binding.name) { return 0 }
+        input = binding.args[0]
+    } else { input = bug_arg(helper, tail, 0) }
+    let end = helper.nodes[tail]
+    let inner = helper.nodes[input]
+    if end.kind != "safe" || !(end.name is "first" | "last") || end.args.len() != 1 || g.targets[target][input] != source.owner ||
+        inner.kind != "call" || inner.args.len() != 2 || inner.args[0] != 0 || !col_element(helper, inner.args[1], helper.params[0]) { return 0 }
+    project
+}
+
+// A helper can establish the tail type, but not rule out earlier exits
+// in its caller. Check both bodies before accepting that constructor.
+priv fn repeated_fallthrough(m: BugMethod, exit: u64) -> bool {
+    for i in 1..m.nodes.len() {
+        let kind = m.nodes[i].kind
+        if (kind == "return" && i != exit) || (kind is "unknown" | "block" | "lambda" | "begin" | "iset") { return false }
+    }
+    true
+}
+
+priv fn repeated_hash(m: BugMethod, tail: u64) -> bool {
+    let n = m.nodes[tail]
+    if n.kind == "hash" { return true }
+    let recv = m.nodes[bug_arg(m, tail, 0)]
+    n.kind == "call" && n.name == "[]" && recv.kind == "const" && (recv.name is "Hash" | "::Hash")
+}
+
+priv fn repeated_identity(caller: BugMethod, via: u64, m: BugMethod, check: BugNode) -> u64 {
+    let body = caller.nodes[caller.root]
+    if body.kind != "seq" || body.args.len() < 2 || repeated_exit(caller, body.args[0]) == 0 { return 0 }
+    let id = bug_arg(caller, body.args[0], 0)
+    let predicate = caller.nodes[id]
+    if predicate.kind != "call" || predicate.name != check.name || predicate.args.len() != 2 { return 0 }
+    for i in 0..2 {
+        let a = caller.nodes[predicate.args[i]]
+        let b = m.nodes[check.args[i]]
+        if a.kind != b.kind || a.name != b.name { return 0 }
+    }
+    // Appending literal text to a fresh local buffer cannot alter the ivar.
+    let buffer = 0u64
+    for i in 1..body.args.len() {
+        let stmt = body.args[i]
+        if split_first(caller, stmt, via) { return id }
+        let n = caller.nodes[stmt]
+        if n.kind == "set" && caller.nodes[n.args[0]].kind == "str" { buffer = stmt; continue }
+        if n.kind != "call" || n.name != "<<" || n.args.len() != 2 || buffer == 0 || !col_element(caller, n.args[0], caller.nodes[buffer].name) ||
+            caller.nodes[n.args[1]].kind != "str" { return 0 }
+    }
+    0
+}
+
+priv fn repeated_guard(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, send: u64, source: SummarySite,
+    mut f: BugFinding) -> bool {
+    let caller = methods[owner]
+    let m = methods[source.owner]
+    let call = caller.nodes[source.via]
+    let body = m.nodes[m.root]
+    if call.kind != "call" || call.args[0] != 0 || bug_arg(caller, send, 0) != source.via || body.kind != "seq" || body.args.len() < 2 { return false }
+    let exit = repeated_exit(m, body.args[0])
+    if exit == 0 || exit != source.id || !m.nodes[exit].args.is_empty() { return false }
+    let check = m.nodes[bug_arg(m, body.args[0], 0)]
+    if check.kind != "call" { return false }
+    let input = check.args[0]
+    let tail = body.args[body.args.len() - 1]
+    let guard = 0u64
+    let reason = ""
+    let result = ""
+    let contract = ""
+    if m.params.is_empty() && call.args.len() == 1 && check.name == "nil?" && check.args.len() == 1 {
+        guard = repeated_scalar(caller, source.via, m, g, input)
+        if guard == 0 { return false }
+        reason = "${m.nodes[input].name} = nil makes ${m.method}.${caller.nodes[guard].name} true, skipping the repeated call"
+        result = "a number"
+        contract = "Assumes stable numeric or nil fields, ordinary declared readers, numeric operations and nil predicates."
+    } else if m.params.len() == 1 && m.signature.positional == 1 && call.args.len() == 2 &&
+        (check.name is "start_with?" | "starts_with?") && check.args.len() == 2 && col_element(m, input, m.params[0]) &&
+        m.nodes[check.args[1]].kind == "str" && repeated_split(m) {
+        guard = repeated_endpoint(methods, g, owner, source)
+        if guard == 0 { return false }
+        let helper = methods[g.targets[owner][guard]]
+        reason = "a matching prefix makes ${m.method} nil, so ${helper.method} short-circuits and the caller returns"
+        result = "an Array"
+        contract = "Assumes an ordinary String, nonmutating String operations, Array endpoints and no hidden aliases modifying the input."
+        f.trace.push("${summary_location(helper, helper.root)} safe navigation preserves nil")
+    } else if m.params.is_empty() && call.args.len() == 1 && check.name == "==" && check.args.len() == 2 &&
+        m.nodes[input].kind == "ivar" && repeated_field(m, g, input) && m.nodes[check.args[1]].kind == "const" {
+        guard = repeated_identity(caller, source.via, m, check)
+        if guard == 0 || !repeated_fallthrough(m, exit) { return false }
+        let target = g.targets[source.owner][tail]
+        if target == methods.len() {
+            if !repeated_hash(m, tail) { return false }
+        } else {
+            let helper = methods[target]
+            if m.nodes[tail].kind != "call" || bug_arg(m, tail, 0) != 0 || helper.signature.positional != helper.params.len() ||
+                m.nodes[tail].args.len() != helper.params.len() + 1 || !repeated_fallthrough(helper, 0) ||
+                !repeated_hash(helper, summary_single(helper, helper.root)) { return false }
+            f.trace.push("${summary_location(helper, helper.root)} constructs a Hash on normal return")
+        }
+        reason = "${m.nodes[input].name} == ${m.nodes[check.args[1]].name} already exits the caller"
+        result = "a Hash"
+        contract = "Assumes stable class identity, constant resolution, built-in equality, String append and Hash construction."
+    } else { return false }
+    f.verdict = "PROVED"
+    f.detail = "The guard excludes the only nil exit of ${m.method} before .${caller.nodes[send].name}."
+    f.inputs = [0, 1]
+    f.trace.push("${summary_location(caller, guard)} $reason")
+    f.trace.push("${summary_location(m, exit)} ${check.name} is false on entry; every remaining normal return yields $result")
+    f.evidence = "Inputs cover the nil-exit predicate (0 false, 1 true). $contract Assumes resolved dispatch and no reflective or concurrent writes."
+    true
+}

@@ -1,0 +1,46 @@
+namespace hgb
+
+priv fn repeated_example(move source: str, proved: bool) {
+    let r = bp_analyze_example(move source)
+    let found = 0u64
+    for f in r.findings {
+        if f.kind != "nil-return" { continue }
+        assert (f.verdict == "PROVED") == proved
+        if proved { assert f.trace.len() >= 4 && !f.evidence.is_empty() && f.inputs.len() == 2 }
+        else { assert f.verdict == "REVIEW" && f.inputs.is_empty() }
+        found += 1
+    }
+    assert found == 1
+}
+
+test "repeated scalar reads require declared readers and exclusively numeric continuations" {
+    for declaration in ["store_accessor :settings,\n :limit,\n :used", "attr_reader :limit, :used", "store_accessor :limit, :used", "attr_reader :limit, :used\n def limit = pop"] {
+        repeated_example("class Meter\n $declaration\n def rate\n return if limit.nil?\n return 0 if limit.zero?\n ((used + 1) * 100.0 / limit).to_i\n end\n def low\n return if rate.blank? || rate < 12 || done?\n end\nend",
+            !declaration.starts_with("store_accessor :limit") && !declaration.contains("def limit"))
+    }
+    for tail in ["@limit = nil; 1", "return if paused?; 2", "external.to_i", "@used&.to_i"] {
+        repeated_example("def rate\n return if @limit.nil?\n $tail\nend\ndef low\n rate.nil? || rate < 12\nend", false)
+    }
+}
+
+test "a nil-preserving endpoint must check the same unmodified String" {
+    for gap in ["options = search(key)", "value = other", "value.replace('ignore')", "mutate(value)"] {
+        repeated_example("class Tokens\n def self.parts(text)\n return if text.starts_with?('ignore')\n text = text.gsub(/[!]+/, '')\n delim = %r{[-_ ]}\n text.downcase.squish.split(delim)\n end\n def self.key_for(raw)\n fields = parts(raw)\n fields&.first\n end\n def self.run(value)\n key = key_for(value)\n return if key.nil?\n $gap\n if options.any?\n options.first\n else\n clean = parts(value).join(' ')\n end\n end\nend", gap.starts_with("options"))
+    }
+    for body in ["parts(raw)&.last", "parts(raw)&.last || 'fallback'", "parts(other)&.last"] {
+        repeated_example("def parts(text)\n return if text.start_with?('ignore')\n text.split\nend\ndef endpoint(raw)\n $body\nend\ndef show(value)\n key = endpoint(value)\n return if key.nil?\n parts(value).join\nend", body == "parts(raw)&.last")
+    }
+    repeated_example("def parts(s)\n return if s.start_with?('x')\n return if paused?\n s.split\nend\ndef key(x) = parts(x)&.first\ndef use(s)\n k = key(s)\n return if k.nil?\n parts(s).join\nend", false)
+}
+
+test "a matching identity test must dominate a Hash-producing path" {
+    for step in ["out << 'head'", "@type = ROOT", "refresh", "out << change_type"] {
+        repeated_example("class Row\n def build(pairs) = Hash[*pairs]\n def entries\n return if @type == ROOT\n pairs = if @type.many?\n @type.rows.map(&:call).inject(:merge)\n else\n @type.values\n end\n build(pairs)\n end\n def render\n return if @type == ROOT\n out = ''\n $step\n entries.each { |key| out << key }\n end\nend", step == "out << 'head'")
+    }
+    for predicate in ["@type == ROOT", "@type == OTHER", "@other == ROOT", "@type != ROOT"] {
+        repeated_example("def entries\n return if @type == ROOT\n {}\nend\ndef render\n return if $predicate\n entries.each\nend", predicate == "@type == ROOT")
+    }
+    for tail in ["return if skip?; {}", "maybe", "Hash[*items] if ok?", "build(items)"] {
+        repeated_example("def build(items)\n return if items.nil?\n Hash[*items]\nend\ndef entries\n return if @type == ROOT\n $tail\nend\ndef render\n return if @type == ROOT\n entries.each\nend", false)
+    }
+}

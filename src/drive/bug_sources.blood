@@ -81,5 +81,6 @@ priv fn blood_bug_input(path: str) -> BugInput needs { std.sys.Fs } {
         let full = std.path.join(data.base, file)
         bug_read_source(full, file, mut data)
     }
+    blood_bug_dependencies(mut data)
     move data
 }
