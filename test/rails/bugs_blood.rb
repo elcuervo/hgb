@@ -125,6 +125,46 @@ Dir.mktmpdir('hgb-blood-bugs') do |root|
   removed = diff.fetch('findings').select { |f| f['revision'] == 'removed' }.map { |f| f['kind'] }
   raise diff.inspect unless (expected.keys - removed).empty?
   raise unless run.call(file).include?('Shop::Batch#count') && run.call(file, '--html').include?('masked-fallback')
+  # Compare the projected guards and arithmetic witnesses with CRuby on
+  # isolated inputs. The verifier still runs with no Ruby on PATH.
+  probe = <<~'RUBY'
+    class Probe
+      def self.wrap(...) = new.label(...)
+      def label(n)
+        case n
+        when nil, false then return :skip
+        else
+          return :impossible if n.nil?
+          a, b = n, 1
+          a, b = b, a
+          slots = {}
+          slots[:value] = "#{a / b}"
+        end
+      end
+      def pick
+        %w[green blue][2]
+      end
+    end
+  RUBY
+  File.write(fixed, probe)
+  observed = Module.new.module_eval(probe + "\nProbe")
+  raise unless [nil, false, 1, 2].map { |n| observed.wrap(n) } == [:skip, :skip, '1', '0']
+  raise unless observed.new.pick.nil?
+  begin
+    observed.wrap(0)
+    raise 'expected zero divisor'
+  rescue ZeroDivisionError
+  end
+  measured = run.call(fixed, '--json')
+  raise measured.inspect unless measured['skipped'].empty? && measured['issues'].empty? && measured['methods'] == 3
+  by_kind = measured.fetch('findings').to_h { |row| [row['kind'], row] }
+  raise measured.inspect unless by_kind.fetch('unreachable-guard').values_at('line', 'verdict') == [7, 'PROVED'] &&
+                                by_kind.fetch('out-of-range-index').fetch('inputs') == [2, 2]
+  File.write(fixed, probe.sub('n, 1', '0, 1'))
+  zero = run.call(fixed, '--json').fetch('findings').select { |row| row['kind'] == 'zero-divisor' }
+  raise zero.inspect unless zero.one? && zero.first.values_at('line', 'inputs') == [11, [1, 0]]
+  File.write(fixed, probe.sub('n, 1', '1, 1').sub('[2]', '[1]'))
+  raise unless run.call(fixed, '--json').fetch('findings').map { |row| row['kind'] } == ['unreachable-guard']
   run.call(file, '--replay', status: 2)
   run.call(File.join(root, 'absent.rb'), '--json', status: 2)
   File.write(fixed, "def missing(\n")

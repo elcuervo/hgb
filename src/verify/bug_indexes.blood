@@ -94,7 +94,7 @@ priv fn bug_schema(source: str, mut data: BugInput) {
     let p = bp_syntax(source) catch {
         CompileError { .. } => { data.skipped.push("db/schema.rb: parse error; unique indexes not modeled"); return },
     }
-    let end = p.tokens.len() - 1
+    let end = p.end
     let i = bp_start(p, 0, end)
     while i < end {
         let stop = bp_line_end(p, i, end)

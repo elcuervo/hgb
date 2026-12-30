@@ -2,8 +2,14 @@ namespace hgb
 
 // The verifier needs boundaries even for Ruby that the compiler cannot run.
 // Keep source offsets (including the sigil or suffix) rather than decoding values.
-@derive(Copy)
+// Keep embedded statements out of the enclosing delimiter stack, but retain
+// the tokens already visited while locating the end of each literal.
+priv struct BugParts {
+    start: u64, tokens: Vec<Token> = []
+}
+
 priv struct BugLexCursor {
+    groups: Vec<BugParts> = []
     pos: u64 = 0
     line: u64 = 1
     base: u64 = 0
@@ -37,7 +43,7 @@ priv fn bug_lex_newline(mut cursor: BugLexCursor) {
 // A heredoc is a single argument at its introducer. The rest of that line
 // may contain calls, closing delimiters, or more heredocs. Jump over their
 // bodies only when consuming the physical newline after the arguments.
-priv fn bug_lex_heredoc(s: str, mut cursor: BugLexCursor) -> bool {
+priv fn bug_lex_heredoc(s: str, mut cursor: BugLexCursor, depth: u64) -> bool fails { CompileError } {
     let p = cursor.pos + 1
     let indent = bug_lex_byte(s, p) is '-' | '~'
     if indent { p += 1 }
@@ -60,14 +66,23 @@ priv fn bug_lex_heredoc(s: str, mut cursor: BugLexCursor) -> bool {
         if body == s.len() { return false }
         body += 1
     }
+    let first = body
     let lines = 0u64
     while body < s.len() {
+        let base = body
         let end = std.bytes.find_byte(s, body, s.len(), 10)
         let last = end
         if last > body && s.byte(last - 1) == '\r' { last -= 1 }
         if indent { while body < last && (s.byte(body) is ' ' | '\t') { body += 1 } }
         if end < s.len() { lines += 1 }
         if s[body..last] == delimiter {
+            // The body is out of line. A separate cursor keeps its physical
+            // positions without moving the call suffix or the next heredoc.
+            if quote != '\'' && std.bytes.find_byte(s, first, base, '#') < base {
+                let inner = BugLexCursor { pos: first, line: cursor.line + 1 + cursor.body_lines, base: first }
+                let _ = bug_lex_literal(s[0..base], mut inner, cursor.pos - 1, 0, true, false, depth)?
+                for group in move inner.groups { cursor.groups.push(move group) }
+            }
             cursor.pos = p
             cursor.body_end = if end < s.len() { end + 1 } else { end }
             cursor.body_lines += lines
@@ -99,7 +114,8 @@ priv fn bug_lex_literal_start(s: str, prev: Token, start: u64) -> bool {
         .Words | .Close | .RightBracket | .RightBrace | .Dot | .Scope | .Def | .End)
 }
 
-priv fn bug_lex_literal(s: str, mut cursor: BugLexCursor, open: u8, expand: bool, regex: bool, depth: u64) -> bool fails { CompileError } {
+priv fn bug_lex_literal(s: str, mut cursor: BugLexCursor, start: u64, open: u8, expand: bool, regex: bool, depth: u64) -> bool fails { CompileError } {
+    let parts = BugParts { start }
     let close = match open { '(' => ')', '[' => ']', '{' => '}', '<' => '>', _ => open }
     let nesting = 1u64
     let dynamic = false
@@ -119,29 +135,41 @@ priv fn bug_lex_literal(s: str, mut cursor: BugLexCursor, open: u8, expand: bool
         } else if c == open { nesting += 1 }
         else if expand && c == '#' {
             let next = bug_lex_byte(s, cursor.pos)
-            if next is '@' | '$' { dynamic = true }
-            if next != '{' { continue }
+            if !(next is '@' | '$' | '{') { continue }
             dynamic = true
             if depth >= 128 { fail diagnostic(bug_lex_mark(cursor), "string interpolation nesting too deep") }
+            let at = bug_lex_mark(cursor)
+            if next != '{' {
+                let variable = bug_lex_token(s, mut cursor, at, depth + 1)?
+                parts.tokens.push(variable)
+                continue
+            }
             cursor.pos += 1
-            // Lex, but don't emit, the embedded Ruby. Strings, comments and
-            // nested blocks in it must not terminate the enclosing literal.
+            at.kind = .LeftBrace
+            at.end = cursor.pos
+            parts.tokens.push(at)
             let braces = 1u64
             let prev = bug_lex_mark(cursor)
             while braces != 0 {
                 prev = bug_lex_token(s, mut cursor, prev, depth + 1)?
-                if prev.kind == .Eof { break }
+                if prev.kind == .Eof { fail diagnostic(at, "unterminated Ruby interpolation") }
+                parts.tokens.push(prev)
                 if prev.kind == .LeftBrace { braces += 1 }
                 if prev.kind == .RightBrace { braces -= 1 }
             }
         }
     }
-    if nesting != 0 { fail diagnostic(bug_lex_mark(cursor), "unterminated Ruby literal") }
+    if open != 0 && nesting != 0 { fail diagnostic(bug_lex_mark(cursor), "unterminated Ruby literal") }
     if regex { while std.text.is_ascii_alpha(bug_lex_byte(s, cursor.pos)) { cursor.pos += 1 } }
+    if dynamic {
+        parts.tokens.push(bug_lex_mark(cursor))
+        cursor.groups.push(move parts)
+    }
     dynamic
 }
 
 priv fn bug_lex_percent(s: str, mut cursor: BugLexCursor, depth: u64) -> bool fails { CompileError } {
+    let tag_start = cursor.pos
     let tag = bug_lex_byte(s, cursor.pos)
     let p = cursor.pos
     if tag is 'q' | 'Q' | 'w' | 'W' | 'i' | 'I' | 'r' | 'x' | 's' { p += 1 }
@@ -149,7 +177,7 @@ priv fn bug_lex_percent(s: str, mut cursor: BugLexCursor, depth: u64) -> bool fa
     if open <= 32 || open >= 128 || std.text.is_ascii_alnum(open) { return false }
     cursor.pos = p + 1
     let expand = !(tag is 'q' | 'w' | 'i' | 's')
-    let _ = bug_lex_literal(s, mut cursor, open, expand, tag == 'r', depth)?
+    let _ = bug_lex_literal(s, mut cursor, tag_start - 1, open, expand, tag == 'r', depth)?
     true
 }
 
@@ -266,7 +294,7 @@ priv fn bug_lex_token(s: str, mut cursor: BugLexCursor, prev: Token, depth: u64)
                 while bug_lex_name_byte(bug_lex_byte(s, cursor.pos)) { cursor.pos += 1 }
             }
         } else if c is '\'' | '"' | '`' {
-            let dynamic = bug_lex_literal(s, mut cursor, c, c != '\'', false, depth)?
+            let dynamic = bug_lex_literal(s, mut cursor, t.start, c, c != '\'', false, depth)?
             t.kind = if c == '`' { .Words } else if dynamic { .StringPart } else { .String }
         } else if c == '?' && next > 32 && bug_lex_literal_start(s, prev, t.start) &&
                   (!bug_lex_name_byte(next) || !bug_lex_name_byte(bug_lex_byte(s, cursor.pos + 1))) {
@@ -276,12 +304,15 @@ priv fn bug_lex_token(s: str, mut cursor: BugLexCursor, prev: Token, depth: u64)
             while (bug_lex_byte(s, cursor.pos) & 192) == 128 { cursor.pos += 1 }
             t.kind = .Words
         } else if c == '/' && bug_lex_literal_start(s, prev, t.start) {
-            let _ = bug_lex_literal(s, mut cursor, c, true, true, depth)?
+            let _ = bug_lex_literal(s, mut cursor, t.start, c, true, true, depth)?
             t.kind = .Words
         } else if c == '%' && bug_lex_literal_start(s, prev, t.start) && bug_lex_percent(s, mut cursor, depth)? {
             t.kind = .Words
-        } else if c == '<' && next == '<' && bug_lex_literal_start(s, prev, t.start) && bug_lex_heredoc(s, mut cursor) {
+        } else if c == '<' && next == '<' && bug_lex_literal_start(s, prev, t.start) && bug_lex_heredoc(s, mut cursor, depth)? {
             t.kind = .Words
+        } else if (c is '-' | '+') && next == '@' && (prev.kind is .Def | .Dot | .Colon) {
+            cursor.pos += 1
+            t.kind = if c == '-' { .Op(.Minus) } else { .Op(.Plus) }
         } else {
             t.kind = bug_lex_punctuation(s, mut cursor.pos, c, next)
         }
@@ -291,7 +322,7 @@ priv fn bug_lex_token(s: str, mut cursor: BugLexCursor, prev: Token, depth: u64)
     bug_lex_mark(cursor)
 }
 
-priv fn bug_lex(source: str) -> Vec<Token> fails { CompileError } {
+priv fn bug_lex(source: str) -> (Vec<Token>, Vec<BugParts>) fails { CompileError } {
     let cursor = BugLexCursor {}
     let tokens: Vec<Token> = []
     let prev = bug_lex_mark(cursor)
@@ -300,5 +331,5 @@ priv fn bug_lex(source: str) -> Vec<Token> fails { CompileError } {
         tokens.push(prev)
         if prev.kind == .Eof { break }
     }
-    tokens
+    (move tokens, move cursor.groups)
 }

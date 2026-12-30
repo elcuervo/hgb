@@ -1,0 +1,50 @@
+namespace hgb
+
+test "grouped helpers expose method proofs without registering routes inside methods" {
+    let data = BugInput { base: "api.rb", files: 1, single: true }
+    bug_project_source("class API\n resource :items do\n  helpers do\n   def label(n)\n    return if n <= 50\n    'large' if n > 50\n   end\n   def fetch\n    get :internal do\n     load\n    end\n   end\n  end\n  get :public do\n   render\n  end\n end\nend", "api.rb", mut data)
+    assert data.handlers.len() == 1 && data.handlers[0].line == 14 && data.handlers[0].scope == "API"
+    let r = bug_analyze(move data)
+    assert r.issues.is_empty() && r.skipped.is_empty() && r.methods == 2 && r.findings.len() == 1
+    let f = r.findings[0]
+    assert f.kind == "unreachable-guard" && f.line == 6 && f.method == "label"
+    assert f.scope.starts_with("API::<helpers@api.rb:3:")
+}
+
+test "a declaration block resolves its own siblings but not outer or other block methods" {
+    let r = bp_analyze_example("module Billing\n class_methods do\n  def lookup\n   rows = Catalog.search\n  ensure\n   return rows&.first\n  end\n  def make = Catalog.create!\n  def store = lookup || make\n end\n def store = lookup || make\n class_methods do\n  def other = lookup || make\n end\nend")
+    assert r.issues.is_empty() && r.skipped.is_empty() && r.methods == 5 && r.findings.len() == 1
+    let f = r.findings[0]
+    assert f.kind == "masked-fallback" && f.method == "store" && f.scope.starts_with("Billing::<class_methods@")
+}
+
+test "same-line helper blocks and reopened modules in other files cannot share a receiver" {
+    let data = BugInput { base: ".", files: 2, single: false }
+    bug_project_source("module M; helpers { def a = 1 }; helpers { def b = 2 }; end", "a.rb", mut data)
+    bug_project_source("module M; helpers { def c = 3 }; end", "b.rb", mut data)
+    assert data.issues.is_empty() && data.skipped.is_empty() && data.methods.len() == 3
+    assert data.methods[0].scope != data.methods[1].scope && data.methods[0].scope != data.methods[2].scope
+}
+
+test "top-level and nested class factories isolate instance and singleton bodies" {
+    let r = bp_analyze_example("Point = Data.define(:x) do\n def ratio = 1 / 0\nend\nmodule M\n Row = ::Struct.new(:name, keyword_init: true) do\n  def clean(text) = text.split('/').last.strip\n end\n Error = Class.new(StandardError) do\n  def self.parse(text) = text.split(':').last.strip\n end\n def outside = nil\nend")
+    assert r.issues.is_empty() && r.skipped.is_empty() && r.methods == 4 && r.findings.len() == 3
+    assert r.findings[0].scope.starts_with("<Point@") && r.findings[0].kind == "zero-divisor"
+    assert r.findings[1].scope.starts_with("M::<Row@") && r.findings[1].line == 6
+    assert r.findings[2].scope.starts_with("M::<Error@") && r.findings[2].method == "self.parse"
+}
+
+test "association extensions and refinements expose only unconditional local declarations" {
+    let r = bp_analyze_example("module M\n has_many :orders, through: :account do\n  def clean(text) = text.split('/').last.strip\n  def optional; nil; end if enabled\n end\n refine String do\n  def label(text) = text.split(':').last.strip\n end\nend")
+    assert r.issues.is_empty() && r.methods == 2 && r.findings.len() == 2
+    assert r.findings[0].scope.starts_with("M::<has_many@") && r.findings[1].scope.starts_with("M::<refine@")
+    assert r.skipped.len() == 1 && r.skipped[0].contains("case.rb:4 nested method in dynamic scope")
+}
+
+test "a bound singleton is isolated while unknown receivers and conditional definitions stay partial" {
+    let r = bp_analyze_example("class Registry\n T = Object.new.tap do |t|\n  class << t\n   def clean(text) = text.split('/').last.strip\n  end\n end\n class << target\n  def unknown = nil\n end\n object.helpers do\n  def external = nil\n end\n included do\n  def local = nil\n  if enabled\n   def maybe = nil\n  end\n end\nend")
+    assert r.issues.is_empty() && r.methods == 2 && r.findings.len() == 1 && r.skipped.len() == 3
+    assert r.findings[0].scope.starts_with("Registry::<class << t@") && r.findings[0].line == 4
+    assert r.skipped[0].contains("dynamic singleton scope") && r.skipped[1].contains("nested method in dynamic scope")
+    assert r.skipped[2].contains("nested method in dynamic scope")
+}

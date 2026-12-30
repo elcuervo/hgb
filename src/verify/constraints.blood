@@ -81,6 +81,14 @@ priv fn constraint_condition(m: BugMethod, id: u64, mut s: ConstraintState, mut 
             }
             return s.clone()
         }
+        // Only singleton patterns and known Integer operands can use
+        // equality here. Classes, regexps and other === sends dispatch.
+        if node.name == "===" && node.args.len() == 2 && (m.nodes[left].kind is "nil" | "false" | "true" | "int") {
+            let pattern = constraint_eval(m, left, mut s, mut out)
+            let value = constraint_eval(m, right, mut s, mut out)
+            if pattern.mask == 8 && value.mask != 8 { return s.clone() }
+            return constraint_split(mut s, pattern, value, 2, id)
+        }
         let mask = constraint_operator(node.name)
         let unary = node.name.ends_with("?")
         if mask != 0 && ((unary && node.args.len() == 1) || (!unary && node.args.len() == 2)) {

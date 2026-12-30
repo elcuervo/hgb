@@ -1,0 +1,48 @@
+namespace hgb
+
+// Interpolation runs in the surrounding local scope, including assignments.
+// Its implicit conversion can invoke user code, unlike a static string part.
+priv fn bp_literal(p: BugSyntax, mut b: BugProjection, at: u64, symbol: bool, depth: u64) -> u64 {
+    let t = p.tokens[at]
+    let text = p.words[at]
+    let first = p.embedded.lookup(t.start)
+    let regex = text.starts_with("/") || text.starts_with("%r")
+    let heredoc = text.starts_with("<<")
+    let command = text.starts_with("`") || text.starts_with("%x") || (heredoc && text.ends_with("`"))
+    if text.starts_with("%w") || text.starts_with("%i") || text.starts_with("%W") || text.starts_with("%I") {
+        if first.is_some() || text.contains("\\") { return bp_unknown(p, mut b, at) }
+        let symbols = text.byte(1) is 'i' | 'I'
+        let items: Vec<u64> = []
+        for word in std.text.split_whitespace(text[3..text.len() - 1]) {
+            let name = if symbols { word } else { "#${t.start}:${items.len()}" }
+            items.push(bug_node(mut b.builder, t, if symbols { "sym" } else { "str" }, name, []))
+        }
+        return bug_node(mut b.builder, t, "array", "", move items)
+    }
+    if t.kind == .Words && !heredoc && !regex && !command && !text.starts_with("%") && !text.starts_with("?") {
+        return bp_unknown(p, mut b, at)
+    }
+    // /o can skip every interpolation on a subsequent evaluation.
+    if regex && first.is_some() {
+        let end = text.len()
+        while end > 0 && std.text.is_ascii_alpha(text.byte(end - 1)) {
+            if text.byte(end - 1) == 'o' { return bp_unknown(p, mut b, at) }
+            end -= 1
+        }
+    }
+    let args: Vec<u64> = []
+    if first is .Some(start) {
+        let i = start
+        while p.tokens[i].kind != .Eof {
+            let value = if p.words[i] == "{" { bp_seq(p, mut b, i + 1, p.close[i], depth + 1) }
+                else { bp_atom(p, mut b, i, i + 1, depth + 1) }
+            if value == 0 { value = bug_node(mut b.builder, p.tokens[i], "nil", "", []) }
+            args.push(bug_node(mut b.builder, p.tokens[i], "call", "to_s", [value]))
+            i = bp_next(p, i)
+        }
+    }
+    let kind = if regex { "regexp" } else if symbol || text.starts_with("%s") { if first.is_some() { "dsym" } else { "sym" } }
+        else if first.is_some() { "dstr" } else { "str" }
+    let value = bug_node(mut b.builder, t, kind, "#literal:${t.start}", move args)
+    if command { bug_node(mut b.builder, t, "call", "<xstring>", [0, value]) } else { value }
+}

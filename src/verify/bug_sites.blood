@@ -31,6 +31,9 @@ priv fn site_selectors(m: BugMethod, call: u64) -> Vec<TupleField> {
     let names = std.text.split(m.nodes[block].name, ",")
     for i in 0..names.len() {
         if names[i].is_empty() { return [] }
+        // Nested destructuring, rest targets and block locals are not
+        // individual top-level tuple slots.
+        for j in 0..names[i].len() { if !bug_lex_name_byte(names[i].byte(j)) { return [] } }
         for j in 0..i { if names[i] == names[j] { return [] } }
     }
     let body = col_expr(m, bug_arg(m, block, 0))
