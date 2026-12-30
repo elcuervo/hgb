@@ -644,14 +644,17 @@ priv fn ruby_integer(vm: RubyVm, args: Vec<Value>, at: Token) -> Value fails { C
         count -= 1
     }
     if count != 2 || args[1] != .Int(10) { fail diagnostic(at, "expected Integer(value, 10)") }
-    if args[0] is .Text(i) {
-        let s = std.text.trim_view(vm.strings[i])
-        let first: u64 = if s.starts_with("+") || s.starts_with("-") { 1 } else { 0 }
-        if first < s.len() && (try digit_end(s, first, 10, at)) is .Ok(end) && end == s.len() {
-            return ruby_decimal(s, at)?
-        }
+    let value = if args[0] is .Text(i) { ruby_integer_text(vm.strings[i], at)? } else { .Nil }
+    if strict && value == .Nil { fail diagnostic(at, "invalid value for Integer") }
+    value
+}
+
+priv fn ruby_integer_text(text: str, at: Token) -> Value fails { CompileError } {
+    let s = std.text.trim_view(text)
+    let first: u64 = if s.starts_with("+") || s.starts_with("-") { 1 } else { 0 }
+    if first < s.len() && (try digit_end(s, first, 10, at)) is .Ok(end) && end == s.len() {
+        return ruby_decimal(s, at)?
     }
-    if strict { fail diagnostic(at, "invalid value for Integer") }
     .Nil
 }
 

@@ -1,0 +1,102 @@
+namespace hgb
+
+// Compile a straight-line String -> Integer adapter. The runtime lexer keeps
+// physical call sites intact; only checked numbers and quoted names enter code.
+priv fn profile_tokens(mut p: RubyCursor, words: [str]) fails { CompileError } {
+    for word in words {
+        let t = ruby_peek(p)
+        if t.kind == .Eof || p.source[t.start..t.end] != word { fail diagnostic(t, "unsupported adapter") }
+        p.pos += 1
+    }
+}
+
+priv fn profile_name(mut p: RubyCursor) -> str fails { CompileError } {
+    let t = ruby_expect(mut p, .Name, "expected local name")?
+    let name = ruby_word(p, t)
+    if ruby_runtime_keyword(name) { fail diagnostic(t, "runtime keyword") }
+    move name
+}
+
+priv fn profile_bound(mut p: RubyCursor) -> i64 fails { CompileError } {
+    let t = ruby_expect(mut p, .Number, "expected range bound")?
+    parse_integer_literal(p.source[t.start..t.end]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail diagnostic(t, "invalid range bound"),
+    }
+}
+
+priv fn profile_site(body: ProfileBody, t: Token) -> str {
+    "Token { kind: .Name, line: ${body.start + t.line - 1}, column: ${t.column}, start: 0, end: 0 }"
+}
+
+priv fn profile_wrapper(body: ProfileBody, index: u64) -> (ProfileEmitter, u64) fails { CompileError } {
+    let source = profile_source(body)?
+    let tokens = lex_tokens(source, true)?
+    let p = RubyCursor { source: move source, tokens: move tokens }
+    let e = ProfileEmitter { start: body.start, argument: "String", code: "priv fn worker_$index(args: Vec<Value>, strings: Vec<str>, mut out: NativeResult) {\n" }
+    profile_tokens(mut p, ["def", body.name.clone(), "("])?
+    let params = Map.new<str, u64>()
+    loop {
+        let name = profile_name(mut p)?
+        let i = params.len()
+        if params.contains(name) { fail diagnostic(ruby_peek(p), "duplicate parameter") }
+        params.insert(move name, i)
+        e.code.push("let .Text(s$i) = args[$i] else { return }\n")
+        if !ruby_take(mut p, .Comma) { break }
+    }
+    profile_tokens(mut p, [")", "\n"])?
+    // Run every conversion before testing for nil: a later one can overflow.
+    let locals = Map.new<str, u64>()
+    for i in 0..params.len() {
+        while ruby_take(mut p, .Newline) {}
+        let local = profile_name(mut p)?
+        if params.contains(local) || locals.contains(local) { fail diagnostic(ruby_peek(p), "shadowed local") }
+        locals.insert(move local, i)
+        let _ = ruby_expect(mut p, .Assign, "expected assignment")?
+        let at = ruby_peek(p)
+        profile_tokens(mut p, ["Integer", "("])?
+        let name = profile_name(mut p)?
+        let .Some(slot) = params.lookup(name) else { fail diagnostic(at, "expected parameter") }
+        profile_tokens(mut p, [",", "10", ",", "exception"])?
+        if p.tokens[p.pos - 1].end != ruby_peek(p).start { fail diagnostic(at, "expected keyword label") }
+        profile_tokens(mut p, [":", "false", ")", "\n"])?
+        e.code.push("let v$i = ruby_integer_text(strings[s$slot], ${profile_site(body, at)}) catch { CompileError { line, column, message } => { out = .Trap { error: CompileError { line, column, message: move message }, loops: [] }; return } }\n")
+    }
+    while ruby_take(mut p, .Newline) {}
+    profile_tokens(mut p, ["return", "unless"])?
+    let guarded = Set.new<u64>()
+    loop {
+        let name = profile_name(mut p)?
+        let .Some(id) = locals.lookup(name) else { fail diagnostic(ruby_peek(p), "unknown local") }
+        if !guarded.insert(id) { fail diagnostic(ruby_peek(p), "duplicate guard") }
+        profile_tokens(mut p, ["&", "."])?
+        if ruby_message(mut p)? != "between?" { fail diagnostic(ruby_peek(p), "expected range guard") }
+        let _ = ruby_expect(mut p, .Open, "expected bounds")?
+        let lo = profile_bound(mut p)?
+        let _ = ruby_expect(mut p, .Comma, "expected bounds")?
+        let hi = profile_bound(mut p)?
+        let _ = ruby_expect(mut p, .Close, "expected end of bounds")?
+        e.code.push("let .Int(n$id) = v$id else { out = .Nil; return }\nif n$id < $lo || n$id > $hi { out = .Nil; return }\n")
+        if !ruby_take(mut p, .And) { break }
+    }
+    if guarded.len() != locals.len() || !ruby_take(mut p, .Newline) { fail diagnostic(ruby_peek(p), "incomplete guard") }
+    while ruby_take(mut p, .Newline) {}
+    let call = ruby_peek(p)
+    let name = profile_name(mut p)?
+    if name is "require" | "require_relative" | "warn" { fail diagnostic(call, "special form") }
+    let _ = ruby_expect(mut p, .Open, "expected call")?
+    let args = ""
+    loop {
+        let arg = profile_name(mut p)?
+        let .Some(id) = locals.lookup(arg) else { fail diagnostic(call, "expected checked argument") }
+        args.push(".Int(n$id),")
+        if !ruby_take(mut p, .Comma) { break }
+    }
+    profile_tokens(mut p, [")", "."])?
+    let format = ruby_peek(p)
+    profile_tokens(mut p, ["to_s", "\n"])?
+    while ruby_take(mut p, .Newline) {}
+    profile_tokens(mut p, ["end"])?
+    if ruby_peek(p).kind != .Eof { fail diagnostic(ruby_peek(p), "unexpected statement") }
+    e.code.push("out = .StringCall { name: ${profile_quote(name)}, args: [$args], at: ${profile_site(body, call)}, format: ${profile_site(body, format)} }\n}\n\n")
+    (move e, params.len())
+}

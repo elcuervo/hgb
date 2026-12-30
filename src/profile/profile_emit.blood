@@ -3,7 +3,7 @@ namespace hgb
 // Compile only the intersection of the runtime and AOT grammars. In
 // particular, a bare name must mean a local in *both* frontends; the runtime
 // recognizes some statements and pseudo-variables before consulting locals.
-priv fn profile_program(body: ProfileBody) -> Program fails { CompileError } {
+priv fn profile_source(body: ProfileBody) -> str fails { CompileError } {
     let at = Token { kind: .Def, start: 0, end: 0, line: body.start, column: 1 }
     if body.lines.len() < 3 || body.start == 0 || body.start > std.u64.MAX - body.lines.len() {
         fail diagnostic(at, "invalid definition span")
@@ -12,6 +12,11 @@ priv fn profile_program(body: ProfileBody) -> Program fails { CompileError } {
     let header = std.text.trim(body.lines[0])
     let source = if header.starts_with("def self.") { "def ${header[9..]}" } else { move header }
     for i in 1..body.lines.len() { source.push("\n"); source.push(body.lines[i]) }
+    move source
+}
+
+priv fn profile_program(body: ProfileBody) -> Program fails { CompileError } {
+    let source = profile_source(body)?
     let tokens = lex(source)?
     for i in 0..tokens.len() {
         let token = tokens[i]
@@ -40,6 +45,7 @@ priv fn profile_program(body: ProfileBody) -> Program fails { CompileError } {
             _ => fail diagnostic(token, "not an integer region"),
         }
     }
+    let at = tokens[0]
     let program = parse_tokens(move source, move tokens)?
     if program.functions.len() != 1 || program.functions[0].name != body.name || !program.main.is_empty() {
         fail diagnostic(at, "expected one method")
@@ -55,6 +61,7 @@ priv fn profile_program(body: ProfileBody) -> Program fails { CompileError } {
 
 priv struct ProfileEmitter {
     start: u64
+    argument: str = "Integer"
     loops: Vec<u64> = []
     depth: u64 = 0
     code: str = ""
@@ -62,7 +69,7 @@ priv struct ProfileEmitter {
 
 priv fn ProfileEmitter.trap(e: ProfileEmitter, at: Token, message: str) -> str {
     let line = e.start + at.line - 1
-    "return .Trap { error: CompileError { line: $line, column: ${at.column}, message: \"$message\" }, loops: ${std.json.encode(e.loops)} }"
+    "{ out = .Trap { error: CompileError { line: $line, column: ${at.column}, message: \"$message\" }, loops: ${std.json.encode(e.loops)} }; return }"
 }
 
 // Unlike a standalone executable, an embedded worker must preserve runtime
@@ -96,11 +103,11 @@ priv fn ProfileEmitter.expr(mut e: ProfileEmitter, p: Program, id: u64) fails { 
 
 priv fn profile_worker(body: ProfileBody, p: Program, index: u64) -> ProfileEmitter fails { CompileError } {
     let f = p.functions[0]
-    let e = ProfileEmitter { start: body.start, code: "priv fn worker_$index(args: Vec<Value>) -> NativeResult {\n" }
+    let e = ProfileEmitter { start: body.start, code: "priv fn worker_$index(args: Vec<Value>, _strings: Vec<str>, mut out: NativeResult) {\n" }
     // This prologue is the only place a worker can miss a guard. After the
     // first instruction of the body it can only return a value or a trap.
     for i in 0..f.params.len() {
-        e.code.push("let .Int(v${f.params[i]}) = args[$i] else { return .ShapeMiss }\n")
+        e.code.push("let .Int(v${f.params[i]}) = args[$i] else { return }\n")
     }
     for stmt in f.statements {
         match stmt {
@@ -128,7 +135,7 @@ priv fn profile_worker(body: ProfileBody, p: Program, index: u64) -> ProfileEmit
         }
     }
     e.expr(p, f.body)?
-    e.code.push(".Number(t${f.body})\n}\n\n")
+    e.code.push("out = .Number(t${f.body})\n}\n\n")
     move e
 }
 
@@ -147,6 +154,11 @@ priv fn profile_target(mut out: str, body: ProfileBody, call: ProfileCall, index
     out.push("class_name: ${profile_quote(call.class_name)}, depth: $depth, arity: $arity, worker: worker_$index })\n")
 }
 
+priv fn profile_compile(body: ProfileBody, index: u64) -> (ProfileEmitter, u64) fails { CompileError } {
+    let program = profile_program(body) catch { CompileError { .. } => return profile_wrapper(body, index)? }
+    (profile_worker(body, program, index)?, program.functions[0].params.len())
+}
+
 priv fn profile_emit(data: RubyProfile) -> str needs { std.sys.Stdio } {
     let code = "namespace hgb\n\n"
     let targets = ""
@@ -154,35 +166,35 @@ priv fn profile_emit(data: RubyProfile) -> str needs { std.sys.Stdio } {
     let hot: Vec<Vec<u64>> = Vec.filled(data.definitions.len(), [])
     for i in 0..data.observations.len() {
         let call = data.observations[i]
-        if call.definition < hot.len() && (call.calls >= 2 || (call.calls == 1 && call.backedges > 0)) {
+        if call.definition >= hot.len() || call.calls == 0 { continue }
+        // Per-request instances can each visit a hot top-level method just once.
+        if call.calls >= 2 || call.backedges > 0 || (call.instance && data.definitions[call.definition].owner == 0) {
             hot[call.definition].push(i)
         }
     }
     for i in 0..data.definitions.len() {
         if hot[i].is_empty() { continue }
         let body = data.definitions[i]
-        let program = profile_program(body) catch { CompileError { .. } => continue }
-        let arity = program.functions[0].params.len()
+        let first = data.observations[hot[i][0]]
+        if hot[i].len() == 1 && first.calls == 1 && first.backedges == 0 { continue }
+        let (worker, arity) = profile_compile(body, i) catch { CompileError { .. } => continue }
         let shape = ""
         for j in 0..arity {
             if j > 0 { shape.push(",") }
-            shape.push("Integer")
+            shape.push(worker.argument)
         }
         let compiled = false
-        let depth: u64 = 0
         let classes = Set.new<str>()
         for j in hot[i] {
             let call = data.observations[j]
             if call.shape != shape { continue }
             if body.owner == 0 && call.instance && !classes.insert("${call.klass}:${call.message}") { continue }
             if !compiled {
-                let worker = profile_worker(body, program, i) catch { CompileError { .. } => break }
                 code.push(worker.code)
                 count += 1
                 compiled = true
-                depth = worker.depth
             }
-            profile_target(mut targets, body, call, i, arity, depth)
+            profile_target(mut targets, body, call, i, arity, worker.depth)
         }
     }
     std.sys.Stdio.eprintln("hgb profile: $count native region(s), ${data.backedges} observed back-edges")

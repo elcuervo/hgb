@@ -87,9 +87,13 @@ priv fn profile_observe(mut vm: RubyVm, method: u64, message: str, receiver: Val
     index
 }
 
-// A guard miss is distinct from a native error. A native worker has no VM
-// reference or host capabilities and cannot ask for an interpreted retry.
-priv enum NativeResult { ShapeMiss, Number(i64), Trap { error: CompileError, loops: Vec<u64> } }
+// Workers borrow the string pool, never the VM. Only a prologue shape
+// miss can retry. A pending Ruby send resumes at the call, not at entry.
+priv enum NativeResult {
+    ShapeMiss, Number(i64), Nil,
+    StringCall { name: str, args: Vec<Value>, at: Token, format: Token },
+    Trap { error: CompileError, loops: Vec<u64> },
+}
 priv struct NativeTarget {
     version: u64
     owner: u64
@@ -103,7 +107,7 @@ priv struct NativeTarget {
     class_name: str
     depth: u64
     arity: u64
-    worker: fn(Vec<Value>) -> NativeResult
+    worker: fn(Vec<Value>, Vec<str>, mut NativeResult) -> ()
     calls: u64 = 0
 }
 
@@ -127,23 +131,35 @@ priv fn profile_bind(mut vm: RubyVm, method: u64) {
     vm.bodies[method].targets = move matches
 }
 
-priv fn profile_enter(mut vm: RubyVm, method: u64, message: str, receiver: Value, args: Vec<Value>) -> Option<Value> needs { std.sys.Stdio } fails { CompileError } {
-    for i in vm.bodies[method].targets {
+priv fn profile_enter(mut vm: RubyVm, method: u64, message: str, receiver: Value, args: Vec<Value>) -> Option<Value> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    for j in 0..vm.bodies[method].targets.len() {
+        let i = vm.bodies[method].targets[j]
         let target = vm.targets[i]
         if target.message != message || target.arity != args.len() || vm.stack.len() + target.depth >= 128 { continue }
-        // A top-level integer worker cannot read self or send messages.
-        // A fresh request instance may use it after normal Ruby lookup.
+        // Top-level workers have no captured receiver. Sends use the live one.
         if target.receiver != receiver && !(target.owner == 0 && target.receiver is .Object(_) && receiver is .Object(_)) { continue }
         let klass = match receiver { .Object(id) => vm.objects[id].klass, .Space(id) => id, _ => continue }
         if klass != target.klass || vm.spaces[klass].name != target.class_name { continue }
         let run = target.worker
-        let result = run(args)
+        let result: NativeResult = .ShapeMiss
+        run(args, vm.strings, mut result)
         if vm.features.trace && !(result is .ShapeMiss) { std.sys.Stdio.eprintln("native $message version=$method") }
         match move result {
             .ShapeMiss => return .None,
-            .Number(n) => {
+            .Nil => { vm.targets[i].calls += 1; return .Some(.Nil) },
+            .Number(n) => { vm.targets[i].calls += 1; return .Some(.Int(n)) },
+            .StringCall { name, args: values, at, format } => {
+                let caller = RubyFrame { file: vm.file, line: vm.line }
+                vm.stack.push(caller)
+                vm.file = vm.bodies[method].file
+                vm.line = at.line
+                let value = ruby_implicit_send(mut vm, receiver, name, values, at)?
+                let text = ruby_send(mut vm, value, "to_s", [], format, .None)?
+                let _ = vm.stack.try_pop()
+                vm.file = caller.file
+                vm.line = caller.line
                 vm.targets[i].calls += 1
-                return .Some(.Int(n))
+                return .Some(text)
             },
             .Trap { error, loops } => {
                 // Reconstruct only the failed call's diagnostic frames. While

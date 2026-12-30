@@ -10,8 +10,8 @@ WARMUPS = Integer(ENV.fetch('HGB_PROJECT_WARMUPS', '3'))
 RUNS = Integer(ENV.fetch('HGB_PROJECT_RUNS', SAMPLES.to_s))
 abort 'expected nonnegative warmups and positive runs' unless WARMUPS >= 0 && RUNS.positive?
 
-def execute(dir, command, timed: false, worker: nil)
-  env = { 'HGB_REQUEST_NS' => timed ? '1' : nil, 'HGB_NATIVE_STATS' => worker ? '1' : nil }
+def execute(dir, command, timed: false, workers: nil)
+  env = { 'HGB_REQUEST_NS' => timed ? '1' : nil, 'HGB_NATIVE_STATS' => workers ? '1' : nil }
   exe, *args = command
   start = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
   out, err, status = Open3.capture3(env, [exe, exe], *args, chdir: dir, binmode: true)
@@ -20,14 +20,14 @@ def execute(dir, command, timed: false, worker: nil)
   return [result, nil] unless status.success?
 
   sample = { launch_ns: elapsed }
-  if worker
-    calls = 0
+  if workers
+    counts = Hash.new(0)
     err.gsub!(/^HGB_NATIVE_CALLS=(\d+) (\d+)\n/) do
-      calls += Regexp.last_match(2).to_i if Regexp.last_match(1).to_i == worker[:version]
+      counts[Regexp.last_match(1).to_i] += Regexp.last_match(2).to_i
       ''
     end
-    sample[:native_calls] = calls
-    return [result, nil] unless calls.positive? && calls == worker[:calls]
+    sample[:native_calls] = workers.transform_values { |worker| counts[worker[:version]] }
+    return [result, nil] unless sample[:native_calls] == workers.transform_values { |worker| worker[:calls] }
   end
   if timed
     record = err.match(/^HGB_REQUEST_NS=([1-9]\d{0,18}) (100)\n/)
@@ -46,7 +46,7 @@ def median(values)
 end
 
 # Profile the unmodified entry. Require native coverage of every observed call
-# to the application calculation, not just successful compilation of a binary.
+# to both application methods, not just successful compilation of a binary.
 def build_profile(dir, blood, output, name)
   path = File.join(output, "#{name}.json")
   exe = File.join(output, "#{name}-profiled")
@@ -55,12 +55,16 @@ def build_profile(dir, blood, output, name)
   return report unless training[:exit] == 0
 
   data = JSON.parse(File.read(path))
-  source = File.join(output, 'projects', 'deposit.rb')
-  index = data.fetch('definitions').index { |d| d['file'] == source && d['name'] == 'maturity' }
-  return report unless index
+  report[:workers] = { quote: 'quote.rb', maturity: 'deposit.rb' }.to_h do |method, file|
+    source = File.join(output, 'projects', file)
+    index = data.fetch('definitions').index { |d| d['file'] == source && d['name'] == method.to_s }
+    return report unless index
 
-  calls = data.fetch('observations').sum { |row| row['definition'] == index ? row['calls'] : 0 }
-  report[:worker] = { version: data['definitions'][index]['version'], file: source, method: 'maturity', calls: }
+    calls = data.fetch('observations').sum { |row| row['definition'] == index ? row['calls'] : 0 }
+    return report unless calls.positive?
+
+    [method, { version: data['definitions'][index]['version'], file: source, calls: }]
+  end
   report[:build], = execute(dir, [*blood, '--profile-in', path, '-o', exe])
   report[:command] = [exe] if report[:build][:exit] == 0
   report
@@ -72,8 +76,8 @@ def compare(dir, commands, web: false, profile: nil)
 
   modes = {}
   commands.except(:cruby).each do |name, command|
-    worker = name == :profiled ? profile[:worker] : nil
-    actual, sample = execute(dir, command, worker:)
+    workers = name == :profiled ? profile[:workers] : nil
+    actual, sample = execute(dir, command, workers:)
     modes[name] = if actual != expected
                     { status: actual[:exit] == 0 ? 'mismatch' : 'runtime_failed', actual: }
                   elsif !sample
@@ -90,8 +94,8 @@ def compare(dir, commands, web: false, profile: nil)
   samples = engines.to_h { |name| [name, []] }
   (WARMUPS + RUNS).times do |round|
     engines.rotate(round).each do |name|
-      worker = name == :profiled ? profile[:worker] : nil
-      actual, sample = execute(dir, commands.fetch(name), timed: web, worker:)
+      workers = name == :profiled ? profile[:workers] : nil
+      actual, sample = execute(dir, commands.fetch(name), timed: web, workers:)
       return result.merge(status: 'invalid_timing', name:, round:, actual:) if actual[:exit] == 0 && !sample
       return result.merge(status: 'unstable', name:, round:, actual:) unless actual == expected
       samples[name] << sample if round >= WARMUPS

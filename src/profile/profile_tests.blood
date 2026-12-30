@@ -13,6 +13,23 @@ test "integer workers accept counted loops but not arbitrary sends or block para
     assert (try profile_program(body)).is_err()
 }
 
+test "decimal adapters only forward locals proven to be integers" {
+    let body = ProfileBody {
+        version: 0, owner: 0, name: "label", file: "rates.rb", start: 4,
+        lines: ["def label(s)", "  x = Integer(s, 10, exception: false)", "  return unless x&.between?(1, 9)", "  rate(x).to_s", "end"],
+    }
+    let (_, arity) = profile_wrapper(body, 0)?
+    assert arity == 1
+    body.lines[3] = "  rate(s).to_s"
+    assert (try profile_wrapper(body, 0)).is_err()
+    body.lines[3] = "  rate(x).to_s"
+    body.lines[2] = "  return unless x.between?(1, 9)"
+    assert (try profile_wrapper(body, 0)).is_err()
+    body.lines[2] = "  return unless x&.between?(1, 9)"
+    body.lines[1] = "  x = Integer(s, 10, exception: true)"
+    assert (try profile_wrapper(body, 0)).is_err()
+}
+
 test "profile shapes name each runtime value kind" {
     let shape = profile_shape([.Nil, .Bool(true), .Int(1), .Text(0), .Path(0), .Version(0), .List(0), .Set(0), .Symbol(0), .Space(0), .Object(0), .Keyword(0), .Missing(0), .Lambda(0)])
     assert shape == "nil,bool,Integer,String,Pathname,Version,Array,Set,Symbol,Module,Object,Keyword,LoadError,Proc"

@@ -41,6 +41,15 @@ def scale(x, n, divisor)
   end
   x
 end
+def rendered(left, right)
+  x = Integer(left, 10, exception: false)
+  y = Integer(right, 10, exception: false)
+  return unless x&.between?(0, 1_000) && y&.between?(0, 10)
+  ratio(x, y).to_s
+end
+def ratio(top, bottom)
+  top / bottom
+end
 RUBY
 cat > "$entry" <<'RUBY'
 require_relative 'definitions'
@@ -57,6 +66,8 @@ puts m.observe(1)
 puts m.observe(2)
 puts m.cold(1)
 puts m.scaled(-19, 2, 3)
+puts rendered('40', '3')
+puts rendered('6', '2')
 RUBY
 
 PATH='' "$hgb" run "$entry" --runtime blood --profile-out "$profile" > "$work/training"
@@ -74,7 +85,7 @@ RUBY
 test ! -s "$work/build"
 PATH='' "$exe" --trace > "$work/out" 2> "$work/log"
 diff -u "$work/training" "$work/out"
-for method in sum saved add rem scale; do grep -q "^native $method " "$work/log"; done
+for method in sum saved add rem scale rendered ratio; do grep -q "^native $method " "$work/log"; done
 grep -q '^interpret cold ' "$work/log"
 test "$(grep -c '^interpret observe ' "$work/log")" = 4
 
@@ -137,6 +148,30 @@ HGB_NATIVE_STATS=1 PATH='' "$exe" > "$work/out" 2> "$work/log"
 diff -u "$work/ruby" "$work/out"
 grep -Eq '^HGB_NATIVE_CALLS=[0-9]+ 3$' "$work/log"
 
+# A nil or out-of-range argument skips the helper. A replacement must
+# receive the converted values once, even with a stale profile.
+cat > "$entry" <<'RUBY'
+require_relative 'definitions'
+puts rendered(' +1_000 ', '10') + '!'
+puts rendered('0', '2')
+puts rendered('1__2', '0').nil?
+puts rendered('1001', '0').nil?
+puts rendered('-1', '0').nil?
+puts rendered('3', '11').nil?
+puts rendered('1', 'bad').nil?
+puts rendered(nil, '2').nil?
+def ratio(top, bottom)
+  puts 'new helper'
+  top + bottom
+end
+puts rendered('4', '3')
+RUBY
+compare
+test "$(grep -c '^native rendered ' "$work/log")" = 8
+test "$(grep -c '^interpret rendered ' "$work/log")" = 1
+test "$(grep -c '^native ratio ' "$work/log")" = 2
+grep -q '^interpret ratio ' "$work/log"
+
 # Arguments belong to this invocation, not to training or code generation.
 cat > "$entry" <<'RUBY'
 puts ARGV.length
@@ -154,14 +189,17 @@ diff -u "$work/ruby" "$work/out"
 
 # A native arithmetic error is terminal, with the same output, source position
 # and frame stack as an interpreted error (including the loop's frame).
-for call in 'sum(2, 9223372036854775807)' 'rem(3, 0)' 'scaled(5, 2, 0)' 'scaled(-9223372036854775808, 1, -1)'; do
-  printf "require_relative 'definitions'\nputs 'before'\nputs Meter.new.%s\n" "$call" > "$entry"
+for call in 'Meter.new.sum(2, 9223372036854775807)' 'Meter.new.rem(3, 0)' \
+            'Meter.new.scaled(5, 2, 0)' 'Meter.new.scaled(-9223372036854775808, 1, -1)' \
+            "rendered('bad', '9223372036854775808')" "rendered('1', '0')"; do
+  printf "require_relative 'definitions'\nputs 'before'\nputs %s\n" "$call" > "$entry"
   if PATH='' "$hgb" run "$entry" --runtime blood > "$work/plain" 2> "$work/plain.err"; then exit 1; fi
   if PATH='' "$exe" > "$work/out" 2> "$work/log"; then exit 1; fi
   diff -u "$work/plain" "$work/out"
   diff -u "$work/plain.err" "$work/log"
   if PATH='' "$exe" --trace > /dev/null 2> "$work/log"; then exit 1; fi
   method=${call%%(*}
+  method=${method##*.}
   grep -q "^native ${method/scaled/scale} " "$work/log"
 done
 
