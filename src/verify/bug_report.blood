@@ -30,17 +30,21 @@ priv fn bug_batch(move writes: Vec<WriteSite>, move partitions: Vec<PartitionInp
     }
 }
 
+priv fn bug_body(m: BugMethod, indexes: Vec<BugIndex>, mut out: Vec<BugFinding>) {
+    if m.root == 0 { return }
+    bug_constraints(m, mut out)
+    bug_collections(m, mut out)
+    bug_resources(m, indexes, mut out)
+    bug_redundancy(m, mut out)
+}
+
 priv fn bug_analyze(move data: BugInput) -> BugReport {
     let report = BugReport { base: data.base.clone(), files: data.files, methods: data.methods.len() }
     if data.files == 0 { report.issues.push("no Ruby files") }
     bug_batch(move data.writes, move data.partitions, mut report)
-    for m in data.methods {
-        if m.root == 0 { continue }
-        bug_constraints(m, mut report.findings)
-        bug_collections(m, mut report.findings)
-        bug_resources(m, data.indexes, mut report.findings)
-        bug_redundancy(m, mut report.findings)
-    }
+    for m in data.methods { bug_body(m, data.indexes, mut report.findings) }
+    // A handler is an isolated lexical body, never a callable Ruby method.
+    for m in data.handlers { bug_body(m, data.indexes, mut report.findings) }
     bug_summaries(data.methods, mut report.findings)
     report.skipped = move data.skipped
     for issue in move data.issues { report.issues.push(move issue) }

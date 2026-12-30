@@ -1,0 +1,69 @@
+namespace hgb
+
+test "grouped route bodies are isolated, located, and not methods" {
+    let r = bp_analyze_example("module Store\n class API\n  resource :orders do\n   put 'read' do\n    rows = Invoice.where(user: user).open\n    rows = rows.late if overdue\n    if rows.update_all(read: true)\n     status 204\n    else\n     status 422\n    end\n   end\n   put :archive do\n    status 204 if rows.update_all(archived: true)\n   end\n  end\n  def old; Order.where(old: true).delete_all.positive?; end\n end\nend")
+    assert r.issues.is_empty() && r.skipped.is_empty() && r.methods == 1 && r.findings.len() == 1
+    let f = r.findings[0]
+    assert f.scope == "Store::API" && f.method == "<put block>" && f.line == 7 && f.kind == "row-count-guard"
+    assert f.inputs[0] == 0 && f.trace[2].contains("L10:")
+}
+
+test "only normal row-count returns exclude the falsy branch" {
+    let r = bp_analyze_example("def remove(input)\n  rows = Item.where(id: input)\n  fail unless rows.delete_all\nend\ndef mark(user, all)\n  rows = all ? user.items.active : user.items.active.where(valid: true)\n  if !rows.update_all(touched: true)\n    warn\n  end\nend\n")
+    assert r.findings.len() == 2 && r.findings[0].line == 3 && r.findings[1].line == 7
+    assert r.findings[1].detail.contains("truthy branch")
+    let safe = bp_analyze_example("def remove(service)\n  rows = Item.where(old: true)\n  fail unless rows.delete_all.positive?\n  fail unless rows&.delete_all\n  rows = service\n  fail unless rows.update_all(done: true)\nend")
+    assert safe.findings.is_empty()
+}
+
+test "no default after a normal conversion but safe conversions still admit nil" {
+    let r = bp_analyze_example("def page(input)\n  (input.to_i || 1).clamp(1, 9)\nend\ndef keywords(text)\n  text.split(',').map(&:strip) || []\nend\ndef size\n  Item.where(old: true).count || 0\nend\ndef fallback(text)\n  text&.to_i || 2\n  text&.split(',')&.map(&:strip) || []\n  text.split(',').map { break nil } || []\nend")
+    assert r.findings.len() == 3
+    for f in r.findings { assert f.kind == "unreachable-default" && f.method != "fallback" }
+    let div = bp_analyze_example("def evaluate(n)\n  return unless n.nil?\n  10 / n.to_i\nend")
+    assert div.findings.len() == 1 && div.findings[0].kind == "zero-divisor"
+}
+
+test "handler keeps backtrace receiver separate from a destructive filter's return" {
+    let r = bp_analyze_example("module API\n included do\n  rescue_from :all do |error|\n   lines = error.backtrace\n   lines.reject! { |line| line.empty? }.join(',') if short\n  end\n end\nend\ndef clean(a)\n  a.reject!.each\n  a.select!(&:valid?)&.join(',')\n  a.reject! { |x| x.nil? }\n  a.join(',')\n  b = a.uniq!\n  b.first if b\n  a.compact!.size\nend")
+    assert r.findings.len() == 2 && r.findings[0].kind == "unchanged-array" && r.findings[0].line == 16
+    assert r.findings[1].line == 5 && r.findings[1].method == "<rescue_from block>"
+}
+
+test "a destructive clear invalidates an earlier guard, but not a check after the mutation" {
+    let r = bp_analyze_example("def after(ids)\n return unless ids.present?\n alias_ids = ids\n alias_ids.clear\n ids.first.name\nend\ndef guarded(ids)\n ids.clear\n return if ids.empty?\n ids.last.name\nend\ndef refill(ids, item)\n ids.clear\n ids << item\n ids.first.name\nend")
+    assert r.findings.len() == 1 && r.findings[0].kind == "nil-lookup" && r.findings[0].line == 5
+}
+
+test "a multiline route with a literal options hash retains the block body" {
+    let r = bp_analyze_example("class Catalog\n  get 'summary',\n      { version: 2 } do\n    rows = Entry.where(old: true)\n    warn unless rows.delete_all\n  end\nend")
+    assert r.findings.len() == 1 && r.findings[0].kind == "row-count-guard" && r.findings[0].line == 5
+}
+
+test "a guard on a different list does not rule out an empty lookup key" {
+    let r = bp_analyze_example("module Feed\n get :summary do\n  topics = catalog.topics\n  next if topics.blank?\n  ids = lookup(topics.first).ids\n  record = Item.visible.find_by(id: ids.first)\n  { title: record.title }\n end\nend")
+    assert r.findings.len() == 1 && r.findings[0].kind == "nil-lookup"
+    let f = r.findings[0]
+    assert f.verdict == "COUNTEREXAMPLE" && f.inputs[0] == 0 && f.method == "<get block>"
+    assert f.trace[0].contains("L6: [].first") && f.trace[2].contains("L7: nil.title")
+    let safe = bp_analyze_example("def label(ids)\n record = Item.find_by(id: ids.last)\n record&.title\nend\ndef explicit(ids)\n record = Item.find_by(id: ids.first)\n return unless record\n record.title\nend")
+    assert safe.findings.is_empty()
+    let unknown = bp_analyze_example("def label(ids)\n return if ids.empty?\n Item.find_by(id: ids.last).title\nend")
+    assert unknown.findings.len() == 1 && unknown.findings[0].verdict == "REVIEW"
+}
+
+test "a missing endpoint and an unchanged lookup key are independent" {
+    let r = bp_analyze_example("def choose(results, key)\n  id = results.first&.identifier.to_i\n  Row.create_with(item_id: id).find_or_create_by(name: key)\nend\ndef guarded(results, key)\n  id = results.last&.identifier.to_i\n  return unless id.positive?\n  Row.create_with(item_id: id).find_or_create_by!(name: key)\nend")
+    let stale = 0u64
+    let miss = 0u64
+    for f in r.findings {
+        if f.kind == "create-only" { stale += 1 }
+        if f.kind == "missing-id" { miss += 1; assert f.line == 3 && f.inputs[0] == 0 && f.detail.contains("item_id") }
+    }
+    assert stale == 2 && miss == 1
+}
+
+test "absence guards, reassignments and unrelated numeric defaults do not fabricate zero IDs" {
+    let safe = bp_analyze_example("def skip(rows)\n  return if rows.empty?\n  Row.create!(item_id: rows.first&.id.to_i)\nend\ndef store(rows)\n  entry = rows.first\n  return unless entry\n  Row.create(item_id: entry&.id.to_i)\nend\ndef convert(rows)\n  id = rows.first&.id.to_i\n  Row.create_with(item_id: id).find_or_create_by(item_id: 1)\n  Row.create(amount: id)\n  Row.create(user_id: rows.first&.id&.to_i)\n  id = 5\n  Row.create(user_id: id)\nend")
+    for f in safe.findings { assert !(f.kind is "missing-id" | "create-only") }
+}

@@ -131,6 +131,7 @@ priv fn constraint_logical(m: BugMethod, id: u64, mut s: ConstraintState, mut ou
     let right = bug_arg(m, id, 1)
     let no = constraint_condition(m, left, mut s, mut out)
     let both = m.nodes[id].kind == "and"
+    if !both && s.live { contract_fallback(m, id, mut out) }
     let skipped = ConstraintValue { mask: if both { 3 } else { 28 } }
     let value = if both { constraint_eval(m, right, mut s, mut out) } else { constraint_eval(m, right, mut no, mut out) }
     let v = if s.live && no.live { constraint_union(skipped, value, id) }
@@ -164,6 +165,7 @@ priv fn constraint_call(m: BugMethod, id: u64, mut s: ConstraintState, mut out: 
         if (node.name == "size" || node.name == "length") && a.length is .Some(n) { return constraint_int(n) }
         if node.name == "-@" && a.mask == 8 { return constraint_math(constraint_int(0), a, "-") }
         if node.name == "to_i" && a.mask == 8 { return a }
+        if node.name == "to_i" && a.mask == 1 { return constraint_int(RUBY_NIL_TO_I) }
     }
     if node.args.len() == 2 && receiver != 0 {
         match node.name {

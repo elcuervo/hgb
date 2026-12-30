@@ -318,12 +318,23 @@ Dir.mktmpdir('hgb-resources') do |root|
       Other.find_or_create_by!(code: key, tenant: 1)
     end
   RUBY
-  output, err, status = Open3.capture3(ARGV.fetch(0), 'verify', "#{root}/app", '--bugs', '--json')
-  raise "#{output}\n#{err}" unless status.success?
-  keys = JSON.parse(output).fetch('findings').select { |f| f['file'] == 'keys.rb' }
-  unique, suspect = keys.partition { |f| f['verdict'] == 'PROVED' && f['kind'] == 'unique-index' }
-  raise keys.inspect unless unique.map { |f| f['method'] }.sort == %w[association indexed]
-  raise unique.inspect unless unique.all? { |f| f['trace'].join.include?('db/schema.rb:7') }
-  raise keys.inspect unless suspect.map { |f| f['method'] }.sort == %w[different_table nullable partial_key]
-  raise suspect.inspect unless suspect.all? { |f| f['kind'] == 'check-then-insert' }
+  scan = lambda do |path, *args|
+    env = args.empty? ? {} : { 'PATH' => '', 'HGB_RAILS_RUBY' => '/no/ruby' }
+    output, err, status = Open3.capture3(env, File.expand_path(ARGV.fetch(0)), 'verify', path, '--bugs', '--json', *args)
+    raise "#{output}\n#{err}" unless status.success?
+    JSON.parse(output)
+  end
+  [scan.call("#{root}/app"), scan.call(root, '--runtime', 'blood'), scan.call("#{root}/app/", '--runtime', 'blood')].each do |result|
+    keys = result.fetch('findings').select { |f| f['file'] == 'keys.rb' }
+    unique, suspect = keys.partition { |f| f['verdict'] == 'PROVED' && f['kind'] == 'unique-index' }
+    raise keys.inspect unless unique.map { |f| f['method'] }.sort == %w[association indexed]
+    raise unique.inspect unless unique.all? { |f| f['trace'].join.include?('db/schema.rb:7') }
+    raise keys.inspect unless suspect.map { |f| f['method'] }.sort == %w[different_table nullable partial_key]
+    raise suspect.inspect unless suspect.all? { |f| f['kind'] == 'check-then-insert' }
+  end
+  File.rename("#{root}/db/schema.rb", "#{root}/db/other.rb")
+  File.symlink('other.rb', "#{root}/db/schema.rb")
+  linked = scan.call(root, '--runtime', 'blood')
+  raise linked.inspect unless linked['skipped'].any? { |s| s.start_with?('db/schema.rb:') } &&
+                              linked['findings'].none? { |f| f['kind'] == 'unique-index' }
 end

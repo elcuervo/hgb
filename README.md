@@ -87,11 +87,12 @@ Add this to your `Rakefile`, set `path: app` in `.hgb.yml`, then run `bundle exe
 ### Find a failing input
 
 ```sh
+hgb verify app --bugs --runtime blood
 hgb verify app --bugs --html > review.html
 hgb verify app --bugs --against ../previous/app --json
 ```
 
-Open `review.html` to follow a finding from the guard to its consequence. The default scan uses Ruby with Prism to read code, not boot it. [Compare revisions or replay a witness on trusted code](docs/guides/rails.md#find-bugs-and-compare-revisions).
+Use `--runtime blood` to check Ruby methods without Ruby or Prism. It handles a smaller subset than the default Prism scan. Neither scan boots the application. Open `review.html` to follow a finding from the guard to its consequence. [Compare revisions or replay a witness on trusted code](docs/guides/rails.md#find-bugs-and-compare-revisions).
 
 ### Inside the compiler
 

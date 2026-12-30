@@ -1,0 +1,33 @@
+namespace hgb
+
+priv fn batch_example(top: str, high: str, predicate: str, chain: str) -> BugReport {
+    bp_analyze_example("def batches(stop:, width: 10)\n  (0...stop).step(width).sum { |x| yield(x, $high) }\nend\ndef aggregate\n  batches(stop: $top) do |lo, hi|\n    Item$chain.where('$predicate', lo, hi).count\n  end\nend\n")
+}
+
+test "adjacent windows share an endpoint only when both iterations run" {
+    let r = batch_example("11", "x + width", "id BETWEEN ? AND ?", "")
+    assert r.issues.is_empty() && r.skipped.is_empty() && r.findings.len() == 1
+    let f = r.findings[0]
+    assert f.kind == "batch-overlap" && f.line == 6 && f.verdict == "COUNTEREXAMPLE"
+    assert f.inputs[0] == 0 && f.inputs[1] == 10 && f.inputs[2] == 20
+    assert batch_example("10", "x + width", "id BETWEEN ? AND ?", "").findings.is_empty()
+    assert batch_example("0", "x + width", "id BETWEEN ? AND ?", "").findings.is_empty()
+    assert batch_example("-1", "x + width", "id BETWEEN ? AND ?", "").findings.is_empty()
+    let dynamic = batch_example("latest", "x + width", "id BETWEEN ? AND ?", "")
+    assert dynamic.findings.len() == 1 && dynamic.findings[0].verdict == "REVIEW"
+    assert batch_example("11", "x + width - 1", "id BETWEEN ? AND ?", "").findings.is_empty()
+    assert batch_example("11", "x + width", "id >= ? AND id < ?", "").findings.is_empty()
+    assert batch_example("11", "x + other", "id BETWEEN ? AND ?", "").findings.is_empty()
+}
+
+test "disjoint id windows do not establish distinctness on a different key" {
+    let r = batch_example("11", "x + width - 1", "id between ? and ?", ".select(:author_id).distinct")
+    assert r.findings.len() == 1 && r.findings[0].kind == "batch-distinct"
+    assert r.findings[0].inputs[0] == 1 && r.findings[0].inputs[1] == 11
+    assert batch_example("11", "x + width - 1", "id BETWEEN ? AND ?", ".select(:id).distinct").findings.is_empty()
+}
+
+test "a nonempty array can be false under any but integer zero is truthy" {
+    assert !ruby_array_any([]) && !ruby_array_any([.Nil, .Bool(false)])
+    assert ruby_array_any([.Nil, .Int(0)])
+}

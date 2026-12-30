@@ -103,12 +103,27 @@ For a pure scalar native service, `HgbNative::Batch.total([[125, 3, false], [150
 
 ```sh
 hgb verify app --bugs
+hgb verify app --bugs --runtime blood --json
 hgb verify lib --bugs --json
 hgb verify app --bugs --against ../previous/app --html > review.html
 hgb --proof math.rb --bugs
 ```
 
-`verify` uses Prism to read one file or a directory. A Rails root selects `app/`; scan `lib/` separately. `--proof FILE.rb --bugs` uses the native parser on the supported subset before constant folding. Neither command runs the application by default. This is a diagnostic pass, not an AOT type check or an automatic rewrite.
+`verify --bugs` reads one file or a directory. A Rails root selects `app/`; scan `lib/` separately. The default reader uses Prism. `--proof FILE.rb --bugs` uses the compiler parser on the AOT subset before constant folding. Neither command runs the application by default. This is a diagnostic pass, not an AOT type check or an automatic rewrite.
+
+Use `--runtime blood` for a static scan with no Ruby installation, Prism, or application dependencies. This mode reads method definitions inside classes, modules and `class << self`, even in files the AOT compiler cannot compile. It checks integer guards, `uniq` before `group_by`, exceptions hidden by `ensure` before a fallback write, expiring worker claims, equal-sized ID lists and missing `split` endpoints. `--json`, `--html` and `--against` work in this mode. `--replay` requires Ruby and cannot be combined with it.
+
+The Blood reader projects a subset of Ruby, not a syntax or compatibility check. Inspect `skipped` for unsupported files and partial bodies. It checks class-body `get`, `post`, `put`, `patch`, `delete` and `rescue_from` blocks in isolation, including inside grouped routes. Labels such as `<put block>` identify registrations, not methods or confirmed request paths. It does not resolve the DSL, dynamic definitions, embedded expressions in strings or every form of argument passing. Use the default reader for wider syntax coverage. A missing finding, especially across partially analyzed revisions, does not establish safety.
+
+When scanning `app/`, the Blood reader also checks the sibling `db/schema.rb` without executing it. `unique-index` requires all columns of a literal, unconditional unique index to be non-null and present in the lookup. It assumes the schema is current and the model or association maps to the table by convention. Partial, expression and nullable indexes do not establish this proof; a remaining race warning does not mean the database lacks protection.
+
+`row-count-guard` flags a relation's `update_all` or `delete_all` used as a boolean. Even zero is truthy. For an idempotent action, a zero count may be success; use `positive?` only if a match is required. `unreachable-default` identifies `||` after calls that normally return truthy values. `unchanged-array` checks for a call on the nil result of an unchanged `reject!`, `compact!` or similar operation.
+
+`missing-id` follows an empty `first` or `last` through `&.` and `.to_i` into a write. Guard the missing record before conversion. `create-only` checks a separate question: should `create_with(...).find_or_create_by(...)` refresh the selected ID when a row already exists? Insertion defaults do not update a matching row.
+
+For `find_by(id: ids.first).title`, `nil-lookup` can show an empty-list counterexample: `first` returns nil and a non-null primary key cannot match it. Guarding the list alone still leaves a possible lookup miss for a stale ID. Guard the returned record or use `&.` if a missing value is acceptable.
+
+For batched database work, the Blood reader follows a `Range#step` helper that sums a block's counts. If it yields `low, low + width` to a literal SQL `BETWEEN ? AND ?`, two adjacent batches can count their shared endpoint twice. `batch-overlap` gives the three bounds. `batch-distinct` asks whether one selected value can occur in different batches even when the ranges are disjoint. `batch-result` follows integer IDs through a class method that returns `each` or `each_with_index` after `update_all`: a nonempty array of integers passes `any?` even if zero rows matched. These checks model ordinary Ruby and Active Record behavior, not live data.
 
 Open the offline HTML report to search by file or method, filter by evidence or revision and step through the trace. **REVIEW** is a lead, **PROVED** excludes an alternative under the stated assumptions, and **COUNTEREXAMPLE** gives a witness in a model, not necessarily a reachable application input. **REPRODUCED** means an isolated Ruby method or source projection exhibited the behavior, not that a live request did. JSON `inputs` are the operands or IDs described by the finding, not necessarily arguments to the original method.
 

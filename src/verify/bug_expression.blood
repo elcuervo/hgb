@@ -1,0 +1,208 @@
+namespace hgb
+
+// Split at the weakest top-level operation. Parentheses, blocks and compound
+// statements have already been paired; no nested operator can escape its arm.
+priv fn bp_priority(word: str) -> u64 {
+    match word {
+        "if" | "unless" | "while" | "until" | "rescue" => 1,
+        "or" | "and" => 2,
+        "=" | "||=" | "&&=" | "+=" | "-=" => 3,
+        "?" | ".." | "..." => 4,
+        "||" => 5, "&&" => 6,
+        "==" | "!=" | "===" | "=~" | "!~" => 7,
+        ">" | ">=" | "<" | "<=" => 8,
+        "<<" | ">>" => 9,
+        "+" | "-" => 10,
+        "*" | "/" | "%" => 11,
+        _ => 0,
+    }
+}
+
+priv fn bp_args(p: BugSyntax, mut b: BugProjection, first: u64, end: u64, depth: u64, mut args: Vec<u64>) {
+    let i = bp_start(p, first, end)
+    let pairs: Vec<u64> = []
+    while i < end {
+        let stop = i
+        while stop < end && p.words[stop] != "," { stop = bp_next(p, stop) }
+        if i + 1 < stop && bp_name(p, i) && p.words[i + 1] == ":" {
+            let key = bug_node(mut b.builder, p.tokens[i], "sym", p.words[i], [])
+            let value = if i + 2 == stop { bp_expr(p, mut b, i, i + 1, depth + 1) }
+                else { bp_expr(p, mut b, i + 2, stop, depth + 1) }
+            pairs.push(bug_node(mut b.builder, p.tokens[i], "pair", "", [key, value]))
+        } else { args.push(bp_expr(p, mut b, i, stop, depth + 1)) }
+        i = bp_start(p, stop + 1, end)
+    }
+    if !pairs.is_empty() { args.push(bug_node(mut b.builder, p.tokens[first], "hash", "", move pairs)) }
+}
+
+priv fn bp_assign(p: BugSyntax, mut b: BugProjection, start: u64, op: u64, end: u64, depth: u64) -> u64 {
+    if op + 1 >= end { return bp_unknown(p, mut b, start) }
+    if op >= start + 3 && p.words[op - 2] == "." && bp_name(p, op - 1) && p.words[op] == "=" {
+        let recv = bp_expr(p, mut b, start, op - 2, depth + 1)
+        let rhs = bp_expr(p, mut b, op + 1, end, depth + 1)
+        return bug_node(mut b.builder, p.tokens[op - 1], "call", "${p.words[op - 1]}=", [recv, rhs])
+    }
+    let t = p.tokens[start]
+    let name = p.words[start]
+    let field = t.kind is .Instance | .Global | .Constant
+    if start + 1 != op || (!field && !bp_name(p, start)) { return bp_unknown(p, mut b, start) }
+    if !field && !b.locals.contains(name) { b.locals.push(name.clone()) }
+    let operation = p.words[op]
+    let old = if operation == "=" { 0u64 } else { bug_node(mut b.builder, t, if field { "ivar" } else { "read" }, name, []) }
+    let value = bp_expr(p, mut b, op + 1, end, depth + 1)
+    if operation is "+=" | "-=" {
+        value = bug_node(mut b.builder, p.tokens[op], "call", if operation == "+=" { "+" } else { "-" }, [old, value])
+    }
+    let store = bug_node(mut b.builder, t, if field { "iset" } else { "set" }, name, [value])
+    if operation is "||=" | "&&=" { return bug_node(mut b.builder, t, if operation == "||=" { "or" } else { "and" }, "", [old, store]) }
+    store
+}
+
+priv fn bp_atom(p: BugSyntax, mut b: BugProjection, start: u64, end: u64, depth: u64) -> u64 {
+    let t = p.tokens[start]
+    let word = p.words[start]
+    if end == start + 1 {
+        match t.kind {
+            .Number => {
+                // A leading zero can select Ruby octal, not decimal.
+                if word.len() > 1 && word.starts_with("0") && !(word.byte(1) is 'b' | 'B' | 'x' | 'X') {
+                    return bp_unknown(p, mut b, start)
+                }
+                let n = parse_integer_literal(word) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => return bp_unknown(p, mut b, start),
+                }
+                return bug_node(mut b.builder, t, "int", "$n", [])
+            },
+            .Float => return bug_node(mut b.builder, t, "float", word, []),
+            .String => return bug_node(mut b.builder, t, "str", word, []),
+            .Instance | .Global => return bug_node(mut b.builder, t, "ivar", word, []),
+            .StringPart | .Words => return bp_unknown(p, mut b, start),
+            _ => {},
+        }
+        if word is "nil" | "true" | "false" | "self" { return bug_node(mut b.builder, t, word, "", []) }
+        if b.locals.contains(word) { return bug_node(mut b.builder, t, "read", word, []) }
+    }
+    if word == ":" && start + 2 == end && bp_name(p, start + 1) { return bug_node(mut b.builder, t, "sym", p.words[start + 1], []) }
+    if word == "::" || (!word.is_empty() && std.text.is_ascii_upper(word.byte(0))) {
+        let name = ""
+        let i = start
+        if word == "::" { name = "::"; i += 1 }
+        while i < end && bp_name(p, i) && std.text.is_ascii_upper(p.words[i].byte(0)) {
+            name.push(p.words[i])
+            i += 1
+            if i == end { return bug_node(mut b.builder, t, "const", name, []) }
+            if p.words[i] != "::" { break }
+            name.push("::")
+            i += 1
+        }
+    }
+    if word == "(" && bp_next(p, start) == end { return bp_seq(p, mut b, start + 1, end - 1, depth + 1) }
+    if (word is "[" | "{") && bp_next(p, start) == end {
+        let args: Vec<u64> = []
+        bp_args(p, mut b, start + 1, end - 1, depth, mut args)
+        if word == "{" && args.len() == 1 && b.builder.nodes[args[0]].kind == "hash" { return args[0] }
+        return bug_node(mut b.builder, t, if word == "[" { "array" } else { "hash" }, "", move args)
+    }
+    bp_unknown(p, mut b, start)
+}
+
+priv fn bp_send(p: BugSyntax, mut b: BugProjection, start: u64, end: u64, dot: u64, block: u64, depth: u64) -> u64 {
+    let name = if dot > start { dot + 1 } else { start }
+    if name >= block || !bp_name(p, name) { return bp_unknown(p, mut b, start) }
+    let args: Vec<u64> = [if dot > start { bp_expr(p, mut b, start, dot, depth + 1) } else { 0u64 }]
+    if name + 1 < block {
+        let first = name + 1
+        if p.words[first] == "(" && bp_next(p, first) == block { bp_args(p, mut b, first + 1, block - 1, depth, mut args) }
+        else if p.tokens[name].end < p.tokens[first].start { bp_args(p, mut b, first, block, depth, mut args) }
+        else { return bp_unknown(p, mut b, start) }
+    }
+    if block < end { args.push(bp_block(p, mut b, block, depth)) }
+    let kind = if dot > start && p.words[dot] == "&." { "safe" } else { "call" }
+    let label = if dot == start && p.words[name] == "yield" { "<yield>" } else { p.words[name] }
+    bug_node(mut b.builder, p.tokens[name], kind, label, move args)
+}
+
+priv fn bp_expr(p: BugSyntax, mut b: BugProjection, first: u64, limit: u64, depth: u64) -> u64 {
+    let start = bp_start(p, first, limit)
+    let end = limit
+    while end > start && bp_separator(p, end - 1) { end -= 1 }
+    if start >= end || depth >= 80 { return bp_unknown(p, mut b, first) }
+    let head = p.words[start]
+    let token = p.tokens[start]
+    if bp_next(p, start) == end {
+        if head is "if" | "unless" | "while" | "until" { return bp_branch(p, mut b, start, end - 1, depth) }
+        if head == "begin" { return bp_begin(p, mut b, bp_start(p, start + 1, end - 1), end - 1, depth + 1) }
+        if head is "case" | "def" | "for" | "class" | "module" { return bp_unknown(p, mut b, start) }
+    }
+    let op = start
+    let rank = 99u64
+    let dot = start
+    let block = end
+    let index = start
+    let i = bp_next(p, start)
+    while i < end {
+        let word = p.words[i]
+        if word is "." | "&." { dot = i }
+        if word == "[" && bp_next(p, i) == end && p.tokens[i - 1].end == p.tokens[i].start { index = i }
+        if (word is "do" | "{") && bp_next(p, i) == end && p.close[i] > i { block = i }
+        let power = bp_priority(word)
+        if power != 0 && power <= rank && !(power == rank && (power is 3 | 4)) && !bp_label(p, i) &&
+            !(power == 1 && p.close[i] > i) && !(power >= 10 && bp_priority(p.words[i - 1]) != 0) {
+            rank = power
+            op = i
+        }
+        i = bp_next(p, i)
+    }
+    if rank == 1 {
+        let kind = p.words[op]
+        if kind == "rescue" { return bp_unknown(p, mut b, start) }
+        let condition = bp_expr(p, mut b, op + 1, end, depth + 1)
+        let value = bp_expr(p, mut b, start, op, depth + 1)
+        let arm = bug_node(mut b.builder, token, "seq", "", [value])
+        if kind is "while" | "until" { return bug_node(mut b.builder, token, kind, "", [condition, arm]) }
+        let args: Vec<u64> = if kind == "unless" { [condition, 0, arm] } else { [condition, arm, 0] }
+        return bug_node(mut b.builder, token, "if", "", move args)
+    }
+    if head is "return" | "next" | "break" {
+        let args: Vec<u64> = []
+        bp_args(p, mut b, start + 1, end, depth, mut args)
+        return bug_node(mut b.builder, token, head, "", move args)
+    }
+    if head is "raise" | "fail" { return bp_send(p, mut b, start, end, start, block, depth) }
+    if rank == 3 { return bp_assign(p, mut b, start, op, end, depth) }
+    if rank == 4 && p.words[op] != "?" {
+        let low = bp_expr(p, mut b, start, op, depth + 1)
+        let high = bp_expr(p, mut b, op + 1, end, depth + 1)
+        return bug_node(mut b.builder, p.tokens[op], "range", p.words[op], [low, high])
+    }
+    if rank == 4 {
+        let colon = op + 1
+        while colon < end && p.words[colon] != ":" { colon = bp_next(p, colon) }
+        if colon >= end || colon == op + 1 { return bp_unknown(p, mut b, start) }
+        let condition = bp_expr(p, mut b, start, op, depth + 1)
+        let yes = bp_expr(p, mut b, op + 1, colon, depth + 1)
+        let no = bp_expr(p, mut b, colon + 1, end, depth + 1)
+        return bug_node(mut b.builder, token, "if", "", [condition, yes, no])
+    }
+    if op > start {
+        let left = bp_expr(p, mut b, start, op, depth + 1)
+        let right = bp_expr(p, mut b, op + 1, end, depth + 1)
+        let word = p.words[op]
+        let kind = match word { "or" | "||" => "or", "and" | "&&" => "and", _ => "call" }
+        return bug_node(mut b.builder, p.tokens[op], kind, if kind == "call" { word } else { "" }, [left, right])
+    }
+    if (head is "!" | "-" | "&" | "*" | "**") && start + 1 < end {
+        let value = bp_expr(p, mut b, start + 1, end, depth + 1)
+        let kind = match head { "&" => "blockarg", "*" => "splat", "**" => "kwsplat", _ => "call" }
+        return bug_node(mut b.builder, token, kind, if head == "-" { "-@" } else { head }, [value])
+    }
+    if index > start {
+        let args: Vec<u64> = [bp_expr(p, mut b, start, index, depth + 1)]
+        bp_args(p, mut b, index + 1, end - 1, depth, mut args)
+        return bug_node(mut b.builder, p.tokens[index], "call", "[]", move args)
+    }
+    if dot > start { return bp_send(p, mut b, start, end, dot, block, depth) }
+    if bp_name(p, start) && !std.text.is_ascii_upper(head.byte(0)) && !(head is "nil" | "true" | "false" | "self") &&
+        !(end == start + 1 && b.locals.contains(head)) { return bp_send(p, mut b, start, end, start, block, depth) }
+    bp_atom(p, mut b, start, end, depth)
+}

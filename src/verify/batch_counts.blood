@@ -1,0 +1,121 @@
+namespace hgb
+
+// Recognize only a complete, literal two-bind predicate. Retain the column
+// identifier for comparison with SELECT DISTINCT, never the SQL text.
+priv fn bp_between_column(text: str) -> str {
+    if text.len() < 18 || !text.contains("?") { return "" }
+    let parts = std.text.split_whitespace(text[1..text.len() - 1])
+    if parts.len() != 5 || !(parts[1] is "BETWEEN" | "between") || parts[2] != "?" ||
+        !(parts[3] is "AND" | "and") || parts[4] != "?" || !site_field(parts[0]) { return "" }
+    parts[0].clone()
+}
+
+@derive(Copy)
+priv struct CountWindow { first: i64, next: i64, last: i64, step: i64, line: u64, shared: bool, known: bool }
+
+priv fn batch_argument(caller: BugMethod, call: u64, helper: BugMethod, param: u64) -> Option<i64> {
+    if helper.nodes[param].kind == "int" { return bug_integer(helper, param) }
+    let name = helper.nodes[param].name
+    if helper.nodes[param].kind != "read" || !helper.params.contains(name) { return .None }
+    let arg = resource_key(caller, bug_arg(caller, call, 1), name)
+    if arg != 0 {
+        let value = col_expr(caller, arg)
+        if caller.nodes[value].kind == "call" && caller.nodes[value].name == "-@" {
+            if bug_integer(caller, bug_arg(caller, value, 0)) is .Some(n) && n >= 0 { return .Some(-n) }
+        }
+        return bug_integer(caller, value)
+    }
+    for d in helper.defaults { if d.name == name { return .Some(d.value) } }
+    .None
+}
+
+// Follow (start...limit).step(width).sum { |x| yield(x, x + width) }.
+// Only permit a direct limit.to_i conversion before the loop. A different
+// step, reassignment or a transformed block result breaks the correspondence.
+priv fn batch_windows(caller: BugMethod, call: u64, m: BugMethod) -> Option<CountWindow> {
+    let body = m.nodes[m.root]
+    if body.kind != "seq" || body.args.is_empty() || body.args.len() > 2 { return .None }
+    let sum = body.args[body.args.len() - 1]
+    let step = bug_arg(m, sum, 0)
+    let range = col_expr(m, bug_arg(m, step, 0))
+    if m.nodes[sum].kind != "call" || m.nodes[sum].name != "sum" || m.nodes[sum].args.len() != 2 ||
+        m.nodes[step].kind != "call" || m.nodes[step].name != "step" || m.nodes[step].args.len() != 2 ||
+        m.nodes[range].kind != "range" { return .None }
+    let high = bug_arg(m, range, 1)
+    let width = bug_arg(m, step, 1)
+    if body.args.len() == 2 {
+        let store = m.nodes[body.args[0]]
+        let convert = m.nodes[bug_arg(m, body.args[0], 0)]
+        if store.kind != "set" || !col_element(m, high, store.name) || convert.kind != "call" || convert.name != "to_i" ||
+            convert.args.len() != 1 || !col_element(m, convert.args[0], store.name) { return .None }
+    }
+    let block = col_block(m, sum)
+    let name = m.nodes[block].name
+    let send = col_expr(m, bug_arg(m, block, 0))
+    if name.is_empty() || name.contains(",") || m.nodes[send].kind != "call" || m.nodes[send].name != "<yield>" ||
+        m.nodes[send].args.len() != 3 || !col_element(m, bug_arg(m, send, 1), name) { return .None }
+    let bound = bug_arg(m, send, 2)
+    let shared = true
+    if m.nodes[bound].name == "-" && bug_integer(m, bug_arg(m, bound, 1)) == .Some(1) {
+        shared = false
+        bound = bug_arg(m, bound, 0)
+    }
+    let delta = bug_arg(m, bound, 1)
+    if m.nodes[bound].kind != "call" || m.nodes[bound].name != "+" || !col_element(m, bug_arg(m, bound, 0), name) ||
+        m.nodes[delta].kind != m.nodes[width].kind || m.nodes[delta].name != m.nodes[width].name || m.nodes[width].name == name { return .None }
+    let .Some(first) = bug_integer(m, bug_arg(m, range, 0)) else { return .None }
+    let .Some(stride) = batch_argument(caller, call, m, width) else { return .None }
+    if stride <= 0 { return .None }
+    // Evaluate two adjacent iterations with the interpreter's checked Integer
+    // semantics. Neither the helper nor the application's block is executed.
+    let at = Token { kind: .Op(.Plus), line: m.nodes[send].line, column: m.nodes[send].column, start: 0, end: 0 }
+    let .Ok(next) = try ruby_integer_op(first, stride, .Plus, at) else { return .None }
+    let .Ok(last) = try ruby_integer_op(next, stride, .Plus, at) else { return .None }
+    let bound_value = batch_argument(caller, call, m, high)
+    if bound_value is .Some(limit) {
+        if limit < next || (m.nodes[range].name == "..." && limit == next) { return .None }
+    } else if m.nodes[high].kind != "read" || !m.params.contains(m.nodes[high].name) || m.nodes[high].name == m.nodes[width].name ||
+        resource_key(caller, bug_arg(caller, call, 1), m.nodes[high].name) == 0 { return .None }
+    .Some(CountWindow { first, next, last, step: stride, line: at.line, shared, known: bound_value.is_some() })
+}
+
+priv fn batch_count(m: BugMethod, call: u64, helper: BugMethod, mut out: Vec<BugFinding>) {
+    let args = m.nodes[call].args
+    if args.len() != 2 && !(args.len() == 3 && m.nodes[args[1]].kind == "hash") { return }
+    let block = col_block(m, call)
+    let count = col_expr(m, bug_arg(m, block, 0))
+    if m.nodes[count].kind != "call" || m.nodes[count].name != "count" || m.nodes[count].args.len() != 1 { return }
+    let query = bug_arg(m, count, 0)
+    let filter = m.nodes[query]
+    if filter.kind != "call" || filter.name != "where" || filter.args.len() != 4 { return }
+    let sql = m.nodes[filter.args[1]]
+    if sql.kind != "str" { return }
+    let .Ok(parts) = try std.text.rsplit_once(sql.name, ":between:") else { return }
+    let params = std.text.split(m.nodes[block].name, ",")
+    if params.len() != 2 || params[0] == params[1] || !col_element(m, filter.args[2], params[0]) ||
+        !col_element(m, filter.args[3], params[1]) { return }
+    let .Some(w) = batch_windows(m, call, helper) else { return }
+    let origin = "${helper.file}:L${w.line} ${helper.method} yields adjacent batches with step ${w.step}"
+    if w.shared {
+        let f = bug_finding(m, query, "batch-overlap", "Inclusive BETWEEN counts ${parts.after} = ${w.next} in both batches. Use disjoint bounds and include the final row.")
+        if w.known { f.verdict = "COUNTEREXAMPLE" }
+        f.inputs = [w.first, w.next, w.last]
+        f.trace = [origin.clone(), "L${filter.line}: [${w.first}, ${w.next}] and [${w.next}, ${w.last}] share ${w.next}",
+            "L${m.nodes[count].line}: one qualifying boundary row contributes 2 instead of 1"]
+        f.evidence = if w.known { "The supplied limit admits both iterations. Assume a qualifying row at the shared endpoint and Active Record count semantics." }
+            else { "Check that the dynamic limit permits a second iteration and a qualifying row exists at the shared endpoint. No database queried." }
+        out.push(move f)
+    }
+    let distinct = filter.args[0]
+    let select = bug_arg(m, distinct, 0)
+    let key = m.nodes[bug_arg(m, select, 1)]
+    if w.step < 2 || m.nodes[distinct].kind != "call" || m.nodes[distinct].name != "distinct" || m.nodes[distinct].args.len() != 1 ||
+        m.nodes[select].kind != "call" || m.nodes[select].name != "select" || m.nodes[select].args.len() != 2 ||
+        key.kind != "sym" || key.name == parts.after { return }
+    let f = bug_finding(m, distinct, "batch-distinct", "Summing distinct ${key.name} counts per ${parts.after} batch can count the same value twice, even with disjoint bounds.")
+    f.inputs = [w.first + 1, w.next + 1]
+    f.trace = [move origin, "L${filter.line}: rows ${w.first + 1} and ${w.next + 1} can share one ${key.name}",
+        "L${m.nodes[count].line}: each batch counts 1, but the global distinct count is 1"]
+    f.evidence = "Check whether the selected key may occur in different batches. No uniqueness or population assumption was verified."
+    out.push(move f)
+}

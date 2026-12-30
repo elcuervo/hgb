@@ -1,0 +1,120 @@
+namespace hgb
+
+// Match the literal subset of a Rails schema dump, never execute its DSL.
+// Read identifier text from the token span only after structural matching;
+// the general bug reader deliberately discards string contents.
+priv fn schema_identifier(p: BugSyntax, source: str, start: u64, end: u64) -> str {
+    if start >= end { return "" }
+    let token = p.tokens[start]
+    let name = ""
+    if start + 1 == end && token.kind == .String && token.end > token.start + 2 && (source.byte(token.start) is '\'' | '"') {
+        name = source[token.start + 1..token.end - 1].clone()
+    } else if start + 2 == end && p.words[start] == ":" { name = p.words[start + 1].clone() }
+    if !site_field(name) || name.starts_with("_") { return "" }
+    for i in 0..name.len() { if std.text.is_ascii_upper(name.byte(i)) { return "" } }
+    move name
+}
+
+priv fn schema_model(table: str) -> str {
+    let stem = if table.ends_with("ies") { "${table[0..table.len() - 3]}y" }
+        else if table.ends_with("s") { table[0..table.len() - 1].clone() } else { table.clone() }
+    let model = ""
+    let capitals = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    for word in std.text.split(stem, "_") {
+        if word.is_empty() || !std.text.is_ascii_alpha(word.byte(0)) { return "" }
+        let offset = (word.byte(0) - 'a').to_u64()
+        model.push(capitals[offset..offset + 1])
+        model.push(word[1..word.len()])
+    }
+    move model
+}
+
+// Only literal options of the form `key: value`; reject splats, duplicate
+// flags, predicates and modifiers rather than proving a conditional index.
+priv fn schema_flag(p: BugSyntax, start: u64, end: u64, flag: str, value: str) -> bool {
+    let i = start
+    let found = false
+    while i < end {
+        if i + 3 >= end || p.words[i] != "," || !bp_name(p, i + 1) || p.words[i + 2] != ":" { return false }
+        let key = p.words[i + 1]
+        if key is "where" | "enabled" { return false }
+        if key == flag {
+            if found || p.words[i + 3] != value { return false }
+            found = true
+        }
+        i = bp_next(p, i + 3)
+    }
+    found
+}
+
+priv fn schema_table(p: BugSyntax, source: str, start: u64, stop: u64, mut indexes: Vec<BugIndex>) {
+    let block = start + 1
+    while block < stop && p.words[block] != "do" { block = bp_next(p, block) }
+    if block + 4 >= stop || bp_next(p, block) != stop || p.words[block + 1] != "|" || p.words[block + 3] != "|" { return }
+    let arg = start + 1
+    while arg < block && p.words[arg] != "," { arg = bp_next(p, arg) }
+    let table = schema_identifier(p, source, start + 1, arg)
+    if table.is_empty() { return }
+    let param = p.words[block + 2]
+    let required: Vec<str> = []
+    let i = bp_start(p, block + 4, stop - 1)
+    while i < stop - 1 {
+        let end = bp_line_end(p, i, stop - 1)
+        if i + 4 < end && p.words[i] == param && p.words[i + 1] == "." {
+            let name = p.words[i + 2]
+            let first = i + 3
+            if name == "index" && p.words[first] == "[" && schema_flag(p, bp_next(p, first), end, "unique", "true") {
+                let columns: Vec<str> = []
+                let j = first + 1
+                while j < p.close[first] {
+                    let comma = j
+                    while comma < p.close[first] && p.words[comma] != "," { comma = bp_next(p, comma) }
+                    let column = schema_identifier(p, source, j, comma)
+                    if !required.contains(column) { columns.clear(); break }
+                    columns.push(move column)
+                    j = comma + 1
+                }
+                if !columns.is_empty() {
+                    indexes.push(BugIndex { table: table.clone(), model: schema_model(table), columns: move columns, line: p.tokens[i].line })
+                }
+            } else if name is "string" | "integer" | "bigint" | "uuid" | "text" | "date" | "datetime" | "boolean" | "decimal" | "binary" {
+                let comma = first
+                while comma < end && p.words[comma] != "," { comma = bp_next(p, comma) }
+                if schema_flag(p, comma, end, "null", "false") {
+                    let field = schema_identifier(p, source, first, comma)
+                    if !field.is_empty() { required.push(move field) }
+                }
+            }
+        }
+        i = bp_start(p, end + 1, stop - 1)
+    }
+}
+
+priv fn bug_schema(source: str, mut data: BugInput) {
+    let p = bp_syntax(source) catch {
+        CompileError { .. } => { data.skipped.push("db/schema.rb: parse error; unique indexes not modeled"); return },
+    }
+    let end = p.tokens.len() - 1
+    let i = bp_start(p, 0, end)
+    while i < end {
+        let stop = bp_line_end(p, i, end)
+        let head = if p.words[i] == "::" { i + 1 } else { i }
+        if head + 5 < stop && p.words[head] == "ActiveRecord" && p.words[head + 1] == "::" && p.words[head + 2] == "Schema" {
+            let dot = head + 3
+            if p.words[dot] == "[" && p.close[dot] == dot + 2 && (p.tokens[dot + 1].kind is .Number | .Float) { dot += 3 }
+            if dot + 2 >= stop || p.words[dot] != "." || p.words[dot + 1] != "define" { return }
+            let block = dot + 2
+            if p.words[block] == "(" { block = bp_next(p, block) }
+            if block >= stop || p.words[block] != "do" || bp_next(p, block) != stop { return }
+            let j = bp_start(p, block + 1, stop - 1)
+            while j < stop - 1 {
+                let last = bp_line_end(p, j, stop - 1)
+                if p.words[j] == "create_table" { schema_table(p, source, j, last, mut data.indexes) }
+                j = bp_start(p, last + 1, stop - 1)
+            }
+            return
+        }
+        i = bp_start(p, stop + 1, end)
+    }
+    data.skipped.push("db/schema.rb: unsupported schema definition; unique indexes not modeled")
+}

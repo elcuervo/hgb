@@ -1,0 +1,275 @@
+namespace hgb
+
+// Static method projection, not the executable Ruby grammar. Pair delimiters
+// once so an unsupported expression cannot consume the following method.
+priv struct BugSyntax {
+    tokens: Vec<Token>, words: Vec<str> = [], close: Vec<u64> = []
+}
+
+priv struct BugProjection {
+    builder: BugBuilder = BugBuilder {}, locals: Vec<str> = []
+}
+
+priv fn bp_separator(p: BugSyntax, i: u64) -> bool { p.tokens[i].kind is .Newline | .Semicolon }
+
+priv fn bp_start(p: BugSyntax, first: u64, end: u64) -> u64 {
+    let i = first
+    while i < end && bp_separator(p, i) { i += 1 }
+    i
+}
+
+priv fn bp_next(p: BugSyntax, i: u64) -> u64 { p.close[i] + 1 }
+
+priv fn bp_name(p: BugSyntax, i: u64) -> bool {
+    let word = p.words[i]
+    !word.is_empty() && (std.text.is_ascii_alpha(word.byte(0)) || word.byte(0) == '_')
+}
+
+priv fn bp_label(p: BugSyntax, i: u64) -> bool {
+    if i > 0 && ((p.words[i - 1] is "." | "&." | "::" | "def") ||
+        (p.words[i - 1] == ":" && p.tokens[i - 1].end == p.tokens[i].start)) { return true }
+    p.words[i + 1] == ":" && p.tokens[i].end == p.tokens[i + 1].start
+}
+
+priv fn bp_prefix(p: BugSyntax, i: u64) -> bool {
+    i == 0 || bp_separator(p, i - 1) || (p.tokens[i - 1].kind is .Update(_)) ||
+        (p.words[i - 1] is "=" | "||=" | "(" | "[" | "{" | "," | "=>" | ":" | "then" | "else" | "do" | "||" | "&&" | "|")
+}
+
+priv fn bp_method_name(p: BugSyntax, def: u64) -> u64 {
+    if def + 3 < p.words.len() && (p.words[def + 2] is "." | "::") { def + 3 } else { def + 1 }
+}
+
+priv fn bp_endless(p: BugSyntax, start: u64, equal: u64) -> bool {
+    let name = bp_method_name(p, start)
+    if name >= equal { return false }
+    let args = bp_next(p, name)
+    // An adjacent '=' belongs to a setter name, including []=.
+    if args == equal { return p.tokens[args - 1].end != p.tokens[equal].start }
+    args < equal && p.words[args] == "(" && bp_next(p, args) == equal
+}
+
+priv fn bp_balance(mut p: BugSyntax) fails { CompileError } {
+    let stack: Vec<u64> = []
+    for i in 0..p.words.len() - 1 {
+        let w = p.words[i]
+        if (w is "class" | "module" | "def" | "begin" | "case" | "for" | "do" | "end" | "if" | "unless" | "while" | "until") && bp_label(p, i) { continue }
+        if w == "=" && !stack.is_empty() {
+            let start = stack[stack.len() - 1]
+            if p.words[start] == "def" && bp_endless(p, start, i) {
+                let _ = stack.try_pop()
+                p.close[start] = i
+            }
+        } else if w is ")" | "]" | "}" | "end" {
+            let .Some(start) = stack.try_pop() else { fail diagnostic(p.tokens[i], "unmatched closing delimiter") }
+            let expected = match p.words[start] { "(" => ")", "[" => "]", "{" => "}", _ => "end" }
+            if w != expected { fail diagnostic(p.tokens[i], "expected $expected") }
+            p.close[start] = i
+        } else if (w is "(" | "[" | "{" | "class" | "module" | "def" | "begin" | "case" | "for" | "do") ||
+            ((w is "if" | "unless" | "while" | "until") && bp_prefix(p, i)) {
+            if w == "do" && !stack.is_empty() {
+                let owner = stack[stack.len() - 1]
+                if (p.words[owner] is "while" | "until" | "for") && p.tokens[owner].line == p.tokens[i].line { continue }
+            }
+            stack.push(i)
+        }
+    }
+    if stack.try_pop() is .Some(start) { fail diagnostic(p.tokens[start], "unterminated Ruby construct") }
+}
+
+priv fn bp_syntax(source: str) -> BugSyntax fails { CompileError } {
+    let tokens = bug_lex(source)?
+    let p = BugSyntax { tokens: [] }
+    let literals = Map.new<str, u64>()
+    for t in move tokens {
+        let word = match t.kind {
+            .String => {
+                let text = source[t.start..t.end]
+                let id = literals.lookup(text) ?? (literals.len() + 1)
+                if id > literals.len() { literals.insert(text.clone(), id) }
+                let column = bp_between_column(text)
+                // Retain the existence of a nonblank, unescaped delimiter,
+                // not its contents. Ruby discards trailing empty fields.
+                if !column.is_empty() { "#nonblank:$id:between:$column" }
+                else if text.len() > 2 && !text.contains("\\") && !text[1..text.len() - 1].trim().is_empty() { "#nonblank:$id" }
+                else { "#$id" }
+            },
+            .StringPart | .Words => "#opaque",
+            _ => source[t.start..t.end].clone(),
+        }
+        // A leading dot or an unfinished right operand joins logical lines.
+        if t.kind == .Newline && !p.words.is_empty() {
+            let last = p.words[p.words.len() - 1]
+            if last is "," | "." | "&." | "=" | "||=" | "&&=" | "||" | "&&" | "+" | "-" | "==" | "!=" | ">" | "<" | "<=" | ">=" | "=>" | "(" | "[" { continue }
+        }
+        if word is "." | "&." {
+            while !p.tokens.is_empty() && p.tokens[p.tokens.len() - 1].kind == .Newline {
+                let _ = p.tokens.try_pop()
+                let _ = p.words.try_pop()
+            }
+        }
+        p.tokens.push(t)
+        p.words.push(move word)
+    }
+    for i in 0..p.words.len() { p.close.push(i) }
+    bp_balance(mut p)?
+    move p
+}
+
+priv fn bp_line_end(p: BugSyntax, first: u64, end: u64) -> u64 {
+    let i = first
+    while i < end && !bp_separator(p, i) { i = bp_next(p, i) }
+    i
+}
+
+priv fn bp_params(p: BugSyntax, first: u64, end: u64, mut params: Vec<str>, mut defaults: Vec<BugDefault>) -> bool {
+    let i = bp_start(p, first, end)
+    while i < end {
+        if p.words[i] is "*" | "**" | "&" { i += 1 }
+        if i >= end || !bp_name(p, i) { return false }
+        params.push(p.words[i].clone())
+        let name = i
+        while i < end && p.words[i] != "," { i = bp_next(p, i) }
+        if i == name + 3 && p.words[name + 1] == ":" && p.tokens[name + 2].kind == .Number &&
+            (p.words[name + 2] == "0" || !p.words[name + 2].starts_with("0")) {
+            let number: Option<i64> = try parse_integer_literal(p.words[name + 2])
+            if number is .Some(value) { defaults.push(BugDefault { name: p.words[name].clone(), value }) }
+        }
+        i = bp_start(p, i + 1, end)
+    }
+    true
+}
+
+priv fn bp_method(p: BugSyntax, file: str, scope: str, singleton: bool, start: u64, limit: u64, mut data: BugInput) -> u64 {
+    let line = p.tokens[start].line
+    let name = bp_method_name(p, start)
+    let end = p.close[start]
+    let endless = p.words[end] == "="
+    let stop = if endless { bp_line_end(p, end + 1, limit) } else { end }
+    let bracket = name < end && p.words[name] == "[" && p.close[name] == name + 1
+    if name >= end || !(bracket || bp_name(p, name) || (p.tokens[name].kind is .Op(_) | .Amp | .Pipe | .Append)) ||
+        (name != start + 1 && p.words[start + 1] != "self") {
+        data.skipped.push("$file:$line unsupported method declaration")
+        return stop + 1
+    }
+    let label = if bracket { "[]" } else { p.words[name] }
+    let method = if singleton || name != start + 1 { "self.$label" } else { label.clone() }
+    let args = bp_next(p, name)
+    if args < end && p.words[args] == "=" && p.tokens[args - 1].end == p.tokens[args].start { method.push("="); args += 1 }
+    let header = bp_line_end(p, args, end)
+    let params: Vec<str> = []
+    let defaults: Vec<BugDefault> = []
+    let parens = args < header && p.words[args] == "("
+    if (parens && bp_next(p, args) != header) ||
+        !bp_params(p, if parens { args + 1 } else { args }, if parens { header - 1 } else { header }, mut params, mut defaults) {
+        data.skipped.push("$file:$line $method: unsupported parameters")
+        return stop + 1
+    }
+    let b = BugProjection { locals: params.clone() }
+    let root = bp_begin(p, mut b, bp_start(p, header + 1, stop), stop, 0)
+    if b.builder.opaque { data.skipped.push("$file:$line $method: opaque Ruby expression") }
+    data.methods.push(BugMethod { file: file.clone(), scope: scope.clone(), method: move method, line, params: move params,
+        nodes: move b.builder.nodes, defaults: move defaults, root })
+    stop + 1
+}
+
+// Visit class-body registrations inside grouping blocks without evaluating
+// the DSL or guessing which route, if any, invokes the block. Each handler
+// gets fresh locals. Do not manufacture method definitions from helpers.
+priv fn bp_handlers(p: BugSyntax, file: str, scope: str, first: u64, end: u64, mut data: BugInput) {
+    let i = first
+    while i < end {
+        let name = p.words[i]
+        if (name is "def" | "class" | "module") && p.close[i] > i {
+            i = bp_next(p, i)
+            continue
+        }
+        if !(name is "get" | "put" | "patch" | "post" | "delete" | "rescue_from") || (i != first && !bp_separator(p, i - 1)) {
+            i += 1
+            continue
+        }
+        let arg = i + 1
+        if !(p.tokens[arg].kind is .String | .Constant) && !(p.words[arg] is ":" | "(" | "do" | "{") {
+            i += 1
+            continue
+        }
+        let j = arg
+        while j < end && !bp_separator(p, j) && p.words[j] != "do" {
+            if p.words[j] == "{" && (j == arg || p.words[j - 1] != ",") { break }
+            j = bp_next(p, j)
+        }
+        if j >= end || p.close[j] == j || (bp_next(p, j) < end && !bp_separator(p, bp_next(p, j))) {
+            i += 1
+            continue
+        }
+        let b = BugProjection {}
+        let block = bp_block(p, mut b, j, 0)
+        let line = p.tokens[i].line
+        let label = "<$name block>"
+        if b.builder.opaque { data.skipped.push("$file:$line $label: opaque Ruby expression") }
+        let node = b.builder.nodes[block]
+        if node.kind == "block" {
+            data.handlers.push(BugMethod { file: file.clone(), scope: scope.clone(), method: move label,
+                line, root: node.args[0], nodes: move b.builder.nodes })
+        }
+        i = bp_next(p, j)
+    }
+}
+
+priv fn bp_declarations(p: BugSyntax, file: str, scope: str, singleton: bool, first: u64, end: u64, depth: u64, mut data: BugInput) {
+    if depth > 64 { data.skipped.push("$file:${p.tokens[first].line} scope depth exceeded"); return }
+    let i = first
+    let main = BugProjection {}
+    let body: Vec<u64> = []
+    while i < end {
+        if bp_separator(p, i) { i += 1; continue }
+        if p.words[i] == "def" && p.close[i] > i {
+            i = bp_method(p, file, scope, singleton, i, end, mut data)
+            continue
+        }
+        if (p.words[i] is "class" | "module") && p.close[i] > i {
+            let stop = p.close[i]
+            let header = bp_line_end(p, i + 1, stop)
+            let meta = p.words[i + 1] == "<<"
+            let nested = scope.clone()
+            if !meta {
+                let j = i + 1
+                if p.words[j] == "::" { nested = ""; j += 1 }
+                if !nested.is_empty() { nested.push("::") }
+                while j < header && p.words[j] != "<" { nested.push(p.words[j]); j += 1 }
+            }
+            if meta && (header != i + 3 || p.words[i + 2] != "self") {
+                data.skipped.push("$file:${p.tokens[i].line} dynamic singleton scope")
+            } else { bp_declarations(p, file, nested, meta, header, stop, depth + 1, mut data) }
+            i = stop + 1
+            continue
+        }
+        if (p.words[i] is "private" | "public" | "protected") && p.words[i + 1] == "def" { i += 1; continue }
+        let stop = bp_line_end(p, i, end)
+        if depth == 0 { body.push(bp_expr(p, mut main, i, stop, 0)) }
+        else {
+            for j in i..stop {
+                if p.words[j] == "def" && p.close[j] > j { data.skipped.push("$file:${p.tokens[j].line} nested method in dynamic scope") }
+            }
+            bp_handlers(p, file, scope, i, stop, mut data)
+        }
+        i = stop + 1
+    }
+    if !body.is_empty() {
+        let root = bug_node(mut main.builder, p.tokens[first], "seq", "", move body)
+        if main.builder.opaque { data.skipped.push("$file:1 <main>: opaque Ruby expression") }
+        data.methods.push(BugMethod { file: file.clone(), method: "<main>", nodes: move main.builder.nodes, root })
+    }
+}
+
+priv fn bug_project_source(move source: str, file: str, mut data: BugInput) {
+    let p = bp_syntax(source) catch {
+        CompileError { line, column, message } => {
+            data.issues.push("$file:$line:$column $message")
+            return
+        },
+    }
+    let first = data.methods.len()
+    bp_declarations(p, file, "", false, 0, p.tokens.len() - 1, 0, mut data)
+    bug_native_sites(data.methods, first, mut data.writes, mut data.partitions)
+}

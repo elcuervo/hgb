@@ -1,0 +1,51 @@
+namespace hgb
+
+test "structural tokens retain Ruby spellings and byte locations across continuations" {
+    let source = "#: def fake\r\n@rows&.empty? || @@other!=\x24cache; save!(key: :ok) \\\r\n  && 1.2e-3 >= 0xF\n"
+    let tokens = bug_lex(source)?
+    let words = ["\n", "@rows", "&.", "empty?", "||", "@@other", "!=", "\x24cache", ";", "save!", "(", "key", ":", ":", "ok", ")", "&&", "1.2e-3", ">=", "0xF", "\n", ""]
+    for i in 0..words.len() { assert source[tokens[i].start..tokens[i].end] == words[i] }
+    assert tokens[1].kind == .Instance && tokens[5].kind == .Instance && tokens[7].kind == .Global
+    assert tokens[8].kind == .Semicolon && tokens[9].kind == .Name
+    assert tokens[16].line == 3 && tokens[16].column == 3
+    assert tokens[17].kind == .Float && tokens[19].kind == .Number && tokens[21].kind == .Eof
+}
+
+test "structural strings hide nested blocks, quoted braces and interpolation comments" {
+    let source = "\"outer #{ rows.map { |r| \"inner #{r[:end]}\" } # }\n.join(\"}\") } end\"\n'#{literal}' \"λ\"; ok!"
+    let tokens = bug_lex(source)?
+    assert tokens[0].kind == .StringPart && tokens[1].kind == .Newline && tokens[1].line == 2
+    assert tokens[2].kind == .String && tokens[3].kind == .String
+    assert tokens[4].kind == .Semicolon && tokens[5].line == 3 && tokens[5].column == 20
+    assert source[tokens[5].start..tokens[5].end] == "ok!"
+}
+
+test "heredoc call suffix and following Ruby survive multiple opaque bodies" {
+    let source = "run(<<~'SQL', <<-TXT).first\r\ndef ignored\r\n  SQL\r\nend\r\n\tTXT\r\n  def real\n__END__\ndef fake\n"
+    let tokens = bug_lex(source)?
+    assert tokens[2].kind == .Words && tokens[3].kind == .Comma && tokens[4].kind == .Words
+    assert source[tokens[7].start..tokens[7].end] == "first"
+    assert tokens[8].kind == .Newline && tokens[8].line == 1
+    assert tokens[9].kind == .Def && tokens[9].line == 6 && tokens[9].column == 3
+    assert source[tokens[10].start..tokens[10].end] == "real"
+    assert tokens[11].kind == .Newline && tokens[12].kind == .Eof
+}
+
+test "character literals and operator symbols leave delimiters balanced" {
+    let source = "items.reduce(:/) / 2; [?#, ?}, ?\"]\nmatch /def\nend/x; done"
+    let tokens = bug_lex(source)?
+    assert tokens[5].kind == .Op(.Div) && tokens[6].kind == .Close && tokens[7].kind == .Op(.Div)
+    assert tokens[11].kind == .Words && tokens[13].kind == .Words && tokens[15].kind == .Words
+    assert tokens[16].kind == .RightBracket && tokens[19].kind == .Words
+    assert source[tokens[21].start..tokens[21].end] == "done" && tokens[21].line == 3
+}
+
+test "regex and percent literals do not hide division or following methods" {
+    let source = "=begin note\ndef fake\n=end\nx ||= /def\\/end/i; check %r{#{\"}\"}end}x, %w[(end) [def]]\ny = x / 2 % 3\n  def real"
+    let tokens = bug_lex(source)?
+    assert tokens[0].kind == .Newline && tokens[2].kind == .Newline
+    assert tokens[4].kind == .OrAssign && tokens[5].kind == .Words
+    assert tokens[8].kind == .Words && tokens[10].kind == .Words
+    assert tokens[15].kind == .Op(.Div) && tokens[17].kind == .Op(.Mod)
+    assert tokens[20].kind == .Def && tokens[20].line == 6
+}

@@ -1,12 +1,15 @@
 namespace hgb
 
+@derive(Copy, Eq)
+priv enum BugFrontend { Prism, Compiler, Blood }
+
 priv struct BugOptions {
-    native: bool, path: str, before: str = "", replay: bool = false, json: bool = false, html: bool = false
+    frontend: BugFrontend, path: str, before: str = "", replay: bool = false, json: bool = false, html: bool = false
 }
 
 priv fn bug_options(args: Vec<str>) -> Option<BugOptions> {
     if args.len() < 3 || args[1].starts_with("--") || args[2] != "--bugs" { return .None }
-    let opts = BugOptions { native: args[0] == "--proof", path: args[1].clone() }
+    let opts = BugOptions { frontend: if args[0] == "--proof" { .Compiler } else { .Prism }, path: args[1].clone() }
     let pos = 3u64
     while pos < args.len() {
         let flag = args[pos]
@@ -14,7 +17,10 @@ priv fn bug_options(args: Vec<str>) -> Option<BugOptions> {
         if flag == "--json" && !opts.json && !opts.html { opts.json = true }
         else if flag == "--html" && !opts.html && !opts.json { opts.html = true }
         else if flag == "--replay" && !opts.replay { opts.replay = true }
-        else if flag == "--against" && opts.before.is_empty() && pos < args.len() && !args[pos].starts_with("--") && !args[pos].is_empty() {
+        else if flag == "--runtime" && opts.frontend == .Prism && pos < args.len() && args[pos] == "blood" {
+            opts.frontend = .Blood
+            pos += 1
+        } else if flag == "--against" && opts.before.is_empty() && pos < args.len() && !args[pos].starts_with("--") && !args[pos].is_empty() {
             opts.before = args[pos].clone()
             pos += 1
         } else { return .None }
@@ -22,8 +28,9 @@ priv fn bug_options(args: Vec<str>) -> Option<BugOptions> {
     .Some(move opts)
 }
 
-priv fn bug_input(path: str, native: bool) -> Option<BugInput> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
-    if native {
+priv fn bug_input(path: str, mode: BugFrontend) -> Option<BugInput> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if mode == .Blood { return .Some(blood_bug_input(path)) }
+    if mode == .Compiler {
         let .Some(text) = read_compiler_source(path) else { return .None }
         let data = native_bug_input(move text, path) catch {
             CompileError { line, column, message } => { std.sys.Stdio.eprintln("$path:$line:$column: $message"); return .None },
@@ -107,15 +114,23 @@ priv fn bug_text(r: BugReport) -> str {
 
 priv fn bug_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(opts) = bug_options(args) else {
-        std.sys.Stdio.eprintln("usage: hgb verify PATH --bugs [--against BEFORE] [--replay] [--json|--html] (or --proof FILE.rb --bugs for the native parser)")
+        std.sys.Stdio.eprintln("usage: hgb verify PATH --bugs [--runtime blood|--replay] [--against BEFORE] [--json|--html] (or --proof FILE.rb --bugs for the native parser)")
         return 2
     }
-    let .Some(data) = bug_input(opts.path, opts.native)? else { return 2 }
+    if opts.frontend == .Blood && opts.replay {
+        std.sys.Stdio.eprintln("hgb verify: --replay requires CRuby and cannot be used with --runtime blood")
+        return 2
+    }
+    let .Some(data) = bug_input(opts.path, opts.frontend)? else { return 2 }
     let single = data.single
     let report = if opts.before.is_empty() { bug_analyze(move data) } else {
-        let .Some(previous) = bug_input(opts.before, opts.native)? else { return 2 }
-        if single != previous.single { std.sys.Stdio.eprintln("compare two files or two directories"); return 2 }
-        let paired = bug_differential(previous, data)
+        let .Some(previous) = bug_input(opts.before, opts.frontend)? else { return 2 }
+        let complete = data.issues.is_empty() && previous.issues.is_empty()
+        if single != previous.single && (complete || opts.frontend != .Blood) {
+            std.sys.Stdio.eprintln("compare two files or two directories")
+            return 2
+        }
+        let paired = if complete { bug_differential(previous, data) } else { [] }
         let after = bug_analyze(move data)
         let before = bug_analyze(move previous)
         if after.issues.is_empty() && before.issues.is_empty() {
@@ -124,6 +139,9 @@ priv fn bug_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, s
         } else {
             after.issues.push("comparison incomplete; showing current findings only")
             for issue in before.issues { after.issues.push("before: $issue") }
+            if opts.frontend == .Blood {
+                for skip in before.skipped { after.skipped.push("before: $skip") }
+            }
         }
         move after
     }

@@ -1,0 +1,44 @@
+namespace hgb
+
+test "native tuple partitions distinguish nested payloads from a whole grouping slot" {
+    // rows.uniq { |r| [r[0][:id], r[1]] }.group_by { |owner, _| owner }
+    let methods: Vec<BugMethod> = [BugMethod { file: "batch.rb", method: "groups", root: 15, nodes: [
+        BugNode { kind: "none" }, BugNode { kind: "read", name: "r" },
+        BugNode { kind: "int", name: "0" }, BugNode { kind: "call", name: "[]", args: [1, 2] },
+        BugNode { kind: "sym", name: "id" }, BugNode { kind: "call", name: "[]", args: [3, 4] },
+        BugNode { kind: "int", name: "1" }, BugNode { kind: "call", name: "[]", args: [1, 6] },
+        BugNode { kind: "array", args: [5, 7] }, BugNode { kind: "seq", args: [8] },
+        BugNode { kind: "block", name: "r", args: [9] }, BugNode { kind: "call", name: "uniq", args: [0, 10] },
+        BugNode { kind: "read", name: "owner" }, BugNode { kind: "seq", args: [12] },
+        BugNode { kind: "block", name: "owner,_", args: [13] }, BugNode { kind: "call", name: "group_by", args: [11, 14] },
+    ] }]
+    let writes: Vec<WriteSite> = []
+    let sites: Vec<PartitionInput> = []
+    bug_native_sites(methods, 0, mut writes, mut sites)
+    methods[0].nodes[8].args[0] = 3
+    bug_native_sites(methods, 0, mut writes, mut sites)
+    methods[0].nodes[8].args[0] = 4
+    bug_native_sites(methods, 0, mut writes, mut sites)
+    assert sites.len() == 2
+    assert partition_result(sites[0].clone()).verdict == "UNKNOWN"
+    assert partition_result(sites[1].clone()).verdict == "PROVED"
+}
+
+test "native snapshots require a lock on the updated row, not just a transaction" {
+    let methods: Vec<BugMethod> = [BugMethod { file: "batch.rb", method: "bump", root: 13, nodes: [
+        BugNode { kind: "none" }, BugNode { kind: "read", name: "other" },
+        BugNode { kind: "call", name: "lock!", args: [1] }, BugNode { kind: "read", name: "row" },
+        BugNode { kind: "sym", name: "total" }, BugNode { kind: "call", name: "total", args: [3] },
+        BugNode { kind: "read", name: "count" }, BugNode { kind: "call", name: "+", args: [5, 6] },
+        BugNode { kind: "pair", args: [4, 7] }, BugNode { kind: "hash", args: [8] },
+        BugNode { kind: "call", name: "update!", line: 7, args: [3, 9] }, BugNode { kind: "seq", args: [2, 10] },
+        BugNode { kind: "block", args: [11] }, BugNode { kind: "call", name: "transaction", args: [0, 12] },
+    ] }]
+    let writes: Vec<WriteSite> = []
+    let sites: Vec<PartitionInput> = []
+    bug_native_sites(methods, 0, mut writes, mut sites)
+    assert writes.len() == 1 && writes[0].field == "total" && writes[0].line == 7
+    methods[0].nodes[1].name = "row"
+    bug_native_sites(methods, 0, mut writes, mut sites)
+    assert writes.len() == 1
+}

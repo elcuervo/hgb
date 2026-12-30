@@ -1,14 +1,17 @@
 namespace hgb
 
-// Postorder expression IR shared by the AOT parser and the Prism adapter.
+// Postorder expression IR shared by the compiler, static reader and Prism.
 // Zero is absent, not a Ruby nil literal. Unknown nodes are effect barriers.
 @derive(std.Json)
 priv struct BugNode { kind: str, name: str = "", line: u64 = 0, column: u64 = 0, args: Vec<u64> = [] }
 
 @derive(std.Json)
+priv struct BugDefault { name: str, value: i64 }
+
+@derive(std.Json)
 priv struct BugMethod {
     file: str, scope: str = "", method: str, line: u64 = 1, params: Vec<str> = [], nodes: Vec<BugNode>, root: u64
-    interactor: bool = false
+    interactor: bool = false, defaults: Vec<BugDefault> = []
 }
 
 @derive(std.Json)
@@ -19,6 +22,7 @@ priv struct BugInput {
     base: str, files: u64, single: bool, methods: Vec<BugMethod> = [], partitions: Vec<PartitionInput> = []
     writes: Vec<WriteSite> = [], skipped: Vec<str> = [], issues: Vec<str> = []
     indexes: Vec<BugIndex> = []
+    handlers: Vec<BugMethod> = []
 }
 
 @derive(std.Json)

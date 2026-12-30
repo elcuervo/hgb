@@ -1,0 +1,133 @@
+# frozen_string_literal: true
+
+require 'json'
+require 'open3'
+require 'tmpdir'
+
+Dir.mktmpdir('hgb-blood-bugs') do |root|
+  exe = File.expand_path(ARGV.fetch(0))
+  env = { 'PATH' => '', 'HGB_RAILS_FRONTEND' => root, 'HGB_RAILS_RUBY' => File.join(root, 'no-ruby') }
+  run = lambda do |path, *opts, status: 0|
+    output, err, result = Open3.capture3(env, exe, 'verify', path, '--bugs', '--runtime', 'blood', *opts, chdir: root)
+    raise "#{result}: #{err}\n#{output}" unless result.exitstatus == status
+    opts.include?('--json') ? JSON.parse(output) : output
+  end
+  dir = File.join(root, 'app')
+  Dir.mkdir(dir)
+  File.write(File.join(root, 'ignored.rb'), "def ignored(s); s.split.first.strip; end\n")
+  file = File.join(dir, 'jobs.rb')
+  source = <<~'RUBY'
+    raise 'static only'
+    module Shop
+      class Batch < Worker
+        def level(value)
+          return 'low' if value <= 20
+          return 'medium' if value <= 70
+          'high' if value > 70
+        end
+        def count(rows)
+          rows
+            .uniq { |row| row[1]['item'] }
+            .group_by { |id, _| id }
+            .map { |id, items| [id, items.size] }
+        end
+        def reorder
+          rows = Entry.all
+          return unless rows.size == @ids.length
+          Entry.transaction do
+            @ids.each.with_index(1) do |id, index|
+              item = rows.detect { |row| row.id == id }
+              next if item.position == index
+              item.position = index
+            end
+          end
+        end
+        def label(input)
+          input = input.split('/').last
+          input if input.match?(FORMAT)
+        end
+        def register
+          customer = find_record || create_record
+          account.update!(owner: customer.id)
+        rescue StandardError => e
+          report(e)
+        end
+        def find_record
+          users = Directory.search(query: query).to_a
+          raise TooMany, 'multiple' if users.many?
+        rescue TooMany => e
+          warn(e)
+        ensure
+          return users&.first.presence
+        end
+        def create_record
+          Directory.create(name: account.name)
+        end
+      end
+      class Delivery
+        class << self
+          def run(id)
+            item = reserve(id)
+            return unless item
+            begin
+              result = send_order(id)
+              if result.failed?
+                raise Retry
+              else
+                item.update!(status: :done, finished_at: Time.current, held_at: nil)
+              end
+            rescue StandardError => e
+              item.update!(status: :pending, held_at: nil, error: e.message)
+              raise
+            end
+          end
+          def reserve(id)
+            row = Order.find_by(id: id)
+            row.with_lock do
+              raise Busy if row.active? && row.held_at && row.held_at > LIMIT.ago
+              row.update!(status: :working, held_at: Time.current)
+            end
+            row
+          rescue Busy
+            nil
+          end
+        end
+      end
+    end
+  RUBY
+  File.write(file, source)
+  result = run.call(root, '--json')
+  raise result.inspect unless result['files'] == 1 && result['skipped'].empty? && result['issues'].empty?
+  findings = result.fetch('findings')
+  expected = {
+    'unreachable-guard' => ['level', 'PROVED'], 'partition' => ['count', 'REVIEW'],
+    'collection-membership' => ['reorder', 'COUNTEREXAMPLE'], 'collection-duplicates' => ['reorder', 'COUNTEREXAMPLE'],
+    'empty-split' => ['label', 'COUNTEREXAMPLE'], 'masked-fallback' => ['register', 'REVIEW'],
+    'write-lease' => ['self.run', 'REVIEW']
+  }
+  expected.each do |kind, match|
+    found = findings.select { |f| f['kind'] == kind }
+    raise "#{kind}: #{result}" unless found.one? && found.first.values_at('method', 'verdict') == match
+    scope = kind == 'write-lease' ? 'Shop::Delivery' : 'Shop::Batch'
+    raise found.inspect unless found.first.values_at('file', 'scope') == ['jobs.rb', scope]
+  end
+  lease = findings.find { |f| f['kind'] == 'write-lease' }
+  raise lease.inspect unless lease['trace'].last.include?('over B') && source.lines[lease['line'] - 1].include?('status: :pending')
+  raise findings.inspect unless findings.find { |f| f['kind'] == 'collection-duplicates' }['inputs'] == [2, 1, 1]
+  fixed = File.join(root, 'revised.rb')
+  File.write(fixed, source.sub("'high' if value > 70", "'high'")
+                          .sub("row[1]['item']", "[row[0], row[1]['item']]")
+                          .sub('rows.size == @ids.length', 'rows.map(&:id).sort == @ids.sort')
+                          .sub('input.match?', 'input&.match?')
+                          .sub('ensure', 'else')
+                          .sub('item.update!(status: :pending', 'Order.where(id: id, owner: token).update_all(status: :pending'))
+  diff = run.call(fixed, '--json', '--against', file)
+  removed = diff.fetch('findings').select { |f| f['revision'] == 'removed' }.map { |f| f['kind'] }
+  raise diff.inspect unless (expected.keys - removed).empty?
+  raise unless run.call(file).include?('Shop::Batch#count') && run.call(file, '--html').include?('masked-fallback')
+  run.call(file, '--replay', status: 2)
+  run.call(File.join(root, 'absent.rb'), '--json', status: 2)
+  File.write(fixed, "def missing(\n")
+  broken = run.call(fixed, '--json', status: 2)
+  raise broken.inspect unless broken['issues'].any? { |s| s.include?('revised.rb:1') } && broken['findings'].empty?
+end

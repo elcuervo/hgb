@@ -70,14 +70,24 @@ priv fn col_compare(a: i64, op: str, b: i64) -> Option<bool> {
 }
 
 priv fn col_empty_blocked(m: BugMethod, path: ColPath, fact: ColTest, value: u64) -> bool {
-    let n = m.nodes[fact.id]
     let recv = m.nodes[col_origin(m, path, bug_arg(m, fact.id, 0))]
     if recv.kind != "call" || !(recv.name is "size" | "length" | "count") || recv.args.len() != 1 { return false }
     if !col_same(m, path, recv.args[0], value) { return false }
-    if n.name == "zero?" { return !fact.yes }
-    if n.name == "positive?" { return fact.yes }
-    let .Some(limit) = bug_integer(m, bug_arg(m, fact.id, 1)) else { return false }
-    col_compare(0, n.name, limit) == .Some(!fact.yes)
+    col_zero_blocked(m, fact)
+}
+
+// A prior nonempty guard no longer holds after a clear through any
+// tracked alias. Keep the marker on the same branch stack as bindings.
+priv fn col_cleared(m: BugMethod, path: ColPath, value: u64, since: u64) -> bool {
+    let i = path.bindings.len()
+    while i > 0 {
+        i -= 1
+        let id = path.bindings[i]
+        let node = m.nodes[id]
+        if id > since && node.kind == "call" && (node.name is "clear" | "push" | "<<" | "unshift") &&
+            col_same(m, path, node.args[0], value) { return node.name == "clear" }
+    }
+    false
 }
 
 // Check a receiver against a particular path, not just the presence of a
@@ -97,6 +107,7 @@ priv fn col_excluded(m: BugMethod, path: ColPath, value: u64, empty: bool) -> bo
                 if col_same(m, path, link, value) { return true }
             }
         }
+        if empty && col_cleared(m, path, value, fact.id) { continue }
         if empty && col_empty_blocked(m, path, fact, value) { return true }
         if !col_same(m, path, recv, value) { continue }
         if (n.name == "present?" && fact.yes) || (n.name == "blank?" && !fact.yes) { return true }
@@ -116,7 +127,8 @@ priv fn col_endpoint(m: BugMethod, path: ColPath, source: u64, send: u64, mut ou
     if col_excluded(m, path, split, true) { return }
     let endpoint = m.nodes[source].name
     let message = m.nodes[send].name
-    if (n.kind == "array" && n.args.is_empty()) || (n.kind == "call" && (n.name is "select" | "filter" | "reject") && col_block(m, split) != 0) {
+    if col_cleared(m, path, split, 0) || (n.kind == "array" && n.args.is_empty()) ||
+        (n.kind == "call" && (n.name is "select" | "filter" | "reject") && col_block(m, split) != 0) {
         let f = bug_finding(m, send, "nil-lookup", "An empty result has no $endpoint element before .$message.")
         f.trace.push("L${m.nodes[source].line}: [].$endpoint → nil")
         f.trace.push("L${m.nodes[send].line}: nil.$message")
@@ -129,12 +141,16 @@ priv fn col_endpoint(m: BugMethod, path: ColPath, source: u64, send: u64, mut ou
     let input = m.nodes[text]
     let accessor = input.kind == "call" && input.args.len() == 1 && input.args[0] == 0
     if !(input.kind is "read" | "ivar") && !(input.kind == "call" && input.name == "[]") && !accessor { return }
-    if col_excluded(m, path, text, true) { return }
-    let finding = bug_finding(m, send, "empty-split", "For an empty String, split has no elements; $endpoint returns nil before .$message.")
-    if accessor { finding.trace.push("L${input.line}: check whether ${input.name} can return an empty String") }
+    let separator = n.args.len() == 2 && m.nodes[n.args[1]].name.starts_with("#nonblank:")
+    let guarded = col_excluded(m, path, text, true)
+    if guarded && !separator { return }
+    let example = if separator { "a String containing only the separator" } else { "an empty String" }
+    let finding = bug_finding(m, send, "empty-split", "For $example, split has no elements; $endpoint returns nil before .$message.")
+    if accessor { finding.trace.push("L${input.line}: check whether ${input.name} can return $example") }
+    else if guarded { finding.trace.push("Check whether the input guard permits $example") }
     else { finding.verdict = "COUNTEREXAMPLE" }
-    finding.replay = "split"
-    finding.trace.push("L${n.line}: empty String → split → []")
+    if !separator { finding.replay = "split" }
+    finding.trace.push("L${n.line}: $example → split → []")
     finding.trace.push("L${m.nodes[source].line}: [].$endpoint → nil")
     finding.trace.push("L${m.nodes[send].line}: nil.$message")
     out.push(move finding)
@@ -147,6 +163,10 @@ priv fn col_send(m: BugMethod, mut path: ColPath, send: u64, mut out: Vec<BugFin
     let source = col_origin(m, path, recv)
     let lookup = m.nodes[source]
     if lookup.kind != "call" || path.reported.contains(source) { return }
+    if col_mutator(lookup.name) {
+        col_unchanged(m, path, source, send, mut out)
+        return
+    }
     if lookup.name is "first" | "last" {
         if n.kind == "safe" || lookup.args.len() != 1 || col_excluded(m, path, source, false) { return }
         col_endpoint(m, path, source, send, mut out)
@@ -164,7 +184,8 @@ priv fn col_send(m: BugMethod, mut path: ColPath, send: u64, mut out: Vec<BugFin
     }
     if guarded { return }
     let f = bug_finding(m, send, "nil-lookup", "${lookup.name} can return nil before .${n.name}; check the miss path.")
-    f.trace.push("L${lookup.line}: no matching row → nil")
+    col_lookup_input(m, path, source, send, mut f)
+    if f.trace.is_empty() { f.trace.push("L${lookup.line}: no matching row → nil") }
     f.trace.push("L${n.line}: nil.${n.name}")
     out.push(move f)
     path.reported.push(source)
@@ -206,6 +227,7 @@ priv fn col_walk(m: BugMethod, mut path: ColPath, id: u64, mut out: Vec<BugFindi
         "if" | "and" | "or" | "while" | "until" => {
             let condition = n.args[0]
             if col_walk(m, mut path, condition, mut out) { return true }
+            if n.kind == "if" { contract_write_guard(m, path, id, mut out) }
             let tests = path.tests.len()
             let bindings = path.bindings.len()
             let yes = n.kind != "or" && n.kind != "until"
@@ -254,6 +276,13 @@ priv fn col_walk(m: BugMethod, mut path: ColPath, id: u64, mut out: Vec<BugFindi
             if n.kind is "call" | "safe" {
                 if bug_interactor_exit(m, id) || ((n.name is "raise" | "fail") && bug_arg(m, id, 0) == 0) { return true }
                 if n.kind == "call" && n.name == "group_by" { col_group(m, path, id, mut out) }
+                if n.kind == "call" && bug_arg(m, id, 0) != 0 && ((n.name == "clear" && n.args.len() == 1) ||
+                    ((n.name is "push" | "<<" | "unshift") && n.args.len() > 1 && m.nodes[n.args[1]].kind != "splat")) {
+                    path.bindings.push(id)
+                }
+                if n.kind == "call" && (n.name is "create" | "create!" | "update" | "update!" | "update_columns" | "find_or_create_by" | "find_or_create_by!") {
+                    col_write_id(m, path, id, mut out)
+                }
                 col_send(m, mut path, id, mut out)
             }
             return n.kind is "return" | "break" | "next"
@@ -264,7 +293,8 @@ priv fn col_walk(m: BugMethod, mut path: ColPath, id: u64, mut out: Vec<BugFindi
 
 priv fn bug_collections(m: BugMethod, mut out: Vec<BugFinding>) {
     for n in m.nodes {
-        if n.kind == "call" && (n.name is "find" | "find_by" | "detect" | "first" | "last" | "group_by") {
+        if n.kind == "call" && ((n.name is "find" | "find_by" | "detect" | "first" | "last" | "group_by" |
+            "update_all" | "delete_all") || col_mutator(n.name)) {
             let path = ColPath {}
             let _ = col_walk(m, mut path, m.root, mut out)
             return

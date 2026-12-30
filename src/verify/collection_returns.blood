@@ -1,0 +1,107 @@
+namespace hgb
+
+// Unlike their non-bang counterparts, these Array operations return nil
+// when no element changes. An empty mutable array is a common witness.
+priv fn col_mutator(name: str) -> bool {
+    name is "reject!" | "select!" | "filter!" | "compact!" | "uniq!" | "flatten!"
+}
+
+priv fn col_unchanged(m: BugMethod, path: ColPath, source: u64, send: u64, mut out: Vec<BugFinding>) {
+    let call = m.nodes[source]
+    let recv = bug_arg(m, source, 0)
+    if recv == 0 || m.nodes[send].kind != "call" || col_excluded(m, path, source, false) { return }
+    if call.name is "reject!" | "select!" | "filter!" {
+        if col_block(m, source) == 0 && m.nodes[bug_arg(m, source, 1)].kind != "blockarg" { return }
+    }
+    let array = col_origin(m, path, recv)
+    if col_excluded(m, path, array, true) || (m.nodes[array].kind == "array" && !m.nodes[array].args.is_empty()) { return }
+    let target = m.nodes[send]
+    let f = bug_finding(m, send, "unchanged-array", "Array#${call.name} returns nil when nothing changes. Calling .${target.name} on that result can raise NoMethodError.")
+    f.trace = ["L${call.line}: an empty mutable array needs no changes → ${call.name} returns nil",
+        "L${target.line}: nil.${target.name} instead of a call on the array"]
+    f.evidence = "Assumes Array dispatch and an unchanged input. Use the non-mutating method or call the next method on the original array."
+    out.push(move f)
+}
+
+priv fn col_zero_blocked(m: BugMethod, fact: ColTest) -> bool {
+    let n = m.nodes[fact.id]
+    if n.name == "zero?" { return !fact.yes }
+    if n.name is "positive?" | "negative?" | "nonzero?" { return fact.yes }
+    let .Some(limit) = bug_integer(m, bug_arg(m, fact.id, 1)) else { return false }
+    col_compare(0, n.name, limit) == .Some(!fact.yes)
+}
+
+priv fn col_empty_endpoint(m: BugMethod, path: ColPath, endpoint: u64) -> bool {
+    let item = m.nodes[endpoint]
+    if item.kind != "call" || !(item.name is "first" | "last") || item.args.len() != 1 || item.args[0] == 0 { return false }
+    if col_excluded(m, path, endpoint, false) || col_excluded(m, path, item.args[0], true) { return false }
+    let array = m.nodes[col_origin(m, path, item.args[0])]
+    array.kind != "array" || array.args.is_empty() || col_cleared(m, path, item.args[0], 0)
+}
+
+// The query can miss even for nonempty input. Only strengthen the generic
+// miss to a concrete witness if an empty list can supply the primary key.
+priv fn col_lookup_input(m: BugMethod, path: ColPath, source: u64, send: u64, mut f: BugFinding) {
+    let query = m.nodes[source]
+    if query.name != "find_by" || query.args.len() != 2 || query.args[0] == 0 { return }
+    let attrs = m.nodes[query.args[1]]
+    if attrs.kind != "hash" || attrs.args.len() != 1 { return }
+    let endpoint = col_origin(m, path, resource_key(m, query.args[1], "id"))
+    if !col_empty_endpoint(m, path, endpoint) { return }
+    let item = m.nodes[endpoint]
+    f.verdict = "COUNTEREXAMPLE"
+    f.detail = "An empty ID list gives find_by(id: nil); the missing record receives .${m.nodes[send].name}."
+    f.inputs = [0]
+    f.trace.push("L${item.line}: [].${item.name} → nil")
+    f.trace.push("L${query.line}: find_by(id: nil) cannot match a non-null primary key")
+    f.evidence = "Input is the list length. Assumes Array endpoints and Active Record with a non-null id. Check whether the ID source can be empty."
+}
+
+// Check the empty-result path separately from the existing-record path.
+// An explicit positive-ID guard rules out only the former. create_with is
+// a set of insertion defaults, not an update of a row found by another key.
+priv fn col_write_id(m: BugMethod, path: ColPath, send: u64, mut out: Vec<BugFinding>) {
+    let op = m.nodes[send]
+    let lookup = op.name is "find_or_create_by" | "find_or_create_by!"
+    let write = if lookup { bug_arg(m, send, 0) } else { send }
+    let call = m.nodes[write]
+    if lookup && (call.kind != "call" || call.name != "create_with" || op.args.len() != 2 ||
+        m.nodes[op.args[1]].kind != "hash" || m.nodes[op.args[1]].args.is_empty()) { return }
+    if call.args.len() != 2 || call.args[0] == 0 || m.nodes[call.args[1]].kind != "hash" { return }
+    for pair in m.nodes[call.args[1]].args {
+        let key = m.nodes[bug_arg(m, pair, 0)]
+        if key.kind != "sym" || !(key.name == "id" || key.name.ends_with("_id")) { continue }
+        if lookup && resource_key(m, op.args[1], key.name) != 0 { continue }
+        let number = col_origin(m, path, bug_arg(m, pair, 1))
+        let convert = m.nodes[number]
+        if !(convert.kind is "call" | "safe") || convert.name != "to_i" || convert.args.len() != 1 { continue }
+        let accessor = col_origin(m, path, convert.args[0])
+        let field = m.nodes[accessor]
+        if !(field.kind is "safe" | "call") || field.args.len() != 1 { continue }
+        let endpoint = col_origin(m, path, field.args[0])
+        let item = m.nodes[endpoint]
+        if item.kind != "call" || !(item.name is "first" | "last") || item.args.len() != 1 || item.args[0] == 0 { continue }
+        if lookup {
+            let f = bug_finding(m, send, "create-only", "${call.name} supplies ${key.name} only on insert. ${op.name} cannot refresh it when the lookup matches an existing row.")
+            f.inputs = [1, 2]
+            f.trace = ["L${item.line}: suppose the selected ID changes from 1 to 2 between calls",
+                "L${call.line}: ${key.name} = 2 is an insertion default, not a lookup key",
+                "L${op.line}: the existing row is returned with ${key.name} = 1"]
+            f.evidence = "Assumes Active Record, an unchanged lookup key and no other writer. Check whether the first value or the current selection is intended."
+            out.push(move f)
+        }
+        if field.kind != "safe" || convert.kind != "call" || col_excluded(m, path, accessor, false) ||
+            !col_empty_endpoint(m, path, endpoint) { continue }
+        let guarded = for fact in path.tests {
+            if col_same(m, path, bug_arg(m, fact.id, 0), number) && col_zero_blocked(m, fact) { break true }
+        } else { false }
+        if guarded { continue }
+        let zero = RUBY_NIL_TO_I
+        let f = bug_finding(m, write, "missing-id", "An empty result becomes ${key.name} = $zero. Safe navigation skips ${field.name}, not the following .to_i.")
+        f.inputs = [zero]
+        f.trace = ["L${item.line}: [].${item.name} → nil", "L${field.line}: nil&.${field.name} → nil",
+            "L${convert.line}: nil.to_i → $zero", "L${call.line}: ${call.name} receives ${key.name} = $zero"]
+        f.evidence = "Check whether empty results can reach this call. The value is passed to the write API; persistence, validation and foreign keys are not modeled."
+        out.push(move f)
+    }
+}

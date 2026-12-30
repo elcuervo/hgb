@@ -52,6 +52,7 @@ Dir.mktmpdir do |dir|
     puts(a.pop, a.length)
     puts a.pop(99).join(':')
     puts a.empty?
+    puts [].any?, [nil, false].any?, [false, 0].any?, [nil, ''].any?, [[]].any?
     b = Array.new(2, [])
     b[1] << 42
     puts b[0].first

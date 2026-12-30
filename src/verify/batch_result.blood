@@ -1,0 +1,73 @@
+namespace hgb
+
+// transaction returns its block result on commit. Array#each and
+// each_with_index return the array, not the final update_all count.
+priv fn batch_discarded_update(m: BugMethod) -> u64 {
+    if m.params.len() != 1 { return 0 }
+    let call = summary_single(m, m.root)
+    if m.nodes[call].kind == "call" && m.nodes[call].name == "transaction" && bug_arg(m, call, 0) == 0 {
+        call = summary_single(m, bug_arg(m, col_block(m, call), 0))
+    }
+    let loop_node = m.nodes[call]
+    if loop_node.kind != "call" || !(loop_node.name is "each" | "each_with_index") || loop_node.args.len() != 2 ||
+        !col_element(m, loop_node.args[0], m.params[0]) { return 0 }
+    let block = col_block(m, call)
+    let update = summary_single(m, bug_arg(m, block, 0))
+    let query = bug_arg(m, update, 0)
+    if m.nodes[update].kind != "call" || m.nodes[update].name != "update_all" || m.nodes[update].args.len() != 2 ||
+        m.nodes[query].kind != "call" || m.nodes[query].name != "where" || m.nodes[query].args.len() != 2 { return 0 }
+    let params = std.text.split(m.nodes[block].name, ",")
+    let id = resource_key(m, bug_arg(m, query, 1), "id")
+    if params.is_empty() || !col_element(m, id, params[0]) { return 0 }
+    update
+}
+
+priv fn batch_result(methods: Vec<BugMethod>, m: BugMethod, branch: u64, index: Map<str, u64>, mut out: Vec<BugFinding>) {
+    let condition = bug_arg(m, branch, 0)
+    let check = m.nodes[condition]
+    if !(check.kind is "call" | "safe") || check.name != "any?" || check.args.len() != 1 { return }
+    let recv = m.nodes[check.args[0]]
+    if recv.kind != "read" { return }
+    // Adjacent statements in the same list only. A rebind, branch, or even
+    // an intervening call can change which collection is being tested.
+    for seq in m.nodes {
+        if seq.kind != "seq" { continue }
+        for i in 1..seq.args.len() {
+            if seq.args[i] != branch {
+                // The first statement of a yielded block also sees the outer
+                // binding, unless a block parameter shadows it.
+                let invocation = m.nodes[seq.args[i]]
+                if invocation.kind != "call" || invocation.args.len() != 2 || invocation.args[0] != 0 { continue }
+                let block = invocation.args[1]
+                if m.nodes[block].kind != "block" || bug_arg(m, bug_arg(m, block, 0), 0) != branch { continue }
+                if std.text.split(m.nodes[block].name, ",").contains(recv.name) { return }
+            }
+            let store = seq.args[i - 1]
+            let call = m.nodes[bug_arg(m, store, 0)]
+            if m.nodes[store].kind != "set" || m.nodes[store].name != recv.name || call.kind != "call" || call.args.len() != 2 { return }
+            let receiver = m.nodes[call.args[0]]
+            if receiver.kind != "const" || i < 2 { return }
+            let input = seq.args[i - 2]
+            if m.nodes[input].kind != "set" || !col_element(m, call.args[1], m.nodes[input].name) { return }
+            let map = bug_arg(m, input, 0)
+            let conversion = bug_arg(m, map, 1)
+            let symbol = m.nodes[bug_arg(m, conversion, 0)]
+            if m.nodes[map].kind != "call" || m.nodes[map].name != "map" || m.nodes[map].args.len() != 2 ||
+                m.nodes[conversion].kind != "blockarg" || symbol.kind != "sym" || symbol.name != "to_i" { return }
+            let .Some(target) = index.lookup("${receiver.name}\0self.${call.name}") else { return }
+            if target == methods.len() { return }
+            let helper = methods[target]
+            let update = batch_discarded_update(helper)
+            if update == 0 { return }
+            let f = bug_finding(m, condition, "batch-result", "${receiver.name}.${call.name} returns the input collection, not the affected row count. any? can report success with zero updates.")
+            let accepted = ruby_array_any([.Int(0)])
+            f.inputs = [0, 0]
+            f.trace = ["L${m.nodes[map].line}: assume one ID converted to 0, not in the table",
+                "${helper.file}:L${helper.nodes[update].line} update_all returns 0; the iterator discards it",
+                "L${check.line}: [0].any? is $accepted. The false branch is impossible for a nonempty array of integers after a normal return."]
+            f.evidence = "Assumes the named class method, ordinary Array iteration, Active Record updates and a successful commit. Check whether success requires a matched row."
+            out.push(move f)
+            return
+        }
+    }
+}

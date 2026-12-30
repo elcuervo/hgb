@@ -515,8 +515,11 @@ priv fn bug_summaries(methods: Vec<BugMethod>, mut out: Vec<BugFinding>) {
         let targets = Vec.filled(m.nodes.len(), count)
         let linked = false
         for id in 1..m.nodes.len() {
+            let node = m.nodes[id]
+            if node.kind == "if" { batch_result(methods, m, id, index, mut out) }
             let target = summary_target(m, id, index, count)
             if target == count { continue }
+            if node.kind == "call" && col_block(m, id) != 0 { batch_count(m, id, methods[target], mut out) }
             targets[id] = target
             linked = true
             if !queued[target] { work.push(target); queued[target] = true }

@@ -1,0 +1,17 @@
+namespace hgb
+
+test "schema facts exclude conditional, nullable, expression and dynamic keys" {
+    let data = BugInput { base: "app", files: 1, single: false }
+    bug_schema("ActiveRecord::Schema[8.1].define(version: 2026_01) do\n create_table 'log_entries', force: :cascade do |row|\n  row.string :name, null: false\n  row.integer 'region', null: false\n  row.string 'tag'\n  row.index [:name, 'region'], name: 'by_name', unique: true\n  row.index [:tag], unique: true\n  row.index [:name], unique: true, where: 'enabled'\n  row.index 'lower(name)', unique: true\n  row.index [:region], unique: true if active\n  row.index [:name], unique: true, **options\n  row.index [:name], unique: false\n  row.index [:name], unique: true, unique: false\n end\nend", mut data)
+    assert data.skipped.is_empty() && data.indexes.len() == 1
+    let key = data.indexes[0]
+    assert key.table == "log_entries" && key.model == "LogEntry" && key.line == 6
+    assert key.columns.len() == 2 && key.columns[0] == "name" && key.columns[1] == "region"
+}
+
+test "schema facts require a direct Rails declaration and an intact table" {
+    let data = BugInput { base: "app", files: 1, single: false }
+    bug_schema("Other.define do\n create_table 'keys' do |t|\n t.string 'key', null: false\n t.index ['key'], unique: true\n end\nend", mut data)
+    bug_schema("ActiveRecord::Schema.define do\n create_table 'keys' do |t|\n", mut data)
+    assert data.indexes.is_empty() && data.skipped.len() == 2
+}

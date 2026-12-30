@@ -187,6 +187,15 @@ priv fn ruby_array(mut vm: RubyVm, move elements: Vec<Value>) -> Value {
     .List(slot)
 }
 
+priv const RUBY_NIL_TO_I: i64 = 0
+
+priv fn ruby_truthy(value: Value) -> bool { !(value is .Nil | .Bool(false)) }
+
+priv fn ruby_array_any(items: Vec<Value>) -> bool {
+    for item in items { if ruby_truthy(item) { return true } }
+    false
+}
+
 priv fn ruby_array_load(vm: RubyVm, id: u64, index: i64) -> Value {
     let length = vm.arrays[id].len().to_i64()
     let slot = if index < 0 { index + length } else { index }
@@ -456,7 +465,7 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
     }
     if name == "to_i" && args.is_empty() {
         if receiver is .Int(_) { return receiver }
-        if receiver is .Nil { return .Int(0) }
+        if receiver is .Nil { return .Int(RUBY_NIL_TO_I) }
         if receiver is .Text(i) { return ruby_decimal(vm.strings[i], at)? }
     }
     if receiver is .Int(n) && args.is_empty() {
@@ -618,6 +627,7 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
             return args[1]
         }
         if name == "empty?" && args.is_empty() { return .Bool(vm.arrays[i].is_empty()) }
+        if name == "any?" && args.is_empty() { return .Bool(ruby_array_any(vm.arrays[i])) }
         if (name == "length" || name == "size") && args.is_empty() { return .Int(vm.arrays[i].len().to_i64()) }
         if (name == "[]" || name == "at") && args.len() == 1 && args[0] is .Int(n) {
             return ruby_array_load(vm, i, n)

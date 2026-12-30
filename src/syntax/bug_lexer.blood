@@ -1,0 +1,304 @@
+namespace hgb
+
+// The verifier needs boundaries even for Ruby that the compiler cannot run.
+// Keep source offsets (including the sigil or suffix) rather than decoding values.
+@derive(Copy)
+priv struct BugLexCursor {
+    pos: u64 = 0
+    line: u64 = 1
+    base: u64 = 0
+    comment: bool = false
+    body_end: u64 = 0
+    body_lines: u64 = 0
+}
+
+priv fn bug_lex_byte(s: str, pos: u64) -> u8 {
+    if pos < s.len() { s.byte(pos) } else { 0 }
+}
+
+priv fn bug_lex_name_byte(c: u8) -> bool {
+    c >= 128 || c == '_' || std.text.is_ascii_alnum(c)
+}
+
+priv fn bug_lex_mark(cursor: BugLexCursor) -> Token {
+    Token { kind: .Eof, start: cursor.pos, end: cursor.pos, line: cursor.line, column: cursor.pos - cursor.base + 1 }
+}
+
+priv fn bug_lex_newline(mut cursor: BugLexCursor) {
+    cursor.line += 1 + cursor.body_lines
+    if cursor.body_end != 0 {
+        cursor.pos = cursor.body_end
+        cursor.body_end = 0
+        cursor.body_lines = 0
+    }
+    cursor.base = cursor.pos
+}
+
+// A heredoc is a single argument at its introducer. The rest of that line
+// may contain calls, closing delimiters, or more heredocs. Jump over their
+// bodies only when consuming the physical newline after the arguments.
+priv fn bug_lex_heredoc(s: str, mut cursor: BugLexCursor) -> bool {
+    let p = cursor.pos + 1
+    let indent = bug_lex_byte(s, p) is '-' | '~'
+    if indent { p += 1 }
+    let quote = bug_lex_byte(s, p)
+    let quoted = quote is '\'' | '"' | '`'
+    if quoted { p += 1 }
+    else if !bug_lex_name_byte(quote) || std.text.is_ascii_digit(quote) { return false }
+    let start = p
+    if quoted {
+        while p < s.len() && s.byte(p) != quote && s.byte(p) != '\n' { p += 1 }
+        if bug_lex_byte(s, p) != quote { return false }
+    } else {
+        while bug_lex_name_byte(bug_lex_byte(s, p)) { p += 1 }
+    }
+    let delimiter = s[start..p]
+    if quoted { p += 1 }
+    let body = cursor.body_end
+    if body == 0 {
+        body = std.bytes.find_byte(s, p, s.len(), 10)
+        if body == s.len() { return false }
+        body += 1
+    }
+    let lines = 0u64
+    while body < s.len() {
+        let end = std.bytes.find_byte(s, body, s.len(), 10)
+        let last = end
+        if last > body && s.byte(last - 1) == '\r' { last -= 1 }
+        if indent { while body < last && (s.byte(body) is ' ' | '\t') { body += 1 } }
+        if end < s.len() { lines += 1 }
+        if s[body..last] == delimiter {
+            cursor.pos = p
+            cursor.body_end = if end < s.len() { end + 1 } else { end }
+            cursor.body_lines += lines
+            return true
+        }
+        body = end + 1
+    }
+    // In particular, `value <<count` can be a shift rather than a heredoc.
+    false
+}
+
+// Slash, percent and << also occur as infix operators. A command argument
+// can follow a name with intervening space (e.g. `match /pattern/`).
+priv fn bug_lex_literal_start(s: str, prev: Token, start: u64) -> bool {
+    // An operator can itself name a method, as in `values.reduce(:/)`.
+    if prev.kind == .Colon && prev.end == start && (prev.start == 0 || !bug_lex_name_byte(s.byte(prev.start - 1))) {
+        return false
+    }
+    if prev.kind == .Name {
+        if s[prev.start..prev.end] is "when" | "case" | "in" | "rescue" | "begin" | "ensure" | "super" { return true }
+        let next = bug_lex_byte(s, start + 1)
+        if prev.end == start || next <= 32 || next == '=' { return false }
+        if s.byte(start) == '/' {
+            return std.bytes.find_byte(s, start + 1, s.len(), '/') < s.len()
+        }
+        return true
+    }
+    !(prev.kind is .Constant | .Number | .Float | .Instance | .Global | .True | .False | .String | .StringPart |
+        .Words | .Close | .RightBracket | .RightBrace | .Dot | .Scope | .Def | .End)
+}
+
+priv fn bug_lex_literal(s: str, mut cursor: BugLexCursor, open: u8, expand: bool, regex: bool, depth: u64) -> bool fails { CompileError } {
+    let close = match open { '(' => ')', '[' => ']', '{' => '}', '<' => '>', _ => open }
+    let nesting = 1u64
+    let dynamic = false
+    while cursor.pos < s.len() {
+        let c = s.byte(cursor.pos)
+        cursor.pos += 1
+        if c == '\n' { bug_lex_newline(mut cursor); continue }
+        if c == '\\' && cursor.pos < s.len() {
+            let escaped = s.byte(cursor.pos)
+            cursor.pos += 1
+            if escaped == '\n' { bug_lex_newline(mut cursor) }
+            continue
+        }
+        if c == close {
+            nesting -= 1
+            if nesting == 0 { break }
+        } else if c == open { nesting += 1 }
+        else if expand && c == '#' {
+            let next = bug_lex_byte(s, cursor.pos)
+            if next is '@' | '$' { dynamic = true }
+            if next != '{' { continue }
+            dynamic = true
+            if depth >= 128 { fail diagnostic(bug_lex_mark(cursor), "string interpolation nesting too deep") }
+            cursor.pos += 1
+            // Lex, but don't emit, the embedded Ruby. Strings, comments and
+            // nested blocks in it must not terminate the enclosing literal.
+            let braces = 1u64
+            let prev = bug_lex_mark(cursor)
+            while braces != 0 {
+                prev = bug_lex_token(s, mut cursor, prev, depth + 1)?
+                if prev.kind == .Eof { break }
+                if prev.kind == .LeftBrace { braces += 1 }
+                if prev.kind == .RightBrace { braces -= 1 }
+            }
+        }
+    }
+    if nesting != 0 { fail diagnostic(bug_lex_mark(cursor), "unterminated Ruby literal") }
+    if regex { while std.text.is_ascii_alpha(bug_lex_byte(s, cursor.pos)) { cursor.pos += 1 } }
+    dynamic
+}
+
+priv fn bug_lex_percent(s: str, mut cursor: BugLexCursor, depth: u64) -> bool fails { CompileError } {
+    let tag = bug_lex_byte(s, cursor.pos)
+    let p = cursor.pos
+    if tag is 'q' | 'Q' | 'w' | 'W' | 'i' | 'I' | 'r' | 'x' | 's' { p += 1 }
+    let open = bug_lex_byte(s, p)
+    if open <= 32 || open >= 128 || std.text.is_ascii_alnum(open) { return false }
+    cursor.pos = p + 1
+    let expand = !(tag is 'q' | 'w' | 'i' | 's')
+    let _ = bug_lex_literal(s, mut cursor, open, expand, tag == 'r', depth)?
+    true
+}
+
+priv fn bug_lex_number(s: str, mut pos: u64, first: u8) -> Kind {
+    if first == '0' && (bug_lex_byte(s, pos) is 'x' | 'X' | 'b' | 'B' | 'o' | 'O' | 'd' | 'D') {
+        while bug_lex_name_byte(bug_lex_byte(s, pos)) { pos += 1 }
+        return .Number
+    }
+    while pos < s.len() && (std.text.is_ascii_digit(s.byte(pos)) || s.byte(pos) == '_') { pos += 1 }
+    let kind: Kind = .Number
+    if bug_lex_byte(s, pos) == '.' && std.text.is_ascii_digit(bug_lex_byte(s, pos + 1)) {
+        kind = .Float
+        pos += 1
+        while pos < s.len() && (std.text.is_ascii_digit(s.byte(pos)) || s.byte(pos) == '_') { pos += 1 }
+    }
+    if bug_lex_byte(s, pos) is 'e' | 'E' {
+        kind = .Float
+        pos += 1
+        if bug_lex_byte(s, pos) is '+' | '-' { pos += 1 }
+        while pos < s.len() && (std.text.is_ascii_digit(s.byte(pos)) || s.byte(pos) == '_') { pos += 1 }
+    }
+    if bug_lex_byte(s, pos) == 'r' { pos += 1 }
+    if bug_lex_byte(s, pos) == 'i' { pos += 1 }
+    kind
+}
+
+priv fn bug_lex_punctuation(s: str, mut pos: u64, c: u8, next: u8) -> Kind {
+    if pos < s.len() && next < 128 {
+        let pair = s[pos - 1..pos + 1]
+        let third = bug_lex_byte(s, pos + 1)
+        if pair == "<=" && third == '>' { pos += 2; return .Op(.Lt) }
+        if pair == ".." && third == '.' { pos += 2; return .Range(true) }
+        if third == '=' && (pair is "==" | "||" | "&&" | "<<" | ">>" | "**") {
+            pos += 2
+            return match pair {
+                "==" => .Op(.Eq), "||" => .OrAssign, "&&" => .Update(.BitAnd),
+                "<<" => .Update(.Left), ">>" => .Update(.Right), _ => .Update(.Star),
+            }
+        }
+        let kind: Kind = match pair {
+            "&." => .Dot, "::" => .Scope, "=>" => .Rocket, "->" => .Arrow, ".." => .Range(false),
+            "||" => .Or, "&&" => .And, "**" => .Power, "<<" => .Append, ">>" => .Op(.Right),
+            "==" | "=~" => .Op(.Eq), "!=" | "!~" => .Op(.Ne), "<=" => .Op(.Le), ">=" => .Op(.Ge),
+            "+=" => .Update(.Plus), "-=" => .Update(.Minus), "*=" => .Update(.Star), "/=" => .Update(.Div),
+            "%=" => .Update(.Mod), "^=" => .Update(.BitXor), "&=" => .Update(.BitAnd), "|=" => .Update(.BitOr),
+            _ => .Eof,
+        }
+        if kind != .Eof { pos += 1; return kind }
+    }
+    match c {
+        '+' => .Op(.Plus), '-' => .Op(.Minus), '*' => .Op(.Star), '/' => .Op(.Div), '%' => .Op(.Mod),
+        '^' => .Op(.BitXor), '|' => .Pipe, '~' => .Tilde, '&' => .Amp, '<' => .Op(.Lt), '>' => .Op(.Gt),
+        '(' => .Open, ')' => .Close, '[' => .LeftBracket, ']' => .RightBracket, '{' => .LeftBrace, '}' => .RightBrace,
+        ',' => .Comma, '.' => .Dot, ':' => .Colon, ';' => .Semicolon, '=' => .Assign, '?' => .Predicate, '!' => .Bang,
+        _ => .Words,
+    }
+}
+
+priv fn bug_lex_token(s: str, mut cursor: BugLexCursor, prev: Token, depth: u64) -> Token fails { CompileError } {
+    while cursor.pos < s.len() {
+        let t = bug_lex_mark(cursor)
+        let c = s.byte(cursor.pos)
+        cursor.pos += 1
+        if c == '\n' {
+            t.kind = .Newline
+            t.end = cursor.pos
+            bug_lex_newline(mut cursor)
+            return t
+        }
+        if t.column == 1 && c == '=' {
+            let rest = s[t.start..s.len()]
+            if rest.starts_with("=begin") && bug_lex_byte(s, t.start + 6) <= 32 { cursor.comment = true }
+            if cursor.comment && rest.starts_with("=end") && bug_lex_byte(s, t.start + 4) <= 32 {
+                cursor.comment = false
+                cursor.pos = std.bytes.find_byte(s, cursor.pos, s.len(), 10)
+                continue
+            }
+        }
+        if cursor.comment || c == '#' {
+            cursor.pos = std.bytes.find_byte(s, cursor.pos, s.len(), 10)
+            continue
+        }
+        if c <= 32 { continue }
+        let next = bug_lex_byte(s, cursor.pos)
+        if c == '\\' && (next == '\n' || (next == '\r' && bug_lex_byte(s, cursor.pos + 1) == '\n')) {
+            if next == '\r' { cursor.pos += 1 }
+            cursor.pos += 1
+            bug_lex_newline(mut cursor)
+            continue
+        }
+        if std.text.is_ascii_digit(c) {
+            t.kind = bug_lex_number(s, mut cursor.pos, c)
+        } else if bug_lex_name_byte(c) {
+            while bug_lex_name_byte(bug_lex_byte(s, cursor.pos)) { cursor.pos += 1 }
+            let suffix = bug_lex_byte(s, cursor.pos)
+            if suffix == '?' || (suffix == '!' && !(bug_lex_byte(s, cursor.pos + 1) is '=' | '~')) { cursor.pos += 1 }
+            let word = s[t.start..cursor.pos]
+            if t.column == 1 && word == "__END__" && (suffix == '\n' || cursor.pos == s.len() ||
+                    (suffix == '\r' && bug_lex_byte(s, cursor.pos + 1) == '\n')) { return t }
+            t.kind = if std.text.is_ascii_upper(c) { .Constant } else {
+                match word {
+                    "unless" => .Unless, "then" => .Then, "elsif" => .Elsif, "break" => .Break, "next" => .Next,
+                    "and" => .WordLogical(true), "or" => .WordLogical(false), "not" => .Not, "yield" => .Yield,
+                    "puts" => .Name, _ => keyword(word),
+                }
+            }
+        } else if c == '@' || c == '$' {
+            t.kind = if c == '@' { .Instance } else { .Global }
+            if c == '@' && next == '@' { cursor.pos += 1 }
+            if c == '$' && next > 32 && !bug_lex_name_byte(next) {
+                cursor.pos += 1
+                if next == '-' && bug_lex_name_byte(bug_lex_byte(s, cursor.pos)) { cursor.pos += 1 }
+            } else {
+                while bug_lex_name_byte(bug_lex_byte(s, cursor.pos)) { cursor.pos += 1 }
+            }
+        } else if c is '\'' | '"' | '`' {
+            let dynamic = bug_lex_literal(s, mut cursor, c, c != '\'', false, depth)?
+            t.kind = if c == '`' { .Words } else if dynamic { .StringPart } else { .String }
+        } else if c == '?' && next > 32 && bug_lex_literal_start(s, prev, t.start) &&
+                  (!bug_lex_name_byte(next) || !bug_lex_name_byte(bug_lex_byte(s, cursor.pos + 1))) {
+            // Ruby character literals include ?#, ?", ?} and escaped bytes.
+            cursor.pos += 1
+            if next == '\\' && cursor.pos < s.len() && s.byte(cursor.pos) != '\n' { cursor.pos += 1 }
+            while (bug_lex_byte(s, cursor.pos) & 192) == 128 { cursor.pos += 1 }
+            t.kind = .Words
+        } else if c == '/' && bug_lex_literal_start(s, prev, t.start) {
+            let _ = bug_lex_literal(s, mut cursor, c, true, true, depth)?
+            t.kind = .Words
+        } else if c == '%' && bug_lex_literal_start(s, prev, t.start) && bug_lex_percent(s, mut cursor, depth)? {
+            t.kind = .Words
+        } else if c == '<' && next == '<' && bug_lex_literal_start(s, prev, t.start) && bug_lex_heredoc(s, mut cursor) {
+            t.kind = .Words
+        } else {
+            t.kind = bug_lex_punctuation(s, mut cursor.pos, c, next)
+        }
+        t.end = cursor.pos
+        return t
+    }
+    bug_lex_mark(cursor)
+}
+
+priv fn bug_lex(source: str) -> Vec<Token> fails { CompileError } {
+    let cursor = BugLexCursor {}
+    let tokens: Vec<Token> = []
+    let prev = bug_lex_mark(cursor)
+    loop {
+        prev = bug_lex_token(source, mut cursor, prev, 0)?
+        tokens.push(prev)
+        if prev.kind == .Eof { break }
+    }
+    tokens
+}
