@@ -211,7 +211,7 @@ priv fn schema_table(p: BugSyntax, source: str, start: u64, stop: u64, mut data:
 }
 
 priv fn bug_schema(source: str, mut data: BugInput) {
-    let p = bp_syntax(source) catch {
+    let p = bp_syntax(source, mut data.tags) catch {
         CompileError { .. } => { data.skipped.push("db/schema.rb: parse error; unique indexes not modeled"); return },
     }
     let end = p.end

@@ -1,0 +1,35 @@
+namespace hgb
+
+priv fn job_tag_example(tag: str, order: str, extra: str, mapping: str, finder: str) -> BugFinding {
+    let data = BugInput { base: ".", files: 4, single: false }
+    bug_project_source("class Request\n def post(id, from_user)\n Batch.perform_later(id, $tag)\n end\nend", "producer.rb", mut data)
+    bug_project_source("class Record < ApplicationRecord\nend\nclass Import < ActiveJob::Base\n def perform(id, kind)\n item = lookup(id, kind)\n key = get_key(item)\n result = fetch(key)\n item.update(:value, result)\n end\n def lookup(id, kind)\n case kind\n when 'entry' then Record.$finder(id)\n end\n end\n def get_key(item)\n case item\n when Record then item.key\n end\n end\n def fetch(key)\n Client.get(key)\n end\nend", "job.rb", mut data)
+    bug_project_source("class Base\n def self.perform_later(*args) = perform_async(*args)\n def perform(rows)\n reduce rows.map { |row| map(*row) }\n end\n def map(*args)\n $mapping\n end\nend\nclass Batch < Base\n def reduce(tuples)\n tuples.each do |id, kind|\n Import.perform_now($order)\n end\n end\n $extra\nend", "batch.rb", mut data)
+    bug_project_source("def enqueue(id)\n Batch.perform_later(id, 'entry')\nend", "other.rb", mut data)
+    let r = bug_analyze(move data)
+    assert r.issues.is_empty() && r.skipped.is_empty() && r.findings.len() == 1
+    let f = r.findings[0]
+    assert f.kind == "nil-return" && f.file == "job.rb" && f.method == "perform"
+    f.clone()
+}
+
+test "a grouped dispatch proof covers every listed literal producer across files, not arbitrary job inputs" {
+    let f = job_tag_example("\"entry\"", "id, kind", "", "return args.first if args.size == 1\n args", "find")
+    assert f.verdict == "PROVED" && f.inputs.is_empty() && f.evidence.contains("Direct calls")
+    assert f.trace[1].contains("producer.rb:L3") && f.trace[1].contains("job.rb:L12") && f.trace[2].contains("other.rb:L2")
+    for step in f.trace { assert !step.contains("entry") }
+    // A different first string in two files has the same file-local ID.
+    for tag in ["'wrong'", "from_user", ":entry", "'ent' 'ry'", "*from_user"] {
+        let unknown = job_tag_example(tag, "id, kind", "", "args", "find")
+        assert unknown.verdict == "REVIEW" && unknown.inputs == [0] && unknown.evidence.contains("nil argument")
+    }
+}
+
+test "tag proof rejects dropped or swapped slots, alternate producers and nullable lookups" {
+    assert job_tag_example("'entry'", "kind, id", "", "args", "find").verdict == "REVIEW"
+    assert job_tag_example("'entry'", "id, kind", "", "args.reverse", "find").verdict == "REVIEW"
+    assert job_tag_example("'entry'", "id, kind", "", "args", "find_by").verdict == "REVIEW"
+    for override in ["def map(*args) = args.reverse", "def bypass = Import.perform_now(5, nil)", "def self.perform_later(*) = nil"] {
+        assert job_tag_example("'entry'", "id, kind", override, "args", "find").verdict == "REVIEW"
+    }
+}

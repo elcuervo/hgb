@@ -5,13 +5,26 @@ priv fn bp_unknown(p: BugSyntax, mut b: BugProjection, at: u64) -> u64 {
 }
 
 priv fn bp_seq(p: BugSyntax, mut b: BugProjection, first: u64, end: u64, depth: u64) -> u64 {
+    bp_sequence(p, mut b, first, end, depth, 0)
+}
+
+priv fn bp_sequence(p: BugSyntax, mut b: BugProjection, first: u64, end: u64, depth: u64, block: u64) -> u64 {
     let body: Vec<u64> = []
     let start = bp_start(p, first, end)
     if start >= end { return 0 }
     let i = start
     while i < end {
         let stop = bp_line_end(p, i, end)
-        body.push(bp_expr(p, mut b, i, stop, depth + 1))
+        // Only complete, direct declarations belong to this block. An endless
+        // def pairs with its '=' and owns the rest of the logical line.
+        if block != 0 && (p.words[i] is "def" | "class" | "module") && p.close[i] > i &&
+            (bp_next(p, i) == stop || (p.words[p.close[i]] == "=" && bp_next(p, i) < stop)) {
+            let count = b.nested.len()
+            if count > 0 && b.nested[count - 1].block == block && bp_start(p, b.nested[count - 1].end, i) == i {
+                b.nested[count - 1].end = stop
+            } else { b.nested.push(BugDeclaration { block, start: i, end: stop }) }
+            body.push(bug_node(mut b.builder, p.tokens[i], "declaration", p.words[i], []))
+        } else { body.push(bp_expr(p, mut b, i, stop, depth + 1)) }
         i = bp_start(p, stop + 1, end)
     }
     bug_node(mut b.builder, p.tokens[start], "seq", "", move body)
@@ -19,7 +32,7 @@ priv fn bp_seq(p: BugSyntax, mut b: BugProjection, first: u64, end: u64, depth: 
 
 // Method-level and explicit begin/rescue have the same exception edges.
 // Walk only the top level; clauses inside nested blocks belong to that block.
-priv fn bp_begin(p: BugSyntax, mut b: BugProjection, first: u64, end: u64, depth: u64) -> u64 {
+priv fn bp_begin(p: BugSyntax, mut b: BugProjection, first: u64, end: u64, depth: u64, block: u64) -> u64 {
     if first >= end { return 0 }
     let clauses: Vec<u64> = []
     let i = first
@@ -27,9 +40,9 @@ priv fn bp_begin(p: BugSyntax, mut b: BugProjection, first: u64, end: u64, depth
         if p.words[i] is "rescue" | "ensure" | "else" { clauses.push(i) }
         i = bp_start(p, bp_line_end(p, i, end) + 1, end)
     }
-    if clauses.is_empty() { return bp_seq(p, mut b, first, end, depth) }
+    if clauses.is_empty() { return bp_sequence(p, mut b, first, end, depth, block) }
     if clauses.len() > 64 { return bp_unknown(p, mut b, first) }
-    let body = bp_seq(p, mut b, first, clauses[0], depth)
+    let body = bp_sequence(p, mut b, first, clauses[0], depth, block)
     let handler = 0u64
     let otherwise = 0u64
     let cleanup = 0u64
@@ -175,7 +188,7 @@ priv fn bp_lambda(p: BugSyntax, mut b: BugProjection, start: u64, block: u64, de
         b.locals.truncate(saved)
         return bp_unknown(p, mut b, start)
     }
-    let body = bp_begin(p, mut b, bp_start(p, block + 1, p.close[block]), p.close[block], depth + 1)
+    let body = bp_begin(p, mut b, bp_start(p, block + 1, p.close[block]), p.close[block], depth + 1, 0)
     b.locals.truncate(saved)
     bug_node(mut b.builder, p.tokens[start], "lambda", "", [body])
 }
@@ -201,7 +214,7 @@ priv fn bp_block(p: BugSyntax, mut b: BugProjection, at: u64, depth: u64) -> u64
         if i >= end || p.words[i] != "|" { b.locals.truncate(saved); return bp_unknown(p, mut b, at) }
         i += 1
     }
-    let body = bp_begin(p, mut b, bp_start(p, i, end), end, depth + 1)
+    let body = bp_begin(p, mut b, bp_start(p, i, end), end, depth + 1, at)
     b.locals.truncate(saved)
     bug_node(mut b.builder, p.tokens[at], "block", names, [body])
 }

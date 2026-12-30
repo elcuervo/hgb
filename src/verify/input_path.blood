@@ -141,6 +141,10 @@ priv fn input_case_prefix(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, 
     if miss == 0 { return false }
     let consumer = bug_arg(m, seq.args[size - 2], 0)
     let name = m.nodes[consumer].name
+    if job_tag_guard(methods, g, owner, tag, lookup, body, send, mut f) {
+        f.trace.push("${summary_location(m, consumer)} outside those paths, ${m.nodes[tag].name} = 0 still passes nil to $name; its return is unknown")
+        return true
+    }
     f.inputs = [0]
     f.trace.push("${summary_location(lookup, source.id)} ${m.nodes[tag].name} = 0 misses every literal arm → ${item.name} = nil")
     f.trace.push("${summary_location(mapper, miss)} nil matches no record class → ${value.name} = nil")

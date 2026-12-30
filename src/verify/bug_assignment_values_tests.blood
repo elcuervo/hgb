@@ -1,0 +1,38 @@
+namespace hgb
+
+test "one assignment packs every RHS value after evaluating the nested stores once in order" {
+    let r = bp_analyze_example("def update(params)\n result = (@flag = true, @id = params[:id])\n result[1]\n result[2]\nend\ndef steps\n n = 1\n values = (n += 1), n *= 3\n 8 / (n - 6)\nend")
+    assert r.issues.is_empty() && r.skipped.is_empty() && r.findings.len() == 3
+    let flag = r.findings[0]
+    assert flag.kind == "packed-boolean" && flag.verdict == "PROVED" && flag.line == 2 && flag.detail.contains("@flag")
+    let index = r.findings[1]
+    assert index.kind == "out-of-range-index" && index.line == 4 && index.inputs[0] == 2 && index.inputs[1] == 2
+    assert r.findings[2].kind == "zero-divisor" && r.findings[2].line == 9 && r.findings[2].inputs[0] == 8
+}
+
+test "a packed false is truthy but explicit arrays and parallel targets are not mistaken for flags" {
+    let r = bp_analyze_example("def save(value)\n @a = false, @b = value\n @c = [false, @d = value]\n @e, @f = false, value\nend")
+    assert r.skipped.is_empty() && r.findings.len() == 1
+    assert r.findings[0].kind == "packed-boolean" && r.findings[0].detail.contains("not false")
+}
+
+test "command arguments do not pack a result and splat conversion has no fixed width" {
+    let r = bp_analyze_example("def arguments(receiver, items)\n a = collect 1, 2\n a[2]\n b = receiver.collect *items, 2\n b[2]\n c = 1, *items + [2]\n c[2]\n d = *items\n return if d.nil?\n d[1]\nend")
+    assert r.issues.is_empty() && r.skipped.is_empty() && r.findings.len() == 1
+    assert r.findings[0].kind == "unreachable-guard" && r.findings[0].line == 9
+}
+
+test "constant stores retain their full path, evaluate the RHS and reject dynamic owners" {
+    let data = BugInput { base: "aliases.rb", files: 1, single: true }
+    bug_project_source("Box::Item = ::Item\n::Other::Item = Item\n::Item = [1][1]", "aliases.rb", mut data)
+    let m = data.methods[0]
+    let body = m.nodes[m.root].args
+    assert m.nodes[body[0]].kind == "iset" && m.nodes[body[0]].name == "Box::Item"
+    assert m.nodes[bug_arg(m, body[0], 0)].name == "::Item"
+    assert m.nodes[body[1]].name == "::Other::Item" && m.nodes[body[2]].name == "::Item"
+    let r = bug_analyze(move data)
+    assert r.issues.is_empty() && r.skipped.is_empty() && r.findings.len() == 1
+    assert r.findings[0].kind == "out-of-range-index" && r.findings[0].line == 3
+    let dynamic = bp_analyze_example("lookup()::Item = 1\n")
+    assert dynamic.skipped.len() == 1 && dynamic.skipped[0].contains("opaque Ruby expression")
+}

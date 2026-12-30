@@ -201,6 +201,23 @@ priv fn constraint_call(m: BugMethod, id: u64, mut s: ConstraintState, mut out: 
     ConstraintValue {}
 }
 
+// Distinguish `ok = false, id = value` from an explicit array or two
+// assignment targets. The second store runs before the outer one.
+priv fn constraint_packed_flag(m: BugMethod, id: u64, mut out: Vec<BugFinding>) {
+    let store = m.nodes[id]
+    let rhs = m.nodes[store.args[0]]
+    if rhs.kind != "array" || rhs.name != "packed" || rhs.args.len() != 2 { return }
+    let flag = m.nodes[rhs.args[0]].kind
+    let inner = m.nodes[rhs.args[1]]
+    if !(flag is "true" | "false") || !(inner.kind is "set" | "iset") { return }
+    let f = bug_finding(m, id, "packed-boolean", "${store.name} receives a truthy Array, not $flag. Use separate statements if you intended two assignments.")
+    f.verdict = "PROVED"
+    f.trace = ["L${inner.line} assign ${inner.name} and retain the assigned value",
+        "L${store.line} assign [$flag, value] to ${store.name}"]
+    f.evidence = "On normal completion Ruby packs both values into an Array, even if the second is nil. This does not establish the intended type."
+    out.push(move f)
+}
+
 priv fn constraint_eval(m: BugMethod, id: u64, mut s: ConstraintState, mut out: Vec<BugFinding>) -> ConstraintValue {
     if !s.live { return ConstraintValue {} }
     let node = m.nodes[id]
@@ -218,6 +235,7 @@ priv fn constraint_eval(m: BugMethod, id: u64, mut s: ConstraintState, mut out: 
         "read" => return constraint_read(m, mut s, id),
         "set" | "iset" => {
             let v = constraint_eval(m, bug_arg(m, id, 0), mut s, mut out)
+            if s.live && v.length == .Some(2) { constraint_packed_flag(m, id, mut out) }
             if node.kind == "iset" { return v }
             return constraint_store(m, mut s, id, v)
         },

@@ -44,6 +44,16 @@ priv fn bug_dependency(root: str, file: str, mut remaining: u64, mut links: BugL
     for scope in move dep.links.custom_new { links.custom_new.push(move scope) }
     for link in move dep.links.contexts { links.contexts.push(move link) }
     for link in move dep.links.copies { links.copies.push(move link) }
+    for link in move dep.links.transports { links.transports.push(move link) }
+    for link in move dep.links.parents {
+        if link.target == "ActiveJob::Base" { links.parents.push(move link) }
+    }
+}
+
+priv fn bug_parent_file(links: BugLinks, name: str, mut files: Map<str, bool>) {
+    let .Some(parent) = bug_unique(links.parents, name) else { return }
+    let file = bug_library_file(links.parents[parent].target)
+    if !file.is_empty() { files.insert(move file, true) }
 }
 
 // Dependencies supply declarations, never extra analysis roots. A missing
@@ -58,10 +68,11 @@ priv fn blood_bug_dependencies(mut data: BugInput) needs { std.sys.Fs } {
         for n in m.nodes {
             if n.kind != "call" { continue }
             let recv = m.nodes[n.args[0]]
-            if n.name == "find" && recv.kind == "const" {
-                let .Some(parent) = bug_unique(data.links.parents, recv.name) else { continue }
-                let file = bug_library_file(data.links.parents[parent].target)
-                if !file.is_empty() { files.insert(move file, true) }
+            if m.method == "reduce" && n.name == "perform_now" && recv.kind == "const" {
+                bug_parent_file(data.links, m.scope, mut files)
+                bug_parent_file(data.links, recv.name, mut files)
+            } else if n.name == "find" && recv.kind == "const" {
+                bug_parent_file(data.links, recv.name, mut files)
             } else if n.name.ends_with("!") && recv.kind == "call" && recv.name == "context" && recv.args.len() == 1 && recv.args[0] == 0 {
                 for link in data.links.includes {
                     if link.name != m.scope { continue }

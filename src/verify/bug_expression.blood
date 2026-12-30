@@ -67,17 +67,25 @@ priv fn bp_assign(p: BugSyntax, mut b: BugProjection, start: u64, op: u64, end: 
     }
     if op >= start + 3 && p.words[op - 2] == "." && bp_name(p, op - 1) && p.words[op] == "=" {
         let recv = bp_expr(p, mut b, start, op - 2, depth + 1)
-        let rhs = bp_expr(p, mut b, op + 1, end, depth + 1)
+        let rhs = bp_expr_context(p, mut b, op + 1, end, depth + 1, true)
         return bug_node(mut b.builder, p.tokens[op - 1], "call", "${p.words[op - 1]}=", [recv, rhs])
     }
     let t = p.tokens[start]
-    let name = p.words[start]
-    let field = t.kind is .Instance | .Global | .Constant
-    if start + 1 != op || (!field && !bp_name(p, start)) { return bp_unknown(p, mut b, start) }
-    if !field && !b.locals.contains(name) { b.locals.push(name.clone()) }
     let operation = p.words[op]
+    if start + 1 != op {
+        if operation != "=" { return bp_unknown(p, mut b, start) }
+        let path = bp_constant(p, start, op)
+        if path.is_empty() { return bp_unknown(p, mut b, start) }
+        if p.words[start] == "::" { path = "::$path" }
+        let rhs = bp_expr_context(p, mut b, op + 1, end, depth + 1, true)
+        return bug_node(mut b.builder, t, "iset", path, [rhs])
+    }
+    let field = t.kind is .Instance | .Global | .Constant
+    let name = p.words[start]
+    if !field && !bp_name(p, start) { return bp_unknown(p, mut b, start) }
+    if !field && !b.locals.contains(name) { b.locals.push(name.clone()) }
     let old = if operation == "=" { 0u64 } else { bug_node(mut b.builder, t, if field { "ivar" } else { "read" }, name, []) }
-    let value = bp_expr(p, mut b, op + 1, end, depth + 1)
+    let value = bp_expr_context(p, mut b, op + 1, end, depth + 1, operation == "=")
     if !(operation is "=" | "||=" | "&&=") {
         value = bug_node(mut b.builder, p.tokens[op], "call", operation[0..operation.len() - 1].clone(), [old, value])
     }
@@ -168,17 +176,24 @@ priv fn bp_send(p: BugSyntax, mut b: BugProjection, start: u64, end: u64, dot: u
 }
 
 priv fn bp_expr(p: BugSyntax, mut b: BugProjection, first: u64, limit: u64, depth: u64) -> u64 {
+    bp_expr_context(p, mut b, first, limit, depth, false)
+}
+
+priv fn bp_expr_context(p: BugSyntax, mut b: BugProjection, first: u64, limit: u64, depth: u64, rhs: bool) -> u64 {
     let start = bp_start(p, first, limit)
     let end = limit
     while end > start && bp_separator(p, end - 1) { end -= 1 }
     if start >= end || depth >= 80 { return bp_unknown(p, mut b, first) }
     let head = p.words[start]
     let token = p.tokens[start]
+    // Direct declarations are projected by the statement walker. Never read
+    // a conditional or embedded endless def as a send with its body as args.
+    if (head is "def" | "class" | "module") && p.close[start] > start { return bp_unknown(p, mut b, start) }
     if bp_next(p, start) == end {
         if head is "if" | "unless" | "while" | "until" { return bp_branch(p, mut b, start, end - 1, depth) }
-        if head == "begin" { return bp_begin(p, mut b, bp_start(p, start + 1, end - 1), end - 1, depth + 1) }
+        if head == "begin" { return bp_begin(p, mut b, bp_start(p, start + 1, end - 1), end - 1, depth + 1, 0) }
         if head == "case" { return bp_case(p, mut b, start, end - 1, depth) }
-        if head is "def" | "for" | "class" | "module" { return bp_unknown(p, mut b, start) }
+        if head == "for" { return bp_unknown(p, mut b, start) }
         if head is "..." | "*" | "**" | "&" { return bug_node(mut b.builder, token, "forward", head, []) }
     }
     if head == ":" && end == start + 3 && bp_name(p, start + 1) && p.words[start + 2] == "=" &&
@@ -194,10 +209,16 @@ priv fn bp_expr(p: BugSyntax, mut b: BugProjection, first: u64, limit: u64, dept
     let i = bp_next(p, start)
     while i < end {
         let word = p.words[i]
+        // In `x = f a, b` the command owns the comma. Otherwise an
+        // ungrouped comma (or a leading splat) packs the RHS into an Array.
+        if rhs && command == end && (word == "," || head == "*") {
+            return bp_rhs_values(p, mut b, start, i, end, depth)
+        }
         if command == end && rank == 99 && p.tokens[i - 1].end < p.tokens[i].start &&
             ((i == start + 1 && (token.kind is .Name | .Yield) && !b.locals.contains(head)) ||
              (dot > start && i == dot + 2 && bp_name(p, dot + 1))) &&
-            (p.tokens[i].kind is .Name | .Constant | .ArrayClass | .String | .StringPart | .Words | .Instance | .Global | .Number | .Float | .Colon | .Arrow | .True | .False) &&
+            ((p.tokens[i].kind is .Name | .Constant | .ArrayClass | .String | .StringPart | .Words | .Instance | .Global | .Number | .Float | .Colon | .Arrow | .True | .False) ||
+             (rhs && ((word is "(" | "[" | "::") || ((word is "*" | "**" | "&" | "+" | "-") && p.tokens[i].end == p.tokens[i + 1].start)))) &&
             !(word is "rescue" | "do") {
             command = dot
         }

@@ -12,6 +12,23 @@ priv fn bp_saved(mut b: BugProjection, t: Token, slot: u64) -> u64 {
     bug_node(mut b.builder, t, "read", name, [])
 }
 
+priv fn bp_rhs_values(p: BugSyntax, mut b: BugProjection, first: u64, scanned: u64, end: u64, depth: u64) -> u64 {
+    let values: Vec<u64> = []
+    let i = first
+    let stop = scanned
+    while i < end {
+        while stop < end && p.words[stop] != "," { stop = bp_next(p, stop) }
+        // A splat converts the whole operand, not just its first term.
+        let spread = p.words[i] == "*"
+        let value = bp_expr(p, mut b, if spread { i + 1 } else { i }, stop, depth + 1)
+        if spread { value = bug_node(mut b.builder, p.tokens[i], "splat", "*", [value]) }
+        values.push(value)
+        i = bp_start(p, stop + 1, end)
+        stop = i
+    }
+    bug_node(mut b.builder, p.tokens[first], "array", "packed", move values)
+}
+
 priv fn bp_compound_store(p: BugSyntax, mut b: BugProjection, start: u64, op: u64, end: u64, depth: u64) -> u64 {
     let indexed = p.words[op - 1] == "]"
     let index = if indexed { start } else { op - 2 }
@@ -38,7 +55,7 @@ priv fn bp_compound_store(p: BugSyntax, mut b: BugProjection, start: u64, op: u6
         args = []
         for slot in steps { args.push(bp_saved(mut b, t, slot)) }
     }
-    let value = bp_expr(p, mut b, op + 1, end, depth + 1)
+    let value = bp_expr_context(p, mut b, op + 1, end, depth + 1, operation == "=")
     if !(operation is "=" | "||=" | "&&=") {
         value = bug_node(mut b.builder, p.tokens[op], "call", operation[0..operation.len() - 1].clone(), [previous, value])
     }
