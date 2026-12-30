@@ -72,6 +72,7 @@ priv fn profile_build(profile: str, path: str, rails: bool, output: str) -> u8 n
     let cmd = std.sys.command("blood")
     std.sys.in_dir(mut cmd, dir.path())
     std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, "--release")
     std.sys.arg(mut cmd, "-o")
     std.sys.arg(mut cmd, std.path.join(std.path.resolve(".")?, output))
     let result = std.sys.Process.run_status(cmd)?

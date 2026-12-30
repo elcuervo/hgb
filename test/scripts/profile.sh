@@ -31,6 +31,15 @@ class Meter
   def cold(n)
     n * 10
   end
+  def scaled(x, n, divisor)
+    scale(x, n, divisor)
+  end
+end
+def scale(x, n, divisor)
+  n.times do
+    x /= divisor
+  end
+  x
 end
 RUBY
 cat > "$entry" <<'RUBY'
@@ -47,6 +56,7 @@ puts m.observe('two')
 puts m.observe(1)
 puts m.observe(2)
 puts m.cold(1)
+puts m.scaled(-19, 2, 3)
 RUBY
 
 PATH='' "$hgb" run "$entry" --runtime blood --profile-out "$profile" > "$work/training"
@@ -54,7 +64,7 @@ ruby --disable-gems "$entry" > "$work/ruby"
 diff -u "$work/ruby" "$work/training"
 ruby --disable-gems -rjson - "$profile" <<'RUBY'
 profile = JSON.parse(File.read(ARGV.fetch(0)))
-abort 'wrong loop count' unless profile.fetch('backedges') == 6
+abort 'wrong loop count' unless profile.fetch('backedges') == 8
 calls = profile.fetch('observations').to_h { |row| [row.fetch('message'), row] }
 abort 'wrong per-call back-edges' unless calls.fetch('sum').fetch('backedges') == 4 && calls.fetch('saved').fetch('backedges') == 2
 shapes = profile.fetch('observations').select { |row| row.fetch('message') == 'observe' }.map { |row| row.fetch('shape') }
@@ -64,7 +74,7 @@ RUBY
 test ! -s "$work/build"
 PATH='' "$exe" --trace > "$work/out" 2> "$work/log"
 diff -u "$work/training" "$work/out"
-for method in sum saved add rem; do grep -q "^native $method " "$work/log"; done
+for method in sum saved add rem scale; do grep -q "^native $method " "$work/log"; done
 grep -q '^interpret cold ' "$work/log"
 test "$(grep -c '^interpret observe ' "$work/log")" = 4
 
@@ -106,6 +116,27 @@ grep -q '^interpret sum ' "$work/log"
 grep -q '^native saved ' "$work/log"
 grep -q '^interpret saved ' "$work/log"
 
+# Different request objects share a pure top-level worker only after dispatch.
+cat > "$entry" <<'RUBY'
+require_relative 'definitions'
+puts Meter.new.scaled(17, 1, -3)
+puts Meter.new.scaled(31, 0, 0)
+puts Meter.new.scaled(45, -2, 0)
+puts Meter.new.scaled('untouched', 0, 2)
+class Meter
+  def scale(x, n, divisor)
+    x + 42
+  end
+end
+puts Meter.new.scaled(12, 2, 3)
+RUBY
+compare
+test "$(grep -c '^native scale ' "$work/log")" = 3
+test "$(grep -c '^interpret scale ' "$work/log")" = 2
+HGB_NATIVE_STATS=1 PATH='' "$exe" > "$work/out" 2> "$work/log"
+diff -u "$work/ruby" "$work/out"
+grep -Eq '^HGB_NATIVE_CALLS=[0-9]+ 3$' "$work/log"
+
 # Arguments belong to this invocation, not to training or code generation.
 cat > "$entry" <<'RUBY'
 puts ARGV.length
@@ -123,14 +154,15 @@ diff -u "$work/ruby" "$work/out"
 
 # A native arithmetic error is terminal, with the same output, source position
 # and frame stack as an interpreted error (including the loop's frame).
-for call in 'sum(2, 9223372036854775807)' 'rem(3, 0)'; do
+for call in 'sum(2, 9223372036854775807)' 'rem(3, 0)' 'scaled(5, 2, 0)' 'scaled(-9223372036854775808, 1, -1)'; do
   printf "require_relative 'definitions'\nputs 'before'\nputs Meter.new.%s\n" "$call" > "$entry"
   if PATH='' "$hgb" run "$entry" --runtime blood > "$work/plain" 2> "$work/plain.err"; then exit 1; fi
   if PATH='' "$exe" > "$work/out" 2> "$work/log"; then exit 1; fi
   diff -u "$work/plain" "$work/out"
   diff -u "$work/plain.err" "$work/log"
   if PATH='' "$exe" --trace > /dev/null 2> "$work/log"; then exit 1; fi
-  grep -q "^native ${call%%(*} " "$work/log"
+  method=${call%%(*}
+  grep -q "^native ${method/scaled/scale} " "$work/log"
 done
 
 # Keep version number, source location, receiver and shape fixed while changing

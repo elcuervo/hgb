@@ -400,7 +400,7 @@ priv fn RubyVm.invoke(mut vm: RubyVm, method: u64, message: str, receiver: Value
     }
     // Preserve source frames for tracing, profiles and near-limit calls.
     if vm.rack_constants && !vm.rack_changed && !vm.features.trace && !vm.recorder.active &&
-        vm.targets.is_empty() && vm.stack.len() < 112 && (vm.files[vm.bodies[method].file].rack is .Mock | .Request | .Response) {
+        vm.stack.len() < 112 && (vm.files[vm.bodies[method].file].rack is .Mock | .Request | .Response) {
         if rack_invoke(mut vm, method, receiver, args, at)? is .Some(value) { return value }
     }
     if !vm.targets.is_empty() {

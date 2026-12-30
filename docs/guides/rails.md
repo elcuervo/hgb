@@ -77,7 +77,9 @@ Blood loads `config/app.rb`, `config/routes.rb` and `app/actions/` for modular G
 ./app --trace
 ```
 
-Training executes the program and records body source, receiver identities, argument shapes, calls and loop back-edges. Treat the profile as private source code. Build in `nix develop` or set `HGB_RUNTIME_SRC` to the matching trusted `src` directory. The executable reloads the original absolute entry path. Repeated pure integer methods and those with observed loops can use native workers. Live method version, body, receiver and argument guards run before choosing the worker. Changed code and other shapes stay interpreted; arithmetic failures do not replay the call.
+Training executes the program and records body source, receiver identities, argument shapes, calls and loop back-edges. Treat the profile as private source code. Build in `nix develop` or set `HGB_RUNTIME_SRC` to the matching trusted `src` directory. The release executable reloads the original absolute entry path. Repeated pure integer methods and those with observed loops can use native workers, including checked integer division and `n.times do` loops without block parameters. Changed code and other argument shapes stay interpreted; arithmetic failures do not replay the call.
+
+After Ruby dispatch, a pure top-level worker can serve fresh request objects of the same class. Instance methods still require the recorded receiver. Run `HGB_NATIVE_STATS=1 ./app` to report `HGB_NATIVE_CALLS=VERSION COUNT` on stderr for successful worker calls. Match the version to `definitions[].version` in the profile. Unlike `--trace`, this keeps the optimized Rack path enabled.
 
 ## JRuby (without CRuby)
 

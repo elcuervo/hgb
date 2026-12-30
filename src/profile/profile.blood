@@ -104,6 +104,7 @@ priv struct NativeTarget {
     depth: u64
     arity: u64
     worker: fn(Vec<Value>) -> NativeResult
+    calls: u64 = 0
 }
 
 // Check immutable facts once when a method is installed. A profile is a hint,
@@ -129,8 +130,10 @@ priv fn profile_bind(mut vm: RubyVm, method: u64) {
 priv fn profile_enter(mut vm: RubyVm, method: u64, message: str, receiver: Value, args: Vec<Value>) -> Option<Value> needs { std.sys.Stdio } fails { CompileError } {
     for i in vm.bodies[method].targets {
         let target = vm.targets[i]
-        if target.message != message || target.receiver != receiver || target.arity != args.len() ||
-            vm.stack.len() + target.depth >= 128 { continue }
+        if target.message != message || target.arity != args.len() || vm.stack.len() + target.depth >= 128 { continue }
+        // A top-level integer worker cannot read self or send messages.
+        // A fresh request instance may use it after normal Ruby lookup.
+        if target.receiver != receiver && !(target.owner == 0 && target.receiver is .Object(_) && receiver is .Object(_)) { continue }
         let klass = match receiver { .Object(id) => vm.objects[id].klass, .Space(id) => id, _ => continue }
         if klass != target.klass || vm.spaces[klass].name != target.class_name { continue }
         let run = target.worker
@@ -138,7 +141,10 @@ priv fn profile_enter(mut vm: RubyVm, method: u64, message: str, receiver: Value
         if vm.features.trace && !(result is .ShapeMiss) { std.sys.Stdio.eprintln("native $message version=$method") }
         match move result {
             .ShapeMiss => return .None,
-            .Number(n) => return .Some(.Int(n)),
+            .Number(n) => {
+                vm.targets[i].calls += 1
+                return .Some(.Int(n))
+            },
             .Trap { error, loops } => {
                 // Reconstruct only the failed call's diagnostic frames. While
                 // executing a loop, ruby_execute adds one frame per nesting.

@@ -25,8 +25,15 @@ priv fn profile_program(body: ProfileBody) -> Program fails { CompileError } {
                     "private" | "public" | "private_constant" | "attr_reader" | "alias" | "alias_method" |
                     "undef" | "module" | "class" | "and" { fail diagnostic(token, "runtime keyword") }
             },
+            .Dot => {
+                // The shared parser binds the trip count once and lowers times
+                // to a while. Don't admit arbitrary sends or block arguments.
+                if i < 2 || tokens[i - 2].kind != .Newline || !(tokens[i - 1].kind is .Name | .Number) ||
+                    i + 2 >= tokens.len() || source[tokens[i + 1].start..tokens[i + 1].end] != "times" ||
+                    tokens[i + 2].kind != .Do { fail diagnostic(token, "not a counted loop") }
+            },
             .Op(op) | .Update(op) => {
-                if op is .Div | .BitAnd | .BitOr | .BitXor | .Left | .Right { fail diagnostic(token, "AOT-only operator") }
+                if op is .BitAnd | .BitOr | .BitXor | .Left | .Right { fail diagnostic(token, "AOT-only operator") }
             },
             .Def | .End | .While | .Until | .Do | .Return | .Number | .Newline | .Eof | .Comma |
                 .Open | .Close | .Assign => {},
@@ -74,6 +81,10 @@ priv fn ProfileEmitter.expr(mut e: ProfileEmitter, p: Program, id: u64) fails { 
                 let trap = e.trap(at, "integer overflow")
                 e.code.push("let t$id = t$a.$operation(t$b) catch { std.Overflow { .. } => $trap }\n")
             } else {
+                if op == .Div {
+                    e.code.push("if t$b == 0 { ${e.trap(at, "division by zero")} }\n")
+                    e.code.push("if t$a == std.i64.MIN && t$b == -1 { ${e.trap(at, "integer overflow")} }\n")
+                }
                 if op == .Mod { e.code.push("if t$b == 0 { ${e.trap(at, "modulo by zero")} }\n") }
                 let expr = binary(op, "t$a", "t$b")
                 e.code.push("let t$id = $expr\n")
@@ -159,9 +170,11 @@ priv fn profile_emit(data: RubyProfile) -> str needs { std.sys.Stdio } {
         }
         let compiled = false
         let depth: u64 = 0
+        let classes = Set.new<str>()
         for j in hot[i] {
             let call = data.observations[j]
             if call.shape != shape { continue }
+            if body.owner == 0 && call.instance && !classes.insert("${call.klass}:${call.message}") { continue }
             if !compiled {
                 let worker = profile_worker(body, program, i) catch { CompileError { .. } => break }
                 code.push(worker.code)

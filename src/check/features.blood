@@ -266,5 +266,10 @@ priv fn interpret_blood(path: str, rails: bool, trace: bool, record: str, move t
         _ => ?,
     }
     if vm.recorder.active { std.sys.write_text(record, std.json.encode(vm.recorder.data))? }
+    if !vm.targets.is_empty() && std.sys.Env.var("HGB_NATIVE_STATS") == .Some("1") {
+        for target in vm.targets {
+            if target.calls > 0 { std.sys.Stdio.eprintln("HGB_NATIVE_CALLS=${target.version} ${target.calls}") }
+        }
+    }
     0
 }
