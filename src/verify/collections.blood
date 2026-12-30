@@ -3,7 +3,7 @@ namespace hgb
 // Only facts dominating this expression are on the stack. Bindings hold IR
 // handles, not names: a later assignment must not inherit an earlier guard.
 @derive(Copy)
-priv struct ColTest { id: u64, yes: bool }
+priv struct ColTest { id: u64, yes: bool, failure: u64 = 0 }
 
 priv struct ColPath {
     bindings: Vec<u64> = []
@@ -156,6 +156,37 @@ priv fn col_endpoint(m: BugMethod, path: ColPath, source: u64, send: u64, mut ou
     out.push(move finding)
 }
 
+// Keep the excluded miss visible when the native reader knows both
+// the declaration and the particular non-returning edge.
+priv fn col_failure_guard(m: BugMethod, path: ColPath, source: u64, send: u64, mut out: Vec<BugFinding>) -> bool {
+    let receiver = bug_arg(m, send, 0)
+    if m.interactor_line == 0 || m.nodes[receiver].kind != "read" { return false }
+    for fact in path.tests {
+        if fact.failure == 0 { continue }
+        let condition = m.nodes[fact.id]
+        let local = fact.id
+        if !fact.yes {
+            if condition.kind != "call" || condition.name != "nil?" || condition.args.len() != 1 { continue }
+            local = condition.args[0]
+        }
+        if !resource_same(m, local, receiver) || col_origin(m, path, local) != source { continue }
+        for i in local..receiver {
+            let n = m.nodes[i]
+            if (n.kind is "block" | "lambda" | "unknown" | "rescue") ||
+                (n.kind == "set" && n.name == m.nodes[local].name) { return false }
+        }
+        let name = m.nodes[local].name
+        let f = bug_finding(m, send, "nil-lookup", "The missing $name path exits before .${m.nodes[send].name}.")
+        f.verdict = "PROVED"
+        f.trace = ["L${m.interactor_line} include Interactor", "L${m.nodes[source].line} ${m.nodes[source].name} can miss",
+            "L${m.nodes[fact.failure].line} context.fail! raises on nil", "L${m.nodes[send].line} nil excluded for $name"]
+        f.evidence = "Assumes Interactor::Context#fail! raises Interactor::Failure, ordinary nil? and no reflective local writes."
+        out.push(move f)
+        return true
+    }
+    false
+}
+
 priv fn col_send(m: BugMethod, mut path: ColPath, send: u64, mut out: Vec<BugFinding>) {
     let n = m.nodes[send]
     let recv = bug_arg(m, send, 0)
@@ -182,7 +213,10 @@ priv fn col_send(m: BugMethod, mut path: ColPath, send: u64, mut out: Vec<BugFin
         path.reported.push(source)
         return
     }
-    if guarded { return }
+    if guarded {
+        if n.kind == "call" && col_failure_guard(m, path, source, send, mut out) { path.reported.push(source) }
+        return
+    }
     let f = bug_finding(m, send, "nil-lookup", "${lookup.name} can return nil before .${n.name}; check the miss path.")
     col_lookup_input(m, path, source, send, mut f)
     let collection = bug_arg(m, source, 0)
@@ -249,7 +283,13 @@ priv fn col_walk(m: BugMethod, mut path: ColPath, id: u64, mut out: Vec<BugFindi
                 path.bindings.truncate(bindings)
             }
             if first && second { return true }
-            if first || second { col_assume(m, mut path, condition, second == yes) }
+            if first || second {
+                col_assume(m, mut path, condition, second == yes)
+                if m.interactor_line != 0 && n.kind == "if" && path.tests.len() == tests + 1 {
+                    let exit = col_expr(m, n.args[if first { 1 } else { 2 }])
+                    if bug_interactor_exit(m, exit) { path.tests[tests].failure = exit }
+                }
+            }
             if n.kind == "if" && !first && !second { col_fill_miss(m, mut path, id) }
             if n.kind == "or" && m.nodes[condition].kind == "read" {
                 let fallback = m.nodes[n.args[1]]

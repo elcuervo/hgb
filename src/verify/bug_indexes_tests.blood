@@ -15,3 +15,51 @@ test "schema facts require a direct Rails declaration and an intact table" {
     bug_schema("ActiveRecord::Schema.define do\n create_table 'keys' do |t|\n", mut data)
     assert data.indexes.is_empty() && data.skipped.len() == 2
 }
+
+priv fn schema_example(index: str, extra: str, call: str) -> BugReport {
+    let data = BugInput { base: "app", files: 1, single: false }
+    bug_schema("ActiveRecord::Schema.define do\n create_table 'events', id: :serial, force: :cascade do |t|\n  t.string 'code'\n  t.integer 'owner_id'\n  $index\n end\n $extra\nend", mut data)
+    bug_project_source("def store(owner, code)\n $call\nend", "store.rb", mut data)
+    bug_analyze(move data)
+}
+
+test "a plain index admits distinct generated ids but missing or partial schema evidence does not" {
+    let call = "Event.find_or_create_by(code: code)"
+    let normal = "t.index ['code'], name: 'lookup'"
+    let r = schema_example(normal, "", call)
+    assert r.findings.len() == 1 && r.findings[0].verdict == "COUNTEREXAMPLE"
+    let f = r.findings[0]
+    assert f.inputs[0] != f.inputs[1] && f.trace[4].contains("db/schema.rb:2")
+    for index in ["t.index ['code'], unique: true", "t.index ['code'], unique: true, where: 'active'",
+        "t.index 'lower(code)', unique: true", "t.index ['code'], **opts", "t.custom_constraint :code"] {
+        let unknown = schema_example(index, "", call)
+        assert unknown.findings.len() == 1 && unknown.findings[0].verdict == "REVIEW"
+    }
+    for extra in ["add_index 'events', :code, unique: true", "execute sql", "create_table 'events' do |t|; end"] {
+        assert schema_example(normal, extra, call).findings[0].verdict == "REVIEW"
+    }
+    for other in ["Event.find_or_create_by(id: code)", "Event.find_or_create_by(missing: code)",
+        "Event.create_with(id: 1).find_or_create_by(code: code)", "owner.events.find_or_create_by(code: code)"] {
+        assert schema_example(normal, "", other).findings[0].verdict == "REVIEW"
+    }
+}
+
+test "association witnesses require an unambiguous mapping and a shared owner" {
+    for other in ["", "class Other\n has_many :log, class_name: 'Other::Event'\nend"] {
+        let data = BugInput { base: "app", files: 2, single: false }
+        bug_schema("ActiveRecord::Schema.define do\n create_table 'records' do |t|\n  t.string 'code'\n  t.integer 'owner_id'\n end\nend", mut data)
+        bug_project_source("class Owner\n has_many :log, class_name: 'History::Entry', foreign_key: :owner_id\nend\nclass History::Entry\n self.table_name = 'records'\nend\n$other", "models.rb", mut data)
+        bug_project_source("def store(owner, code)\n owner.log.find_or_create_by(code: code)\nend\ndef fresh(code)\n owner = Owner.create!\n owner.log.find_or_create_by(code: code)\nend", "store.rb", mut data)
+        let r = bug_analyze(move data)
+        assert r.findings.len() == 2
+        assert (r.findings[0].verdict == "COUNTEREXAMPLE") == other.is_empty()
+        assert r.findings[1].verdict == "REVIEW"
+    }
+}
+
+test "both writes can pass a present guard only on the initial snapshot" {
+    let r = bp_analyze_example("def approve\n return if status.present?\n transaction do\n  prepare!\n  update!(status: 'approved')\n end\nend\ndef dynamic(value)\n return if status.present?\n update!(status: value)\nend\ndef blank\n return if status.present?\n update!(status: ' ')\nend")
+    assert r.findings.len() == 3 && r.findings[0].verdict == "COUNTEREXAMPLE"
+    assert r.findings[0].trace[4].contains("already passed")
+    assert r.findings[1].verdict == "REVIEW" && r.findings[2].verdict == "REVIEW"
+}

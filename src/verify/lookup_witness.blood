@@ -1,5 +1,12 @@
 namespace hgb
 
+// A chain evaluates its innermost receiver before any outer arguments.
+priv fn lookup_receiver(m: BugMethod, root: u64, send: u64) -> bool {
+    let id = summary_single(m, root)
+    while id != send && m.nodes[id].kind == "call" { id = summary_single(m, bug_arg(m, id, 0)) }
+    id == send
+}
+
 // The operand is a collection response, not an argument to the application.
 // Require an immediate use: a dominating check, repair or earlier send on a
 // saved result needs a path model, not just a miss at the producer.
@@ -8,13 +15,23 @@ priv fn lookup_immediate(m: BugMethod, source: u64, send: u64) -> bool {
     if n.kind != "call" || n.args.len() != 1 { return false }
     let recv = n.args[0]
     if recv == source { return true }
-    if recv != source + 2 || m.nodes[recv].kind != "read" { return false }
+    if recv < source + 2 || m.nodes[recv].kind != "read" { return false }
     let store = m.nodes[source + 1]
     if store.kind != "set" || store.name != m.nodes[recv].name || store.args[0] != source { return false }
     for seq in m.nodes {
         if seq.kind != "seq" { continue }
         for i in 1..seq.args.len() {
-            if seq.args[i - 1] == source + 1 && seq.args[i] == send { return true }
+            if seq.args[i - 1] != source + 1 { continue }
+            let next = seq.args[i]
+            if lookup_receiver(m, next, send) { return true }
+            // A literal Active Record lookup also evaluates the first
+            // keyword value before dispatching on the model.
+            let call = m.nodes[next]
+            if call.kind != "call" || call.name != "find_by" || call.args.len() != 2 ||
+                m.nodes[call.args[0]].kind != "const" || m.nodes[call.args[1]].kind != "hash" { continue }
+            let pair = bug_arg(m, call.args[1], 0)
+            if m.nodes[pair].kind == "pair" && m.nodes[bug_arg(m, pair, 0)].kind == "sym" &&
+                bug_arg(m, pair, 1) == send { return true }
         }
     }
     false
@@ -77,39 +94,126 @@ priv fn lookup_confirm(mut f: BugFinding) {
     f.evidence = "Inputs are response sizes in evaluation order. Assumes the stated lookup contracts and normal argument evaluation. The model starts at the lookup, not at application entry."
 }
 
-// Replay a literal case on a fresh positional argument. Use integer zero
-// only if every === test rejects it and there is no else arm.
-priv fn lookup_case(caller: BugMethod, via: u64, m: BugMethod, body: u64, mut f: BugFinding) -> bool {
-    let seq = m.nodes[body]
-    if seq.kind != "seq" || seq.args.len() != 2 || m.params.len() != 1 || caller.nodes[via].args.len() != 2 { return false }
-    let saved = m.nodes[seq.args[0]]
-    if saved.kind != "set" || !col_element(m, bug_arg(m, seq.args[0], 0), m.params[0]) { return false }
-    let arg = caller.nodes[via].args[1]
-    let input = caller.nodes[arg]
-    if input.kind != "read" || !caller.params.contains(input.name) { return false }
-    for i in 1..arg {
-        if (caller.nodes[i].kind is "read" | "set") && caller.nodes[i].name == input.name { return false }
+// Canonical literals only. Quoted symbols and string contents may not
+// survive projection; never compare per-file string IDs across methods.
+priv fn lookup_literal(n: BugNode) -> str {
+    if n.kind is "nil" | "true" | "false" { return n.kind.clone() }
+    if n.kind == "int" { return n.name.clone() }
+    if n.kind == "sym" && !n.name.starts_with("#") { return ":${n.name}" }
+    ""
+}
+
+priv fn lookup_rejects(m: BugMethod, id: u64, subject: str, value: str) -> bool {
+    let n = m.nodes[id]
+    if n.kind == "or" {
+        return lookup_rejects(m, n.args[0], subject, value) && lookup_rejects(m, n.args[1], subject, value)
     }
+    if n.kind != "call" || n.name != "===" || n.args.len() != 2 || !col_element(m, n.args[1], subject) { return false }
+    let pattern = m.nodes[n.args[0]]
+    if pattern.kind == "str" || (pattern.kind == "sym" && !value.starts_with(":")) { return true }
+    let literal = lookup_literal(pattern)
+    !literal.is_empty() && literal != value
+}
+
+priv fn lookup_case(m: BugMethod, body: u64, origin: u64, value: str) -> bool {
+    let seq = m.nodes[body]
+    if seq.args.len() != 2 { return false }
+    let saved = m.nodes[seq.args[0]]
     let branch = seq.args[1]
-    if branch == 0 { return false }
-    let count = 0u64
     while branch != 0 {
         let arm = m.nodes[branch]
-        if arm.kind != "if" { return false }
-        let comparison = m.nodes[arm.args[0]]
-        if comparison.kind != "call" || comparison.name != "===" || comparison.args.len() != 2 ||
-            !col_element(m, comparison.args[1], saved.name) { return false }
-        let pattern = m.nodes[comparison.args[0]]
-        if pattern.kind == "int" {
-            let .Some(n) = bug_integer(m, comparison.args[0]) else { return false }
-            if n == 0 { return false }
-        } else if !(pattern.kind is "str" | "sym" | "nil" | "false" | "true") { return false }
+        if arm.kind != "if" || !lookup_rejects(m, arm.args[0], saved.name, value) { return false }
+        if arm.args[2] == 0 { return branch == origin }
         branch = arm.args[2]
-        count += 1
     }
-    f.inputs = [0]
-    f.trace.push("${summary_location(m, body)} ${m.params[0]} = 0 misses $count literal patterns; no else → nil")
-    f.evidence = "Input is the case argument. Assumes built-in literal === and no upstream restriction on ${input.name}."
+    false
+}
+
+// Only a direct parameter test can select this return. No application
+// predicates, earlier statements, or assumptions about a second call.
+priv fn lookup_guard(m: BugMethod, branch: u64, origin: u64, value: str) -> bool {
+    let condition = m.nodes[bug_arg(m, branch, 0)]
+    let negated = condition.kind == "call" && condition.name == "!" && condition.args.len() == 1
+    let predicate = m.nodes[if negated { condition.args[0] } else { bug_arg(m, branch, 0) }]
+    let yes = false
+    if predicate.kind == "read" { yes = !(value is "nil" | "false") }
+    else if predicate.kind == "call" && predicate.name == "nil?" && predicate.args.len() == 1 { yes = value == "nil" }
+    else if predicate.kind == "call" && (predicate.name is "is_a?" | "kind_of?") && predicate.args.len() == 2 {
+        let klass = m.nodes[predicate.args[1]]
+        if klass.kind != "const" { return false }
+        yes = match klass.name {
+            "Class" | "String" | "Hash" | "Array" => false,
+            "Integer" | "Numeric" => !(value is "nil" | "true" | "false") && !value.starts_with(":"),
+            "Symbol" => value.starts_with(":"),
+            "NilClass" => value == "nil",
+            "TrueClass" => value == "true",
+            "FalseClass" => value == "false",
+            _ => return false,
+        }
+    } else { return false }
+    let arm = summary_single(m, bug_arg(m, branch, if yes != negated { 1 } else { 2 }))
+    if arm == 0 { return branch == origin }
+    let exit = m.nodes[arm]
+    if exit.kind != "return" { return false }
+    if exit.args.is_empty() { return arm == origin }
+    exit.args.len() == 1 && exit.args[0] == origin && m.nodes[origin].kind == "nil"
+}
+
+// The caller must start with this dispatch or immediately send to its
+// saved result. In particular, don't bypass prior guards or argument calls.
+priv fn lookup_parameter(caller: BugMethod, send: u64, source: SummarySite, m: BugMethod, mut f: BugFinding) -> bool {
+    let via = source.via
+    let call = caller.nodes[via]
+    let use = caller.nodes[send]
+    if m.params.is_empty() || caller.signature.positional != caller.params.len() { return false }
+    let root = caller.nodes[caller.root]
+    if lookup_receiver(caller, caller.root, send) {
+        if summary_single(caller, use.args[0]) != via { return false }
+        for i in 1..use.args.len() {
+            if !(caller.nodes[use.args[i]].kind is "int" | "nil" | "true" | "false" | "sym" | "str") { return false }
+        }
+    } else if root.kind != "seq" || root.args.len() < 2 || !lookup_receiver(caller, root.args[1], send) ||
+        root.args[0] != via + 1 || !lookup_immediate(caller, via, send) { return false }
+    let supplied = call.args.len() - 1
+    if supplied > m.signature.positional || (supplied != m.params.len() &&
+        (supplied + 1 != m.params.len() || m.signature.fallback.is_empty())) { return false }
+    let body = summary_single(m, m.root)
+    let first = if m.nodes[body].kind == "seq" { bug_arg(m, body, 0) } else { body }
+    let is_case = m.nodes[first].kind == "set" && m.nodes[body].kind == "seq"
+    if !is_case && m.nodes[first].kind != "if" { return false }
+    let param = bug_arg(m, first, 0)
+    if !is_case {
+        if m.nodes[param].kind == "call" && m.nodes[param].name == "!" { param = bug_arg(m, param, 0) }
+        if m.nodes[param].kind == "call" { param = bug_arg(m, param, 0) }
+    }
+    let name = m.nodes[param].name
+    if m.nodes[param].kind != "read" || !m.params.contains(name) { return false }
+    let value = ""
+    let input = ""
+    let omitted = false
+    for i in 0..m.params.len() {
+        let arg = caller.nodes[bug_arg(caller, via, i + 1)]
+        let fresh = arg.kind == "read" && caller.params.contains(arg.name)
+        if i < supplied && !fresh && !(arg.kind is "int" | "nil" | "true" | "false" | "sym" | "str") { return false }
+        if m.params[i] != name { continue }
+        omitted = i == supplied
+        if omitted { value = m.signature.fallback.clone() }
+        else if fresh { input = arg.name.clone(); value = "0" }
+        else { value = lookup_literal(arg) }
+    }
+    if value.is_empty() { return false }
+    if is_case {
+        if !lookup_case(m, body, source.id, value) { return false }
+    } else if !lookup_guard(m, first, source.id, value) {
+        if input.is_empty() || !lookup_guard(m, first, source.id, "nil") { return false }
+        value = "nil"
+    }
+    let binding = if omitted { "omitted argument uses default" } else if input.is_empty() { "literal argument" }
+        else { "caller parameter $input" }
+    let action = if is_case { "misses every literal pattern; no else" } else { "selects the nil guard exit" }
+    if !input.is_empty() && value == "0" { f.inputs.push(0) }
+    f.trace.push("${summary_location(m, source.id)} $binding: $name = $value $action → nil")
+    f.evidence = "Assumes standard Ruby predicates, constants, literal === and nil dispatch. The model starts at the caller with $binding = $value."
     f.verdict = "COUNTEREXAMPLE"
     true
 }
@@ -117,8 +221,9 @@ priv fn lookup_case(caller: BugMethod, via: u64, m: BugMethod, body: u64, mut f:
 priv fn lookup_summary(methods: Vec<BugMethod>, g: SummaryGraph, caller: BugMethod, send: u64, source: SummarySite,
     cached: u64, mut f: BugFinding) {
     let via = source.via
-    if !lookup_immediate(caller, via, send) { return }
     let getter = methods[source.owner]
+    if cached == 0 && lookup_parameter(caller, send, source, getter, mut f) { return }
+    if !lookup_immediate(caller, via, send) { return }
     let body = summary_single(getter, getter.root)
     if cached != 0 {
         if body != cached { return }
@@ -127,7 +232,6 @@ priv fn lookup_summary(methods: Vec<BugMethod>, g: SummaryGraph, caller: BugMeth
         let store = bug_arg(getter, cached, 1)
         body = bug_arg(getter, store, 0)
     }
-    if lookup_case(caller, via, getter, body, mut f) { return }
     let start = f.trace.len()
     if lookup_result(getter, body, g.targets[source.owner], methods.len(), mut f) is .Some(.Nil) {
         lookup_confirm(mut f)

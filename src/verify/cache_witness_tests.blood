@@ -1,0 +1,39 @@
+namespace hgb
+
+test "nested cache replays a miss through the parameter guard, not through a fallback" {
+    let methods = "def copy(row)\n return unless row\n row.dup\nend\ndef data\n @data ||= copy(raw)\nend\ndef label\n data[:tag] = 1\nend\n"
+    for lookup in ["feed.items.first", "feed.items.first || {}", "{}", "unknown"] {
+        let r = bp_analyze_example("${methods}def raw\n @raw ||= $lookup\nend")
+        assert r.findings.len() == 1 && r.findings[0].kind == "nil-cache"
+        let f = r.findings[0]
+        if lookup == "feed.items.first" {
+            assert f.verdict == "COUNTEREXAMPLE" && f.inputs == [0] && f.line == 6
+            assert f.detail.contains("label sends .[]= to nil at L9")
+        } else { assert f.verdict == "REVIEW" && f.inputs.is_empty() && f.evidence.is_empty() }
+    }
+}
+
+test "a fetch hit cannot witness the setter when an earlier argument could dereference the same miss" {
+    let methods = "def raw\n @raw ||= fetch(:key) { {} }\nend\ndef copy(row)\n return unless row\n row.dup\nend\ndef data\n @data ||= copy(raw)\nend\n"
+    let blocked = "def blocked\n data[:x] = raw[:x]\nend\n"
+    let direct = "def direct\n data[:x] = { tag: record.tag }\nend\n"
+    for body in [blocked.clone(), "${direct}def fetch(key)\n {}\nend", "def guarded\n return if done\n data[:x] = 1\nend"] {
+        let r = bp_analyze_example("$methods$body")
+        assert r.findings.len() == 1 && r.findings[0].verdict == "REVIEW" && r.findings[0].evidence.is_empty()
+    }
+    let r = bp_analyze_example("$methods$blocked$direct")
+    assert r.findings.len() == 1 && r.findings[0].verdict == "COUNTEREXAMPLE"
+    assert r.findings[0].detail.contains("direct sends .[]=") && r.findings[0].evidence.contains("stored nil")
+}
+
+test "a decoded empty array reaches the cached consumer only if the indexed local is the decoded object" {
+    let alias = bp_analyze_example("def row\n @row ||= begin\n obj = JSON.parse(@row)\n obj['rows'].first\n end\nend\ndef title\n row['title']\nend")
+    assert alias.findings.len() == 1 && alias.findings[0].verdict == "REVIEW"
+    for input in ["obj", "other"] {
+        let r = bp_analyze_example("def row\n @row ||= begin\n reply = Client.get(url)\n obj = Oj.load(reply.body)\n ${input}['rows'].first\n end\nend\ndef title\n row['title']\nend")
+        assert r.findings.len() == 1 && r.findings[0].kind == "nil-cache"
+        let f = r.findings[0]
+        if input == "obj" { assert f.verdict == "COUNTEREXAMPLE" && f.inputs == [0] && f.detail.contains("title sends .[]") }
+        else { assert f.verdict == "REVIEW" && f.inputs.is_empty() }
+    }
+}

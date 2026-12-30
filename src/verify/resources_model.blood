@@ -71,7 +71,7 @@ priv fn resource_witness(race: ResourceRace, read: u64, write: u64, field: str, 
             }
             s = next
         }
-        return true
+        return s.a == .Done && s.b == .Done && s.version == 2 && (race.insert || s.stale)
     }
     false
 }

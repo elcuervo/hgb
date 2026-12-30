@@ -69,6 +69,16 @@ test "split endpoint replay requires a scalar endpoint and an unsafe send" {
     assert safe.is_empty()
 }
 
+test "Interactor failure excludes only a miss on the same binding in an instance method" {
+    let r = bp_analyze_example("class Task\n include ::Interactor\n def jump\n row = Row.find_by(id: 1)\n context.fail! unless row\n row.name\n end\n def shadow(context)\n row = Row.find_by(id: 1)\n context.fail! unless row\n row.name\n end\n def self.singleton\n row = Row.find_by(id: 1)\n context.fail! if row.nil?\n row.name\n end\n class Other\n def nested\n row = Row.find_by(id: 1)\n context.fail! unless row\n row.name\n end\n end\nend")
+    assert r.findings.len() == 4
+    for f in r.findings {
+        assert f.kind == "nil-lookup" && (f.verdict == "PROVED") == (f.method == "jump")
+    }
+    let after = bp_analyze_example("class Task\n include Interactor\n def call\n row = Row.find_by(id: 1)\n context.fail! if row.nil?\n row = Row.find_by(id: 2)\n row.name\n end\nend")
+    assert after.findings.len() == 1 && after.findings[0].verdict == "COUNTEREXAMPLE"
+}
+
 test "direct misses exclude custom find, mutated inputs, intervening control and safe sends" {
     let r = bp_analyze_example("def direct\n Row.find_by(id: 1).title\nend\ndef adjacent\n row = Row.find_by(id: 2)\n row.title\nend\ndef custom\n Index.find { query }.title\nend\ndef changed\n rows = feed.items\n rows << item\n rows.detect { |x| true }.title\nend\ndef controlled\n row = Row.find_by(id: 2)\n report unless row\n row.title\nend\ndef safe\n Row.find_by(id: 3)&.title\nend")
     assert r.findings.len() == 5

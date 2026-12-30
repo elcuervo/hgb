@@ -3,6 +3,9 @@
 require 'tmpdir'
 require 'json'
 require 'open3'
+require 'rubygems' # CSV ships as a bundled gem on Ruby 4.
+require 'csv'
+require 'stringio'
 
 Dir.mktmpdir('hgb-resources') do |root|
   Dir.mkdir("#{root}/app")
@@ -143,6 +146,28 @@ Dir.mktmpdir('hgb-resources') do |root|
         Tempfile.new(path)
       end
 
+      def reader(path)
+        io = URI.open(path)
+        CSV.new(io, headers: true)
+      end
+
+      def table(path)
+        CSV.parse(File.open(path), headers: true)
+      end
+
+      def filter(path)
+        CSV.new(URI.open(path), headers: true).select { |row| raise 'unexpected row' }
+      end
+
+      def parse_rows(path)
+        io = URI.open(path)
+        CSV.parse(io, headers: true) { |row| io.close }
+      end
+
+      def wrapped_reader(path)
+        Batch.new(csv: CSV.new(URI.open(path)))
+      end
+
       def create_once(key)
         Receipt.transaction do
           return if Receipt.exists?(token: key)
@@ -256,7 +281,8 @@ Dir.mktmpdir('hgb-resources') do |root|
   raise report.inspect unless report.fetch('issues').empty?
   by_kind = report.fetch('findings').group_by { |f| f.fetch('kind') }
   expected = {
-    'resource-lifetime' => %w[upload early exceptional locked named_lock rescue_handle overwritten wrong_pool conditional rescued],
+    'resource-lifetime' => %w[upload early exceptional locked named_lock rescue_handle overwritten wrong_pool conditional rescued
+                              reader table filter parse_rows wrapped_reader],
     'check-then-insert' => %w[create_once create_on_miss initialize_save convenience],
     'stale-write' => %w[stale released late_guard]
   }
@@ -266,7 +292,30 @@ Dir.mktmpdir('hgb-resources') do |root|
     raise 'exposed private data' if findings.to_json.include?('private')
   end
   resources = by_kind['resource-lifetime'].to_h { |f| [f.fetch('method'), f] }
-  raise resources.inspect unless resources.values.all? { |f| f.fetch('verdict') == 'REVIEW' }
+  # Compare the reduced stream model with CSV itself, never the application.
+  %w[filter parse_rows].each do |name|
+    finding = resources.fetch(name)
+    raise finding.inspect unless finding.values_at('verdict', 'inputs') == ['COUNTEREXAMPLE', [0]]
+    io = StringIO.new('x' * finding.fetch('inputs').first)
+    if name == 'filter'
+      rows = CSV.new(io, headers: true).select { raise 'unexpected row' }
+      raise finding.inspect unless rows == []
+    else
+      CSV.parse(io, headers: true) { io.close }
+    end
+    raise finding.inspect if io.closed?
+    io.close
+  end
+  io = StringIO.new("key\nvalue\n")
+  reader = CSV.new(io, headers: true)
+  raise resources.inspect unless resources.fetch('reader')['verdict'] == 'PROVED' && !io.closed?
+  reader.close
+  raise resources.inspect unless io.closed?
+  io = StringIO.new("key\nvalue\n")
+  CSV.parse(io, headers: true)
+  raise resources.inspect unless resources.fetch('table')['verdict'] == 'PROVED' && io.closed?
+  reviews = resources.except('reader', 'table', 'filter', 'parse_rows')
+  raise reviews.inspect unless reviews.values.all? { |f| f.fetch('verdict') == 'REVIEW' }
   { 'upload' => 'normal exit', 'early' => 'early return', 'exceptional' => 'exceptional exit',
     'locked' => 'unlock', 'wrong_pool' => 'checkin', 'rescued' => 'early return' }.each do |name, reason|
     raise resources.fetch(name).inspect unless resources.fetch(name).fetch('detail').include?(reason)

@@ -21,7 +21,7 @@ priv fn schema_model(table: str) -> str {
     let model = ""
     let capitals = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
     for word in std.text.split(stem, "_") {
-        if word.is_empty() || !std.text.is_ascii_alpha(word.byte(0)) { return "" }
+        if word.is_empty() || !std.text.is_ascii_lower(word.byte(0)) { return "" }
         let offset = (word.byte(0) - 'a').to_u64()
         model.push(capitals[offset..offset + 1])
         model.push(word[1..word.len()])
@@ -47,7 +47,31 @@ priv fn schema_flag(p: BugSyntax, start: u64, end: u64, flag: str, value: str) -
     found
 }
 
-priv fn schema_table(p: BugSyntax, source: str, start: u64, stop: u64, mut indexes: Vec<BugIndex>) {
+// A missing usable unique index is not evidence that duplicates can
+// commit. Admit only literal dumps with an ordinary generated id, known
+// columns and plain, non-unique secondary indexes.
+priv fn schema_plain_options(p: BugSyntax, start: u64, end: u64, table: bool) -> bool {
+    let i = start
+    while i < end {
+        if i + 3 >= end || p.words[i] != "," || p.words[i + 2] != ":" { return false }
+        let key = p.words[i + 1]
+        i += 3
+        if table {
+            if i + 1 >= end || p.words[i] != ":" { return false }
+            if !(key == "force" && p.words[i + 1] == "cascade") &&
+                !(key == "id" && (p.words[i + 1] is "serial" | "bigserial")) { return false }
+            i += 2
+        } else {
+            if !(key is "name" | "null" | "default" | "precision" | "limit" | "array") { return false }
+            if (p.words[i] is "[" | "{") && p.close[i] == i + 1 { i += 2 }
+            else if (p.tokens[i].kind is .String | .Number) || (p.words[i] is "true" | "false" | "nil") { i += 1 }
+            else { return false }
+        }
+    }
+    true
+}
+
+priv fn schema_table(p: BugSyntax, source: str, start: u64, stop: u64, mut data: BugInput) {
     let block = start + 1
     while block < stop && p.words[block] != "do" { block = bp_next(p, block) }
     if block + 4 >= stop || bp_next(p, block) != stop || p.words[block + 1] != "|" || p.words[block + 3] != "|" { return }
@@ -57,10 +81,12 @@ priv fn schema_table(p: BugSyntax, source: str, start: u64, stop: u64, mut index
     if table.is_empty() { return }
     let param = p.words[block + 2]
     let required: Vec<str> = []
+    let plain = schema_plain_options(p, arg, block, true)
+    let fields: Vec<str> = []
     let i = bp_start(p, block + 4, stop - 1)
     while i < stop - 1 {
         let end = bp_line_end(p, i, stop - 1)
-        if i + 4 < end && p.words[i] == param && p.words[i + 1] == "." {
+        if i + 3 < end && p.words[i] == param && p.words[i + 1] == "." {
             let name = p.words[i + 2]
             let first = i + 3
             if name == "index" && p.words[first] == "[" && schema_flag(p, bp_next(p, first), end, "unique", "true") {
@@ -75,18 +101,31 @@ priv fn schema_table(p: BugSyntax, source: str, start: u64, stop: u64, mut index
                     j = comma + 1
                 }
                 if !columns.is_empty() {
-                    indexes.push(BugIndex { table: table.clone(), model: schema_model(table), columns: move columns, line: p.tokens[i].line })
+                    data.indexes.push(BugIndex { table: table.clone(), model: schema_model(table), columns: move columns, line: p.tokens[i].line })
                 }
-            } else if name is "string" | "integer" | "bigint" | "uuid" | "text" | "date" | "datetime" | "boolean" | "decimal" | "binary" {
+                plain = false
+            } else if name == "index" && p.words[first] == "[" {
+                plain = plain && schema_plain_options(p, bp_next(p, first), end, false)
+                let j = first + 1
+                while plain && j < p.close[first] {
+                    if p.tokens[j].kind != .String || (j + 1 < p.close[first] && p.words[j + 1] != ",") { plain = false }
+                    j += 2
+                }
+            } else if name is "string" | "integer" | "bigint" | "uuid" | "text" | "date" | "datetime" | "boolean" | "decimal" | "binary" | "jsonb" {
                 let comma = first
                 while comma < end && p.words[comma] != "," { comma = bp_next(p, comma) }
-                if schema_flag(p, comma, end, "null", "false") {
-                    let field = schema_identifier(p, source, first, comma)
-                    if !field.is_empty() { required.push(move field) }
+                let field = schema_identifier(p, source, first, comma)
+                plain = plain && !field.is_empty() && field != "id" && schema_plain_options(p, comma, end, false)
+                if plain { fields.push(field.clone()) }
+                if name != "jsonb" && !field.is_empty() && schema_flag(p, comma, end, "null", "false") {
+                    required.push(move field)
                 }
-            }
-        }
+            } else { plain = false }
+        } else { plain = false }
         i = bp_start(p, end + 1, stop - 1)
+    }
+    if plain && !fields.is_empty() {
+        data.plain_tables.push(BugTable { name: table.clone(), model: schema_model(table), columns: move fields, line: p.tokens[start].line })
     }
 }
 
@@ -106,12 +145,20 @@ priv fn bug_schema(source: str, mut data: BugInput) {
             let block = dot + 2
             if p.words[block] == "(" { block = bp_next(p, block) }
             if block >= stop || p.words[block] != "do" || bp_next(p, block) != stop { return }
+            let complete = i == bp_start(p, 0, end) && bp_start(p, stop, end) == end
+            let seen = Map.new<str, bool>()
             let j = bp_start(p, block + 1, stop - 1)
             while j < stop - 1 {
                 let last = bp_line_end(p, j, stop - 1)
-                if p.words[j] == "create_table" { schema_table(p, source, j, last, mut data.indexes) }
+                if p.words[j] == "create_table" && j + 1 < last {
+                    let table = schema_identifier(p, source, j + 1, bp_next(p, j + 1))
+                    if table.is_empty() || seen.contains(table) { complete = false }
+                    seen.insert(move table, true)
+                    schema_table(p, source, j, last, mut data)
+                } else if !(p.words[j] is "enable_extension" | "add_foreign_key") { complete = false }
                 j = bp_start(p, last + 1, stop - 1)
             }
+            if !complete { data.plain_tables.clear() }
             return
         }
         i = bp_start(p, stop + 1, end)

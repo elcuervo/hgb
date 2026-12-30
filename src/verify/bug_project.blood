@@ -5,6 +5,7 @@ namespace hgb
 priv struct BugSyntax {
     tokens: Vec<Token>, words: Vec<str> = [], close: Vec<u64> = []
     end: u64 = 0, embedded: Map<u64, u64> = Map.new()
+    source: str = ""
 }
 
 priv struct BugProjection {
@@ -133,6 +134,34 @@ priv fn bp_line_end(p: BugSyntax, first: u64, end: u64) -> u64 {
     i
 }
 
+priv fn bp_default_number(p: BugSyntax, id: u64) -> Option<i64> {
+    if p.tokens[id].kind != .Number || (p.words[id] != "0" && p.words[id].starts_with("0")) { return .None }
+    let number: Option<i64> = try parse_integer_literal(p.words[id])
+    number
+}
+
+// A parameter name alone does not distinguish a positional argument from
+// *rest, a block, or a keyword. Only the final default may be omitted.
+priv fn bp_signature(p: BugSyntax, first: u64, end: u64, params: Vec<str>) -> BugSignature {
+    let at = bp_start(p, first, end)
+    for i in 0..params.len() {
+        if at >= end || p.words[at] != params[i] { return BugSignature {} }
+        at += 1
+        if at == end { return BugSignature { positional: i + 1 } }
+        if p.words[at] == "," { at += 1; continue }
+        if i + 1 != params.len() || !(p.words[at] is "=" | ":") { return BugSignature {} }
+        let signature = BugSignature { positional: if p.words[at] == "=" { i + 1 } else { i } }
+        if at + 2 == end {
+            if p.words[at + 1] is "nil" | "true" | "false" { signature.fallback = p.words[at + 1].clone() }
+            else if bp_default_number(p, at + 1) is .Some(n) { signature.fallback = "$n" }
+        } else if at + 3 == end && p.words[at + 1] == ":" && bp_name(p, at + 2) {
+            signature.fallback = ":${p.words[at + 2]}"
+        }
+        return signature
+    }
+    BugSignature {}
+}
+
 priv fn bp_params(p: BugSyntax, first: u64, end: u64, mut params: Vec<str>, mut defaults: Vec<BugDefault>) -> bool {
     let i = bp_start(p, first, end)
     while i < end {
@@ -147,10 +176,8 @@ priv fn bp_params(p: BugSyntax, first: u64, end: u64, mut params: Vec<str>, mut 
         params.push(p.words[i].clone())
         let name = i
         while i < end && p.words[i] != "," { i = bp_next(p, i) }
-        if i == name + 3 && p.words[name + 1] == ":" && p.tokens[name + 2].kind == .Number &&
-            (p.words[name + 2] == "0" || !p.words[name + 2].starts_with("0")) {
-            let number: Option<i64> = try parse_integer_literal(p.words[name + 2])
-            if number is .Some(value) { defaults.push(BugDefault { name: p.words[name].clone(), value }) }
+        if i == name + 3 && p.words[name + 1] == ":" && bp_default_number(p, name + 2) is .Some(value) {
+            defaults.push(BugDefault { name: p.words[name].clone(), value })
         }
         i = bp_start(p, i + 1, end)
     }
@@ -183,16 +210,18 @@ priv fn bp_method(p: BugSyntax, file: str, scope: str, singleton: bool, start: u
     let params: Vec<str> = []
     let defaults: Vec<BugDefault> = []
     let parens = args < header && p.words[args] == "("
-    if (parens && bp_next(p, args) != header) ||
-        !bp_params(p, if parens { args + 1 } else { args }, if parens { header - 1 } else { header }, mut params, mut defaults) {
+    let first = if parens { args + 1 } else { args }
+    let last = if parens { header - 1 } else { header }
+    if (parens && bp_next(p, args) != header) || !bp_params(p, first, last, mut params, mut defaults) {
         data.skipped.push("$file:$line $method: unsupported parameters")
         return stop + 1
     }
+    let signature = bp_signature(p, first, last, params)
     let b = BugProjection { locals: params.clone() }
     let root = bp_begin(p, mut b, bp_start(p, header + 1, stop), stop, 0)
     bp_partial(b.builder, file, line, method, mut data)
     data.methods.push(BugMethod { file: file.clone(), scope: scope.clone(), method: move method, line, params: move params,
-        nodes: move b.builder.nodes, defaults: move defaults, root })
+        nodes: move b.builder.nodes, defaults: move defaults, signature: move signature, root })
     stop + 1
 }
 
@@ -318,6 +347,8 @@ priv fn bp_declarations(p: BugSyntax, file: str, scope: str, singleton: bool, fi
     let i = first
     let main = BugProjection {}
     let body: Vec<u64> = []
+    let start = data.methods.len()
+    let interactor = 0u64
     while i < end {
         if bp_separator(p, i) { i += 1; continue }
         if p.words[i] == "def" && p.close[i] > i {
@@ -360,8 +391,25 @@ priv fn bp_declarations(p: BugSyntax, file: str, scope: str, singleton: bool, fi
             if bp_scoped_methods(p, file, scope, i, stop, depth, mut data) == i {
                 body.push(bp_expr(p, mut main, i, stop, 0))
             }
-        } else { bp_handlers(p, file, scope, i, stop, depth, mut data) }
+        } else {
+            if !singleton && !scope.contains("<") {
+                if p.words[i] == "include" && ((stop == i + 2 && p.words[i + 1] == "Interactor") ||
+                    (stop == i + 3 && p.words[i + 1] == "::" && p.words[i + 2] == "Interactor")) {
+                    interactor = p.tokens[i].line
+                }
+                if !data.plain_tables.is_empty() { schema_mapping(p, file, scope, i, stop, mut data) }
+            }
+            bp_handlers(p, file, scope, i, stop, depth, mut data)
+        }
         i = stop + 1
+    }
+    if interactor != 0 {
+        for j in start..data.methods.len() {
+            if data.methods[j].scope == scope && !data.methods[j].method.starts_with("self.") {
+                data.methods[j].interactor = true
+                data.methods[j].interactor_line = interactor
+            }
+        }
     }
     if !body.is_empty() {
         let root = bug_node(mut main.builder, p.tokens[first], "seq", "", move body)
@@ -377,6 +425,7 @@ priv fn bug_project_source(move source: str, file: str, mut data: BugInput) {
             return
         },
     }
+    p.source = move source
     let first = data.methods.len()
     bp_declarations(p, file, "", false, 0, p.end, 0, mut data)
     bug_native_sites(data.methods, first, mut data.writes, mut data.partitions)

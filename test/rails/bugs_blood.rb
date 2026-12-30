@@ -175,6 +175,67 @@ Dir.mktmpdir('hgb-blood-bugs') do |root|
   raise zero.inspect unless zero.one? && zero.first.values_at('line', 'inputs') == [11, [1, 0]]
   File.write(fixed, probe.sub('n, 1', '1, 1').sub('[2]', '[1]'))
   raise unless run.call(fixed, '--json').fetch('findings').map { |row| row['kind'] } == ['unreachable-guard']
+  cache_probe = <<~'RUBY'
+    class Packet < Hash
+      def raw
+        @raw ||= fetch(:row) { {} }
+      end
+      def copy(row)
+        return unless row
+        row.dup
+      end
+      def data
+        @data ||= copy(raw)
+      end
+      def nested
+        data[:tag] = raw[:tag]
+      end
+      def tag
+        data[:tag] = 1
+      end
+    end
+    class Payload
+      def initialize(body)
+        @body = body
+      end
+      def row
+        @row ||= begin
+          object = JSON.parse(@body)
+          object['rows'].first
+        end
+      end
+      def tag
+        row['tag']
+      end
+    end
+  RUBY
+  File.write(fixed, cache_probe)
+  caches = run.call(fixed, '--json').fetch('findings').select { |f| f['kind'] == 'nil-cache' }
+  raise caches.inspect unless caches.map { |f| f.values_at('method', 'verdict') } ==
+                              [%w[data COUNTEREXAMPLE], %w[row COUNTEREXAMPLE]]
+  sandbox = Module.new
+  sandbox.module_eval(cache_probe)
+  packet = sandbox.const_get(:Packet).new
+  packet[:row] = nil
+  raise caches.inspect unless caches.first['detail'].include?('tag sends .[]=') && caches.first['evidence'].include?('stored nil')
+  { nested: :[], tag: :[]= }.each do |call, operation|
+    packet.public_send(call)
+    raise "expected nil receiver in #{call}"
+  rescue NoMethodError => e
+    raise unless e.receiver.nil? && e.name == operation
+  end
+  packet.delete(:row)
+  raise unless packet.tag == 1
+  payload = sandbox.const_get(:Payload)
+  size, = caches.last.fetch('inputs')
+  begin
+    payload.new(JSON.generate(rows: Array.new(size) { { tag: 1 } })).tag
+    raise 'expected nil receiver after empty response'
+  rescue NoMethodError => e
+    raise unless e.receiver.nil? && e.name == :[]
+  end
+  raise unless payload.new(JSON.generate(rows: [{ tag: 1 }])).tag == 1
+
   run.call(file, '--replay', status: 2)
   run.call(File.join(root, 'absent.rb'), '--json', status: 2)
   File.write(fixed, "def missing(\n")

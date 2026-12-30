@@ -25,16 +25,17 @@ test "a composite unique key excludes duplicates only with every column on the s
         BugNode { kind: "pair", args: [5, 3] }, BugNode { kind: "hash", args: [4, 6] },
         BugNode { kind: "call", name: "find_or_create_by!", args: [1, 7] },
     ] }
-    let indexes: Vec<BugIndex> = [BugIndex { table: "events", model: "Event", columns: ["code", "tenant"], line: 10 }]
+    let data = BugInput { base: ".", files: 1, single: true,
+        indexes: [BugIndex { table: "events", model: "Event", columns: ["code", "tenant"], line: 10 }] }
     let out: Vec<BugFinding> = []
-    resource_database(m, indexes, mut out)
+    resource_database(m, data, mut out)
     assert out.len() == 1 && out[0].kind == "unique-index"
     m.nodes[1].name = "Order"
-    resource_database(m, indexes, mut out)
+    resource_database(m, data, mut out)
     assert out[1].kind == "check-then-insert"
     m.nodes[1].name = "Event"
     m.nodes[7].args = [6]
-    resource_database(m, indexes, mut out)
+    resource_database(m, data, mut out)
     assert out[2].kind == "check-then-insert"
 }
 
@@ -57,4 +58,24 @@ test "direct read loses the open handle but passing it to a consumer has unknown
     assert r.findings.len() == 2
     assert r.findings[0].verdict == "COUNTEREXAMPLE" && r.findings[0].inputs[0] == 0
     assert r.findings[1].verdict == "REVIEW" && r.findings[1].method == "transfer"
+}
+
+test "CSV returns a closable reader but consuming the reader drops ownership" {
+    let r = bp_analyze_example("def reader(path)\n io = URI.open(path)\n CSV.new(io, headers: true)\nend\ndef filter(path)\n CSV.new(URI.open(path), headers: true).select { |r| raise }\nend\ndef table(path)\n CSV.parse(File.open(path))\nend")
+    assert r.findings.len() == 3
+    assert r.findings[0].line == 2 && r.findings[0].verdict == "PROVED" && r.findings[0].detail.contains("caller")
+    assert r.findings[1].line == 6 && r.findings[1].verdict == "COUNTEREXAMPLE" && r.findings[1].inputs[0] == 0
+    assert r.findings[2].verdict == "PROVED" && r.findings[2].trace[1].contains("ensure")
+}
+
+test "empty CSV skips row cleanup but not an enclosing ensure" {
+    let r = bp_analyze_example("def rows(path)\n io = URI.open(path)\n Rails.logger.tagged('rows') do\n CSV.parse(io, headers: true) { |r| io.close }\n end\nend\ndef clean(path)\n io = URI.open(path)\n CSV.parse(io) { |r| emit(r) }\nensure\n io&.close\nend")
+    assert r.findings.len() == 1 && r.findings[0].method == "rows"
+    assert r.findings[0].verdict == "COUNTEREXAMPLE" && r.findings[0].trace[1].contains("L4 ")
+}
+
+test "unknown CSV consumers, extra aliases and nonliteral options remain reviews" {
+    let r = bp_analyze_example("def wrapped(path)\n io = URI.open(path)\n Batch.new(csv: CSV.new(io, headers: true))\nend\ndef shared(path)\n io = File.open(path)\n retain(io)\n CSV.parse(io) { |r| emit(r) }\nend\ndef options(path, opts)\n CSV.new(File.open(path), **opts)\nend")
+    assert r.findings.len() == 3
+    for f in r.findings { assert f.kind == "resource-lifetime" && f.verdict == "REVIEW" }
 }

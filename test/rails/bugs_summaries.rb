@@ -429,7 +429,44 @@ Dir.mktmpdir('hgb-summaries') do |root|
         end
       end
       def list(kind)
-        labels(kind).reverse
+        labels(kind).reverse.detect { |x| x.positive? }
+      end
+      def primary(records)
+        records.items.first
+      end
+      def ready?(item)
+        %w[ready waiting].include?(item.status) && item.active?
+      end
+      def deliver(records)
+        row = primary(records)
+        unless ready?(row)
+          return row.reason
+        end
+        row.title
+      rescue ArgumentError
+        false
+      end
+      def <=>(other)
+        return if !other.is_a?(Class)
+        1
+      end
+      def smaller(other)
+        (self <=> other) <= 0
+      end
+      def groups(id, kind = :other)
+        case kind
+        when :new, :old then [id]
+        end
+      end
+      def ungrouped
+        groups(1).reverse
+      end
+      def filter(enabled: nil)
+        return nil if enabled.nil?
+        [1]
+      end
+      def filtered
+        filter.reverse
       end
       def lookup
         records = Directory.search.to_a
@@ -453,7 +490,8 @@ Dir.mktmpdir('hgb-summaries') do |root|
   env = { 'PATH' => '', 'HGB_RAILS_RUBY' => '/no/ruby', 'HGB_RAILS_FRONTEND' => '/no/prism' }
   raw, err, status = Open3.capture3(env, ARGV.fetch(0), 'verify', fixture, '--bugs', '--runtime', 'blood', '--json')
   raise "#{raw}\n#{err}" unless status.success?
-  cases = JSON.parse(raw).fetch('findings').to_h { |f| [f.fetch('method'), f] }
+  findings = JSON.parse(raw).fetch('findings')
+  cases = findings.to_h { |f| [f.fetch('method'), f] }
   sandbox = Module.new
   sandbox.module_eval(source, fixture)
   catalog = sandbox.const_get(:Catalog)
@@ -466,6 +504,26 @@ Dir.mktmpdir('hgb-summaries') do |root|
   raise proof.inspect unless example.guarded == 'cached'
   values.items.clear
   raise proof.inspect unless example.guarded == 'cached'
+  earlier = findings.select { |f| f['method'] == 'deliver' }
+  raise earlier.inspect unless earlier.size == 2 && earlier.all? { |f| f['verdict'] == 'PROVED' && f['trace'].join.include?('nil.status') }
+  begin
+    example.deliver(values)
+    raise earlier.inspect
+  rescue NoMethodError => e
+    raise unless e.receiver.nil? && e.name == :status
+  end
+  { 'smaller' => :<=, 'ungrouped' => :reverse, 'filtered' => :reverse }.each do |name, message|
+    f = cases.fetch(name)
+    raise f.inspect unless f['kind'] == 'nil-return' && f['verdict'] == 'COUNTEREXAMPLE'
+    raise f.inspect unless f['inputs'] == (name == 'smaller' ? [0] : [])
+    begin
+      example.public_send(name, *f['inputs'])
+      raise f.inspect
+    rescue NoMethodError => e
+      raise unless e.receiver.nil? && e.name == message
+    end
+  end
+  raise unless example.smaller(Class) == false && example.groups(1, :new) == [1] && example.filter(enabled: true) == [1]
   %w[show current list register download].each do |name|
     f = cases.fetch(name)
     raise f.inspect unless f['verdict'] == 'COUNTEREXAMPLE' && !f['evidence'].empty?

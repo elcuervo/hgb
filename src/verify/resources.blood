@@ -15,7 +15,7 @@ priv struct ResourcePath {
     exit: ResourceExit = .Normal, origin: u64 = 0
 }
 
-priv struct ResourceSite { id: u64, kind: ResourceKind, slots: Map<str, u64> = Map.new() }
+priv struct ResourceSite { id: u64, kind: ResourceKind, slots: Map<str, u64> = Map.new(), csv: u64 = 0 }
 
 priv fn resource_block(m: BugMethod, id: u64) -> u64 {
     let args = m.nodes[id].args
@@ -68,7 +68,7 @@ priv fn resource_acquire(m: BugMethod, id: u64) -> Option<ResourceKind> {
         "Zlib::Inflate" | "Zlib::Deflate" => n.name == "new",
         "IO" | "::IO" => opened || n.name == "popen" || n.name == "for_fd",
         "Tempfile" | "::Tempfile" => opened || n.name == "create",
-        "URI" | "Zip::File" => n.name == "open",
+        "URI" | "::URI" | "Zip::File" => n.name == "open",
         _ => false,
     }
     if !handle { return .None }
@@ -211,6 +211,27 @@ priv fn resource_call(m: BugMethod, site: ResourceSite, id: u64, path: ResourceP
     let block = resource_block(m, id)
     let tap = n.name == "tap" || n.name == "then" || n.name == "yield_self"
     let raises = bug_interactor_exit(m, id) || (recv == 0 && (n.name == "raise" || n.name == "fail"))
+    if site.csv != 0 {
+        // Replay one straight-line normal execution. No row block runs at
+        // EOF. CSV.parse without a block, unlike CSV#each, ensures close.
+        if id == site.csv {
+            if !s.live || !resource_alias(m, site, s, n.args[1]) { return }
+            s.owns = n.name == "new"
+            if !s.owns && block == 0 { s.live = false }
+        } else if recv == site.csv && n.name == "select" && path.owns {
+            // Enumerable#select returns an Array, not the CSV reader.
+            s.owns = false
+        } else if block != 0 {
+            let logger = m.nodes[recv]
+            let owner = m.nodes[bug_arg(m, recv, 0)]
+            if n.name != "tagged" || logger.kind != "call" || logger.name != "logger" || logger.args.len() != 1 ||
+                owner.kind != "const" || owner.name != "Rails" || !m.nodes[block].name.is_empty() { return }
+            resource_eval(m, site, bug_arg(m, block, 0), s, mut out)
+            return
+        } else if raises || (n.name is "raise" | "fail" | "exit" | "exit!" | "abort" | "throw" | "binding" | "eval") { return }
+        resource_join(mut out, s)
+        return
+    }
     let pool = site.kind == .Pool && resource_same(m, recv, bug_arg(m, site.id, 0)) && n.name == "checkin"
     let getter = (site.kind == .Pool || site.kind == .Mutex) && resource_same(m, id, bug_arg(m, site.id, 0))
     // The acquisition itself may be in a rescue reached by an earlier send.
@@ -250,6 +271,13 @@ priv fn resource_eval(m: BugMethod, site: ResourceSite, id: u64, path: ResourceP
     let s = path
     s.owns = false
     let n = m.nodes[id]
+    if site.csv != 0 {
+        // The stream must flow only to the modeled consumer. In particular
+        // don't guess at branches, opaque effects, or escaping closures.
+        if !(n.kind is "seq" | "set" | "call" | "read" | "ivar" | "const" | "self" | "array" | "hash" |
+            "pair" | "str" | "dstr" | "sym" | "int" | "true" | "false" | "nil") { return }
+        if n.kind == "read" && resource_alias(m, site, s, id) && id != m.nodes[site.csv].args[1] { return }
+    }
     match n.kind {
         "begin" => resource_begin(m, site, id, s, mut out),
         "if" | "and" | "or" | "while" | "until" => {
@@ -320,6 +348,72 @@ priv fn resource_eval(m: BugMethod, site: ResourceSite, id: u64, path: ResourceP
     }
 }
 
+// Check ownership, not just the presence of a CSV call. A reader handed to
+// another constructor has an unknown owner; only prove a direct return.
+priv fn resource_csv(m: BugMethod, mut site: ResourceSite, mut f: BugFinding) -> bool {
+    if m.nodes[site.id].args.len() != 2 || m.method.starts_with("<") { return false }
+    let root = m.nodes[m.root]
+    let tail = if root.kind == "seq" { root.args[root.args.len() - 1] } else { m.root }
+    for id in (site.id + 1)..m.nodes.len() {
+        let n = m.nodes[id]
+        if n.kind != "call" || !(n.name is "new" | "parse") || n.args.len() < 2 { continue }
+        let owner = m.nodes[n.args[0]]
+        if owner.kind != "const" || !(owner.name is "CSV" | "::CSV") { continue }
+        let input = m.nodes[n.args[1]]
+        if n.args[1] != site.id {
+            if input.kind != "read" || root.kind != "seq" { continue }
+            let first = m.nodes[root.args[0]]
+            if first.kind != "set" || first.name != input.name || first.args[0] != site.id { continue }
+        }
+        let block = resource_block(m, id)
+        let count = n.args.len() - (if block == 0 { 0u64 } else { 1u64 })
+        if count == 3 {
+            let options = m.nodes[n.args[2]]
+            if options.kind != "hash" || options.args.len() != 1 { continue }
+            let pair = options.args[0]
+            let key = m.nodes[bug_arg(m, pair, 0)]
+            let value = m.nodes[bug_arg(m, pair, 1)]
+            if m.nodes[pair].kind != "pair" || key.kind != "sym" || key.name != "headers" ||
+                !(value.kind is "true" | "false") { continue }
+        } else if count != 2 { continue }
+        if n.name == "new" {
+            if block != 0 { continue }
+            let last = m.nodes[tail]
+            if tail != id && !(last.kind == "call" && last.name == "select" && last.args.len() == 2 &&
+                last.args[0] == id && resource_block(m, tail) != 0) { continue }
+        }
+        site.csv = id
+        let runs: Vec<ResourcePath> = []
+        resource_eval(m, site, m.root, ResourcePath {}, mut runs)
+        if runs.len() != 1 || runs[0].exit != .Normal { return false }
+        let p = runs[0]
+        let returned = n.name == "new" && tail == id
+        let closed = n.name == "parse" && block == 0
+        if p.owns != returned || p.live == closed { return false }
+        f.evidence = "Assumes a fresh readable stream, successful CSV 3.3 construction with keyword options, and normal completion of unrelated calls without access to the stream. Rails.logger.tagged, if present, yields synchronously once."
+        if returned {
+            f.verdict = "PROVED"
+            f.detail = "The returned CSV reader retains the stream and delegates close to it. The caller is responsible for closing it."
+            f.trace.push("L${n.line} CSV.new wraps the open stream; the reader is returned")
+        } else if closed {
+            f.verdict = "PROVED"
+            f.detail = "Blockless CSV.parse closes the stream after constructing the reader."
+            f.trace.push("L${n.line} CSV.parse reads under ensure; CSV#close delegates to the stream")
+        } else {
+            f.verdict = "COUNTEREXAMPLE"
+            f.inputs = [0]
+            f.detail = "An empty CSV reaches EOF without closing the stream. Use the block form of open."
+            let line = if n.name == "new" { m.nodes[tail].line } else { n.line }
+            let action = if n.name == "new" { "select returns []" } else { "CSV.parse with a block finishes" }
+            f.trace.push("L$line $action without yielding any rows")
+            f.trace.push("normal exit without close or transfer")
+            f.evidence.push(" Input is the stream length in bytes. An empty HTTP response can be a StringIO; this checks explicit close, not descriptor exhaustion.")
+        }
+        return true
+    }
+    false
+}
+
 priv fn resource_lifetime(m: BugMethod, id: u64, kind: ResourceKind, mut out: Vec<BugFinding>) {
     let site = ResourceSite { id, kind }
     for index in id..m.nodes.len() {
@@ -349,6 +443,7 @@ priv fn resource_lifetime(m: BugMethod, id: u64, kind: ResourceKind, mut out: Ve
     let owner = m.nodes[bug_arg(m, id, 0)]
     if kind == .Handle && m.nodes[id].name == "open" && (owner.name is "File" | "::File" | "URI" | "::URI") &&
         id + 1 < m.nodes.len() {
+        if resource_csv(m, mut site, mut f) { out.push(move f); return }
         let use = m.nodes[id + 1]
         if use.kind == "call" && use.name == "read" && use.args.len() == 1 && use.args[0] == id {
             let reads: Vec<ResourcePath> = []
@@ -373,7 +468,7 @@ priv fn resource_lifetime(m: BugMethod, id: u64, kind: ResourceKind, mut out: Ve
     out.push(move f)
 }
 
-priv fn bug_resources(m: BugMethod, indexes: Vec<BugIndex>, mut out: Vec<BugFinding>) {
+priv fn bug_resources(m: BugMethod, data: BugInput, mut out: Vec<BugFinding>) {
     let database = false
     for id in 1..m.nodes.len() {
         let n = m.nodes[id]
@@ -385,5 +480,5 @@ priv fn bug_resources(m: BugMethod, indexes: Vec<BugIndex>, mut out: Vec<BugFind
             _ => {},
         }
     }
-    if database { resource_database(m, indexes, mut out) }
+    if database { resource_database(m, data, mut out) }
 }

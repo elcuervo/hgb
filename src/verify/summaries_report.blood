@@ -180,6 +180,62 @@ priv fn summary_cache_guard(m: BugMethod, via: u64, getter: BugMethod, cached: u
     0
 }
 
+// A missing value passed straight into a predicate can fail *inside*
+// that predicate, before either branch dereferences the saved value.
+priv fn summary_earlier_fault(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, id: u64, via: u64,
+    mut f: BugFinding) -> bool {
+    let m = methods[owner]
+    let root = summary_single(m, m.root)
+    if m.nodes[root].kind == "begin" { root = bug_arg(m, root, 0) }
+    let seq = m.nodes[root]
+    if seq.kind != "seq" || seq.args.len() < 2 { return false }
+    let store = m.nodes[seq.args[0]]
+    if store.kind != "set" || store.args[0] != via || !col_element(m, bug_arg(m, id, 0), store.name) { return false }
+    let branch = m.nodes[seq.args[1]]
+    if branch.kind != "if" || id > root { return false }
+    let call = branch.args[0]
+    let predicate = m.nodes[call]
+    let target = g.targets[owner][call]
+    if target == methods.len() || predicate.kind != "call" || predicate.args.len() != 2 || predicate.args[0] != 0 ||
+        !col_element(m, predicate.args[1], store.name) || id <= call { return false }
+    let helper = methods[target]
+    if helper.signature.positional != 1 || helper.params.len() != 1 { return false }
+    for i in (call + 1)..id {
+        let n = m.nodes[i]
+        if (n.kind is "block" | "lambda" | "unknown" | "rescue") || (n.kind == "set" && n.name == store.name) { return false }
+    }
+    let param = 0u64
+    for i in 1..helper.nodes.len() {
+        if col_element(helper, i, helper.params[0]) { param = i; break }
+    }
+    if param == 0 { return false }
+    let scope = SummaryScope { owner: target, emit: false }
+    summary_bind(helper, mut scope, param, SummaryValue { bits: 1 })
+    let discard: Vec<BugFinding> = []
+    let result = summary_eval(methods, g, mut scope, helper.root, mut discard)
+    let fault = result.fault
+    if result.value.bits != 0 || result.returned.bits != 0 || result.raised.id != 0 || fault.id == 0 ||
+        fault.owner != target || bug_arg(helper, fault.id, 0) != param { return false }
+    let send = helper.nodes[fault.id]
+    if send.kind != "call" || send.args.len() != 1 || !flow_review_receiver(send.name) { return false }
+    let first = summary_single(helper, helper.root)
+    while helper.nodes[first].kind is "and" | "or" { first = bug_arg(helper, first, 0) }
+    if first != fault.id {
+        let check = helper.nodes[first]
+        if check.kind != "call" || check.args.len() != 2 || check.args[1] != fault.id ||
+            helper.nodes[check.args[0]].kind != "array" { return false }
+        for item in helper.nodes[check.args[0]].args {
+            if !(helper.nodes[item].kind is "sym" | "str" | "int") { return false }
+        }
+    }
+    f.verdict = "PROVED"
+    f.detail = "A nil ${store.name} fails earlier at ${helper.method} → .${send.name}, before .${m.nodes[id].name}. Guard the missing value before calling ${helper.method}."
+    f.trace.push("${summary_location(m, call)} passes ${store.name} = nil to ${helper.method}")
+    f.trace.push("${summary_location(helper, fault.id)} nil.${send.name} has no normal return")
+    f.evidence = "Only the later nil dispatch is excluded. Assumes the resolved helper, ordinary NilClass dispatch and no reflective local writes."
+    true
+}
+
 priv fn summary_nil_send(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, id: u64,
     source: SummarySite, mut out: Vec<BugFinding>) {
     let caller = methods[owner]
@@ -203,8 +259,8 @@ priv fn summary_nil_send(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, i
                     out[i].detail = "${getter.method} can return nil on a cache miss. Check the unguarded uses."
                     out[i].evidence = ""
                 }
-                if guard == 0 && target == source.owner && out[i].verdict == "REVIEW" {
-                    lookup_summary(methods, g, caller, id, source, cached, mut out[i])
+                if guard == 0 && out[i].verdict == "REVIEW" {
+                    cache_witness(methods, g, owner, id, source, cached, mut out[i])
                 }
                 out[i].trace.push(move use)
                 return
@@ -229,8 +285,12 @@ priv fn summary_nil_send(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, i
         finding.verdict = "PROVED"
         finding.detail = "The truthy guard on ${getter.method} excludes a nil receiver on the immediately following read."
         finding.evidence = "A truthy ||= result is already cached or has just been stored. Assumes ordinary dispatch and no concurrent or reflective changes."
+    } else if cached != 0 {
+        cache_witness(methods, g, owner, id, source, cached, mut finding)
     } else if target == source.owner {
-        lookup_summary(methods, g, caller, id, source, cached, mut finding)
+        if summary_earlier_fault(methods, g, owner, id, source.via, mut finding) {
+            use = "${summary_location(caller, id)}:${caller.nodes[id].column} cannot dispatch .$name on that nil"
+        } else { lookup_summary(methods, g, caller, id, source, cached, mut finding) }
     }
     if finding.verdict == "REVIEW" { finding.trace.push("${summary_location(origin, source.id)} $reason") }
     finding.trace.push(move use)

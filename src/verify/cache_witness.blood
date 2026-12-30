@@ -1,0 +1,140 @@
+namespace hgb
+
+// []= evaluates its arguments before dispatching. Allow literal data and
+// independent external readers, not a second use of either memoized getter.
+priv fn cache_argument(m: BugMethod, targets: Vec<u64>, missing: u64, id: u64) -> bool {
+    let n = m.nodes[id]
+    if n.kind is "hash" | "pair" {
+        for item in n.args { if !cache_argument(m, targets, missing, item) { return false } }
+        return true
+    }
+    if n.kind != "call" { return n.kind is "nil" | "true" | "false" | "int" | "str" | "sym" }
+    let at = id
+    while at != 0 {
+        let reader = m.nodes[at]
+        if reader.kind != "call" || reader.args.len() != 1 || targets[at] != missing || reader.name.ends_with("!") { return false }
+        at = reader.args[0]
+    }
+    true
+}
+
+// Follow the first evaluation only. A preceding statement, condition, or
+// argument could have changed the cache or failed before the cited send.
+priv fn cache_first_use(m: BugMethod, targets: Vec<u64>, missing: u64, via: u64, send: u64) -> bool {
+    let n = m.nodes[send]
+    if bug_arg(m, send, 0) != via || m.nodes[via].args.len() != 1 || bug_arg(m, via, 0) != 0 { return false }
+    let at = m.root
+    while at != send {
+        if !(m.nodes[at].kind is "seq" | "call" | "return") { return false }
+        at = bug_arg(m, at, 0)
+    }
+    if n.args.len() == 1 { return true }
+    if !(m.nodes[n.args[1]].kind is "str" | "sym" | "int") { return false }
+    if n.name == "[]" { return n.args.len() == 2 }
+    if n.name != "[]=" || n.args.len() != 3 { return false }
+    let rhs = n.args[2]
+    if m.nodes[rhs].kind == "set" && m.nodes[rhs].name.starts_with("@<") { rhs = bug_arg(m, rhs, 0) }
+    cache_argument(m, targets, missing, rhs)
+}
+
+// The input is a decoded response with an *existing* array field. A
+// missing key would fail at .first, not return nil from the cache.
+priv fn cache_response(m: BugMethod, cached: u64, body: u64, miss: u64, mut f: BugFinding) -> bool {
+    let seq = m.nodes[body]
+    if seq.kind != "seq" || !(seq.args.len() is 2 | 3) || seq.args[seq.args.len() - 1] != miss { return false }
+    let endpoint = m.nodes[miss]
+    if endpoint.kind != "call" || !(endpoint.name is "first" | "last") || endpoint.args.len() != 1 { return false }
+    let field = m.nodes[endpoint.args[0]]
+    if field.kind != "call" || field.name != "[]" || field.args.len() != 2 || m.nodes[field.args[1]].kind != "str" { return false }
+    let store = m.nodes[seq.args[seq.args.len() - 2]]
+    if store.kind != "set" || !col_element(m, field.args[0], store.name) { return false }
+    let decode = m.nodes[store.args[0]]
+    if decode.kind != "call" || decode.args.len() != 2 { return false }
+    let parser = m.nodes[decode.args[0]]
+    if parser.kind != "const" || !((parser.name == "JSON" && decode.name == "parse") ||
+        (parser.name == "Oj" && decode.name == "load")) { return false }
+    let input = m.nodes[decode.args[1]]
+    if seq.args.len() == 3 {
+        let response = m.nodes[seq.args[0]]
+        if response.kind != "set" || input.kind != "call" || input.name != "body" || input.args.len() != 1 ||
+            !col_element(m, input.args[0], response.name) { return false }
+        let request = m.nodes[response.args[0]]
+        if request.kind != "call" || m.nodes[request.args[0]].kind != "const" { return false }
+    } else if input.kind != "ivar" || input.name == m.nodes[bug_arg(m, cached, 0)].name { return false }
+    if ruby_array_load([], if endpoint.name == "last" { -1 } else { 0 }) != .Nil { return false }
+    f.inputs = [0]
+    f.trace.push("${summary_location(m, store.args[0])} decode an object with [] at the indexed key")
+    f.trace.push("${summary_location(m, miss)} ${endpoint.name} on [] returns nil")
+    f.evidence = "Input is the length of the array at the literal key, not a missing field. Assumes a successful decode to a plain Hash and standard Array dispatch."
+    true
+}
+
+// Bind the actual miss to the initializer and re-evaluate the whole method.
+// A nil exit somewhere in its summary is not evidence for this argument.
+priv fn cache_nested(methods: Vec<BugMethod>, g: SummaryGraph, target: u64, body: u64, source: SummarySite,
+    mut f: BugFinding) -> bool {
+    let getter = methods[target]
+    let init = getter.nodes[body]
+    if init.kind != "call" || init.args.len() != 2 || init.args[0] != 0 || g.targets[target][body] != source.owner { return false }
+    let origin = methods[source.owner]
+    let .Some(param) = summary_guard_parameter(origin) else { return false }
+    let arg = getter.nodes[init.args[1]]
+    let inner = g.targets[target][init.args[1]]
+    if arg.kind != "call" || arg.args.len() != 1 || arg.args[0] != 0 || inner == methods.len() || inner == target { return false }
+    let supplier = methods[inner]
+    let cached = summary_cache(supplier)
+    if cached == 0 || cached != summary_single(supplier, supplier.root) { return false }
+    let rhs = bug_arg(supplier, bug_arg(supplier, cached, 1), 0)
+    let fetch = supplier.nodes[rhs]
+    let discard: Vec<BugFinding> = []
+    let local = SummaryScope { owner: source.owner, emit: false }
+    summary_bind(origin, mut local, param, SummaryValue { bits: 1 })
+    let result = summary_eval(methods, g, mut local, origin.root, mut discard)
+    if result.value.bits != 0 || result.returned.bits != 1 || result.returned.absent.id != source.id { return false }
+    if fetch.kind == "call" && fetch.name == "fetch" && fetch.args.len() >= 3 && fetch.args[0] == 0 &&
+        col_block(supplier, rhs) != 0 && g.targets[inner][rhs] == methods.len() {
+        // An unresolved target may also mean duplicate local definitions.
+        let name = if supplier.method.starts_with("self.") { "self.fetch" } else { "fetch" }
+        for candidate in methods {
+            if candidate.scope == supplier.scope && candidate.method == name { return false }
+        }
+        let scope = SummaryScope { owner: inner, emit: false }
+        let response = summary_eval(methods, g, mut scope, rhs, mut discard)
+        if (response.value.bits & 1) == 0 { return false }
+        f.trace.push("${summary_location(supplier, rhs)} inject a fetch hit with stored nil; the block does not run")
+        f.evidence = "Fault injection at fetch: assume a stored nil is returned without yielding, not that a missing key returns nil. This does not establish that such an entry exists."
+    } else {
+        let start = f.trace.len()
+        if !(lookup_result(supplier, rhs, g.targets[inner], methods.len(), mut f) is .Some(.Nil)) {
+            f.trace.truncate(start)
+            f.inputs.clear()
+            return false
+        }
+        f.evidence = "Inputs are lookup response sizes in evaluation order. Assumes the stated lookup contracts."
+    }
+    f.trace.push("${summary_location(supplier, cached)} ||= stores nil; ${origin.method} receives nil")
+    f.trace.push("${summary_location(origin, source.id)} ${origin.nodes[param].name} is nil; guard returns nil")
+    f.evidence.push(" Assumes a positional argument and both caches initially unset.")
+    true
+}
+
+priv fn cache_witness(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, id: u64, source: SummarySite,
+    cached: u64, mut f: BugFinding) {
+    let caller = methods[owner]
+    let target = g.targets[owner][source.via]
+    let getter = methods[target]
+    if summary_single(getter, getter.root) != cached { return }
+    if target == source.owner {
+        lookup_summary(methods, g, caller, id, source, cached, mut f)
+        if f.verdict != "REVIEW" { return }
+    }
+    if owner == source.owner || owner == target || !cache_first_use(caller, g.targets[owner], methods.len(), source.via, id) { return }
+    let body = bug_arg(getter, bug_arg(getter, cached, 1), 0)
+    if target == source.owner {
+        if !cache_response(getter, cached, body, source.id, mut f) { return }
+    } else if !cache_nested(methods, g, target, body, source, mut f) { return }
+    f.verdict = "COUNTEREXAMPLE"
+    f.detail = "With ${getter.method} uncached, ${caller.method} sends .${caller.nodes[id].name} to nil at L${caller.nodes[id].line}. Other uses are listed for review."
+    f.evidence.push(" Assumes normal evaluation of independent arguments. The outer ||= stores nil and retries on the next read.")
+    f.trace.push("${summary_location(getter, cached)} ||= stores nil → ${caller.method} has a nil receiver")
+}

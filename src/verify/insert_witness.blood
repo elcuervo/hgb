@@ -1,0 +1,113 @@
+namespace hgb
+
+// Capture declarations, never string contents from arbitrary calls. An
+// unsupported mapping shadows convention rather than falling back to it.
+priv fn schema_mapping(p: BugSyntax, file: str, scope: str, i: u64, end: u64, mut data: BugInput) {
+    let line = p.tokens[i].line
+    if i + 3 < end && p.words[i] == "self" && p.words[i + 1] == "." && p.words[i + 2] == "table_name" && p.words[i + 3] == "=" {
+        let target = schema_identifier(p, p.source, i + 4, end)
+        data.table_names.push(BugMapping { name: scope.clone(), target: move target, file: file.clone(), line })
+        return
+    }
+    if i + 2 >= end || !(p.words[i] is "has_many" | "belongs_to") || p.words[i + 1] != ":" { return }
+    let name = p.words[i + 2]
+    if !site_field(name) { return }
+    if p.words[i] == "belongs_to" {
+        if end == i + 3 || (end == i + 7 && p.words[i + 3] == "," && p.words[i + 4] == "class_name" &&
+            p.words[i + 5] == ":" && p.tokens[i + 6].kind == .String) {
+            data.belongs_to.push("$scope#$name")
+        }
+        return
+    }
+    let target = schema_model(name)
+    let j = i + 3
+    let named = false
+    while j < end {
+        if j + 3 >= end || p.words[j] != "," || p.words[j + 2] != ":" { target = ""; break }
+        let key = p.words[j + 1]
+        j += 3
+        if key == "class_name" && !named && p.tokens[j].kind == .String {
+            let t = p.tokens[j]
+            target = p.source[t.start + 1..t.end - 1].clone()
+            named = true
+            for part in std.text.split(target, "::") {
+                if part.is_empty() || !std.text.is_ascii_upper(part.byte(0)) { target = ""; break }
+                for k in 1..part.len() {
+                    if !std.text.is_ascii_alpha(part.byte(k)) && !std.text.is_ascii_digit(part.byte(k)) && part.byte(k) != '_' { target = ""; break }
+                }
+            }
+            j += 1
+        } else if (key is "dependent" | "foreign_key") && j + 1 < end && p.words[j] == ":" && site_field(p.words[j + 1]) {
+            j += 2
+        } else { target = ""; break }
+    }
+    data.associations.push(BugMapping { name: name.clone(), target: move target, file: file.clone(), line })
+}
+
+priv fn schema_resolve(mappings: Vec<BugMapping>, name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..mappings.len() {
+        if mappings[i].name != name { continue }
+        if found.is_some() { return .Some(mappings.len()) }
+        found = .Some(i)
+    }
+    found
+}
+
+// Work at the find_or_create_by boundary. Both actors receive the same
+// evaluated lookup tuple. Check its columns, not application argument values.
+priv fn schema_attributes(m: BugMethod, hash: u64, table: BugTable, model: str, data: BugInput) -> bool {
+    if m.nodes[hash].kind != "hash" { return false }
+    for pair in m.nodes[hash].args {
+        let key = m.nodes[bug_arg(m, pair, 0)]
+        if m.nodes[pair].kind != "pair" || key.kind != "sym" || key.name == "id" { return false }
+        if !table.columns.contains(key.name) &&
+            !(table.columns.contains("${key.name}_id") && data.belongs_to.contains("$model#${key.name}")) { return false }
+        let value = bug_arg(m, pair, 1)
+        if (m.nodes[value].kind is "unknown" | "nil" | "splat") || resource_key(m, hash, key.name) != value { return false }
+    }
+    true
+}
+
+priv fn schema_insert_witness(m: BugMethod, data: BugInput, points: Vec<ResourceScope>, id: u64, mut f: BugFinding) {
+    let n = m.nodes[id]
+    if data.plain_tables.is_empty() || !(n.name is "find_or_create_by" | "find_or_create_by!") || n.args.len() != 2 { return }
+    let receiver = n.args[0]
+    let defaults = 0u64
+    let chain = m.nodes[receiver]
+    if chain.kind == "call" && chain.name == "create_with" && chain.args.len() == 2 {
+        defaults = chain.args[1]
+        receiver = chain.args[0]
+    }
+    let recv = m.nodes[receiver]
+    let model = recv.name.clone()
+    let association = ""
+    if recv.kind == "call" && recv.args.len() == 1 {
+        let owner = m.nodes[resource_value(m, points, recv.args[0])]
+        if owner.kind == "call" && (owner.name is "new" | "create" | "create!" | "build") { return }
+        let .Some(i) = schema_resolve(data.associations, recv.name) else { return }
+        if i == data.associations.len() { return }
+        let link = data.associations[i]
+        model = link.target.clone()
+        association = "${link.file}:${link.line} assuming the same owner and has_many :${recv.name} → $model"
+    } else if recv.kind != "const" { return }
+    if model.is_empty() { return }
+    let mapping = schema_resolve(data.table_names, model)
+    for table in data.plain_tables {
+        if mapping is .Some(i) {
+            if i == data.table_names.len() || data.table_names[i].target != table.name { continue }
+        } else if table.model != model { continue }
+        if !schema_attributes(m, n.args[1], table, model, data) ||
+            (defaults != 0 && !schema_attributes(m, defaults, table, model, data)) { return }
+        if !association.is_empty() { f.trace.push(move association) }
+        if mapping is .Some(i) {
+            let link = data.table_names[i]
+            f.trace.push("${link.file}:${link.line} $model maps to ${table.name}")
+        }
+        f.trace.push("db/schema.rb:${table.line} ${table.name}: generated id is the only unique key in the modeled dump")
+        f.inputs = [1, 2]
+        f.verdict = "COUNTEREXAMPLE"
+        f.evidence = "Inputs are distinct generated IDs for $model. The two commits satisfy the primary key but duplicate the lookup tuple. Assumes the stated Rails mapping, identical valid attributes, successful inserts under READ COMMITTED and no extra constraints, callbacks or serialization."
+        return
+    }
+}

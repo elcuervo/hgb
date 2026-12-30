@@ -82,7 +82,7 @@ priv fn resource_predicate(m: BugMethod, points: Vec<ResourceScope>, scope: Reso
 }
 
 priv fn resource_race(m: BugMethod, points: Vec<ResourceScope>, read: u64, write: u64, field: str,
-    insert: bool, exact: bool, input: i64, mut out: Vec<BugFinding>) {
+    insert: bool, exact: bool, input: i64) -> Option<BugFinding> {
     let a = points[read]
     let b = points[write]
     let serial = a.transaction != 0 && a.transaction == b.transaction && a.serial
@@ -94,7 +94,7 @@ priv fn resource_race(m: BugMethod, points: Vec<ResourceScope>, read: u64, write
     let detail = if insert { "${boundary}Two workers can insert the same $field key under READ COMMITTED without a unique constraint. Check the index and conflict handling." }
         else { "${boundary}A cached $field can be stale at commit under READ COMMITTED without a version check. Read and write under one lock or use an atomic update." }
     let f = bug_finding(m, write, kind, detail)
-    if !resource_witness(model, m.nodes[read].line, m.nodes[write].line, field, mut f) { return }
+    if !resource_witness(model, m.nodes[read].line, m.nodes[write].line, field, mut f) { return .None }
     if exact && a.exact && b.exact {
         f.verdict = "COUNTEREXAMPLE"
         f.inputs.push(input)
@@ -103,7 +103,7 @@ priv fn resource_race(m: BugMethod, points: Vec<ResourceScope>, read: u64, write
     } else {
         f.evidence = "Candidate schedule only; verify the schema, lock identity, and application paths."
     }
-    out.push(move f)
+    .Some(move f)
 }
 
 // Only a complete key suffices, including *every* component of a composite
@@ -131,7 +131,7 @@ priv fn resource_unique(m: BugMethod, indexes: Vec<BugIndex>, read: u64, hash: u
 
 // Match all lookup columns, including their values. The insert can contain
 // additional attributes. Without schema evidence, keep the review lead.
-priv fn resource_insert(m: BugMethod, indexes: Vec<BugIndex>, points: Vec<ResourceScope>, write: u64, mut out: Vec<BugFinding>) {
+priv fn resource_insert(m: BugMethod, data: BugInput, points: Vec<ResourceScope>, write: u64, mut out: Vec<BugFinding>) {
     let n = m.nodes[write]
     let direct = n.name == "create" || n.name == "create!"
     let read = write
@@ -156,14 +156,16 @@ priv fn resource_insert(m: BugMethod, indexes: Vec<BugIndex>, points: Vec<Resour
         let b = resource_key(m, attributes, key.name)
         if b == 0 || !resource_same(m, resource_value(m, points, a), resource_value(m, points, b)) { return }
     }
-    if resource_unique(m, indexes, read, hash, write, mut out) { return }
+    if resource_unique(m, data.indexes, read, hash, write, mut out) { return }
     let field = if keys.args.len() == 1 { m.nodes[bug_arg(m, keys.args[0], 0)].name.clone() } else { "composite" }
     let value = resource_value(m, points, bug_arg(m, keys.args[0], 1))
     let scalar = bug_integer(m, value)
     let param = m.nodes[value].kind == "read" && m.params.contains(m.nodes[value].name)
     let exact = direct && m.nodes[n.args[0]].kind == "const" && keys.args.len() == 1 && field != "id" &&
         m.nodes[attributes].args.len() == 1 && n.args.len() == 2 && (param || scalar.is_some())
-    resource_race(m, points, read, write, field, true, exact, scalar ?? 1, mut out)
+    let .Some(f) = resource_race(m, points, read, write, field, true, exact, scalar ?? 1) else { return }
+    if read == write { schema_insert_witness(m, data, points, write, mut f) }
+    out.push(move f)
 }
 
 priv fn resource_update(m: BugMethod, points: Vec<ResourceScope>, id: u64, key: u64, value: u64, mut out: Vec<BugFinding>) {
@@ -191,14 +193,49 @@ priv fn resource_update(m: BugMethod, points: Vec<ResourceScope>, id: u64, key: 
         return
     }
     let exact = snapshot && increment && m.nodes[row].kind == "read" && m.params.contains(m.nodes[row].name)
-    resource_race(m, points, read, id, field.name, false, exact, 1, mut out)
+    let .Some(f) = resource_race(m, points, read, id, field.name, false, exact, 1) else { return }
+    if !snapshot && recv == 0 && op.kind == "str" && op.name.starts_with("#nonblank:") {
+        resource_guard_witness(m, points, read, id, field.name, mut f)
+    }
+    out.push(move f)
 }
 
-priv fn resource_db_call(m: BugMethod, indexes: Vec<BugIndex>, points: Vec<ResourceScope>, id: u64, mut out: Vec<BugFinding>) {
+// With an initially nil field, both workers pass the guard. After the
+// first nonblank write the second worker's original guard no longer holds.
+priv fn resource_guard_witness(m: BugMethod, points: Vec<ResourceScope>, read: u64, write: u64, field: str, mut f: BugFinding) {
+    let body = m.nodes[m.root]
+    if body.kind != "seq" || body.args.len() != 2 || points[write].guard != 0 { return }
+    let guard = m.nodes[body.args[0]]
+    let predicate = points[write].predicate
+    let check = m.nodes[predicate]
+    if guard.kind != "if" || guard.args[0] != predicate || guard.args[2] != 0 ||
+        m.nodes[col_expr(m, guard.args[1])].kind != "return" || check.kind != "call" ||
+        check.name != "present?" || check.args.len() != 1 || check.args[0] != read || m.nodes[read].name != field { return }
+    let op = m.nodes[write]
+    if op.args.len() != 2 || m.nodes[op.args[1]].args.len() != 1 { return }
+    if body.args[1] != write {
+        let tx = m.nodes[body.args[1]]
+        if tx.kind != "call" || tx.name != "transaction" || tx.args.len() != 2 || tx.args[0] != 0 { return }
+        let block = m.nodes[bug_arg(m, col_block(m, body.args[1]), 0)]
+        if block.kind != "seq" || !block.args.contains(write) { return }
+        for child in block.args {
+            if child == write { break }
+            let call = m.nodes[child]
+            if call.kind != "call" || call.args.len() != 1 || call.args[0] != 0 ||
+                (call.name is "lock!" | "reload" | "raise" | "fail" | "abort") { return }
+        }
+    }
+    f.verdict = "COUNTEREXAMPLE"
+    f.inputs = [0, 1]
+    f.trace.push("L${check.line} both see nil; after A commits, ${field}.present? is true but B has already passed the guard")
+    f.evidence = "Inputs are row versions before and after A’s nonblank write. Assumes two instances of one row, ordinary present?, successful writes and no lock, recheck or callback changing $field. The guard is stale even if both write the same value."
+}
+
+priv fn resource_db_call(m: BugMethod, data: BugInput, points: Vec<ResourceScope>, id: u64, mut out: Vec<BugFinding>) {
     let n = m.nodes[id]
     match n.name {
         "create" | "create!" | "find_or_create_by" | "find_or_create_by!" | "save" | "save!" =>
-            resource_insert(m, indexes, points, id, mut out),
+            resource_insert(m, data, points, id, mut out),
         "update" | "update!" | "update_columns" => {
             let attrs = m.nodes[bug_arg(m, id, 1)]
             if attrs.kind != "hash" { return }
@@ -211,14 +248,14 @@ priv fn resource_db_call(m: BugMethod, indexes: Vec<BugIndex>, points: Vec<Resou
     }
 }
 
-priv fn resource_db_visit(m: BugMethod, indexes: Vec<BugIndex>, mut points: Vec<ResourceScope>, id: u64, before: ResourceScope, mut out: Vec<BugFinding>) {
+priv fn resource_db_visit(m: BugMethod, data: BugInput, mut points: Vec<ResourceScope>, id: u64, before: ResourceScope, mut out: Vec<BugFinding>) {
     if id == 0 { return }
     points[id] = before
     let n = m.nodes[id]
     let scope = before
     if n.kind == "seq" {
         for child in n.args {
-            resource_db_visit(m, indexes, mut points, child, scope, mut out)
+            resource_db_visit(m, data, mut points, child, scope, mut out)
             let stmt = m.nodes[child]
             if resource_terminates(m, child) { break }
             if stmt.kind == "set" { scope.definition = child }
@@ -246,12 +283,12 @@ priv fn resource_db_visit(m: BugMethod, indexes: Vec<BugIndex>, mut points: Vec<
         return
     }
     if n.kind == "if" || n.kind == "and" || n.kind == "or" {
-        resource_db_visit(m, indexes, mut points, n.args[0], before, mut out)
+        resource_db_visit(m, data, mut points, n.args[0], before, mut out)
         if scope.predicate != 0 { scope.exact = false }
         scope.predicate = n.args[0]
         for i in 1..n.args.len() {
             scope.truth = i == 1 && n.kind != "or"
-            resource_db_visit(m, indexes, mut points, n.args[i], scope, mut out)
+            resource_db_visit(m, data, mut points, n.args[i], scope, mut out)
         }
         return
     }
@@ -259,12 +296,12 @@ priv fn resource_db_visit(m: BugMethod, indexes: Vec<BugIndex>, mut points: Vec<
         n.kind == "begin" || n.kind == "rescue" { scope.exact = false }
     for child in n.args {
         let nested = if m.nodes[child].kind == "block" { resource_scope(m, id, scope) } else { scope }
-        resource_db_visit(m, indexes, mut points, child, nested, mut out)
+        resource_db_visit(m, data, mut points, child, nested, mut out)
     }
-    if n.kind == "call" { resource_db_call(m, indexes, points, id, mut out) }
+    if n.kind == "call" { resource_db_call(m, data, points, id, mut out) }
 }
 
-priv fn resource_database(m: BugMethod, indexes: Vec<BugIndex>, mut out: Vec<BugFinding>) {
+priv fn resource_database(m: BugMethod, data: BugInput, mut out: Vec<BugFinding>) {
     let points = Vec.filled(m.nodes.len(), ResourceScope {})
-    resource_db_visit(m, indexes, mut points, m.root, ResourceScope {}, mut out)
+    resource_db_visit(m, data, mut points, m.root, ResourceScope {}, mut out)
 }
