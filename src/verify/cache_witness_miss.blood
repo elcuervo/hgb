@@ -17,21 +17,9 @@ priv fn cache_block_tail(m: BugMethod, call: u64) -> u64 {
     cache_tail(m, bug_arg(m, col_block(m, call), 0))
 }
 
-// Resolve the helper on the actual receiver, not just in the module that
-// calls it. Ambiguous definitions and deeper inclusion chains stay opaque.
 priv fn cache_mixin(g: SummaryGraph, scope: str, name: str) -> u64 {
-    let missing = g.facts.len()
-    if g.index.contains("$scope\0$name") { return missing }
-    let target = missing
-    for link in g.links.includes {
-        if link.name != scope { continue }
-        if schema_resolve(g.links.includes, link.target).is_some() || g.index.contains("${link.target}\0block_given?") { return missing }
-        if g.index.lookup("${link.target}\0$name") is .Some(i) {
-            if target != missing || i == missing { return missing }
-            target = i
-        }
-    }
-    target
+    if g.index.contains("$scope\0$name") { return g.facts.len() }
+    hook_method(g, scope, name) ?? g.facts.len()
 }
 
 priv fn cache_codec(m: BugMethod, g: SummaryGraph) -> bool {
@@ -75,7 +63,7 @@ priv fn cache_miss_proof(methods: Vec<BugMethod>, g: SummaryGraph, inner: u64, r
     origin: BugMethod, guard: u64, mut f: BugFinding) -> bool {
     let supplier = methods[inner]
     let scope = supplier.scope
-    if supplier.method.starts_with("self.") || !cache_falls_through(supplier, 0) || g.index.contains("$scope\0block_given?") ||
+    if supplier.method.starts_with("self.") || !cache_falls_through(supplier, 0) || hook_method(g, scope, "block_given?").is_some() ||
         g.index.contains("Hash\0slice") || g.index.contains("Hash\0merge") || g.index.contains("Hash\0symbolize_keys") ||
         g.index.contains("Hash\0tap") || g.index.contains("Object\0tap") { return false }
     let wrapper = cache_mixin(g, scope, "fetch")

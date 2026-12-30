@@ -57,6 +57,23 @@ test "only a successful miss excludes the initializer guard for every use" {
     assert reset.findings.len() == 1 && reset.findings[0].verdict == "REVIEW"
 }
 
+test "cache wrappers resolve after namespace declarations, never by the unqualified suffix alone" {
+    let wrapper = "module Store\n def fetch(key)\n Rails.cache.fetch(key) { pack { yield } }\n end\n def pack = MessagePack.load(MessagePack.dump(yield))\nend\n"
+    let shadow = "module Store\n def fetch(key) = nil\nend\n"
+    for kind in ["inside", "shadow", "absolute", "alias"] {
+        let data = BugInput { base: "app", files: 2, single: false }
+        let name = if kind == "absolute" { "::Store" } else { "Store" }
+        bug_project_source("module Admin\n class Card\n include $name\n def raw\n @raw ||= fetch(:item) { {} }\n end\n def copy(row)\n return unless row\n @data = row.slice(:id)\n end\n def data\n @data ||= copy(raw)\n end\n def label = data[:id]\n end\nend", "card.rb", mut data)
+        let outer = if kind == "inside" { "" } else { wrapper }
+        let inner = if kind == "inside" { wrapper } else if kind == "alias" { "Store = Other\n" } else { shadow }
+        bug_project_source("${outer}module Admin\n${inner}end", "stores.rb", mut data)
+        let r = bug_analyze(move data)
+        assert r.findings.len() == 1 && r.findings[0].kind == "nil-cache"
+        if kind is "inside" | "absolute" { assert r.findings[0].proof_scope == "cache-miss" }
+        else { assert r.findings[0].verdict == "REVIEW" && r.findings[0].proof_scope.is_empty() }
+    }
+}
+
 test "a caller that already required a cache hit excludes the missing-key entry" {
     let helper = "def member\n @member ||= case params[:mode]\n when 'enabled' then Account.find_by(id: 1)\n else nil\n end\nend\ndef allowed?\n Config.enabled && @client.trusted? && member.active? && params[:mode] == 'enabled'\nend\n"
     let entry = "def issue\n if ready? && member\n raise Denied if allowed?\n end\nrescue Denied\n nil\nend\n"

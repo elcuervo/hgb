@@ -55,7 +55,8 @@ priv fn stage_excludes_empty(methods: Vec<BugMethod>, g: SummaryGraph, caller: B
     let owner = g.index.lookup("${stage.target}\0call") ?? methods.len()
     let entry = g.index.lookup("${caller.scope}\0call") ?? methods.len()
     let use = g.index.lookup("${caller.scope}\0${caller.method}") ?? methods.len()
-    if owner == methods.len() || entry == methods.len() || use == methods.len() || !hook_reaches(g, entry, use) { return false }
+    if owner == methods.len() || entry == methods.len() || use == methods.len() ||
+        hook_reaches(methods, g, entry, use) != .Some(true) { return false }
     let m = methods[owner]
     let body = m.nodes[m.root]
     if !m.params.is_empty() || body.kind != "seq" || body.args.len() < 3 { return false }

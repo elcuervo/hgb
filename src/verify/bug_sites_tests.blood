@@ -81,23 +81,67 @@ test "only the frozen fixed-key lookup excludes a mixed dispatch miss and comple
     }
 }
 
-test "a changing row can select either failure arm but changing the compared field invalidates both witnesses" {
-    let fetch = "def fetch\n row = Entry.find_by(id: job.id)\n raise Absent unless row\n context.entry = row\nrescue Absent => e\n reject(e, final: true)\nend\n"
+priv fn lease_arms(query: str, gate: str, declarations: str, difference: str) -> u64 {
+    let fetch = "def fetch\n row = $query\n raise Absent unless row\n context.entry = row\nrescue Absent => e\n reject(e, final: true)\nend\n"
     let reject = "def reject(error, fatal: true, final: false)\n return if !fatal\n context[:stop] = final\n context.fail!(message: error.message)\nend\n"
     let run = "def call\n if relevant?\n  fetch\n  publish if changed?\n  raise Stale if mismatch?\n end\nrescue Stale => e\n reject(e)\nend\n"
-    for field in ["code", "other"] {
-        let handler = "class Perform\n include Interactor\n$fetch$reject$run\n def relevant?\n  job.keys.intersect?(FIELDS)\n end\n def changed?\n  job.code != entry.$field\n end\n def mismatch?\n  changed? || other_change?\n end\nend"
-        let report = lease_case("{'one' => Perform}.freeze", "ROUTES[key]", handler)
-        let arms = 0u64
-        for f in report.findings {
-            if f.kind != "write-lease" || f.verdict == "PROVED" { continue }
-            if field == "code" {
-                assert f.verdict == "COUNTEREXAMPLE" && f.inputs[4] == 2 && f.trace[2].contains("fail!")
-                arms += if f.inputs[3] == 0 { 1u64 } else { 2u64 }
-            } else { assert f.verdict == "REVIEW" && f.inputs.is_empty() }
-        }
-        assert arms == (if field == "code" { 3u64 } else { 0u64 })
+    let handler = "class Perform\n include Interactor\n$declarations\n$fetch$reject$run\n def relevant?\n  $gate\n end\n def changed?\n  $difference\n end\n def mismatch?\n  changed? || other_change?\n end\nend"
+    let report = lease_case("{'one' => Perform}.freeze", "ROUTES[key]", handler)
+    let arms = 0u64
+    let seen = 0u64
+    for f in report.findings {
+        if f.kind != "write-lease" || f.verdict == "PROVED" { continue }
+        seen += 1
+        if f.verdict == "COUNTEREXAMPLE" {
+            assert f.inputs[4] == 2 && f.trace[2].contains("fail!")
+            assert f.evidence.contains("exact equality") && f.evidence.contains("relevant? true with :code")
+            arms += if f.inputs[3] == 0 { 1u64 } else { 2u64 }
+        } else { assert f.verdict == "REVIEW" && f.inputs.is_empty() && f.trace.is_empty() }
     }
+    assert seen == 2
+    arms
+}
+
+test "all lookup predicates must admit the old and new row values" {
+    let gate = "job.keys.intersect?(FIELDS)"
+    let fields = "FIELDS = [:code].freeze"
+    let diff = "job.code != entry.code"
+    let by_id = "Entry.find_by(id: job.id)"
+    assert lease_arms(by_id, gate, fields, diff) == 3
+    assert lease_arms(by_id, gate, fields, "job.code != entry.other") == 0
+    assert lease_arms("Entry.find_by(active: true, id: job.id)", gate, fields, diff) == 3
+    // The first read can miss, but it cannot return a different code.
+    for query in ["Entry.find_by(code: job.code)", "Entry.find_by(id: job.id, code: job.code)",
+        "$by_id || Backup.find_by(code: job.code)", "Entry.find_by(code: job.code) || Backup.find_by(id: job.id)"] {
+        assert lease_arms(query, gate, fields, diff) == 1
+    }
+    for query in ["Entry.find_by(id: job.id, **filters)", "Entry.find_by(column => job.id)",
+        "Entry.find_by(code: unknown)", "Entry.find_by(id: [])", "Entry.find_by(code: job.other)",
+        "$by_id || Backup.find_by(**filters)", "Entry.find_by(code: job.code, code: 1)"] {
+        assert lease_arms(query, gate, fields, diff) == 0
+    }
+}
+
+test "an intersection requires a shared symbol or a supplied event key" {
+    let query = "Entry.find_by(id: job.id)"
+    let fields = "FIELDS = [:code].freeze"
+    let diff = "job.code != entry.code"
+    assert lease_arms(query, "[:other, :code].intersect?(FIELDS)", fields, diff) == 3
+    assert lease_arms(query, "job.keys.intersect?(FIELDS)", "$fields\n def job = {}", diff) == 0
+    assert lease_arms(query, "names.intersect?(FIELDS)", "$fields\n def names = {}.keys", diff) == 0
+    for gate in ["job.keys.intersect?([])", "[].intersect?(FIELDS)", "[:other].intersect?(FIELDS)",
+        "job.keys.intersect?(UNKNOWN)", "unknown.keys.intersect?(FIELDS)", "names.intersect?(FIELDS)",
+        "job.keys.intersect?(names)", "job.keys.intersect?(job.data.keys)"] {
+        assert lease_arms(query, gate, "$fields\n def names\n  []\n end", diff) == 0
+    }
+    for values in ["[].freeze", "%i().freeze", "[:code]", "other_fields", "[:code].freeze\n FIELDS = [].freeze"] {
+        assert lease_arms(query, "job.keys.intersect?(FIELDS)", "FIELDS = $values", diff) == 0
+    }
+    let helpers = "FIELDS = %i(code name).freeze\n def names\n  job.data.changes.keys\n end\n def payload\n  job.data.item\n end"
+    let selector = "def selected_id\n key = job.data.item.type == 'part' ? job.data.item.id : job.data.item.parent\n raise NoKey if !key\n key\nrescue NoKey => e\n reject(e, final: true)\nend"
+    let either = "Entry.find_by(ref: selected_id) || Backup.find_by(ref: selected_id)"
+    assert lease_arms(either, "names.intersect?(FIELDS)", "$helpers\n$selector", "payload.code != entry.code") == 3
+    assert lease_arms(either, "names.intersect?(FIELDS)", "$helpers\n def selected_id\n  []\n end", diff) == 0
 }
 
 test "a permanent exclusion of the claimed state blocks reclamation" {

@@ -23,23 +23,26 @@ priv fn hook_empty_source(getter: BugMethod, find: u64, helper: BugMethod) -> u6
     if right == 0 { last } else { 0 }
 }
 
-// Resolve one local or directly included definition. Do not choose between
-// competing mixins or guess the winner of a reopened definition.
+// Included methods run on the original receiver. Follow nested includes
+// once per edge, rejecting ambiguous definitions rather than guessing order.
 priv fn hook_method(g: SummaryGraph, scope: str, name: str) -> Option<u64> {
-    let missing = g.facts.len()
-    let found = g.index.lookup("$scope\0$name")
-    for link in g.links.includes {
-        if link.name != scope { continue }
-        let target = g.index.lookup("${link.target}\0$name")
-        if (try std.text.rsplit_once(scope, "::")) is .Ok(parts) {
-            if g.index.lookup("${parts.before}::${link.target}\0$name") is .Some(sibling) {
-                if target.is_some() { return .Some(missing) }
-                target = .Some(sibling)
-            }
+    // Ruby searches the receiver class before any included module.
+    if g.index.lookup("$scope\0$name") is .Some(local) { return .Some(local) }
+    let found: Option<u64> = .None
+    let edges: Vec<u64> = []
+    let cursor = 0u64
+    while cursor <= edges.len() {
+        let receiver = if cursor == 0 { scope } else { g.links.includes[edges[cursor - 1]].target }
+        for i in 0..g.links.includes.len() {
+            let link = g.links.includes[i]
+            if link.name != receiver || edges.contains(i) { continue }
+            if link.target.is_empty() { return .Some(g.facts.len()) }
+            edges.push(i)
+            let .Some(target) = g.index.lookup("${link.target}\0$name") else { continue }
+            if found.is_some() && found != .Some(target) { return .Some(g.facts.len()) }
+            found = .Some(target)
         }
-        if !target.is_some() { continue }
-        if found.is_some() { return .Some(missing) }
-        found = target
+        cursor += 1
     }
     found
 }
@@ -128,19 +131,23 @@ priv fn hook_excludes(methods: Vec<BugMethod>, g: SummaryGraph, validator: u64, 
     false
 }
 
-// Earlier callbacks can call a reader indirectly, even when the reader
-// itself isn't registered. Follow local calls in both the hook and call.
-priv fn hook_reaches(g: SummaryGraph, start: u64, owner: u64) -> bool {
+// An unresolved choice between helpers is not evidence of non-reachability.
+priv fn hook_reaches(methods: Vec<BugMethod>, g: SummaryGraph, start: u64, owner: u64) -> Option<bool> {
     let seen: Vec<u64> = [start]
     let i = 0u64
     while i < seen.len() {
-        if seen[i] == owner { return true }
-        for target in g.targets[seen[i]] {
-            if target != g.facts.len() && !seen.contains(target) { seen.push(target) }
+        if seen[i] == owner { return .Some(true) }
+        let m = methods[seen[i]]
+        for n in m.nodes {
+            if !(n.kind is "call" | "safe") || (n.args[0] != 0 && m.nodes[n.args[0]].kind != "self") { continue }
+            if n.name == "super" { return .None }
+            let .Some(target) = hook_method(g, methods[owner].scope, n.name) else { continue }
+            if target == methods.len() { return .None }
+            if !seen.contains(target) { seen.push(target) }
         }
         i += 1
     }
-    false
+    .Some(false)
 }
 
 priv fn lookup_hook_guard(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, send: u64, source: SummarySite, mut f: BugFinding) -> bool {
@@ -154,7 +161,7 @@ priv fn lookup_hook_guard(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, 
         schema_resolve(g.links.contexts, "Interactor::Context#fail!").is_some() { return false }
     let entry = g.index.lookup("${m.scope}\0call") ?? methods.len()
     if entry == methods.len() { return false }
-    let covered = hook_reaches(g, entry, owner)
+    let covered = hook_reaches(methods, g, entry, owner) ?? false
     let previous = 0u64
     let limit = g.links.hooks.len()
     for i in 0..g.links.hooks.len() {
@@ -163,11 +170,10 @@ priv fn lookup_hook_guard(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, 
         if hook.file != m.file || hook.line <= previous { return false }
         previous = hook.line
         if limit != g.links.hooks.len() { continue }
-        let target = g.index.lookup("${m.scope}\0${hook.target}") ?? methods.len()
-        if target == methods.len() || hook_reaches(g, target, owner) {
-            limit = i
-            if target != methods.len() { covered = true }
-        }
+        let target = hook_method(g, m.scope, hook.target) ?? methods.len()
+        if target == methods.len() { limit = i; continue }
+        let .Some(reaches) = hook_reaches(methods, g, target, owner) else { return false }
+        if reaches { limit = i; covered = true }
     }
     if !covered { return false }
     let guard = 0u64
@@ -175,7 +181,7 @@ priv fn lookup_hook_guard(methods: Vec<BugMethod>, g: SummaryGraph, owner: u64, 
         let hook = g.links.hooks[i]
         if hook.name != m.scope { continue }
         let target = g.index.lookup("${m.scope}\0${hook.target}") ?? methods.len()
-        if hook_excludes(methods, g, target, getter, source.id, mut f) { guard = hook.line; break }
+        if target < methods.len() && hook_excludes(methods, g, target, getter, source.id, mut f) { guard = hook.line; break }
     }
     if guard == 0 { return false }
     f.verdict = "PROVED"

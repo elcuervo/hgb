@@ -38,7 +38,17 @@ Dir.mktmpdir('hgb-cache-miss') do |root|
   RUBY
   File.write("#{root}/storage.rb", helper)
   env = { 'PATH' => '', 'HGB_RAILS_FRONTEND' => '/not-found', 'HGB_RAILS_RUBY' => '/not-found' }
-  [reader, reader.sub('{ id: 8 }', 'nil')].each do |source|
+  shadowed = <<~RUBY
+    module Admin
+      module Storage
+        def fetch(key)
+          Rails.cache.fetch(key) { nil }
+        end
+      end
+      #{reader}
+    end
+  RUBY
+  [reader, reader.sub('{ id: 8 }', 'nil'), shadowed].each do |source|
     File.write("#{root}/card.rb", source)
     out, err, status = Open3.capture3(env, File.expand_path(ARGV.fetch(0)), 'verify', root, '--bugs', '--runtime', 'blood', '--json')
     raise "#{out}\n#{err}" unless status.success?
@@ -64,7 +74,8 @@ Dir.mktmpdir('hgb-cache-miss') do |root|
       raise finding.inspect unless finding['verdict'] == 'REVIEW'
     end
     begin
-      sandbox::Card.new.number
+      klass = source == shadowed ? sandbox::Admin::Card : sandbox::Card
+      klass.new.number
       raise 'a stored nil or nil miss must reach the nil receiver'
     rescue NoMethodError => e
       raise unless e.receiver.nil? && e.name == :[]

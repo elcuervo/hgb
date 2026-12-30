@@ -23,11 +23,83 @@ priv fn schema_detail(m: BugMethod, id: u64, owner: str) -> str {
     ""
 }
 
+// Only the result of a bare yield, or of a Rails transaction ending in
+// that yield, reaches the caller. A setup statement must not divert control.
+priv fn schema_returns_yield(m: BugMethod) -> bool {
+    let id = col_expr(m, m.root)
+    let call = m.nodes[id]
+    if call.kind != "call" || m.signature.positional != m.params.len() { return false }
+    if call.name == "transaction" {
+        let block = resource_block(m, id)
+        if call.args.len() != 2 || block == 0 || !m.nodes[block].name.is_empty() { return false }
+        let recv = m.nodes[call.args[0]]
+        if recv.kind != "const" || recv.name != "ActiveRecord::Base" { return false }
+        id = col_expr(m, bug_arg(m, block, 0))
+        let body = m.nodes[id]
+        if body.kind == "seq" && body.args.len() == 2 {
+            let setup = m.nodes[body.args[0]]
+            if setup.kind != "call" || setup.name != "execute" || setup.args.len() != 2 ||
+                !(m.nodes[setup.args[1]].kind is "str" | "dstr") { return false }
+            let conn = m.nodes[setup.args[0]]
+            if conn.kind != "call" || conn.name != "connection" || conn.args.len() != 1 ||
+                !resource_same(m, conn.args[0], call.args[0]) { return false }
+            for i in (setup.args[0] + 1)..setup.args[1] {
+                let n = m.nodes[i]
+                if n.kind is "str" | "read" | "int" | "seq" { continue }
+                if n.kind != "call" || !(n.name is "to_s" | "*") { return false }
+            }
+            id = col_expr(m, body.args[1])
+        }
+    }
+    let result = m.nodes[id]
+    result.kind == "call" && result.name == "<yield>" && result.args.len() == 1
+}
+
+priv fn schema_forwarder(m: BugMethod, mut forwarders: Vec<BugMapping>) {
+    if !m.method.starts_with("self.") || m.scope.is_empty() { return }
+    // Retain non-matches so a second definition invalidates the summary.
+    let target = if schema_returns_yield(m) { "${m.params.len()}" } else { "" }
+    forwarders.push(BugMapping { name: "${m.scope}.${m.method[5..m.method.len()]}", target: move target, file: m.file.clone(), line: m.line })
+}
+
+priv fn schema_wrapped_pluck(m: BugMethod, id: u64) -> u64 {
+    let call = m.nodes[id]
+    let block = resource_block(m, id)
+    if block == 0 || call.kind != "call" || call.args.len() < 2 || m.nodes[call.args[0]].kind != "const" ||
+        !m.nodes[block].name.is_empty() { return 0 }
+    let inner = col_expr(m, bug_arg(m, block, 0))
+    if m.nodes[inner].kind == "call" && m.nodes[inner].name == "pluck" { inner } else { 0 }
+}
+
+priv fn schema_forwarder_files(data: BugInput, mut files: Map<str, bool>) {
+    for m in data.methods {
+        if m.params.len() != 1 { continue }
+        let id = col_expr(m, m.root)
+        if schema_wrapped_pluck(m, id) == 0 { continue }
+        let file = bug_library_file(m.nodes[m.nodes[id].args[0]].name)
+        if !file.is_empty() { files.insert(move file, true) }
+    }
+}
+
 // A materialized group key can outlive every detail row. Check the pluck
 // columns against both the block binding and the later lookup attributes.
-priv fn schema_selected(m: BugMethod, caller: BugMethod, keys: BugNode, names: str, detail: str) -> u64 {
+priv fn schema_selected(m: BugMethod, caller: BugMethod, keys: BugNode, names: str, detail: str, links: BugLinks) -> u64 {
     let id = col_expr(m, m.root)
-    if resource_block(m, id) != 0 { id = col_expr(m, bug_arg(m, resource_block(m, id), 0)) }
+    if resource_block(m, id) != 0 {
+        let call = m.nodes[id]
+        id = schema_wrapped_pluck(m, id)
+        if id == 0 { return 0 }
+        let receiver = m.nodes[call.args[0]].name
+        if !bug_local_constant(links.constants, m.scope, receiver).is_empty() { return 0 }
+        let .Some(i) = bug_unique(links.forwarders, "$receiver.${call.name}") else { return 0 }
+        if links.forwarders[i].target != "${call.args.len() - 2}" { return 0 }
+        // Evaluating a wrapper argument must not rebind the selected owner.
+        for j in 1..(call.args.len() - 1) {
+            let arg = m.nodes[call.args[j]]
+            if arg.kind is "int" | "str" | "sym" | "read" | "const" { continue }
+            if arg.kind != "call" || arg.args.len() != 1 || m.nodes[arg.args[0]].kind != "int" { return 0 }
+        }
+    }
     let select = m.nodes[id]
     if select.kind != "call" || select.name != "pluck" || select.args.len() != keys.args.len() + 1 { return 0 }
     let base = select.args[0]
@@ -98,7 +170,7 @@ priv fn schema_empty_delete(m: BugMethod, data: BugInput, tx: u64, delete: u64, 
     let .Some(source) = schema_method(data, m.scope, select.name) else { return false }
     let query = data.methods[source]
     let keys = m.nodes[insert.args[1]]
-    let line = schema_selected(query, m, keys, block.name, detail)
+    let line = schema_selected(query, m, keys, block.name, detail, data.links)
     if line == 0 { return false }
     let trace = std.mem.replace(mut f.trace, [])
     f.trace.push("${query.file}:$line both pluck the same group before either L${m.nodes[tx].line} transaction starts")

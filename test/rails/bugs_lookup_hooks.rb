@@ -34,6 +34,9 @@ Dir.mktmpdir('hgb-hooks') do |root|
   source = <<~'RUBY'
     Task = Interactor.dup
     module Batch
+      module Preparation
+        def prepare = inspect_row
+      end
       module Reporting
         def report(error, message: error.message, stop: true, fatal: false, &block)
           return if !stop
@@ -43,6 +46,8 @@ Dir.mktmpdir('hgb-hooks') do |root|
       class Reader < Dispatcher
         include Task
         include Reporting
+        include Preparation
+        def warmup = prepare
         before :validate
         before :inspect_row
         def chosen = rows.find { |r| r == :a } || rows.find { |r| r == :b }
@@ -61,6 +66,7 @@ Dir.mktmpdir('hgb-hooks') do |root|
   RUBY
   {
     source => :stopped,
+    source.sub('before :validate', "before :warmup\n    before :validate") => :code,
     source.sub('fatal: true', 'stop: false') => :code,
     source.sub('stop: true', 'stop: false') => :code,
     source.gsub(/before :(validate|inspect_row)/) { $1 == 'validate' ? 'before :inspect_row' : 'before :validate' } => :code

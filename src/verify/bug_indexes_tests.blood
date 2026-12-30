@@ -118,12 +118,35 @@ test "a declared validation can supply independent random strings through a coll
 test "a stale materialized selection permits an empty offset delete, not a count-guarded insertion" {
     let schema = "create_table 'summaries' do |t|\n t.integer 'owner_id', null: false\n t.integer 'group_id', null: false\n t.integer 'total', default: 0\nend"
     let models = "class Owner\n has_many :summaries\nend\nclass Summary\n def add(count)\n update_columns(total: self.total += count)\n end\nend"
-    for guard in ["", "next if count.zero?"] {
-        let job = "class Sweep\n def groups(owner)\n owner.items.group(:group_id).pluck(:group_id)\n end\n def perform(owner)\n groups(owner).each do |group_id|\n ActiveRecord::Base.transaction do\n base = owner.items.where(group_id: group_id)\n count = base.offset(2).delete_all\n $guard\n row = owner.summaries.find_or_create_by(group_id: group_id)\n row.add(count)\n end\n end\n end\nend"
-        let r = schema_rows(schema, "$models\n$job")
+    let pluck = "owner.items.group(:group_id).pluck(:group_id)"
+    let wrapper = "class DBWindow\n class << self\n def within(limit = 1.second)\n ActiveRecord::Base.transaction do\n ActiveRecord::Base.connection.execute \"SET LOCAL lock_timeout = #{limit * 1000}\"\n yield\n end\n end\n end\nend"
+    let wrapped = "DBWindow.within(2.seconds) { $pluck }"
+    let discard = "class DBWindow\n def self.within(limit)\n yield\n []\n end\nend"
+    let cases: [(str, str, str, bool); 17] = [
+        (pluck.clone(), "", "", true),
+        (pluck.clone(), "", "next if count.zero?", false),
+        ("[].tap { $pluck }", "", "", false),
+        (wrapped.clone(), "", "", false),
+        (wrapped.clone(), wrapper.clone(), "", true),
+        (wrapped.clone(), "class DBWindow\n def self.within(limit)\n yield\n end\nend", "", true),
+        ("DBWindow.within(owner = other) { $pluck }", wrapper.clone(), "", false),
+        (wrapped.clone(), discard.clone(), "", false),
+        (wrapped.clone(), "$wrapper\n$discard", "", false),
+        (wrapped.clone(), "$wrapper\nclass Sweep\n DBWindow = Other\nend", "", false),
+        (wrapped.clone(), "$wrapper\n$wrapper", "", false),
+        (wrapped.clone(), "class DBWindow\n def self.within(limit)\n Other.transaction { yield }\n end\nend", "", false),
+        (wrapped.clone(), "class DBWindow\n def self.within(limit)\n ActiveRecord::Base.transaction { yield; [] }\n end\nend", "", false),
+        ("DBWindow.within(1, 2) { $pluck }", wrapper.clone(), "", false),
+        ("DBWindow.within(2.seconds) { $pluck; [] }", wrapper.clone(), "", false),
+        ("DBWindow.within(2.seconds) { |owner| $pluck }", wrapper.clone(), "", false),
+        ("$wrapped\n []", wrapper.clone(), "", false)
+    ]
+    for (selection, helper, guard, expected) in cases {
+        let job = "class Sweep\n def groups(owner)\n $selection\n end\n def perform(owner)\n groups(owner).each do |group_id|\n ActiveRecord::Base.transaction do\n base = owner.items.where(group_id: group_id)\n count = base.offset(2).delete_all\n $guard\n row = owner.summaries.find_or_create_by(group_id: group_id)\n row.add(count)\n end\n end\n end\nend"
+        let r = schema_rows(schema, "$models\n$helper\n$job")
         assert r.findings.len() == 1
         let f = r.findings[0]
-        if guard.is_empty() {
+        if expected {
             assert f.verdict == "COUNTEREXAMPLE" && f.trace[2].contains("no row lock") && f.trace[6].ends_with("rows = 2")
         } else { assert f.verdict == "REVIEW" && f.inputs.is_empty() }
     }
@@ -131,10 +154,14 @@ test "a stale materialized selection permits an empty offset delete, not a count
 
 test "a defaulted false feature bypasses the guarded helper only on the distinct create route" {
     for value in ["false", "true", "ENV.fetch('FLAG')", "false if local"] {
-        for fresh in ["Entry.create!(code: code)", "fetch(code)"] {
+        for variant in ["direct", "nested", "class", "qualified", "recursive"] {
+            let fresh = if variant == "recursive" { "fetch(code)" } else { "Entry.create!(code: code)" }
+            let local = if variant == "class" { "FLAG = true" } else { "" }
+            let outer = if variant == "nested" { "FLAG = true" } else { "" }
             let data = BugInput { base: "app", files: 1, single: false }
             bug_schema("ActiveRecord::Schema.define do\n create_table 'entries' do |t|\n t.string 'code'\n t.string 'serial', null: false\n end\nend", mut data)
-            bug_project_source("class Issuer\n class << self\n def issue(code)\n return fetch(code) if FLAG\n fresh(code)\n end\n def fetch(code)\n Entry.find_or_create_by(code: code)\n end\n def fresh(code)\n $fresh\n end\n end\nend", "issuer.rb", mut data)
+            bug_project_source("module Admin\n $outer\n class Issuer\n $local\n class << self\n def issue(code)\n return fetch(code) if FLAG\n fresh(code)\n end\n def fetch(code)\n Entry.find_or_create_by(code: code)\n end\n def fresh(code)\n $fresh\n end\n end\n end\nend", "issuer.rb", mut data)
+            if variant == "qualified" { bug_project_source("Admin::Issuer::FLAG = true", "other.rb", mut data) }
             let flags = Map.new<str, bool>()
             flags.insert("FLAG", true)
             let providers = Map.new<str, bool>()
@@ -143,7 +170,7 @@ test "a defaulted false feature bypasses the guarded helper only on the distinct
             let r = bug_analyze(move data)
             assert r.findings.len() == 1
             let f = r.findings[0]
-            if value == "false" && fresh.starts_with("Entry.") {
+            if value == "false" && variant == "direct" {
                 assert f.verdict == "PROVED" && f.proof_scope == "declared-default"
                 assert f.evidence.contains("no override") && f.trace[0].contains("Settings.reuse?")
             } else { assert f.verdict == "REVIEW" && f.evidence.contains("entries.serial") }

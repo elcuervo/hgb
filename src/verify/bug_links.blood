@@ -16,9 +16,42 @@ priv fn bp_constant(p: BugSyntax, start: u64, end: u64) -> str {
     ""
 }
 
+// Resolve only after every source has contributed its declarations. A
+// nearer binding of the first component also shadows a qualified path.
+priv fn bug_local_constant(constants: Map<str, bool>, scope: str, name: str) -> str {
+    let end = scope.len()
+    while end != 0 {
+        let key = "${scope[0..end]}::$name"
+        if constants.contains(key) { return move key }
+        let .Ok(parts) = try std.text.rsplit_once(scope[0..end], "::") else { break }
+        end = parts.before.len()
+    }
+    ""
+}
+
+priv fn bug_resolve_includes(mut links: BugLinks) {
+    for i in 0..links.includes.len() {
+        let link = links.includes[i]
+        let name = link.target
+        if name.starts_with("::") {
+            links.includes[i].target = name[2..name.len()].clone()
+            continue
+        }
+        let first = if (try std.text.split_once(name, "::")) is .Ok(parts) { parts.before } else { name }
+        let local = bug_local_constant(links.constants, link.name, first)
+        if local.is_empty() { continue }
+        // Compact class paths don't imply lexical nesting. Don't choose
+        // between two visible candidates or follow a constant alias.
+        if links.constants.contains(first) || links.constants.lookup(local) != .Some(true) {
+            links.includes[i].target = ""
+        } else { links.includes[i].target = "$local${name[first.len()..name.len()]}" }
+    }
+}
+
 // Record non-matches too: a second definition must invalidate a contract.
 priv fn bug_link_method(m: BugMethod, mut links: BugLinks) {
     schema_generator_links(m, mut links)
+    schema_forwarder(m, mut links.forwarders)
     if m.method is "self.perform_later" | "perform" | "map" | "self.perform_now" {
         let target = if job_tuple_method(m) { "tuple" } else { "" }
         links.transports.push(BugMapping { name: "${m.scope}\0${m.method}", target, file: m.file.clone(), line: m.line })

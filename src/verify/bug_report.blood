@@ -71,6 +71,7 @@ priv fn bug_analyze(move data: BugInput) -> BugReport {
     let writes = std.mem.replace(mut data.writes, [])
     let partitions = std.mem.replace(mut data.partitions, [])
     let leases = bug_batch(move writes, move partitions, data.methods, mut report)
+    bug_resolve_includes(mut data.links)
     for m in data.methods { bug_body(m, data, mut report.findings) }
     // A handler is an isolated lexical body, never a callable Ruby method.
     for m in data.handlers { bug_body(m, data, mut report.findings) }

@@ -48,6 +48,7 @@ priv fn bug_dependency(root: str, file: str, mut remaining: u64, mut links: BugL
     if !dep.issues.is_empty() { return }
     for link in move dep.links.factories { links.factories.push(move link) }
     for link in move dep.links.generators { links.generators.push(move link) }
+    for link in move dep.links.forwarders { links.forwarders.push(move link) }
     for scope in move dep.links.custom_new { links.custom_new.push(move scope) }
     for link in move dep.links.contexts { links.contexts.push(move link) }
     for link in move dep.links.copies { links.copies.push(move link) }
@@ -83,13 +84,15 @@ priv fn blood_bug_dependencies(mut data: BugInput) needs { std.sys.Fs } {
             } else if n.name.ends_with("!") && recv.kind == "call" && recv.name == "context" && recv.args.len() == 1 && recv.args[0] == 0 {
                 for link in data.links.includes {
                     if link.name != m.scope { continue }
-                    let file = bug_library_file(link.target)
+                    let name = link.target
+                    let file = bug_library_file(if name.starts_with("::") { name[2..name.len()] } else { name })
                     if !file.is_empty() { files.insert(move file, true) }
                 }
             }
         }
     }
     schema_generator_files(data, mut files)
+    schema_forwarder_files(data, mut files)
     if files.len() > 64 { return }
     schema_config_defaults(root, mut remaining, mut data)
     for file in files.keys() {

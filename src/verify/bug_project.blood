@@ -418,6 +418,7 @@ priv fn bp_declarations(p: BugSyntax, file: str, scope: str, singleton: bool, fi
                 }
                 if !nested.is_empty() { nested.push("::") }
                 while j < header && p.words[j] != "<" { nested.push(p.words[j]); j += 1 }
+                if !nested.contains("<") { data.links.constants.insert(nested.clone(), true) }
                 if j < header && !nested.contains("<") {
                     data.links.parents.push(BugMapping { name: nested.clone(), target: bp_constant(p, j + 1, header),
                         file: file.clone(), line: p.tokens[i].line })
@@ -433,6 +434,17 @@ priv fn bp_declarations(p: BugSyntax, file: str, scope: str, singleton: bool, fi
         }
         if (p.words[i] is "private" | "public" | "protected") && p.words[i + 1] == "def" { i += 1; continue }
         let stop = bp_line_end(p, i, end)
+        if !scope.contains("<") && (p.tokens[i].kind == .Constant || p.words[i] == "::") {
+            let at = i
+            while at < stop && (p.tokens[at].kind == .Constant || p.words[at] == "::") { at += 1 }
+            if at < stop && (p.words[at] == "=" || p.tokens[at].kind is .Update(_)) {
+                let name = bp_constant(p, i, at)
+                if !name.is_empty() {
+                    let path = if scope.is_empty() || p.words[i] == "::" { name } else { "$scope::$name" }
+                    data.links.constants.insert(move path, false)
+                }
+            }
+        }
         if depth == 0 {
             if stop == i + 5 && p.tokens[i].kind == .Constant && p.words[i + 1] == "=" && p.words[i + 2] == "Interactor" &&
                 p.words[i + 3] == "." && p.words[i + 4] == "dup" {
@@ -449,11 +461,15 @@ priv fn bp_declarations(p: BugSyntax, file: str, scope: str, singleton: bool, fi
                 if !name.is_empty() {
                     let link = BugMapping { name: scope.clone(), target: move name, file: file.clone(), line: p.tokens[i].line }
                     if singleton { data.singleton_mixins.push(move link) }
-                    else { data.links.includes.push(move link) }
+                    else {
+                        if p.words[i + 1] == "::" { link.target = "::${link.target}" }
+                        data.links.includes.push(move link)
+                    }
                 }
             }
             if !singleton && !scope.contains("<") {
                 site_dispatches(p, file, scope, i, stop, mut data.links.dispatches)
+                lease_array(p, file, scope, i, stop, mut data.links.arrays)
                 if p.words[i] == "delegate_missing_to" && stop == i + 3 && p.words[i + 1] == ":" && bp_name(p, i + 2) {
                     data.links.delegates.push(BugMapping { name: scope.clone(), target: p.words[i + 2].clone(), file: file.clone(), line: p.tokens[i].line })
                 }

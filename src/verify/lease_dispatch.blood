@@ -134,9 +134,9 @@ priv fn lease_outcome(methods: Vec<BugMethod>, g: SummaryGraph, site: WriteSite,
     for target in std.text.split(table.target, ",") {
         let handler = g.index.lookup("$prefix$target\0call") ?? methods.len()
         if handler == methods.len() { continue }
-        let .Some(rows) = lease_rows(methods, g, handler, m.nodes[read.args[1]].name, missing) else { continue }
+        let .Some(rows) = lease_rows(methods, g, handler, m.params[0], m.nodes[read.args[1]].name, missing) else { continue }
         lease_replay(site, rows, missing, mut f)
-        return
+        if f.verdict == "COUNTEREXAMPLE" { return }
     }
 }
 

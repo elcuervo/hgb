@@ -149,6 +149,7 @@ Dir.mktmpdir('hgb-batch-witness') do |dir|
           include Interactor
           include Store::Loader
           include Store::Reporter
+          FIELDS = [:code].freeze
           def call
             if relevant?
               load_row
@@ -166,6 +167,12 @@ Dir.mktmpdir('hgb-batch-witness') do |dir|
           end
           def mismatch?
             changed? || different_owner?
+          end
+          def different_owner?
+            job.owner != entry.owner
+          end
+          def persist
+            entry.save!
           end
         end
       end
@@ -216,30 +223,116 @@ Dir.mktmpdir('hgb-batch-witness') do |dir|
   leases = scan.call('write-lease')
   proof, races = leases.partition { |f| f['verdict'] == 'PROVED' }
   raise leases.inspect unless proof.one? && proof.first['detail'].include?('Unknown') && races.size == 2
-  # Pure CRuby reduction: the same route sees an insert or a correction.
-  routes = { 'sync' => lambda do |rows, code|
-    row = rows.find { |r| r[:id] == 1 }
-    next :halted unless row
-    row[:code] != code ? :ready : :done
-  end }.freeze
-  choose = ->(key) { routes[key] or raise KeyError }
-  2.times do
-    begin
-      choose.call('absent')
-      raise 'unexpected dispatch'
-    rescue KeyError
-      # A fixed miss cannot become a hit when the lease expires.
+  # Run the fixture's worker and handler. Suspend each settlement just
+  # before its write, after the handler has already chosen the outcome.
+  collaborators = <<~'RUBY'
+    Gone, Conflict, Unknown, Retry, Busy = Array.new(5) { Class.new(StandardError) }
+    Time = Struct.new(:current).new
+    LIMIT = Struct.new(:duration) { def ago = Time.current - duration }.new
+    Logger = []
+    def Logger.warn(message) = self << message
+    module Metrics
+      def self.time(key) = yield
     end
+    Job = Struct.new(:id, :kind, :code, :owner) { def keys = members }
+    module Interactor
+      Context = Struct.new(:job, :entry, :final, :error) do
+        def failure? = !error.nil?
+        def fail!(message:)
+          self.error = message
+          throw :failed
+        end
+      end
+      attr_accessor :context
+      def job = context.job
+      def entry = context.entry
+      def self.included(base)
+        base.define_singleton_method(:call) do |job:|
+          task = new
+          task.context = Context.new(job)
+          catch(:failed) { task.call }
+          task.context
+        end
+      end
+    end
+    module Lookup
+      attr_accessor :row
+      def reads = @reads ||= []
+      def find_by(**key)
+        reads << key
+        row if row && key.all? { |k, v| row[k] == v }
+      end
+    end
+    Entry = Struct.new(:id, :code, :owner) do
+      extend Lookup
+      def save! = self.class.row = dup
+    end
+    Backup = Struct.new(:id, :code, :original) { extend Lookup }
+    Token = Struct.new(:id, :at, :state, :finished) do
+      extend Lookup
+      def with_lock(&block) = (@lock ||= Mutex.new).synchronize(&block)
+      def update!(**attrs)
+        Fiber.yield attrs.fetch(:state) unless attrs[:state] == :running
+        attrs.each { |key, value| self[key] = value }
+      end
+    end
+  RUBY
+  replay = lambda do |text, inputs, kind = 'sync'|
+    claim, timeout, reclaim, old, code = inputs
+    app = Module.new
+    app.module_eval(collaborators)
+    app.module_eval(text, models)
+    app::LIMIT.duration = timeout
+    job = app::Job.new(1, kind, code, 7)
+    token = app::Token.row = app::Token.new(job.id, claim - timeout, :ready)
+    app::Entry.row = app::Entry.new(job.id, old, job.owner) unless old.zero?
+    start_worker = lambda do |time|
+      app::Time.current = time
+      worker = Fiber.new do
+        app::Store::Worker.run(job)
+        :returned
+      rescue app::Retry
+        :retry
+      end
+      pending = worker.resume
+      raise token.inspect unless worker.alive? && token.state == :running && token.at == time
+      [worker, pending]
+    end
+    stale, first = start_worker.call(claim)
+    app::Entry.row = app::Entry.new(job.id, code, job.owner)
+    fresh, second = start_worker.call(reclaim)
+    [[fresh, second, reclaim], [stale, first, claim]].each do |worker, pending, started|
+      result = worker.resume
+      raise token.inspect unless result == (pending == :ready ? :retry : :returned) &&
+                                 token.state == pending && token.at.nil?
+      raise token.inspect if pending == :done && token.finished != started
+    end
+    [first, second, app::Entry.reads, app::Backup.reads]
   end
+  inputs = races.first.fetch('inputs')
+  raise proof.inspect unless replay.call(lease_source, inputs, 'absent') == [:halted, :halted, [], []]
   races.each do |race|
     raise race.inspect unless race['verdict'] == 'COUNTEREXAMPLE'
-    claim, timeout, reclaim, old, code = race.fetch('inputs')
-    before = old.zero? ? [] : [{ id: 1, code: old }]
-    stale_result = choose.call('sync').call(before, code)
-    fresh_result = choose.call('sync').call([{ id: 1, code: code }], code)
+    first, second = replay.call(lease_source, race.fetch('inputs'))
     line = lease_source.lines.fetch(race.fetch('line') - 1)
-    raise race.inspect unless claim <= reclaim - timeout && fresh_result == :done &&
-                              stale_result != :done && line.include?("state: :#{stale_result}")
+    raise race.inspect unless second == :done && first == (race['inputs'][3].zero? ? :halted : :ready) &&
+                              line.include?("state: :#{first}")
+  end
+
+  by_code = lease_source.sub('Entry.find_by(id: job.id) || Backup.find_by(id: job.id)',
+                             'Entry.find_by(code: job.code) || Backup.find_by(code: job.code)')
+  File.write(models, by_code)
+  constrained = scan.call('write-lease')
+  raise constrained.inspect if constrained.any? { |f| f['verdict'] == 'COUNTEREXAMPLE' && by_code.lines[f['line'] - 1].include?('state: :ready') }
+  inactive = lease_source.sub('[:code].freeze', '[].freeze')
+  File.write(models, inactive)
+  skipped = scan.call('write-lease')
+  raise skipped.inspect if skipped.any? { |f| f['verdict'] == 'COUNTEREXAMPLE' }
+  races.each do |race|
+    values = race.fetch('inputs')
+    key = { code: values.last }
+    raise race.inspect unless replay.call(by_code, values) == [:halted, :done, [key, key], [key]]
+    raise race.inspect unless replay.call(inactive, values) == [:done, :done, [], []]
   end
   File.write(models, lease_source.sub('terminal: true', 'terminal: false'))
   mutated = scan.call('write-lease')

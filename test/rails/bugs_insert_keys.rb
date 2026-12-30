@@ -100,7 +100,7 @@ Dir.mktmpdir('hgb-insert-keys') do |root|
     end
   RUBY
   File.write("#{root}/app/issuer.rb", issuer)
-  File.write("#{root}/app/labels.rb", <<~'RUBY')
+  labels = <<~'RUBY'
     module Labelled
       extend ActiveSupport::Concern
       included do
@@ -153,70 +153,231 @@ Dir.mktmpdir('hgb-insert-keys') do |root|
       end
     end
   RUBY
-  out, err, status = Open3.capture3({ 'PATH' => '' }, File.expand_path(ARGV.fetch(0)), 'verify', root, '--bugs', '--json', '--runtime', 'blood')
-  raise "#{out}\n#{err}" unless status.success?
-  rows = JSON.parse(out).fetch('findings').select { |f| f['kind'] == 'check-then-insert' }
-  findings = rows.to_h { |f| [f.fetch('method'), f] }
-
-  # Replay two misses in CRuby. Each key extractor represents one unique
-  # constraint; nil means the row is outside the partial index.
-  duplicate = lambda do |method, pair, lookup, unique|
-    same = pair.map { |row| row.values_at(*lookup) }.uniq.one?
-    keys = pair.filter_map(&unique)
-    allowed = pair.map { |row| row.fetch(:id) }.uniq.size == 2 && keys.uniq == keys
-    finding = findings.fetch(method)
-    expected = same && allowed ? 'COUNTEREXAMPLE' : 'PROVED'
-    raise finding.inspect unless finding.fetch('verdict') == expected && !finding.fetch('evidence').empty?
+  File.write("#{root}/app/labels.rb", labels)
+  scan = lambda do
+    out, err, status = Open3.capture3({ 'PATH' => '' }, File.expand_path(ARGV.fetch(0)), 'verify', root, '--bugs', '--json', '--runtime', 'blood')
+    raise "#{out}\n#{err}" unless status.success?
+    JSON.parse(out).fetch('findings').select { |f| f['kind'] == 'check-then-insert' }.to_h { |f| [f.fetch('method'), f] }
   end
+  findings = scan.call
+
+  # Only these fixture files run in CRuby. Suspend after each actual miss,
+  # before applying the defaults, callbacks and constraints at insertion.
+  collaborators = <<~'RUBY'
+    class Rejected < StandardError; end
+    module Settings
+      def self.define(name) = yield self
+      def self.boolean(name, value)
+        define_singleton_method("#{name}?") { value }
+      end
+    end
+    module ActiveRecord
+      class Base
+        def self.transaction = yield
+      end
+    end
+    module ActiveSupport
+      module Concern
+        def included(base = nil, &block)
+          return base.class_eval(&@setup) if base
+          @setup = block
+        end
+      end
+    end
+    module SecureRandom
+      STREAM = ["\0", "\x01"].each
+      def self.urlsafe_base64(size)
+        [STREAM.next * size].pack('m0').tr('+/', '-_').delete('=')
+      end
+    end
+    Scope = Struct.new(:model, :scope, :defaults) do
+      def find_or_create_by(key)
+        model.find_or_create_by(scope.merge(key), defaults)
+      end
+    end
+    class Record < Struct.new(:id, :code, :serial, :folder_id, :item_id, :closed_at, :region, :group_id,
+                              :total, :size, :handle, keyword_init: true)
+      class << self
+        attr_accessor :ids, :callback
+        def rows = @rows ||= []
+        def find_by(key) = rows.find { |r| key.all? { |k, v| r[k] == v } }
+        def exists?(key) = !find_by(key).nil?
+        def create_with(attrs) = Scope.new(self, {}, attrs)
+        def create!(attrs = {})
+          row = new(**attrs)
+          yield row if block_given?
+          row.save!
+          row
+        end
+        def find_or_initialize_by(key, defaults = {})
+          found = find_by(key)
+          return found if found
+          Fiber.yield key
+          new(**defaults.merge(key))
+        end
+        def find_or_create_by(key, defaults = {})
+          row = find_or_initialize_by(key, defaults)
+          unless row.id
+            yield row if block_given?
+            row.save!
+          end
+          row
+        end
+        alias find_or_create_by! find_or_create_by
+      end
+      def save!
+        model = self.class
+        send(model.callback) if model.callback
+        case self
+        when Ticket
+          raise Rejected if serial.nil? || model.exists?(serial: serial)
+        when Entry
+          raise Rejected if model.exists?(folder_id: folder_id, item_id: item_id)
+        when Review
+          raise Rejected if item_id.nil? || (closed_at.nil? && model.exists?(item_id: item_id, closed_at: nil))
+        when Badge
+          raise Rejected if size.nil? || handle.empty? || model.exists?(handle: handle)
+        when Summary
+          raise Rejected if [folder_id, region, group_id].include?(nil)
+          self.total ||= 0
+        end
+        self.id = model.ids.next
+        model.rows << self
+      end
+    end
+    Entry = Class.new(Record)
+    Ticket = Class.new(Record)
+    class Folder < Record
+      attr_accessor :items
+      def self.has_many(name)
+        target = { entries: Entry, summaries: Summary }.fetch(name)
+        define_method(name) { Scope.new(target, { folder_id: id }, {}) }
+      end
+    end
+    class Review < Record
+      def self.belongs_to(name)
+        define_singleton_method(:find_or_initialize_by) do |key|
+          super({ :"#{name}_id" => key.fetch(name).id })
+        end
+      end
+    end
+    class Badge < Record
+      class Text < String
+        def present? = !empty?
+      end
+      def handle = Text.new(self[:handle].to_s)
+      def self.unscoped = self
+      def self.validates(field, uniqueness:)
+        raise unless field == :handle && uniqueness
+      end
+      def self.before_validation(name) = self.callback = name
+    end
+    class Summary < Record
+      def update_columns(total:)
+        self.total = total
+      end
+    end
+    Items = Struct.new(:rows, :selected) do
+      def group(*fields) = Items.new(rows, rows.uniq { |row| row.values_at(*fields) })
+      def pluck(*fields)
+        keys = selected.map { |row| row.values_at(*fields) }
+        Fiber.yield keys
+        keys
+      end
+      def where(key) = Items.new(rows, rows.select { |row| key <= row })
+      def offset(n) = Items.new(rows, selected.drop(n))
+      def delete_all
+        rows.delete_if { |row| selected.include?(row) }
+        selected.size
+      end
+    end
+  RUBY
+  load_app = lambda do
+    app = Module.new
+    app.module_eval(collaborators)
+    %w[config/settings.rb config/initializers/constants.rb lib/labels.rb app/rows.rb app/labels.rb app/issuer.rb].each do |path|
+      app.module_eval(File.read("#{root}/#{path}"), path)
+    end
+    app
+  end
+  app = load_app.call
   ids = findings.fetch('self.issue').fetch('inputs')
   raise ids.inspect unless ids.size == 2 && ids.uniq.size == 2
-  duplicate.call('self.issue', ids.map { |id| { id:, code: 'shared', serial: id.to_s } }, [:code], ->(r) { r[:serial] })
-  { 'self.unassigned' => [nil, nil], 'self.coupled' => %w[shared shared] }.each do |method, serials|
-    # Neither NULL nor two identical strings can satisfy NOT NULL UNIQUE.
-    valid = serials.none?(&:nil?) && serials.uniq == serials
-    finding = findings.fetch(method)
-    raise finding.inspect if valid || finding.fetch('verdict') == 'COUNTEREXAMPLE'
+  remove_details = lambda do |workers, folder|
+    raise unless workers.map(&:resume) == [[['west', 5]], [['west', 5]]]
+    folder.items.rows.clear
   end
-  key = %i[folder_id item_id]
-  { 'self.fresh' => ids, 'existing' => [7, 7] }.each do |method, owners|
-    pair = ids.zip(owners).map { |id, folder_id| { id:, folder_id:, item_id: 8 } }
-    duplicate.call(method, pair, key, ->(r) { r.values_at(*key) })
-  end
-  duplicate.call('self.request', ids.map { |id| { id:, item_id: 8, closed_at: nil } }, [:item_id],
-                 ->(r) { r[:item_id] if r[:closed_at].nil? })
-
-  # Replay the two possible random byte streams, not a probabilistic sample.
-  badges = ids.zip(["\0", "\x01"]).map do |id, byte|
-    { id:, code: 'shared', size: 3, handle: [byte * 8].pack('m0').tr('+/', '-_').delete('=') }
-  end
-  duplicate.call('self.award', badges, [:code], ->(r) { r.fetch(:handle) })
-
-  # Each worker already has the group key when a third commit removes
-  # its detail rows. Neither subsequent DELETE owns a row lock.
-  details = Array.new(3) { ['west', 5] }
-  selections = ids.map { details.uniq }
-  details.clear
-  summaries = ids.zip(selections).map do |id, selection|
-    region, group_id = selection.fetch(0)
-    deleted = details.drop(2)
-    raise deleted.inspect unless deleted.empty?
-    { id:, folder_id: 7, region:, group_id:, total: deleted.size }
-  end
-  duplicate.call('sweep', summaries, %i[folder_id region group_id], ->(_) { nil })
-
-  # Observe which operation Ruby actually dispatches without a database.
-  { false => :create!, true => :find_or_create_by }.each do |flag, operation|
-    sandbox = Module.new
-    sandbox.const_set(:REUSE, flag)
-    ticket = sandbox.const_set(:Ticket, Class.new)
-    sandbox.module_eval(issuer)
-    begin
-      sandbox.const_get(:Issuer).issue('shared')
-      raise 'expected an unimplemented database operation'
-    rescue NoMethodError => e
-      raise unless e.receiver == ticket && e.name == operation
+  replay = lambda do |name, model, verdict, outcomes, sweep: nil, &call|
+    finding = findings.fetch(name)
+    raise finding.inspect unless finding['verdict'] == verdict && !finding.fetch('evidence').empty?
+    inputs = verdict == 'COUNTEREXAMPLE' ? finding.fetch('inputs') : ids
+    raise finding.inspect unless inputs.size == 2 && inputs.uniq.size == 2
+    model.ids = inputs.each
+    model.rows.clear
+    workers = inputs.map do |id|
+      Fiber.new do
+        call.call(id)
+        :saved
+      rescue app::Rejected
+        :rejected
+      end
     end
+    remove_details.call(workers, sweep) if sweep
+    misses = workers.map(&:resume)
+    raise misses.inspect unless misses.all?(Hash) && model.rows.empty?
+    raise finding.inspect unless workers.map(&:resume) == outcomes
+    rows = model.rows
+    raise rows.inspect unless rows.map(&:id) == inputs.take(outcomes.count(:saved))
+    raise misses.inspect unless rows.zip(misses).all? { |row, key| key.all? { |k, v| row[k] == v } }
+    raise misses.inspect unless misses.uniq.one? == (name != 'self.fresh')
+    rows
   end
+  both = %i[saved saved]
+  one = %i[saved rejected]
+  tickets = replay.call('self.issue', app::Ticket, 'COUNTEREXAMPLE', both) { |id| app::Ticket.issue('shared', id.to_s) }
+  raise tickets.inspect unless tickets.map(&:serial) == ids.map(&:to_s) && tickets.all? { |r| r.code == 'shared' }
+  replay.call('self.unassigned', app::Ticket, 'REVIEW', %i[rejected rejected]) { app::Ticket.unassigned('shared') }
+  replay.call('self.coupled', app::Ticket, 'REVIEW', one) { app::Ticket.coupled('shared') }
+  item = Struct.new(:id).new(8)
+  app::Folder.ids = ids.each
+  replay.call('self.fresh', app::Entry, 'PROVED', both) { app::Folder.fresh(item) }
+  folder = app::Folder.new(id: 7)
+  replay.call('existing', app::Entry, 'PROVED', one) { folder.existing(item) }
+  replay.call('self.request', app::Review, 'PROVED', one) { app::Review.request(item) }
+  badges = replay.call('self.award', app::Badge, 'COUNTEREXAMPLE', both) { app::Badge.award('shared') }
+  raise badges.inspect unless badges.map(&:handle) == %w[AAAAAAAAAAA AQEBAQEBAQE] && badges.all? { |r| r.size == 3 }
+
+  # An independent commit clears the details after both plucks, before
+  # either transaction starts. Both deletes must then affect zero rows.
+  with_details = lambda do |env|
+    folder = env::Folder.new(id: 7)
+    folder.items = env::Items.new(Array.new(3) { { region: 'west', group_id: 5 } })
+    folder
+  end
+  folder = with_details.call(app)
+  summaries = replay.call('sweep', app::Summary, 'COUNTEREXAMPLE', both, sweep: folder) do
+    raise unless app::Sweep.new.sweep(folder) == [0]
+  end
+  raise summaries.inspect unless summaries.all? { |r| [r.folder_id, r.region, r.group_id, r.total] == [7, 'west', 5, 0] }
+
   mode = findings.fetch('self.reuse')
   raise mode.inspect unless mode['verdict'] == 'PROVED' && mode['evidence'].include?('no override')
+  app::Ticket.rows.clear
+  app::Ticket.ids = ids.each
+  ticket = app::Issuer.issue('shared')
+  raise ticket.inspect unless ticket.serial == 'shared' && app::Ticket.rows == [ticket]
+
+  query = 'folder.items.group(:region, :group_id).pluck(:region, :group_id)'
+  File.write("#{root}/app/labels.rb", labels.sub(query, "[].tap do\n      #{query}\n    end"))
+  File.write("#{root}/app/issuer.rb", issuer.sub('class Issuer', "class Issuer\n  REUSE = true"))
+  controls = scan.call
+  raise controls.inspect unless %w[sweep self.reuse].all? { |name| controls.fetch(name)['verdict'] == 'REVIEW' }
+  changed = load_app.call
+  changed::Ticket.ids = ids.each
+  existing = changed::Ticket.create!(code: 'shared', serial: 'original')
+  raise unless changed::Issuer.issue('shared').equal?(existing) && changed::Ticket.rows == [existing]
+  folder = with_details.call(changed)
+  workers = 2.times.map { Fiber.new { changed::Sweep.new.sweep(folder) } }
+  remove_details.call(workers, folder)
+  raise unless workers.map(&:resume) == [[], []] && changed::Summary.rows.empty?
 end

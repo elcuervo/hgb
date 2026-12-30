@@ -107,6 +107,7 @@ priv fn schema_mode_exclusion(m: BugMethod, data: BugInput, read: u64, mut f: Bu
     let caller = data.methods[i]
     let guard = caller.nodes[caller.nodes[caller.root].args[0]]
     let flag = caller.nodes[guard.args[0]].name
+    if data.links.constants.contains(flag) || !bug_local_constant(data.links.constants, caller.scope, flag).is_empty() { return }
     let .Some(a) = bug_unique(data.links.defaults, flag) else { return }
     let alias = data.links.defaults[a]
     let .Some(d) = bug_unique(data.links.defaults, alias.target) else { return }

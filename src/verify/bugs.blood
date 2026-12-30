@@ -44,7 +44,8 @@ priv struct BugLinks {
     scopes: Vec<BugMapping> = [], collections: Vec<SchemaAssociation> = []
     stages: Vec<BugMapping> = []
     validations: Vec<BugMapping> = [], generators: Vec<BugMapping> = [], dispatches: Vec<BugMapping> = []
-    defaults: Vec<BugMapping> = []
+    defaults: Vec<BugMapping> = [], arrays: Vec<BugMapping> = [], forwarders: Vec<BugMapping> = []
+    constants: Map<str, bool> = Map.new()
     factories: Vec<BugMapping> = [], contexts: Vec<BugMapping> = [], copies: Vec<BugMapping> = []
     custom_new: Vec<str> = []
     transports: Vec<BugMapping> = []
