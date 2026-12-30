@@ -32,7 +32,7 @@ priv fn hirb_finish(mut vm: RubyVm, file: u64, first_method: u64, first_lambda: 
     vm.files[file].lines = []
 }
 
-priv fn hirb_eval(mut session: HirbSession, move lines: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+priv fn hirb_eval(mut session: HirbSession, move lines: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
     let file = session.vm.file
     let first_method = session.vm.bodies.len()
     let end = lines.len()

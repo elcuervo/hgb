@@ -1,5 +1,27 @@
 namespace hgb
 
+// Only use with digest-verified library files. Execute declarations in their
+// original source slots so errors, overrides and profiles keep their locations.
+priv fn ruby_bind(mut vm: RubyVm, file: u64, owner: u64, singleton: bool, from: u64, declarations: [str], at: Token) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    let cursor = from
+    let scope = RubyScope { owner, receiver: .Space(owner), singleton }
+    let limit = vm.files[file].lines.len()
+    for declaration in declarations {
+        while cursor < limit && std.text.trim_view(vm.files[file].lines[cursor]) != declaration { cursor += 1 }
+        if cursor == limit { fail diagnostic(at, "missing library declaration: $declaration") }
+        let end = if declaration.starts_with("def ") || declaration.starts_with("class ") {
+            ruby_block(vm.files[file], cursor + 1, limit, at)?.last + 1
+        } else if declaration.ends_with(" = {") {
+            let last = cursor + 1
+            while last < limit && std.text.trim_view(vm.files[file].lines[last]) != "}" { last += 1 }
+            if last == limit { fail diagnostic(at, "unterminated library Hash") }
+            last + 1
+        } else { cursor + 1 }
+        let _ = ruby_execute(mut vm, file, cursor, end, mut scope)?
+        cursor = end
+    }
+}
+
 priv fn ruby_library_class(vm: RubyVm, name: str, at: Token) -> u64 fails { CompileError } {
     let .Some(.Space(id)) = vm.constants.lookup(name) else { fail diagnostic(at, "expected $name") }
     id

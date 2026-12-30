@@ -119,7 +119,7 @@ priv fn Features.bundle(mut f: Features, at: Token) needs { std.sys.Env, std.sys
     if f.trace { std.sys.Stdio.eprintln("bundle $lock: ${f.paths.len() - start} installed library paths") }
 }
 
-priv fn Features.resolve(f: Features, name: str, from: str, relative: bool, at: Token) -> str needs { std.sys.Fs } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn feature_resolve(f: Features, name: str, from: str, relative: bool, at: Token) -> str needs { std.sys.Fs } fails { CompileError, MissingFeature, std.sys.IoError } {
     if name.is_empty() { fail diagnostic(at, "empty feature name") }
     if name.ends_with(".so") || name.ends_with(".bundle") || name.ends_with(".jar") {
         fail diagnostic(at, "unsupported native extension: $name")
@@ -138,7 +138,7 @@ priv fn Features.resolve(f: Features, name: str, from: str, relative: bool, at: 
     fail MissingFeature { line: at.line, column: at.column, message: "cannot load feature '$name' (${f.paths.len()} library paths)" }
 }
 
-priv fn ruby_require(mut vm: RubyVm, name: str, relative: bool, at: Token) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_require(mut vm: RubyVm, name: str, relative: bool, at: Token) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     if !relative && (name == "bundler/setup" || name == "pathname" || name == "securerandom" || name == "thread" ||
         name == "uri" || name == "stringio" || name == "time") {
         if vm.features.loaded.contains(name) { return .Bool(false) }
@@ -153,16 +153,16 @@ priv fn ruby_require(mut vm: RubyVm, name: str, relative: bool, at: Token) -> Va
         if vm.features.trace { std.sys.Stdio.eprintln("builtin $name") }
         return .Bool(true)
     }
-    let path = vm.features.resolve(name, vm.files[vm.file].path, relative, at)?
+    let path = feature_resolve(vm.features, name, vm.files[vm.file].path, relative, at)?
     ruby_load_file(mut vm, move path, at)?
 }
 
-priv fn ruby_load_file(mut vm: RubyVm, move path: str, at: Token) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_load_file(mut vm: RubyVm, move path: str, at: Token) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     if vm.features.loaded.contains(path) { return .Bool(false) }
     let source = feature_source(path, at)?
     // Rack 3.2.9 utility API. Do not intercept a modified or local namesake.
     if path.ends_with("/rack/utils.rb") && std.enc.hex_32(std.crypto.sha256(source)) == "82ab7360295a67ebfe3a9dd0502eba3377dc453bf2b9bf778f5dd2a6bd4db18e" {
-        let parser = vm.features.resolve("query_parser", path, true, at)?
+        let parser = feature_resolve(vm.features, "query_parser", path, true, at)?
         let dependency = feature_source(parser, at)?
         if std.enc.hex_32(std.crypto.sha256(dependency)) != "a3dfc18a990d58d010f0fa310ca2d425214cc8821d65ce176c6705d6c354a543" {
             fail diagnostic(at, "unsupported Rack query parser revision: $parser")
@@ -172,14 +172,21 @@ priv fn ruby_load_file(mut vm: RubyVm, move path: str, at: Token) -> Value needs
             std.sys.Stdio.eprintln("builtin rack/utils ($path)")
             std.sys.Stdio.eprintln("builtin rack/query_parser ($parser)")
         }
+        let utils = ruby_library_class(vm, "Rack::Utils", at)?
+        let file = vm.files.len()
+        vm.files.push(RubyFile { path: path.clone(), lines: std.text.lines(source) })
+        ruby_bind(mut vm, file, utils, false, 0, ["HTTP_STATUS_CODES = {"], at)?
         vm.features.loaded.insert(move parser, true)
         vm.features.loaded.insert(move path, true)
         return .Bool(true)
     }
+    let hanami = path.ends_with("/hanami.rb") &&
+        std.enc.hex_32(std.crypto.sha256(source)) == "a27a38f7d3194466aa0148424de3507995fbe170bde25f5decdbdad8bf7c8854"
     let sinatra = path.ends_with("/sinatra/base.rb") &&
         std.enc.hex_32(std.crypto.sha256(source)) == "1544f3e0f759b38399f57231b55a56f7c59544adda972d1e631326696bbb5713"
     if vm.features.trace {
         if sinatra { std.sys.Stdio.eprintln("builtin sinatra/base (test GET subset; source methods from $path)") }
+        else if hanami { std.sys.Stdio.eprintln("builtin hanami (test GET subset; source methods from $path)") }
         else { std.sys.Stdio.eprintln("load $path") }
     }
     vm.features.loaded.insert(path.clone(), true)
@@ -190,6 +197,7 @@ priv fn ruby_load_file(mut vm: RubyVm, move path: str, at: Token) -> Value needs
     // Only a failed load should evict this key, not a later call into its methods.
     errdefer { let _ = vm.features.loaded.remove(vm.files[file].path) }
     if sinatra { sinatra_install(mut vm, file, at)? }
+    else if hanami { hanami_install(mut vm, file, at)? }
     else {
         let scope = RubyScope {}
         let _ = ruby_execute(mut vm, file, 0, end, mut scope)?
@@ -227,7 +235,7 @@ priv fn ruby_diagnostic(vm: RubyVm, entry: str, line: u64, column: u64, message:
 }
 
 // Recording and running a specialized executable have no Process capability.
-priv fn interpret_blood(path: str, rails: bool, trace: bool, record: str, move targets: Vec<NativeTarget>, request: str, argv: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+priv fn interpret_blood(path: str, rails: bool, trace: bool, record: str, move targets: Vec<NativeTarget>, request: str, argv: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
     let cwd = if rails { path.clone() } else { std.path.resolve(".")? }
     let entry = if rails { std.path.join(path, "config/environment.rb") } else { path.clone() }
     let vm = RubyVm { features: Features { cwd: move cwd, trace }, targets: move targets }

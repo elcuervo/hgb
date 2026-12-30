@@ -1,34 +1,34 @@
 namespace hgb
 
 // Empty segments are significant: Mustermann anchors both ends of a route.
-priv struct SinatraPath { segments: Vec<str> }
+priv struct RoutePath { segments: Vec<str> }
 
-priv fn sinatra_compile(path: str, at: Token) -> SinatraPath fails { CompileError } {
+priv fn route_compile(path: str, at: Token) -> RoutePath fails { CompileError } {
     let segments = std.text.split(path, "/")
     for i in 0..segments.len() {
         let part = segments[i]
         if part.starts_with(":") {
             if part.len() == 1 || !(std.text.is_ascii_lower(part.byte(1)) || part.byte(1) == '_') ||
                 (part is ":splat" | ":captures") {
-                fail diagnostic(at, "invalid Sinatra capture: $part")
+                fail diagnostic(at, "invalid route capture: $part")
             }
             for j in 2..part.len() {
                 if !std.text.is_ascii_alnum(part.byte(j)) && part.byte(j) != '_' {
-                    fail diagnostic(at, "unsupported Sinatra capture: $part")
+                    fail diagnostic(at, "unsupported route capture: $part")
                 }
             }
             for j in 0..i {
-                if segments[j] == part { fail diagnostic(at, "duplicate Sinatra capture: $part") }
+                if segments[j] == part { fail diagnostic(at, "duplicate route capture: $part") }
             }
         } else {
             for j in 0..part.len() {
                 if part.byte(j) is ':' | '*' | '?' | '(' | ')' | '|' | '{' | '}' | '\\' {
-                    fail diagnostic(at, "unsupported Sinatra route pattern: $path")
+                    fail diagnostic(at, "unsupported route pattern: $path")
                 }
             }
         }
     }
-    SinatraPath { segments: move segments }
+    RoutePath { segments: move segments }
 }
 
 priv fn sinatra_escape(path: str, pos: u64, at: Token) -> u8 fails { CompileError } {
@@ -58,7 +58,8 @@ priv fn sinatra_literal(literal: str, raw: str, at: Token) -> bool fails { Compi
     pos == raw.len()
 }
 
-priv fn sinatra_match(pattern: SinatraPath, path: str, at: Token) -> Option<Vec<(str, str)>> fails { CompileError } {
+// Hanami reads MatchData captures directly; Sinatra URI-decodes them.
+priv fn route_match(pattern: RoutePath, path: str, raw_captures: bool, at: Token) -> Option<Vec<(str, str)>> fails { CompileError } {
     let captures: Vec<(str, str)> = []
     let start = 0u64
     for i in 0..pattern.segments.len() {
@@ -68,9 +69,14 @@ priv fn sinatra_match(pattern: SinatraPath, path: str, at: Token) -> Option<Vec<
         let part = pattern.segments[i]
         if part.starts_with(":") {
             if raw.is_empty() || raw.contains("?") || raw.contains("#") { return .None }
-            let value = ""
-            std.url.decode_segment(raw, mut value) catch { std.Malformed { .. } => fail diagnostic(at, "invalid Sinatra path encoding") }
+            let value = if raw_captures { raw.clone() } else {
+                let decoded = ""
+                std.url.decode_segment(raw, mut decoded) catch { std.Malformed { .. } => fail diagnostic(at, "invalid Sinatra path encoding") }
+                move decoded
+            }
             captures.push((part[1..].clone(), move value))
+        } else if raw_captures {
+            if part != raw { return .None }
         } else if !sinatra_literal(part, raw, at)? { return .None }
         start = end + 1
     }

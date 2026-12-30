@@ -60,6 +60,15 @@ The interpreter loads Rack's request, response, mock and header classes from the
 
 For Sinatra 4.2.2, use `RACK_ENV=test` with `APP_ENV` unset. The Blood adapter loads selected methods from `sinatra/base` instead of booting the whole gem. It supports in-process modular `get` routes with literal and `:name` segments, query parameters, text bodies and `halt`. It does not provide a server, template engines, sessions or the full middleware and protection stack. Use only with trusted test requests.
 
+For the Hanami 3.1.0 testbed, start in the application directory with the locked gems installed:
+
+```sh
+hgb="$PWD/hgb"
+(cd bench/projects/hanami && HANAMI_ENV=test BUNDLE_GEMFILE="$PWD/../Gemfile" PATH='' "$hgb" run main.rb --runtime blood --trace)
+```
+
+Blood loads `config/app.rb`, `config/routes.rb` and `app/actions/` for modular GET routes with dotted action names. The test adapter runs selected Hanami methods, including the action lifecycle, without the full container, providers, middleware or template engines. Use only with trusted in-process requests.
+
 ## Offline native regions
 
 ```sh

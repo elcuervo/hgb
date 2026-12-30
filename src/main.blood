@@ -133,7 +133,7 @@ priv fn read_compiler_source(path: str) -> Option<str> needs { std.sys.Fs, std.s
     .Some(move text)
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Random } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Clock } {
     let args = std.os.args()
     if args.len() == 1 && (args[0] == "--version" || args[0] == "-V") {
         if write_output("hgb $HGB_VERSION\n") { return 0 }

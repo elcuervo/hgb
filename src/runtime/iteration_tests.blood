@@ -1,7 +1,7 @@
 namespace hgb
 
 test "map destructures rows and nested indexed blocks update outer locals without leaking parameters" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session = hirb_session()?
         assert hirb_eval(mut session, [
             "rows = [[3, 7, 1], [5, 8]]", "x = 90", "total = 0",
@@ -14,7 +14,7 @@ test "map destructures rows and nested indexed blocks update outer locals withou
 }
 
 test "Hash each preserves key types, yields pairs to one parameter and sees updated values" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session = hirb_session()?
         assert hirb_eval(mut session, [
             "h = {'x' => 1, :x => 2, -3 => 3, true => 4, nil => 5}", "keys = []", "sum = 0",
@@ -26,7 +26,7 @@ test "Hash each preserves key types, yields pairs to one parameter and sees upda
 }
 
 test "iteration keeps lexical self and a return exits the surrounding method before map assignment" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session = hirb_session()?
         assert hirb_eval(mut session, [
             "class Counter", "  OFFSET = 10", "  def search(items)", "    @items = items", "    @sum = 0",
@@ -38,7 +38,7 @@ test "iteration keeps lexical self and a return exits the surrounding method bef
 }
 
 test "closures retain fresh block parameters and share enclosing writes after iteration" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session = hirb_session()?
         assert hirb_eval(mut session, [
             "base = 10", "readers = []", "2.times do |i|", "  reader = lambda do", "    base + i", "  end",
@@ -48,7 +48,7 @@ test "closures retain fresh block parameters and share enclosing writes after it
 }
 
 test "array each follows live receiver length and empty iterations skip the body" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session = hirb_session()?
         assert hirb_eval(mut session, [
             "a = [1]", "sum = 0", "seen = a.each { |x|", "  a << 3 if x == 1", "  sum += x", "}",

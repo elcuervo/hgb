@@ -18,9 +18,9 @@ expected = cases.map do |path, status, body|
   result
 end
 
+rounds = 20
 timer = ENV['HGB_REQUEST_NS']
 start = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) if timer
-rounds = 20
 rounds.times do
   cases.each_with_index do |(path, _, _), index|
     response = client.get(path)
@@ -30,5 +30,5 @@ rounds.times do
 end
 if timer
   elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - start
-  File.write(timer, "#{elapsed} #{rounds * cases.size}")
+  warn "HGB_REQUEST_NS=#{elapsed} #{rounds * cases.size}"
 end

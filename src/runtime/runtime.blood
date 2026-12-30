@@ -24,6 +24,7 @@ priv struct RubyObject { klass: u64, fields: Map<str, Value> = Map.new(), frozen
 priv struct RubyBindings { locals: Map<str, Value>, parent: Option<u64> }
 priv struct RubyLambda {
     file: u64
+    handler: Option<u64> = .None
     expression: str = ""
     start: u64
     end: u64
@@ -85,6 +86,7 @@ priv struct RubyVm {
     raised: bool = false
     thrown: Option<(Value, Value)> = .None
     sinatra: SinatraRuntime = SinatraRuntime {}
+    hanami: HanamiRuntime = HanamiRuntime {}
     bindings: Vec<RubyBindings> = []
     private_constants: Map<str, bool> = Map.new()
     errors: Vec<MissingFeature> = []
@@ -150,6 +152,10 @@ priv fn ruby_install_core(mut vm: RubyVm, at: Token) fails { CompileError } {
     let version = ruby_text(mut vm, "4.0.0")
     vm.constants.insert("RUBY_VERSION", version)
     ruby_namespace_for(mut vm, "ENV", false, at)?
+    if !(std.os.target() is .Wasm) {
+        ruby_namespace_for(mut vm, "Process", false, at)?
+        vm.constants.insert("Process::CLOCK_MONOTONIC", .Int(std.os.CLOCK_MONOTONIC.to_i64()))
+    }
     ruby_namespace_for(mut vm, "File", true, at)?
     ruby_namespace_for(mut vm, "Gem", false, at)?
     ruby_namespace_for(mut vm, "Gem::Version", true, at)?
@@ -201,7 +207,7 @@ priv fn ruby_autoload(mut vm: RubyVm, owner: u64, query: bool, args: Vec<Value>,
 
 // Remove the pending entry during require so the file can define its own
 // class. Failed loads remain retryable, just like an explicit require.
-priv fn ruby_load_constant(mut vm: RubyVm, key: str, at: Token) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_load_constant(mut vm: RubyVm, key: str, at: Token) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     if !vm.autoloads.is_empty() && vm.autoloads.remove(key) is .Some(path) {
         errdefer { vm.autoloads.insert(key.clone(), path) }
         let feature = vm.strings[path].clone()
@@ -367,7 +373,7 @@ priv fn ruby_set_field(mut vm: RubyVm, receiver: Value, move key: str, value: Va
     value
 }
 
-priv fn ruby_inline(mut vm: RubyVm, file: u64, line: u64, move expression: str, mut scope: RubyScope) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_inline(mut vm: RubyVm, file: u64, line: u64, move expression: str, mut scope: RubyScope) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     if vm.stack.len() >= 128 { fail CompileError { line, column: 1, message: "Ruby call depth exceeded" } }
     let caller = RubyFrame { file: vm.file, line: vm.line }
     vm.stack.push(caller)
@@ -380,7 +386,7 @@ priv fn ruby_inline(mut vm: RubyVm, file: u64, line: u64, move expression: str, 
     result
 }
 
-priv fn RubyVm.invoke(mut vm: RubyVm, method: u64, message: str, receiver: Value, args: Vec<Value>, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn RubyVm.invoke(mut vm: RubyVm, method: u64, message: str, receiver: Value, args: Vec<Value>, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     if vm.bodies[method].reader {
         if !args.is_empty() { fail diagnostic(at, "attribute reader takes no arguments") }
         return ruby_field(vm, receiver, vm.bodies[method].name) ?? .Nil
@@ -555,7 +561,7 @@ priv fn subclass_of(vm: RubyVm, id: u64, name: str) -> bool {
     false
 }
 
-priv fn ruby_super(mut vm: RubyVm, scope: RubyScope, args: Vec<Value>, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_super(mut vm: RubyVm, scope: RubyScope, args: Vec<Value>, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let .Some(method) = scope.method else { fail diagnostic(at, "super outside method") }
     let base = vm.spaces[scope.owner].base
     if scope.receiver is .Object(id) {
@@ -714,6 +720,10 @@ priv fn ruby_hash_access(mut vm: RubyVm, id: u64, name: str, args: Vec<Value>, a
     .Nil
 }
 
+priv fn ruby_clock_method(owner: str, name: str) -> bool {
+    name == "clock_gettime" && owner == "Process" && !(std.os.target() is .Wasm)
+}
+
 priv fn ruby_responds(vm: RubyVm, receiver: Value, args: Vec<Value>, at: Token) -> Value fails { CompileError } {
     if args.is_empty() || args.len() > 2 { fail diagnostic(at, "expected method name") }
     let index = match args[0] { .Symbol(i) | .Text(i) => i, _ => fail diagnostic(at, "expected method name") }
@@ -727,13 +737,13 @@ priv fn ruby_responds(vm: RubyVm, receiver: Value, args: Vec<Value>, at: Token) 
         .Text(_) => name is "to_str" | "bytesize" | "size" | "length" | "split" | "empty?" | "[]",
         .List(_) => name is "each" | "map" | "size" | "length" | "empty?" | "[]" | "[]=" | "push" | "join",
         .Lambda(_) | .Bound(_) => name is "call" | "[]",
-        .Space(i) => name == "new" && vm.spaces[i].is_class,
+        .Space(i) => (name == "new" && vm.spaces[i].is_class) || ruby_clock_method(vm.spaces[i].name, name),
         .Object(i) => subclass_of(vm, vm.objects[i].klass, "Hash") && (name is "each" | "merge" | "[]" | "[]=" | "size"),
         _ => false,
     })
 }
 
-priv fn ruby_call_lambda(mut vm: RubyVm, id: u64, receiver: Value, args: Vec<Value>, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_call_lambda(mut vm: RubyVm, id: u64, receiver: Value, args: Vec<Value>, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let body = vm.lambdas[id]
     if args.len() != body.params.len() { fail diagnostic(at, "wrong number of arguments to lambda") }
     let scope = RubyScope { owner: body.owner, receiver, captured: body.captured, in_lambda: true }
@@ -744,6 +754,13 @@ priv fn ruby_call_lambda(mut vm: RubyVm, id: u64, receiver: Value, args: Vec<Val
     let file = body.file
     let start = body.start
     let end = body.end
+    if body.handler is .Some(alternate) {
+        let caller = vm.file
+        vm.file = file
+        let result = rescue_load(mut vm, mut scope, start, RubyBlock { alternate, last: end }, at)?
+        vm.file = caller
+        return result
+    }
     if !body.expression.is_empty() {
         let expr = body.expression.clone()
         return ruby_inline(mut vm, file, start, move expr, mut scope)?
@@ -751,7 +768,7 @@ priv fn ruby_call_lambda(mut vm: RubyVm, id: u64, receiver: Value, args: Vec<Val
     ruby_execute(mut vm, file, start, end, mut scope)?
 }
 
-priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, at: Token, checked: Option<RubyTarget>) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, at: Token, checked: Option<RubyTarget>) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     if name == "nil?" && args.is_empty() { return .Bool(receiver == .Nil) }
     if name == "dup" && args.is_empty() && receiver is .Nil | .Bool(_) | .Int(_) | .Symbol(_) { return receiver }
     if receiver is .Bound(i) && (name == "call" || name == "[]") {
@@ -849,6 +866,7 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
     }
     if receiver is .Space(id) {
         if ruby_dispatch(mut vm, id, true, name, at).method is .Some(method) { return vm.invoke(method, name, receiver, args, at)? }
+        if vm.hanami.root != 0 && hanami_class_send(mut vm, id, name, args, at)? is .Some(value) { return value }
         if vm.sinatra.base != 0 && subclass_of(vm, id, "Sinatra::Base") {
             if sinatra_class_send(mut vm, id, name, args, at)? is .Some(value) { return value }
         }
@@ -857,6 +875,12 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
         if owner == "Regexp" && name == "union" { return ruby_pattern_union(mut vm, args, at)? }
         if ruby_library_send(mut vm, receiver, owner, name, args, at)? is .Some(result) { return result }
         if owner == "SecureRandom" { return secure_random(mut vm, name, args, at)? }
+        if ruby_clock_method(owner, name) {
+            if args.len() == 2 && args[0] == .Int(std.os.CLOCK_MONOTONIC.to_i64()) && args[1] is .Symbol(unit) && vm.strings[unit] == "nanosecond" {
+                return .Int(std.sys.Clock.now().to_i64())
+            }
+            fail diagnostic(at, "expected Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)")
+        }
         if owner == "Thread" {
             if !args.is_empty() || (name != "current" && name != "main") {
                 fail diagnostic(at, "unsupported Thread.$name: single-threaded runtime")
@@ -923,8 +947,12 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
         let target = if checked is .Some(prior) {
             if prior.version == vm.dispatch_version { prior } else { ruby_visible_target(mut vm, klass, name, at)? }
         } else { ruby_dispatch(mut vm, klass, false, name, at) }
+        if vm.hanami.root != 0 && klass == vm.hanami.response && name == "body=" {
+            return hanami_body(mut vm, id, args, at)?
+        }
         if target.method is .Some(method) { return vm.invoke(method, name, receiver, args, at)? }
         if !vm.undefined.is_empty() && vm.undefined.contains("$klass#$name") { fail diagnostic(at, "undefined method '$name'") }
+        if vm.hanami.root != 0 && hanami_send(mut vm, id, klass, name, args, at)? is .Some(value) { return value }
         if vm.sinatra.base != 0 && subclass_of(vm, klass, "Sinatra::Base") {
             if sinatra_send(mut vm, id, name, args, at)? is .Some(value) { return value }
         }

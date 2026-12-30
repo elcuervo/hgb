@@ -1,0 +1,20 @@
+namespace hgb
+
+test "Hanami action identifiers resolve within app/actions" {
+    let at = Token { kind: .Eof, start: 0, end: 0, line: 1, column: 1 }
+    let (path, name) = hanami_component("records.find_by_id", at)?
+    assert path == "./app/actions/records/find_by_id"
+    assert name == "Actions::Records::FindById"
+    for key in ["", "../outside", "orders..show", "admin/show", "orders.__send__", "/tmp/a", "app\\foo"] {
+        assert (try hanami_component(key, at)).is_err()
+    }
+}
+
+test "Hanami keeps the raw path segment, unlike Sinatra" {
+    let at = Token { kind: .Eof, start: 0, end: 0, line: 1, column: 1 }
+    let route = route_compile("/products/:name", at)?
+    let .Some(args) = route_match(route, "/products/A%20B", true, at)? else { assert false; return }
+    let (key, value) = args[0]
+    assert key == "name" && value == "A%20B"
+    assert route_match(route, "/products/A/B", true, at)? is .None
+}

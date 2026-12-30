@@ -13,7 +13,7 @@ priv fn ruby_message(mut p: Parser) -> str fails { CompileError } {
     name
 }
 
-priv fn ruby_values(mut vm: RubyVm, mut p: Parser, scope: RubyScope, close: Kind) -> Vec<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_values(mut vm: RubyVm, mut p: Parser, scope: RubyScope, close: Kind) -> Vec<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let args: Vec<Value> = []
     if token_peek(p).kind != close {
         loop {
@@ -28,9 +28,13 @@ priv fn ruby_values(mut vm: RubyVm, mut p: Parser, scope: RubyScope, close: Kind
                 if value is .List(i) { args.append_copy(vm.arrays[i]) }
                 else if value != .Nil { args.push(value) }
             } else if token_peek(p).kind == .Name && p.tokens[p.pos + 1].kind == .Colon && token_peek(p).end == p.tokens[p.pos + 1].start {
-                let name = ruby_word(p, token_peek(p))
+                let label = token_peek(p)
+                let name = ruby_word(p, label)
                 p.pos += 2
-                let value = ruby_expr(mut vm, mut p, scope, 1)?
+                let value = if token_peek(p).kind == close || token_peek(p).kind == .Comma {
+                    if ruby_local(vm, scope, name) is .Some(local) { local }
+                    else { ruby_implicit_send(mut vm, scope.receiver, name, [], label)? }
+                } else { ruby_expr(mut vm, mut p, scope, 1)? }
                 args.push(.Keyword(vm.keywords.len()))
                 vm.keywords.push(Keyword { name: move name, value })
             } else { args.push(ruby_expr(mut vm, mut p, scope, 1)?) }
@@ -43,7 +47,7 @@ priv fn ruby_values(mut vm: RubyVm, mut p: Parser, scope: RubyScope, close: Kind
 
 // Search lexical parents only for the first component. A qualified read
 // can load an intermediate namespace; defined? never forces the final one.
-priv fn ruby_constant(mut vm: RubyVm, mut p: Parser, owner: u64, probe: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_constant(mut vm: RubyVm, mut p: Parser, owner: u64, probe: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let qualified = token_take(mut p, .Scope)
     let space = if qualified { 0 } else { owner }
     let missing = false
@@ -88,7 +92,7 @@ priv fn ruby_constant(mut vm: RubyVm, mut p: Parser, owner: u64, probe: bool) ->
     }
 }
 
-priv fn ruby_atom(mut vm: RubyVm, mut p: Parser, scope: RubyScope) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_atom(mut vm: RubyVm, mut p: Parser, scope: RubyScope) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let at = token_peek(p)
     if token_take(mut p, .Open) {
         let value = ruby_expr(mut vm, mut p, scope, 1)?
@@ -367,7 +371,7 @@ priv fn skip_operand(mut p: Parser, min: u64) fails { CompileError } {
     if p.pos == first || depth != 0 { fail diagnostic(token_peek(p), "expected a complete operand") }
 }
 
-priv fn ruby_expr(mut vm: RubyVm, mut p: Parser, scope: RubyScope, min: u64) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_expr(mut vm: RubyVm, mut p: Parser, scope: RubyScope, min: u64) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let value = ruby_atom(mut vm, mut p, scope)?
     loop {
         if token_take(mut p, .LeftBracket) {
@@ -380,8 +384,9 @@ priv fn ruby_expr(mut vm: RubyVm, mut p: Parser, scope: RubyScope, min: u64) -> 
             let old: Value = if assign.kind == .Assign { .Nil }
                 else if value is .List(id) && key is .Int(n) { ruby_array_load(vm.arrays[id], n) }
                 else { ruby_send(mut vm, value, "[]", [key], index, .None)? }
-            if assign.kind is .Assign | .Update(_) {
+            if assign.kind is .Assign | .Update(_) | .OrAssign {
                 p.pos += 1
+                if assign.kind == .OrAssign && ruby_truthy(old) { skip_operand(mut p, 1)?; return old }
                 let rhs = ruby_expr(mut vm, mut p, scope, 1)?
                 let item = if assign.kind is .Update(op) { ruby_operation(mut vm, old, rhs, op, assign)? } else { rhs }
                 if value is .List(id) && key is .Int(n) { ruby_array_store(mut vm, id, n, item, index)? }

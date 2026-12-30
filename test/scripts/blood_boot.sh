@@ -115,6 +115,16 @@ PATH='' "$hgb" run "$work/stdlib.rb" --runtime blood > "$work/output"
 sed -n '1p' "$work/output" | grep -Eq '^[a-f0-9]{24}$'
 sed -n '2p' "$work/output" | grep -Eq '^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$'
 printf 'true\ntrue\n1\n21\n30\n' | diff -u - <(tail -n +3 "$work/output")
+cat > "$work/clock.rb" <<'EOF'
+start = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+finish = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+puts start.is_a?(Integer)
+puts start.positive?
+puts finish >= start
+EOF
+PATH='' "$hgb" run "$work/clock.rb" --runtime blood > "$work/output"
+ruby --disable-gems "$work/clock.rb" > "$work/ruby"
+diff -u "$work/ruby" "$work/output"
 cat > "$work/rescue.rb" <<'EOF'
 begin
   require_relative 'config/environment'

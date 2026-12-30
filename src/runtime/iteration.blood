@@ -84,7 +84,7 @@ priv fn ruby_iteration_key(mut vm: RubyVm, id: u64, i: u64, at: Token) -> Option
     .None
 }
 
-priv fn ruby_iteration(mut vm: RubyVm, mut p: Parser, mut scope: RubyScope, start: u64, end: u64) -> (Value, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_iteration(mut vm: RubyVm, mut p: Parser, mut scope: RubyScope, start: u64, end: u64) -> (Value, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let target = p.tokens[0]
     let .Some(dot) = ruby_iteration_open(p.source, p.tokens) else { fail diagnostic(target, "expected iterator block") }
     let at = p.tokens[dot + 1]

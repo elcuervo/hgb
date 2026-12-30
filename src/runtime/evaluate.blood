@@ -87,7 +87,7 @@ priv fn ruby_store(mut vm: RubyVm, mut scope: RubyScope, p: Parser, value: Value
     else { vm.constants.insert(ruby_qualified(vm, scope.owner, name), value) }
 }
 
-priv fn ruby_statement(mut vm: RubyVm, mut p: Parser, mut scope: RubyScope) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_statement(mut vm: RubyVm, mut p: Parser, mut scope: RubyScope) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let at = token_peek(p)
     if at.kind == .Constant && ruby_word(p, at) == "ENV" && p.tokens.len() > 5 && p.tokens[1].kind == .LeftBracket && p.tokens[4].kind is .OrAssign | .Assign {
         p.pos = 2
@@ -136,7 +136,7 @@ priv fn ruby_statement(mut vm: RubyVm, mut p: Parser, mut scope: RubyScope) -> V
     ruby_expr(mut vm, mut p, scope, 1)?
 }
 
-priv fn ruby_evaluate(mut vm: RubyVm, move text: str, mut scope: RubyScope, line: u64) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_evaluate(mut vm: RubyVm, move text: str, mut scope: RubyScope, line: u64) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let p = ruby_line(move text, line)?
     let value = ruby_statement(mut vm, mut p, mut scope)?
     let _ = token_expect(mut p, .Eof, "unsupported trailing syntax")?
@@ -162,7 +162,7 @@ priv fn ruby_default(mut p: Parser) -> str fails { CompileError } {
     p.source[literal.start..p.tokens[p.pos - 1].end].clone()
 }
 
-priv fn ruby_define(mut vm: RubyVm, mut p: Parser, scope: RubyScope, limit: u64) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_define(mut vm: RubyVm, mut p: Parser, scope: RubyScope, limit: u64) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let owner = scope.owner
     let singleton = token_peek(p).kind == .Name && ruby_word(p, token_peek(p)) == "self"
     if singleton { p.pos += 1; let _ = token_expect(mut p, .Dot, "expected self.method")? }
@@ -274,7 +274,7 @@ priv struct Branch { first: u64, last: u64, next: u64 }
 
 // A value-less case tests when clauses in order. Never evaluate expressions
 // or load libraries in the other engines' branches.
-priv fn select_branch(mut vm: RubyVm, mut scope: RubyScope, start: u64, end: u64, at: Token) -> Branch needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn select_branch(mut vm: RubyVm, mut scope: RubyScope, start: u64, end: u64, at: Token) -> Branch needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let depth: u64 = 0
     let first: u64 = 0
     let last: u64 = 0
@@ -306,7 +306,7 @@ priv fn select_branch(mut vm: RubyVm, mut scope: RubyScope, start: u64, end: u64
     fail diagnostic(at, "unterminated case")
 }
 
-priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope: RubyScope) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope: RubyScope) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     if vm.stack.len() >= 128 { fail CompileError { line: vm.line, column: 1, message: "Ruby call depth exceeded" } }
     let caller = RubyFrame { file: vm.file, line: vm.line }
     if vm.file != file || start != 0 { vm.stack.push(caller) }
@@ -365,6 +365,15 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
                 let _ = ruby_send(mut vm, receiver, name, [result], at, .None)?
             }
             if !inline { i = last + 1 }
+            continue
+        }
+        if at.kind == .Name && p.tokens[1].kind == .Assign && p.tokens[2].kind == .Eof && i < end &&
+            std.text.trim_view(vm.files[file].lines[i]).starts_with("if ") {
+            let branch = ruby_block(vm.files[file], i + 1, end, at)?
+            result = ruby_execute(mut vm, file, i, branch.last + 1, mut scope)?
+            if scope.returned { break }
+            ruby_assign(mut vm, mut scope, ruby_word(p, at), result)
+            i = branch.last + 1
             continue
         }
         if at.kind == .Constant && p.tokens.len() == 4 && p.tokens[1].kind == .Assign && ruby_word(p, p.tokens[2]) == "case" {
@@ -439,11 +448,14 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
             } else { result = .Nil }
             i = branch.last + 1
             if scope.returned { break }
-        } else if at.kind == .Name && (ruby_word(p, at) is "private" | "public" | "protected") {
+        } else if at.kind == .Name && (ruby_word(p, at) is "private" | "public" | "protected") && p.tokens[1].kind == .Eof {
             p.pos += 1
             scope.private_methods = ruby_word(p, at) != "public"
-        } else if at.kind == .Name && (ruby_word(p, at) is "attr_reader" | "attr_writer" | "attr_accessor") {
-            let attribute = ruby_word(p, at)
+        } else if at.kind == .Name && ((ruby_word(p, at) is "attr_reader" | "attr_writer" | "attr_accessor") ||
+            (ruby_word(p, at) == "private" && p.tokens[1].kind == .Name && ruby_word(p, p.tokens[1]) == "attr_reader")) {
+            let hidden = scope.private_methods || ruby_word(p, at) == "private"
+            if ruby_word(p, at) == "private" { p.pos += 1 }
+            let attribute = ruby_word(p, token_peek(p))
             let sep = if scope.singleton { "." } else { "#" }
             p.pos += 1
             loop {
@@ -456,7 +468,7 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
                     vm.bodies.push(RubyMethod {
                         owner: scope.owner, name: name.clone(), file, start: i, end: i,
                         params: [], optional: 0, defaults: [], named: [], rest: "", block: "",
-                        hidden: scope.private_methods, reader: !writer, writer,
+                        hidden, reader: !writer, writer,
                     })
                 }
                 if !token_take(mut p, .Comma) { break }

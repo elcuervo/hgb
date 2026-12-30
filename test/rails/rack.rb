@@ -223,6 +223,74 @@ Dir.mktmpdir('hgb-rack') do |root|
     raise "#{err}\n#{out} vs #{expected}" unless status.success? && err.empty? && out == expected
     _, err, status = Open3.capture3(bundle.merge('APP_ENV' => 'production'), *cmd)
     raise err unless status.exitstatus == 1 && err.include?('in-process tests only')
+
+    bundle['HANAMI_ENV'] = 'test'
+    Dir.mkdir("#{root}/config")
+    Dir.mkdir("#{root}/app")
+    Dir.mkdir("#{root}/app/actions")
+    Dir.mkdir("#{root}/app/actions/books")
+    File.write("#{root}/config/app.rb", <<~'RUBY')
+      require 'hanami'
+      module Library
+        class App < Hanami::App
+        end
+      end
+    RUBY
+    File.write("#{root}/config/routes.rb", <<~'RUBY')
+      require 'hanami/routes'
+      module Library
+        class Routes < Hanami::Routes
+          get '/books/:id', to: 'books.find_book'
+          get '/books/latest', to: 'books.latest'
+        end
+      end
+    RUBY
+    File.write("#{root}/app/actions/books/find_book.rb", <<~'RUBY')
+      require 'hanami/action'
+      module Library
+        module Actions
+          module Books
+            class FindBook < Hanami::Action
+              def handle(request, response)
+                response.status = 202
+                response.body = request.params[:id] + ':' + request.params[:title]
+              end
+            end
+          end
+        end
+      end
+    RUBY
+    File.write("#{root}/app/actions/books/latest.rb", <<~'RUBY')
+      require 'hanami/action'
+      module Library
+        module Actions
+          module Books
+            class Latest < Hanami::Action
+              def handle(request, response)
+                response.body = 'latest'
+              end
+            end
+          end
+        end
+      end
+    RUBY
+    File.write(entry, <<~'RUBY')
+      require 'bundler/setup'
+      require 'hanami/boot'
+      require 'rack/mock'
+      client = Rack::MockRequest.new(Hanami.app)
+      paths = ['/books/latest', '/books/45?id=12&title=A+B', '/books/A%20B?title=C%2BD', '/missing']
+      paths.each do |path|
+        response = client.get(path)
+        puts [response.status, response['content-type'], response['content-length'], response.body].inspect
+      end
+    RUBY
+    expected, err, status = Open3.capture3(bundle, RbConfig.ruby, entry, chdir: root)
+    raise err unless status.success?
+    out, err, status = Open3.capture3(bundle, *cmd, chdir: root)
+    raise "#{err}\n#{out} vs #{expected}" unless status.success? && err.empty? && out == expected
+    _, err, status = Open3.capture3(bundle.merge('HANAMI_ENV' => 'production'), *cmd, chdir: root)
+    raise err unless status.exitstatus == 1 && err.include?('in-process tests only')
   end
 
   File.write(entry, "require 'bundler/setup' if File.exist?(ENV.fetch('BUNDLE_GEMFILE', nil))\n")

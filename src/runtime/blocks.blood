@@ -107,7 +107,7 @@ priv fn ruby_lambda(mut vm: RubyVm, mut p: Parser, mut scope: RubyScope, start: 
 
 // Cleanup runs even on an early return or failed nested send. Keep the
 // failing frame intact for diagnostics unless cleanup itself fails.
-priv fn ruby_ensured(mut vm: RubyVm, mut scope: RubyScope, file: u64, start: u64, cleanup: u64, end: u64) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_ensured(mut vm: RubyVm, mut scope: RubyScope, file: u64, start: u64, cleanup: u64, end: u64) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let value = ruby_execute(mut vm, file, start, cleanup, mut scope) catch {
         e => {
             scope.returned = false
@@ -128,7 +128,7 @@ priv fn ruby_ensured(mut vm: RubyVm, mut scope: RubyScope, file: u64, start: u64
 
 // A Ruby raise and a missing feature are rescuable separately. Syntax and
 // unsupported native extensions must never be mistaken for either.
-priv fn rescue_load(mut vm: RubyVm, mut scope: RubyScope, start: u64, block: RubyBlock, at: Token) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn rescue_load(mut vm: RubyVm, mut scope: RubyScope, start: u64, block: RubyBlock, at: Token) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let file = vm.file
     let depth = vm.stack.len()
     if block.alternate < block.last && std.text.trim_view(vm.files[file].lines[block.alternate]) == "ensure" {
@@ -137,11 +137,12 @@ priv fn rescue_load(mut vm: RubyVm, mut scope: RubyScope, start: u64, block: Rub
     let standard = false
     let target = if block.alternate == block.last { "" } else {
         let handler = std.text.split_whitespace(vm.files[file].lines[block.alternate])
-        standard = handler.len() == 3 && handler[1] == "=>"
+        standard = (handler.len() == 3 && handler[1] == "=>") ||
+            (handler.len() == 4 && handler[1] == "StandardError" && handler[2] == "=>")
         if !standard && ((handler.len() != 2 && handler.len() != 4) || handler[0] != "rescue" || handler[1] != "LoadError" || (handler.len() == 4 && handler[2] != "=>")) {
             fail diagnostic(at, "unsupported rescue clause")
         }
-        if standard { handler[2].clone() } else if handler.len() == 4 { handler[3].clone() } else { "" }
+        if handler.len() == 4 { handler[3].clone() } else if standard { handler[2].clone() } else { "" }
     }
     ruby_execute(mut vm, file, start, block.alternate, mut scope) catch {
         MissingFeature { line, column, message } => {
@@ -210,7 +211,7 @@ priv fn ruby_alias(mut vm: RubyVm, mut p: Parser, owner: u64, singleton: bool, a
 
 // A single-expression block can read outer locals. Its parameter shadows
 // them, and the receiver may grow or shrink while the block is running.
-priv fn ruby_map(mut vm: RubyVm, mut p: Parser, scope: RubyScope, id: u64, sum: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_map(mut vm: RubyVm, mut p: Parser, scope: RubyScope, id: u64, sum: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let _ = token_expect(mut p, .Pipe, "expected '|'")?
     let param = token_expect(mut p, .Name, "expected a block parameter")?
     let name = ruby_word(p, param)
@@ -236,7 +237,7 @@ priv fn ruby_map(mut vm: RubyVm, mut p: Parser, scope: RubyScope, id: u64, sum: 
     if sum { total } else { ruby_array(mut vm, move values) }
 }
 
-priv fn ruby_sync(mut vm: RubyVm, mut p: Parser, scope: RubyScope, receiver: Value, at: Token) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_sync(mut vm: RubyVm, mut p: Parser, scope: RubyScope, receiver: Value, at: Token) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let .Object(id) = receiver else { fail diagnostic(at, "expected Mutex") }
     if vm.spaces[vm.objects[id].klass].name != "Mutex" { fail diagnostic(at, "unsupported synchronize block") }
     // The evaluator owns one Ruby thread. Reentry is an error, not a no-op.

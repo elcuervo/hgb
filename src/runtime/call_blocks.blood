@@ -1,6 +1,6 @@
 namespace hgb
 
-priv fn ruby_arguments(mut vm: RubyVm, mut p: Parser, scope: RubyScope, name: str) -> Vec<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_arguments(mut vm: RubyVm, mut p: Parser, scope: RubyScope, name: str) -> Vec<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     if token_take(mut p, .Open) { return ruby_values(mut vm, mut p, scope, .Close)? }
     let t = token_peek(p)
     let command = match t.kind {
@@ -25,7 +25,7 @@ priv fn ruby_call_opener(p: Parser, rhs: u64, pos: u64) -> bool {
     p.tokens[pos].kind == .Do && p.tokens[first].kind != .Dot
 }
 
-priv fn ruby_call_block(mut vm: RubyVm, mut p: Parser, mut scope: RubyScope, rhs: u64, opener: u64, mut next: u64, limit: u64) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_call_block(mut vm: RubyVm, mut p: Parser, mut scope: RubyScope, rhs: u64, opener: u64, mut next: u64, limit: u64) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     p.pos = rhs
     let at = token_peek(p)
     let name = ruby_message(mut p)?
@@ -33,12 +33,14 @@ priv fn ruby_call_block(mut vm: RubyVm, mut p: Parser, mut scope: RubyScope, rhs
     if p.pos != opener { fail diagnostic(token_peek(p), "unexpected block arguments") }
     if !args.is_empty() && args[args.len() - 1] is .Block(_) { fail diagnostic(at, "both block argument and literal block given") }
     let inline = token_peek(p).kind == .LeftBrace
-    let last = if inline { next } else { ruby_block(vm.files[vm.file], next, limit, token_peek(p))?.last }
+    let block = if inline { RubyBlock { alternate: next, last: next } } else { ruby_block(vm.files[vm.file], next, limit, token_peek(p))? }
+    let last = block.last
     if rhs == 2 && p.tokens[0].kind == .Name && ruby_local(vm, scope, ruby_word(p, p.tokens[0])) is .None {
         ruby_store(mut vm, mut scope, p, .Nil)
     }
     p.pos += 1
     let id = ruby_lambda(mut vm, mut p, mut scope, next, last, false)?
+    if block.alternate < last { vm.lambdas[id].handler = .Some(block.alternate) }
     args.push(.Block(id))
     if !inline { next = last + 1 }
     let result = ruby_implicit_send(mut vm, scope.receiver, name, args, at)?
@@ -46,7 +48,7 @@ priv fn ruby_call_block(mut vm: RubyVm, mut p: Parser, mut scope: RubyScope, rhs
     result
 }
 
-priv fn ruby_implicit_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, at: Token) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_implicit_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, at: Token) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     if name == "throw" {
         if args.is_empty() || args.len() > 2 { fail diagnostic(at, "expected a throw tag and optional value") }
         vm.thrown = .Some((args[0], if args.len() == 2 { args[1] } else { .Nil }))
@@ -81,7 +83,7 @@ priv fn ruby_explicit_target(mut vm: RubyVm, value: Value, name: str, at: Token)
     .None
 }
 
-priv fn ruby_symbol_map(mut vm: RubyVm, id: u64, method: str, at: Token) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_symbol_map(mut vm: RubyVm, id: u64, method: str, at: Token) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let items: Vec<Value> = Vec.with_capacity(vm.arrays[id].len())
     while items.len() < vm.arrays[id].len() {
         let receiver = vm.arrays[id][items.len()]

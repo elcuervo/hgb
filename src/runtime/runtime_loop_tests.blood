@@ -1,7 +1,7 @@
 namespace hgb
 
 test "hot methods rebind locals without overwriting old values or evaluating skipped returns" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session = hirb_session()?
         let slot = session.vm.bodies.len()
         let _ = hirb_eval(mut session, [
@@ -17,7 +17,7 @@ test "hot methods rebind locals without overwriting old values or evaluating ski
 }
 
 test "register methods reject keywords and preserve the call limit and trap frames" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session = hirb_session()?
         let slot = session.vm.bodies.len()
         let _ = hirb_eval(mut session, ["def divide(n)", "  42 / n", "end", "def outer(n)", "  divide(n)", "end"])?

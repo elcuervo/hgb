@@ -10,16 +10,23 @@ WARMUPS = Integer(ENV.fetch('HGB_PROJECT_WARMUPS', '3'))
 RUNS = Integer(ENV.fetch('HGB_PROJECT_RUNS', SAMPLES.to_s))
 abort 'expected nonnegative warmups and positive runs' unless WARMUPS >= 0 && RUNS.positive?
 
-def execute(dir, command, timer = nil)
-  File.delete(timer) if timer && File.exist?(timer)
+def execute(dir, command, timed: false)
+  env = { 'HGB_REQUEST_NS' => timed ? '1' : nil }
   exe, *args = command
   start = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
-  out, err, status = Open3.capture3({ 'HGB_REQUEST_NS' => timer }, [exe, exe], *args, chdir: dir, binmode: true)
+  out, err, status = Open3.capture3(env, [exe, exe], *args, chdir: dir, binmode: true)
   elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - start
   result = { exit: status.exitstatus, signal: status.termsig, stdout: out, stderr: err }
+  return [result, nil] unless status.success?
+
   sample = { launch_ns: elapsed }
-  if timer && status.success?
-    sample[:batch_ns], sample[:requests] = File.read(timer).split.map { |n| Integer(n) }
+  if timed
+    record = err.match(/^HGB_REQUEST_NS=([1-9]\d{0,18}) (100)\n/)
+    return [result, nil] unless record && err.each_line.one? { |line| line.start_with?('HGB_REQUEST_NS=') }
+
+    err.slice!(record.begin(0)...record.end(0))
+    sample[:batch_ns] = record[1].to_i
+    sample[:requests] = record[2].to_i
   end
   [result, sample]
 end
@@ -49,16 +56,17 @@ def compare(dir, commands, web: false)
   samples = engines.to_h { |name| [name, []] }
   (WARMUPS + RUNS).times do |round|
     engines.rotate(round).each do |name|
-      timer = File.join(dir, 'requests.ns') if web && name != :blood
-      actual, sample = execute(dir, commands.fetch(name), timer)
+      actual, sample = execute(dir, commands.fetch(name), timed: web)
+      return result.merge(status: 'invalid_timing', name:, round:, actual:) if actual[:exit] == 0 && !sample
       return result.merge(status: 'unstable', name:, round:, actual:) unless actual == expected
       samples[name] << sample if round >= WARMUPS
     end
   end
   timings = samples.transform_values do |rows|
     stats = { samples: rows, launch_ms: median(rows.map { |r| r[:launch_ns] }) / 1e6 }
-    if rows.first[:batch_ns]
+    if web
       stats[:request_us] = median(rows.map { |r| r[:batch_ns].fdiv(r[:requests]) }) / 1000
+      stats[:requests_per_second] = median(rows.map { |r| r[:requests] * 1e9 / r[:batch_ns] })
     end
     stats
   end
@@ -84,7 +92,7 @@ builds = {
 }.transform_values { |command| execute(output, command).first }
 version = run('hgb version', hgb, '--version')[:stdout].strip
 puts "#{RUBY_DESCRIPTION}; #{version}; #{WARMUPS} warmups, #{RUNS} runs"
-printf "%-12s %-8s %-16s %10s %10s %9s %10s %10s\n", 'Project', 'Mode', 'Compatibility', 'Ruby ms', 'hgb ms', 'Ruby/hgb', 'Ruby us/req', 'hgb us/req'
+printf "%-12s %-8s %-16s %10s %10s %9s %10s %10s\n", 'Project', 'Mode', 'Compatibility', 'Ruby ms', 'hgb ms', 'Ruby/hgb', 'Ruby RPS', 'hgb RPS'
 failed = false
 cases = { savings: savings, shipping: shipping, rack: 'rack_app.rb', hanami: 'hanami/main.rb',
           sinatra: 'sinatra_app.rb', rails: 'rails_app.rb' }
@@ -117,10 +125,10 @@ results = cases.to_h do |name, entry|
         ratio = ref[:launch_ms] / candidate[:launch_ms]
         row[:launch_ratio] = ratio
         printf "%-12s %-8s %-16s %10.3f %10.3f %8.2fx %10s %10s\n", name, engine, status,
-               ref[:launch_ms], candidate[:launch_ms], ratio, *[ref, candidate].map { |t| t[:request_us]&.round(2) || '-' }
+               ref[:launch_ms], candidate[:launch_ms], ratio, *[ref, candidate].map { |t| t[:requests_per_second]&.round(2) || '-' }
       else
         actual = row[:actual]
-        failed = true unless engine == :blood && !%i[shipping rack sinatra].include?(name) && actual[:exit] == 1
+        failed = true unless engine == :blood && !%i[shipping rack hanami sinatra].include?(name) && actual[:exit] == 1
         lines = actual[:stderr].lines
         diagnostic = lines.find { |line| line.match?(/:\d+:\d+:/) } || lines.first
         printf "%-12s %-8s %-16s %s\n", name, engine, status, diagnostic&.strip

@@ -64,7 +64,7 @@ priv fn hirb_scan(mut pending: HirbPending, source: str) -> bool {
     !pending.expected.is_empty()
 }
 
-pub fn hirb(interactive: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+pub fn hirb(interactive: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
     let session = hirb_session()?
     let reader = std.io.StdinLineReader.new(std.io.Options.bounded(std.u64.MAX))
     let lines: Vec<str> = []

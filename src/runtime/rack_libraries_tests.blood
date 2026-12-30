@@ -1,7 +1,7 @@
 namespace hgb
 
 test "URI parser preserves relative targets and separates escaped HTTP request components" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session = hirb_session()?
         let _ = hirb_eval(mut session, ["require 'uri'", "parser = URI::Parser.new", "u = parser.parse('items/a%2Fb?tags[]=a+b#skip')"])?
         assert hirb_eval(mut session, ["[u.scheme, u.host, u.port, u.path, u.query]"])? == "[nil, nil, nil, \"items/a%2Fb\", \"tags[]=a+b\"]"
@@ -13,7 +13,7 @@ test "URI parser preserves relative targets and separates escaped HTTP request c
 }
 
 test "StringIO writes at the current byte position and updates the original buffer" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session = hirb_session()?
         let _ = hirb_eval(mut session, ["require 'stringio'", "buf = 'old!'", "io = StringIO.new(buf)"])?
         assert hirb_eval(mut session, ["io.write('new')"])? == "3"
@@ -24,8 +24,8 @@ test "StringIO writes at the current byte position and updates the original buff
     }
 }
 
-test "Time.httpdate accepts HTTP wire formats without granting a clock" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+test "Time.httpdate accepts HTTP wire formats without granting wall time" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session = hirb_session()?
         let _ = hirb_eval(mut session, ["require 'time'"])?
         for date in ["Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994"] {
@@ -39,7 +39,7 @@ test "Time.httpdate accepts HTTP wire formats without granting a clock" {
 }
 
 test "Rack nested queries group repeated records and preserve nil, empty and decoded values" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session = hirb_session()?
         let at = Token { kind: .Eof, start: 0, end: 0, line: 1, column: 1 }
         ruby_library_install(mut session.vm, "rack/utils", at)?
@@ -52,7 +52,7 @@ test "Rack nested queries group repeated records and preserve nil, empty and dec
 }
 
 test "Rack query limits reject oversized, conflicting and malformed input" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         std.sys.Env.Test.set("RACK_QUERY_PARSER_BYTESIZE_LIMIT", "128")
         std.sys.Env.Test.set("RACK_QUERY_PARSER_PARAMS_LIMIT", "2")
         let session = hirb_session()?
@@ -75,7 +75,7 @@ test "Rack query limits reject oversized, conflicting and malformed input" {
 }
 
 test "Rack entity-free status keys are integers" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session = hirb_session()?
         let at = Token { kind: .Eof, start: 0, end: 0, line: 1, column: 1 }
         ruby_library_install(mut session.vm, "rack/utils", at)?

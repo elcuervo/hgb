@@ -4,7 +4,7 @@ namespace hgb
 priv struct RackResponse { status: i64, headers: Map<str, str> = Map.new(), body: str = "" }
 
 // No listener or Ruby host. Request data enters as values, never Ruby source.
-priv fn rack_get(mut vm: RubyVm, target: str, at: Token) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn rack_get(mut vm: RubyVm, target: str, at: Token) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let scope = RubyScope {}
     let split = std.text.find_from(target, "?", 0) catch { std.NotFound { .. } => target.len() }
     let query = if split == target.len() { "" } else { target[split + 1..].clone() }

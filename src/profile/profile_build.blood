@@ -46,6 +46,7 @@ priv fn profile_build(profile: str, path: str, rails: bool, output: str) -> u8 n
         RuntimeSource { from: "runtime/blocks.blood", to: "blocks.blood" },
         RuntimeSource { from: "runtime/call_blocks.blood", to: "call_blocks.blood" },
         RuntimeSource { from: "runtime/sinatra.blood", to: "sinatra.blood" },
+        RuntimeSource { from: "runtime/hanami.blood", to: "hanami.blood" },
         RuntimeSource { from: "runtime/sinatra_paths.blood", to: "sinatra_paths.blood" },
         RuntimeSource { from: "runtime/iteration.blood", to: "iteration.blood" },
         RuntimeSource { from: "runtime/inspect.blood", to: "inspect.blood" },
@@ -76,7 +77,7 @@ priv fn profile_build(profile: str, path: str, rails: bool, output: str) -> u8 n
     1
 }
 
-priv fn blood_runtime(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Process } fails { std.sys.IoError } {
+priv fn blood_runtime(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
     let rails = args[0] == "rails"
     if args.len() >= 4 && args[2] == "--runtime" && args[3] == "blood" {
         if args.len() == 8 && args[4] == "--profile-in" && args[6] == "-o" {

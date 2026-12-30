@@ -1,7 +1,19 @@
 namespace hgb
 
+test "action-style assignment, keyword forwarding and rescue preserve block locals" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let session = hirb_session()?
+        assert hirb_eval(mut session, [
+            "def send_value(value:)", "  value", "end", "env = {key: 3}", "value = nil",
+            "catch :exit do", "  env[:key] ||= 1 / 0", "  value =", "    if env[:key] == 3",
+            "      'yes'", "    else", "      'no'", "    end", "  raise 'failed'",
+            "rescue StandardError => ex", "  value = value + ex.message", "end", "send_value(value:)",
+        ])? == "\"yesfailed\""
+    }
+}
+
 test "implicit sends forward captured blocks separately from positional arguments" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session = hirb_session()?
         assert hirb_eval(mut session, [
             "def run(value, &action)", "  return nil unless block_given?", "  action.call(value)", "end",
@@ -13,7 +25,7 @@ test "implicit sends forward captured blocks separately from positional argument
 }
 
 test "matching catch unwinds nested sends and runs ensure across source files" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session = hirb_session()?
         let _ = hirb_eval(mut session, [
             "def invoke(&block)", "  catch(:done, &block)", "end",
@@ -29,7 +41,7 @@ test "matching catch unwinds nested sends and runs ensure across source files" {
 }
 
 test "catch propagates errors including errors that replace a pending throw" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session = hirb_session()?
         assert hirb_eval(mut session, ["catch(:done) { 1 / 0 }"])? == ""
         assert std.sys.Stdio.Capture.stderr_text()?.contains("division by zero")
@@ -44,7 +56,7 @@ test "catch propagates errors including errors that replace a pending throw" {
 }
 
 test "guarded module functions evaluate predicate chains and map symbol blocks" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session = hirb_session()?
         assert hirb_eval(mut session, [
             "module Sizes", "  def count(parts)",
