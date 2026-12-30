@@ -56,55 +56,55 @@ priv fn RubyLoop.local(mut plan: RubyLoop, scope: RubyScope, name: str, at: Toke
 
 // A loop knows which locals hold arrays. A method can guard a parameter
 // (or a local referring to the same register) before executing any code.
-priv fn RubyLoop.operand(mut plan: RubyLoop, mut p: Parser, scope: RubyScope) -> u64 fails { CompileError } {
-    let at = token_peek(p)
-    if token_take(mut p, .Open) {
+priv fn RubyLoop.operand(mut plan: RubyLoop, mut p: RubyCursor, scope: RubyScope) -> u64 fails { CompileError } {
+    let at = ruby_peek(p)
+    if ruby_take(mut p, .Open) {
         let id = plan.expression(mut p, scope, 1)?
-        let _ = token_expect(mut p, .Close, "expected ')'")?
+        let _ = ruby_expect(mut p, .Close, "expected ')'")?
         return id
     }
-    if token_take(mut p, .True) || token_take(mut p, .False) { return plan.reg(.Bool(at.kind == .True)) }
-    if plan.parameters is .Some(_) && token_take(mut p, .Instance) {
-        let field = token_expect(mut p, .Name, "expected an instance variable")?
+    if ruby_take(mut p, .True) || ruby_take(mut p, .False) { return plan.reg(.Bool(at.kind == .True)) }
+    if plan.parameters is .Some(_) && ruby_take(mut p, .Instance) {
+        let field = ruby_expect(mut p, .Name, "expected an instance variable")?
         let slot = plan.reg(.Nil)
         plan.inputs.push(.Field(ruby_word(p, field), slot))
         return slot
     }
-    if token_take(mut p, .Name) {
+    if ruby_take(mut p, .Name) {
         let name = ruby_word(p, at)
         if name == "nil" { return plan.reg(.Nil) }
         let id = plan.local(scope, name, at)?
-        if !(token_peek(p).kind is .Dot | .LeftBracket) { return id }
+        if !(ruby_peek(p).kind is .Dot | .LeftBracket) { return id }
         if plan.parameters is .Some(count) && id < count { plan.inputs.push(.Array(id)) }
         else if !(plan.values[id] is .List(_)) { fail diagnostic(at, "not an array input") }
-        if token_take(mut p, .Dot) {
-            let member = token_expect(mut p, .Name, "expected array method")?
+        if ruby_take(mut p, .Dot) {
+            let member = ruby_expect(mut p, .Name, "expected array method")?
             if !(ruby_word(p, member) is "length" | "size") { fail diagnostic(member, "not a length") }
             return plan.emit_op(.Length(id), member)
         }
         p.pos += 1
-        let index = token_peek(p)
+        let index = ruby_peek(p)
         let sub = plan.expression(mut p, scope, 1)?
-        let _ = token_expect(mut p, .RightBracket, "expected ']'")?
+        let _ = ruby_expect(mut p, .RightBracket, "expected ']'")?
         return plan.emit_op(.Read(id, sub), index)
     }
-    if token_take(mut p, .Op(.Minus)) && (token_peek(p).kind != .Number || token_peek(p).start != at.end) {
+    if ruby_take(mut p, .Op(.Minus)) && (ruby_peek(p).kind != .Number || ruby_peek(p).start != at.end) {
         let zero = plan.reg(.Int(0))
         let rhs = plan.expression(mut p, scope, precedence(.Star) + 1)?
         return plan.emit_op(.Binary(.Minus, zero, rhs), at)
     }
-    let digits = token_expect(mut p, .Number, "expected integer")?
+    let digits = ruby_expect(mut p, .Number, "expected integer")?
     let n = parse_integer_literal(p.source[at.start..digits.end]) catch {
         std.Malformed { .. } | std.Overflow { .. } => fail diagnostic(at, "integer out of range"),
     }
     plan.reg(.Int(n))
 }
 
-priv fn RubyLoop.expression(mut plan: RubyLoop, mut p: Parser, scope: RubyScope, min: u64) -> u64 fails { CompileError } {
+priv fn RubyLoop.expression(mut plan: RubyLoop, mut p: RubyCursor, scope: RubyScope, min: u64) -> u64 fails { CompileError } {
     let left = plan.operand(mut p, scope)?
-    while ruby_binary_operator(token_peek(p).kind) is .Some(op) {
+    while ruby_binary_operator(ruby_peek(p).kind) is .Some(op) {
         if precedence(op) < min { break }
-        let at = token_peek(p)
+        let at = ruby_peek(p)
         p.pos += 1
         let right = plan.expression(mut p, scope, precedence(op) + 1)?
         left = plan.emit_op(.Binary(op, left, right), at)
@@ -112,22 +112,22 @@ priv fn RubyLoop.expression(mut plan: RubyLoop, mut p: Parser, scope: RubyScope,
     left
 }
 
-priv fn RubyLoop.statement(mut plan: RubyLoop, mut p: Parser, scope: RubyScope) fails { CompileError } {
-    let at = token_expect(mut p, .Name, "expected a local")?
+priv fn RubyLoop.statement(mut plan: RubyLoop, mut p: RubyCursor, scope: RubyScope) fails { CompileError } {
+    let at = ruby_expect(mut p, .Name, "expected a local")?
     let name = ruby_word(p, at)
     let slot = plan.local(scope, name, at)?
     let target = plan.values[slot]
-    if target is .List(array) && token_take(mut p, .Append) {
+    if target is .List(array) && ruby_take(mut p, .Append) {
         let item = plan.expression(mut p, scope, precedence(.Left) + 1)?
         plan.code.push(RubyInstruction { op: .Push(array), dst: item, at: p.tokens[1] })
         return
     }
     let sub: Option<u64> = .None
-    if target is .List(_) && token_take(mut p, .LeftBracket) {
+    if target is .List(_) && ruby_take(mut p, .LeftBracket) {
         sub = .Some(plan.expression(mut p, scope, 1)?)
-        let _ = token_expect(mut p, .RightBracket, "expected ']'")?
+        let _ = ruby_expect(mut p, .RightBracket, "expected ']'")?
     } else if !(target is .Int(_)) { fail diagnostic(at, "not an integer local") }
-    let assign = token_peek(p)
+    let assign = ruby_peek(p)
     if !(assign.kind is .Assign | .Update(_)) { fail diagnostic(assign, "expected assignment") }
     p.pos += 1
     let start = plan.code.len()
@@ -147,21 +147,21 @@ priv fn RubyLoop.statement(mut plan: RubyLoop, mut p: Parser, scope: RubyScope) 
     }
 }
 
-priv fn decode_loop(file: RubyFile, mut guard: Parser, scope: RubyScope, start: u64, end: u64, depth: u64) -> RubyLoop fails { CompileError } {
+priv fn decode_loop(file: RubyFile, mut guard: RubyCursor, scope: RubyScope, start: u64, end: u64, depth: u64) -> RubyLoop fails { CompileError } {
     if depth >= 128 { fail diagnostic(guard.tokens[0], "Ruby call depth exceeded") }
     let plan = RubyLoop { until: guard.tokens[0].kind == .Until }
     guard.pos = 1
     let id = plan.expression(mut guard, scope, 1)?
-    let _ = token_take(mut guard, .Do)
+    let _ = ruby_take(mut guard, .Do)
     // ruby_execute owns the line terminator, including on a fast exit.
-    if token_peek(guard).kind != .Eof { fail diagnostic(token_peek(guard), "unsupported loop guard") }
+    if ruby_peek(guard).kind != .Eof { fail diagnostic(ruby_peek(guard), "unsupported loop guard") }
     plan.header = plan.code.len()
     if plan.header == 0 || plan.code[plan.header - 1].dst != id { fail diagnostic(guard.tokens[0], "expected loop test") }
     let cursor = start
     while cursor < end {
         if std.text.trim_start_view(file.lines[cursor]).starts_with("#") { cursor += 1; continue }
         let p = ruby_logical_line(file, mut cursor, end)?
-        let at = token_peek(p)
+        let at = ruby_peek(p)
         if at.kind == .Eof { continue }
         if at.kind is .While | .Until {
             let block = ruby_block(file, cursor, end, at)?
@@ -183,7 +183,7 @@ priv fn decode_loop(file: RubyFile, mut guard: Parser, scope: RubyScope, start: 
             continue
         }
         plan.statement(mut p, scope)?
-        let _ = token_expect(mut p, .Eof, "unsupported statement")?
+        let _ = ruby_expect(mut p, .Eof, "unsupported statement")?
     }
     move plan
 }
@@ -251,7 +251,7 @@ priv fn run_register_loop(mut vm: RubyVm, mut plan: RubyLoop, at: Token) -> u64 
     }
 }
 
-priv fn run_hot_loop(mut vm: RubyVm, mut scope: RubyScope, mut guard: Parser, start: u64, end: u64) -> bool needs { std.sys.Stdio } fails { CompileError } {
+priv fn run_hot_loop(mut vm: RubyVm, mut scope: RubyScope, mut guard: RubyCursor, start: u64, end: u64) -> bool needs { std.sys.Stdio } fails { CompileError } {
     if scope.captured is .Some(_) { return false }
     let .Ok(plan) = try decode_loop(vm.files[vm.file], mut guard, scope, start, end, vm.stack.len()) else { return false }
     let count = run_register_loop(mut vm, mut plan, guard.tokens[0])?
@@ -304,13 +304,13 @@ priv fn decode_method(file: RubyFile, body: RubyMethod) -> RubyMethodCode fails 
     let cursor = body.start
     while cursor < body.end {
         let p = ruby_logical_line(file, mut cursor, body.end)?
-        let at = token_peek(p)
+        let at = ruby_peek(p)
         if at.kind == .Eof { continue }
-        if token_take(mut p, .Return) {
+        if ruby_take(mut p, .Return) {
             let guard = for j in 1..p.tokens.len() { if p.tokens[j].kind == .If { break j } } else { 0 }
             if guard == 0 {
                 result = plan.expression(mut p, scope, 1)?
-                let _ = token_expect(mut p, .Eof, "unsupported return")?
+                let _ = ruby_expect(mut p, .Eof, "unsupported return")?
                 break
             }
             // Evaluate the condition first. A skipped return must not
@@ -318,12 +318,12 @@ priv fn decode_method(file: RubyFile, body: RubyMethod) -> RubyMethodCode fails 
             let site = p.tokens[guard]
             p.pos = guard + 1
             let condition = plan.expression(mut p, scope, 1)?
-            let _ = token_expect(mut p, .Eof, "unsupported guard")?
+            let _ = ruby_expect(mut p, .Eof, "unsupported guard")?
             p.tokens[guard].kind = .Eof
             p.pos = 1
             let pc = plan.code.len()
             let value = plan.expression(mut p, scope, 1)?
-            let _ = token_expect(mut p, .Eof, "unsupported return")?
+            let _ = ruby_expect(mut p, .Eof, "unsupported return")?
             exits.push(MethodExit { at: site, condition, pc, result: value, next: plan.code.len() })
             continue
         }
@@ -341,7 +341,7 @@ priv fn decode_method(file: RubyFile, body: RubyMethod) -> RubyMethodCode fails 
         } else {
             result = plan.expression(mut p, scope, 1)?
         }
-        let _ = token_expect(mut p, .Eof, "unsupported statement")?
+        let _ = ruby_expect(mut p, .Eof, "unsupported statement")?
     }
     RubyMethodCode { inputs: move plan.inputs, values: move plan.values, code: move plan.code, exits: move exits, result }
 }

@@ -72,28 +72,28 @@ priv fn ruby_assign(mut vm: RubyVm, mut scope: RubyScope, move name: str, value:
 
 // Promote existing locals once. Sibling lambdas share writes, but each
 // invocation gets fresh parameters and locals that shadow outer bindings.
-priv fn ruby_lambda(mut vm: RubyVm, mut p: Parser, mut scope: RubyScope, start: u64, end: u64, assign: bool) -> u64 fails { CompileError } {
+priv fn ruby_lambda(mut vm: RubyVm, mut p: RubyCursor, mut scope: RubyScope, start: u64, end: u64, assign: bool) -> u64 fails { CompileError } {
     let inline = p.tokens[p.pos - 1].kind == .LeftBrace
     let params: Vec<str> = []
-    if token_take(mut p, .Pipe) {
+    if ruby_take(mut p, .Pipe) {
         loop {
-            let param = token_expect(mut p, .Name, "expected a lambda parameter")?
+            let param = ruby_expect(mut p, .Name, "expected a lambda parameter")?
             let name = ruby_word(p, param)
             if params.contains(name) { fail diagnostic(param, "duplicate lambda parameter") }
             params.push(move name)
-            if !token_take(mut p, .Comma) { break }
+            if !ruby_take(mut p, .Comma) { break }
         }
-        let _ = token_expect(mut p, .Pipe, "expected '|'")?
-    } else { let _ = token_take(mut p, .Or) }
+        let _ = ruby_expect(mut p, .Pipe, "expected '|'")?
+    } else { let _ = ruby_take(mut p, .Or) }
     let expression = ""
     if inline {
         // A postfix guard can terminate the statement before the physical EOF.
         let first = p.pos
-        while token_peek(p).kind != .Eof { p.pos += 1 }
-        if p.pos == first || p.tokens[p.pos - 1].kind != .RightBrace { fail diagnostic(token_peek(p), "expected '}'") }
+        while ruby_peek(p).kind != .Eof { p.pos += 1 }
+        if p.pos == first || p.tokens[p.pos - 1].kind != .RightBrace { fail diagnostic(ruby_peek(p), "expected '}'") }
         expression = p.source[p.tokens[first].start..p.tokens[p.pos - 1].start].clone()
     }
-    if token_peek(p).kind != .Eof { fail diagnostic(token_peek(p), "unsupported lambda parameters") }
+    if ruby_peek(p).kind != .Eof { fail diagnostic(ruby_peek(p), "unsupported lambda parameters") }
     let id = vm.lambdas.len()
     if assign { ruby_store(mut vm, mut scope, p, .Lambda(id)) }
     if !scope.locals.is_empty() {
@@ -175,32 +175,32 @@ priv fn rescue_load(mut vm: RubyVm, mut scope: RubyScope, start: u64, block: Rub
     }
 }
 
-priv fn method_symbol(mut p: Parser) -> str fails { CompileError } {
-    let _ = token_take(mut p, .Colon)
-    if token_take(mut p, .LeftBracket) {
-        let _ = token_expect(mut p, .RightBracket, "expected ]")?
-        if token_take(mut p, .Assign) { return "[]=" }
+priv fn method_symbol(mut p: RubyCursor) -> str fails { CompileError } {
+    let _ = ruby_take(mut p, .Colon)
+    if ruby_take(mut p, .LeftBracket) {
+        let _ = ruby_expect(mut p, .RightBracket, "expected ]")?
+        if ruby_take(mut p, .Assign) { return "[]=" }
         return "[]"
     }
     ruby_message(mut p)?
 }
 
-priv fn defined_guard(mut vm: RubyVm, mut p: Parser, owner: u64) -> bool needs { std.sys.Stdio } fails { CompileError } {
-    let at = token_peek(p)
+priv fn defined_guard(mut vm: RubyVm, mut p: RubyCursor, owner: u64) -> bool needs { std.sys.Stdio } fails { CompileError } {
+    let at = ruby_peek(p)
     if ruby_message(mut p)? != "unless" || ruby_message(mut p)? != "method_defined?" { fail diagnostic(at, "unsupported method guard") }
-    let _ = token_expect(mut p, .Open, "expected '('")?
+    let _ = ruby_expect(mut p, .Open, "expected '('")?
     let name = method_symbol(mut p)?
-    let _ = token_expect(mut p, .Close, "expected ')'")?
+    let _ = ruby_expect(mut p, .Close, "expected ')'")?
     let skip = ruby_dispatch(mut vm, owner, false, name, at).method is .Some(_)
     if vm.features.trace { observe_branch(mut vm.files[vm.file], at, !skip, false) }
     skip
 }
 
-priv fn ruby_alias(mut vm: RubyVm, mut p: Parser, owner: u64, singleton: bool, at: Token) needs { std.sys.Stdio } fails { CompileError } {
+priv fn ruby_alias(mut vm: RubyVm, mut p: RubyCursor, owner: u64, singleton: bool, at: Token) needs { std.sys.Stdio } fails { CompileError } {
     let target = method_symbol(mut p)?
-    if ruby_word(p, at) == "alias_method" { let _ = token_expect(mut p, .Comma, "expected ','")? }
+    if ruby_word(p, at) == "alias_method" { let _ = ruby_expect(mut p, .Comma, "expected ','")? }
     let source = method_symbol(mut p)?
-    if token_peek(p).kind != .Eof && defined_guard(mut vm, mut p, owner)? { return }
+    if ruby_peek(p).kind != .Eof && defined_guard(mut vm, mut p, owner)? { return }
     let sep = if singleton { "." } else { "#" }
     if ruby_lookup(vm, owner, singleton, source) is .Some(id) {
         ruby_install_method(mut vm, "$owner$sep$target", id)
@@ -211,17 +211,17 @@ priv fn ruby_alias(mut vm: RubyVm, mut p: Parser, owner: u64, singleton: bool, a
 
 // A single-expression block can read outer locals. Its parameter shadows
 // them, and the receiver may grow or shrink while the block is running.
-priv fn ruby_map(mut vm: RubyVm, mut p: Parser, scope: RubyScope, id: u64, sum: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
-    let _ = token_expect(mut p, .Pipe, "expected '|'")?
-    let param = token_expect(mut p, .Name, "expected a block parameter")?
+priv fn ruby_map(mut vm: RubyVm, mut p: RubyCursor, scope: RubyScope, id: u64, sum: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    let _ = ruby_expect(mut p, .Pipe, "expected '|'")?
+    let param = ruby_expect(mut p, .Name, "expected a block parameter")?
     let name = ruby_word(p, param)
-    let _ = token_expect(mut p, .Pipe, "expected '|'")?
+    let _ = ruby_expect(mut p, .Pipe, "expected '|'")?
     let start = p.pos
     let values: Vec<Value> = if sum { [] } else { Vec.with_capacity(vm.arrays[id].len()) }
     let total: Value = .Int(0)
     if vm.arrays[id].is_empty() {
         skip_operand(mut p, 1)?
-        let _ = token_expect(mut p, .RightBrace, "expected '}'")?
+        let _ = ruby_expect(mut p, .RightBrace, "expected '}'")?
     } else {
         let block = RubyScope { owner: scope.owner, receiver: scope.receiver, captured: scope.captured, locals: scope.locals.clone() }
         let i: u64 = 0
@@ -231,13 +231,13 @@ priv fn ruby_map(mut vm: RubyVm, mut p: Parser, scope: RubyScope, id: u64, sum: 
             p.pos = start
             let value = ruby_expr(mut vm, mut p, block, 1)?
             if sum { total = ruby_operation(mut vm, total, value, .Plus, param)? } else { values.push(value) }
-            let _ = token_expect(mut p, .RightBrace, "expected '}'")?
+            let _ = ruby_expect(mut p, .RightBrace, "expected '}'")?
         }
     }
     if sum { total } else { ruby_array(mut vm, move values) }
 }
 
-priv fn ruby_sync(mut vm: RubyVm, mut p: Parser, scope: RubyScope, receiver: Value, at: Token) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_sync(mut vm: RubyVm, mut p: RubyCursor, scope: RubyScope, receiver: Value, at: Token) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let .Object(id) = receiver else { fail diagnostic(at, "expected Mutex") }
     if vm.spaces[vm.objects[id].klass].name != "Mutex" { fail diagnostic(at, "unsupported synchronize block") }
     // The evaluator owns one Ruby thread. Reentry is an error, not a no-op.
@@ -245,6 +245,6 @@ priv fn ruby_sync(mut vm: RubyVm, mut p: Parser, scope: RubyScope, receiver: Val
     vm.objects[id].locked = true
     defer { vm.objects[id].locked = false }
     let value = ruby_expr(mut vm, mut p, scope, 1)?
-    let _ = token_expect(mut p, .RightBrace, "expected '}'")?
+    let _ = ruby_expect(mut p, .RightBrace, "expected '}'")?
     value
 }

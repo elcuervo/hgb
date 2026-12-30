@@ -1,5 +1,16 @@
 namespace hgb
 
+test "repeated calls reuse block boundaries but reevaluate nested conditions and postfix guards" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let session = hirb_session()?
+        assert hirb_eval(mut session, [
+            "def classify(n)", "  if n > 0", "    return 1 unless n > 1", "    2",
+            "  else", "    return -1 if n < 0", "    0", "  end", "end",
+            "[classify(1), classify(0), classify(2), classify(-1), classify(1)]",
+        ])? == "[1, 0, 2, -1, 1]"
+    }
+}
+
 test "right justification truncates repeated padding at a character boundary" {
     let at = Token { kind: .Eof, start: 0, end: 0, line: 1, column: 1 }
     assert ruby_rjust("猫", 4, "éa", at)? == "éaé猫"

@@ -22,20 +22,20 @@ priv fn ruby_iteration_open(source: str, tokens: Vec<Token>) -> Option<u64> {
     .Some(pos - 2)
 }
 
-priv fn ruby_iteration_header(p: Parser) -> bool {
+priv fn ruby_iteration_header(p: RubyCursor) -> bool {
     ruby_iteration_open(p.source, p.tokens) is .Some(_)
 }
 
 priv struct RubyBlockParam { name: str, tuple: Vec<RubyBlockParam> = [] }
 
-priv fn ruby_block_params(mut p: Parser, first: u64, close: Kind) -> Vec<RubyBlockParam> fails { CompileError } {
+priv fn ruby_block_params(mut p: RubyCursor, first: u64, close: Kind) -> Vec<RubyBlockParam> fails { CompileError } {
     let params: Vec<RubyBlockParam> = []
-    while !token_take(mut p, close) {
-        if token_take(mut p, .Open) {
+    while !ruby_take(mut p, close) {
+        if ruby_take(mut p, .Open) {
             let tuple = ruby_block_params(mut p, first, .Close)?
             params.push(RubyBlockParam { name: "", tuple: move tuple })
         } else {
-            let at = token_expect(mut p, .Name, "expected block parameter")?
+            let at = ruby_expect(mut p, .Name, "expected block parameter")?
             let name = ruby_word(p, at)
             if !name.starts_with("_") {
                 for i in first..p.pos - 1 {
@@ -45,8 +45,8 @@ priv fn ruby_block_params(mut p: Parser, first: u64, close: Kind) -> Vec<RubyBlo
             }
             params.push(RubyBlockParam { name: move name })
         }
-        if !token_take(mut p, .Comma) {
-            let _ = token_expect(mut p, close, "expected end of block parameters")?
+        if !ruby_take(mut p, .Comma) {
+            let _ = ruby_expect(mut p, close, "expected end of block parameters")?
             break
         }
     }
@@ -84,7 +84,7 @@ priv fn ruby_iteration_key(mut vm: RubyVm, id: u64, i: u64, at: Token) -> Option
     .None
 }
 
-priv fn ruby_iteration(mut vm: RubyVm, mut p: Parser, mut scope: RubyScope, start: u64, end: u64) -> (Value, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_iteration(mut vm: RubyVm, mut p: RubyCursor, mut scope: RubyScope, start: u64, end: u64) -> (Value, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let target = p.tokens[0]
     let .Some(dot) = ruby_iteration_open(p.source, p.tokens) else { fail diagnostic(target, "expected iterator block") }
     let at = p.tokens[dot + 1]
@@ -93,16 +93,16 @@ priv fn ruby_iteration(mut vm: RubyVm, mut p: Parser, mut scope: RubyScope, star
     let times = p.source[at.start..at.end] == "times"
     let each = p.source[at.start..at.end] == "each"
     p.pos = dot + 2
-    if token_take(mut p, .Open) { p.pos += 1 }
-    let opener = token_peek(p)
+    if ruby_take(mut p, .Open) { p.pos += 1 }
+    let opener = ruby_peek(p)
     p.pos += 1
     let first = p.pos + 1
-    let params = if token_take(mut p, .Pipe) { ruby_block_params(mut p, first, .Pipe)? }
-        else { let _ = token_take(mut p, .Or); [] }
+    let params = if ruby_take(mut p, .Pipe) { ruby_block_params(mut p, first, .Pipe)? }
+        else { let _ = ruby_take(mut p, .Or); [] }
     let unpack = params.len() > 1 || p.tokens[p.pos - 2].kind == .Comma
-    let _ = token_expect(mut p, .Eof, "unexpected iterator syntax")?
+    let _ = ruby_expect(mut p, .Eof, "unexpected iterator syntax")?
     let file = vm.file
-    let last = ruby_block(vm.files[file], start, end, opener)?.last
+    let last = ruby_line_block(mut p, vm.files[file], start, end, opener)?.last
     let assign = if target.kind == .Name && p.tokens[1].kind == .Assign { ruby_word(p, target) } else { "" }
     if !assign.is_empty() && ruby_local(vm, scope, assign) is .None {
         ruby_assign(mut vm, mut scope, assign.clone(), .Nil)
@@ -112,7 +112,7 @@ priv fn ruby_iteration(mut vm: RubyVm, mut p: Parser, mut scope: RubyScope, star
     p.tokens[dot].kind = .Eof
     defer { p.tokens[dot].kind = .Dot }
     let receiver = ruby_expr(mut vm, mut p, scope, 1)?
-    if p.pos != dot { fail diagnostic(token_peek(p), "unsupported iterator receiver") }
+    if p.pos != dot { fail diagnostic(ruby_peek(p), "unsupported iterator receiver") }
     p.pos = p.tokens.len() - 1
     let limit = match receiver {
         .List(id) if !times => vm.arrays[id].len(),

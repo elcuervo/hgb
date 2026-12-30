@@ -1,8 +1,8 @@
 namespace hgb
 
-priv fn ruby_arguments(mut vm: RubyVm, mut p: Parser, scope: RubyScope, name: str) -> Vec<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
-    if token_take(mut p, .Open) { return ruby_values(mut vm, mut p, scope, .Close)? }
-    let t = token_peek(p)
+priv fn ruby_arguments(mut vm: RubyVm, mut p: RubyCursor, scope: RubyScope, name: str) -> Vec<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    if ruby_take(mut p, .Open) { return ruby_values(mut vm, mut p, scope, .Close)? }
+    let t = ruby_peek(p)
     let command = match t.kind {
         .Constant | .ArrayClass | .Argv | .Instance | .Number | .String | .True | .False => true,
         .Name => p.source[t.start..t.end] != "and",
@@ -16,7 +16,7 @@ priv fn ruby_arguments(mut vm: RubyVm, mut p: Parser, scope: RubyScope, name: st
 
 // A do block binds to the command, but braces on a command argument
 // (such as `report items.map { ... }`) belong to the inner send.
-priv fn ruby_call_opener(p: Parser, rhs: u64, pos: u64) -> bool {
+priv fn ruby_call_opener(p: RubyCursor, rhs: u64, pos: u64) -> bool {
     if rhs > 2 || pos <= rhs || p.tokens[rhs].kind != .Name { return false }
     let first = rhs + 1
     if (p.tokens[first].kind is .Bang | .Predicate) && p.tokens[first].start == p.tokens[rhs].end { first += 1 }
@@ -25,15 +25,16 @@ priv fn ruby_call_opener(p: Parser, rhs: u64, pos: u64) -> bool {
     p.tokens[pos].kind == .Do && p.tokens[first].kind != .Dot
 }
 
-priv fn ruby_call_block(mut vm: RubyVm, mut p: Parser, mut scope: RubyScope, rhs: u64, opener: u64, mut next: u64, limit: u64) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn ruby_call_block(mut vm: RubyVm, mut p: RubyCursor, mut scope: RubyScope, rhs: u64, opener: u64, mut next: u64, limit: u64) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     p.pos = rhs
-    let at = token_peek(p)
+    let at = ruby_peek(p)
     let name = ruby_message(mut p)?
     let args = ruby_arguments(mut vm, mut p, scope, name)?
-    if p.pos != opener { fail diagnostic(token_peek(p), "unexpected block arguments") }
+    if p.pos != opener { fail diagnostic(ruby_peek(p), "unexpected block arguments") }
     if !args.is_empty() && args[args.len() - 1] is .Block(_) { fail diagnostic(at, "both block argument and literal block given") }
-    let inline = token_peek(p).kind == .LeftBrace
-    let block = if inline { RubyBlock { alternate: next, last: next } } else { ruby_block(vm.files[vm.file], next, limit, token_peek(p))? }
+    let opener_token = ruby_peek(p)
+    let inline = opener_token.kind == .LeftBrace
+    let block = if inline { RubyBlock { alternate: next, last: next } } else { ruby_line_block(mut p, vm.files[vm.file], next, limit, opener_token)? }
     let last = block.last
     if rhs == 2 && p.tokens[0].kind == .Name && ruby_local(vm, scope, ruby_word(p, p.tokens[0])) is .None {
         ruby_store(mut vm, mut scope, p, .Nil)
@@ -93,7 +94,7 @@ priv fn ruby_symbol_map(mut vm: RubyVm, id: u64, method: str, at: Token) -> Valu
     ruby_array(mut vm, move items)
 }
 
-priv fn ruby_module_function(mut vm: RubyVm, mut p: Parser, owner: u64, at: Token) fails { CompileError } {
+priv fn ruby_module_function(mut vm: RubyVm, mut p: RubyCursor, owner: u64, at: Token) fails { CompileError } {
     if owner == 0 || vm.spaces[owner].is_class { fail diagnostic(at, "expected module for module_function") }
     loop {
         let name = method_symbol(mut p)?
@@ -106,6 +107,6 @@ priv fn ruby_module_function(mut vm: RubyVm, mut p: Parser, owner: u64, at: Toke
         vm.bodies.push(move body)
         ruby_install_method(mut vm, "$owner#$name", if hidden { id } else { copy })
         ruby_install_method(mut vm, "$owner.$name", if hidden { copy } else { id })
-        if !token_take(mut p, .Comma) { break }
+        if !ruby_take(mut p, .Comma) { break }
     }
 }
