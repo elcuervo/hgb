@@ -18,13 +18,13 @@ hgb --version
 
 The package contains the compiler, its private Blood distribution, the Rails host bridge and the sources required for profile builds. The optional viewer is separate. Project linking, `--diff` and Ruby host modes still need Ruby.
 
-Alternatively, install the native gem with `gem install hgb -v 0.0.3`. The gem contains the same archive and extracts it into `~/.hgb/versions` on first use. It requires `tar` and a writable home, not a separate download. Check `hgb --version` against `gem list hgb`.
+Alternatively, install the native gem with `gem install hgb -v 0.0.4`. The gem contains the same archive and extracts it into `~/.hgb/versions` on first use. It requires `tar` and a writable home, not a separate download. Check `hgb --version` against `gem list hgb`.
 
 To pin the standalone installer, use the same published tag in both places:
 
 ```sh
-curl -fsSL https://github.com/elcuervo/hgb/releases/download/v0.0.3/install.sh \
-  | sh -s -- --version v0.0.3
+curl -fsSL https://github.com/elcuervo/hgb/releases/download/v0.0.4/install.sh \
+  | sh -s -- --version v0.0.4
 export PATH="$HOME/.hgb/bin:$PATH"
 ```
 
@@ -53,10 +53,10 @@ gh run download RUN_ID --name hgb-linux-x86_64 --dir ./release-test
 bash tools/release/smoke.sh ./release-test
 ```
 
-Run `just release 0.0.3` to update [`VERSION`](../VERSION), the pinned install commands in the docs, and the prepared compiler version. The README and website install the latest release, so they stay unpinned. The CLI, Nix packages, Ruby API (`Hgb::VERSION`) and all three native gems use it. The Blood toolchain pin is independent. Commit the version change, then build and smoke-test that commit before tagging it:
+Run `just release 0.0.4` to update [`VERSION`](../VERSION), the pinned install commands in the docs, and the prepared compiler version. The README and website install the latest release, so they stay unpinned. The CLI, Nix packages, Ruby API (`Hgb::VERSION`) and all three native gems use it. The Blood toolchain pin is independent. Commit the version change, then build and smoke-test that commit before tagging it:
 
 ```sh
-just release 0.0.3
+just release 0.0.4
 bash tools/release/package.sh || exit 1
 version=$(ruby tools/release/release.rb version) || exit 1
 git tag "v$version" && git push origin "v$version"
