@@ -100,7 +100,7 @@ priv fn profile_observe(mut vm: RubyVm, method: u64, message: str, receiver: Val
         let index = vm.recorder.data.definitions.len()
         vm.recorder.data.definitions.push(ProfileBody {
             version: method, owner: body.owner, name: body.name.clone(), file: file.path.clone(),
-            start: body.start, lines: file.lines.slice(body.start - 1, body.end + 1),
+            start: body.start, lines: file.lines.slice(body.start - 1, if body.start == body.end { body.end } else { body.end + 1 }),
         })
         vm.recorder.definitions.insert(method, index)
         index
@@ -155,12 +155,13 @@ priv fn profile_bind(mut vm: RubyVm, method: u64) {
     let flexible = !body.defaults.is_empty() || !body.named.is_empty() || !body.rest.is_empty()
     let file = vm.files[body.file]
     let matches: Vec<u64> = []
+    let span = if body.start == body.end { 1 } else { body.end - body.start + 2 }
     for i in 0..vm.targets.len() {
         let target = vm.targets[i]
         if (flexible || body.handler.is_some()) && target.worker is .Pure(_) { continue }
         if target.version != method || target.owner != body.owner || target.name != body.name ||
             target.file != file.path || target.start != body.start || target.arity != body.params.len() ||
-            target.lines.len() != body.end - body.start + 2 { continue }
+            target.lines.len() != span { continue }
         let same = for j in 0..target.lines.len() {
             if target.lines[j] != file.lines[body.start - 1 + j] { break false }
         } else { true }
@@ -169,8 +170,8 @@ priv fn profile_bind(mut vm: RubyVm, method: u64) {
     vm.bodies[method].targets = move matches
 }
 
-// Both halves of a protected body run against the same live Ruby bindings.
-priv fn ruby_region(mut vm: RubyVm, mut scope: RubyScope, file: u64, start: u64, end: u64, native: Option<u64>, handler: bool, args: Vec<Value>) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+// Each clause is selected by its source offset and shares the method bindings.
+priv fn ruby_region(mut vm: RubyVm, mut scope: RubyScope, file: u64, start: u64, end: u64, native: Option<u64>, args: Vec<Value>) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let .Some(index) = native else { return ruby_execute(mut vm, file, start, end, mut scope)? }
     if vm.stack.len() >= 128 { fail CompileError { line: vm.line, column: 1, message: "Ruby call depth exceeded" } }
     let caller = RubyFrame { file: vm.file, line: vm.line }
@@ -186,7 +187,8 @@ priv fn ruby_region(mut vm: RubyVm, mut scope: RubyScope, file: u64, start: u64,
     value
 }
 
-priv fn profile_enter(mut vm: RubyVm, method: u64, message: str, receiver: Value, args: Vec<Value>, at: Token, captured: Option<u64>) -> Option<Value> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+priv fn profile_enter(mut vm: RubyVm, method: u64, message: str, receiver: Value, args: Vec<Value>, at: Token, closure: Option<u64>) -> Option<Value> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    let captured: Option<u64> = if closure is .Some(id) { vm.lambdas[id].captured } else { .None }
     for j in 0..vm.bodies[method].targets.len() {
         let i = vm.bodies[method].targets[j]
         let target = vm.targets[i]
@@ -208,6 +210,15 @@ priv fn profile_enter(mut vm: RubyVm, method: u64, message: str, receiver: Value
             let handler = target.handler
             let wrapped = handler.is_some() && std.text.trim_view(target.lines[1]) == "begin"
             let scope = RubyScope { owner: body.owner, receiver, captured, method: .Some(method) }
+            if closure is .Some(id) {
+                scope.in_lambda = true
+                scope.literal = vm.lambdas[id].literal
+                scope.given = vm.lambdas[id].given
+            } else {
+                scope.given = !args.is_empty() && args[args.len() - 1] is .Block(_)
+                // Bare super in a default forwards the caller's original list.
+                if !body.defaults.is_empty() || !body.named.is_empty() { scope.arguments = args.clone() }
+            }
             if flexible || handler.is_some() {
                 ruby_bind_arguments(mut vm, method, args, at, mut scope)?
             }
@@ -226,7 +237,7 @@ priv fn profile_enter(mut vm: RubyVm, method: u64, message: str, receiver: Value
                 vm.line = caller.line
                 return .Some(result)
             }
-            return .Some(ruby_region(mut vm, mut scope, file, start, end, .Some(index), false, args)?)
+            return .Some(ruby_region(mut vm, mut scope, file, start, end, .Some(index), args)?)
         }
         if target.arity != args.len() { continue }
         let .Pure(run) = target.worker else { continue }

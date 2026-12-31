@@ -13,6 +13,10 @@ priv fn ruby_message(mut p: RubyCursor) -> str fails { CompileError } {
     name
 }
 
+priv fn ruby_block_given(scope: RubyScope) -> bool {
+    scope.given || (!scope.arguments.is_empty() && scope.arguments[scope.arguments.len() - 1] is .Block(_))
+}
+
 priv fn ruby_forward_block(mut args: Vec<Value>, block: Value, at: Token) fails { CompileError } {
     if block is .Lambda(id) { args.push(.Block(id)) }
     else if block != .Nil { fail diagnostic(at, "expected a Proc for block forwarding") }
@@ -240,7 +244,7 @@ priv fn ruby_atom(mut vm: RubyVm, mut p: RubyCursor, scope: RubyScope) -> Value 
         if ruby_peek(p).kind != .Open && ruby_local(vm, scope, name) is .Some(value) { return value }
         let args = ruby_arguments(mut vm, mut p, scope, name)?
         if name == "block_given?" && args.is_empty() {
-            return .Bool(!scope.arguments.is_empty() && scope.arguments[scope.arguments.len() - 1] is .Block(_))
+            return .Bool(ruby_block_given(scope))
         }
         if name == "require" || name == "require_relative" {
             if args.len() != 1 { fail diagnostic(at, "expected one feature name") }
@@ -272,6 +276,15 @@ priv fn ruby_atom(mut vm: RubyVm, mut p: RubyCursor, scope: RubyScope) -> Value 
         std.Malformed { .. } | std.Overflow { .. } => fail diagnostic(at, "integer out of range"),
     }
     .Int(value)
+}
+
+priv fn ruby_case_equal(mut vm: RubyVm, left: Value, right: Value, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    if left is .Space(_) { return ruby_send(mut vm, right, "is_a?", [left], at, .None)? }
+    if left is .Regex(id) {
+        if !(right is .Text(_) | .Symbol(_)) { return .Bool(false) }
+        return ruby_pattern_send(mut vm, id, "match?", [right], at)?
+    }
+    .Bool(ruby_equal(vm, left, right))
 }
 
 priv fn ruby_operation(mut vm: RubyVm, left: Value, right: Value, op: Operator, at: Token) -> Value fails { CompileError } {
@@ -489,8 +502,7 @@ priv fn ruby_expr(mut vm: RubyVm, mut p: RubyCursor, scope: RubyScope, min: u64)
     if min <= precedence(.Eq) && ruby_take(mut p, .CaseEq) {
         let at = p.tokens[p.pos - 1]
         let rhs = ruby_expr(mut vm, mut p, scope, precedence(.Eq) + 1)?
-        value = if value is .Space(_) { ruby_send(mut vm, rhs, "is_a?", [value], at, .None)? }
-            else { .Bool(ruby_equal(vm, value, rhs)) }
+        value = ruby_case_equal(mut vm, value, rhs, at)?
     }
     while ruby_peek(p).kind is .And | .Or {
         let both = ruby_peek(p).kind == .And

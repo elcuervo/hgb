@@ -244,7 +244,10 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
                     if pos == source.len() { fail diagnostic(t, "unterminated regexp literal") }
                     let b = source.byte(pos)
                     pos += 1
-                    if b == '\\' && pos < source.len() { pos += 1 }
+                    if b == '\\' && pos < source.len() {
+                        if source.byte(pos) == '\n' { line += 1; base = pos + 1 }
+                        pos += 1
+                    } else if b == '\n' { line += 1; base = pos }
                     else if c == '%' && b == '{' { depth += 1 }
                     else if b == close { depth -= 1 }
                 }

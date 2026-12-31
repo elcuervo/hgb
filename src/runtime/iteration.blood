@@ -67,8 +67,7 @@ priv fn ruby_bind_iteration(vm: RubyVm, mut locals: Map<str, Value>, params: Vec
 
 // Instance variables on Hash subclasses share the fields map but are not
 // entries. Decode one key at a time; the body can grow any of the VM pools.
-priv fn ruby_iteration_key(mut vm: RubyVm, id: u64, i: u64, at: Token) -> Option<Value> fails { CompileError } {
-    let key = vm.objects[id].fields.keys_view()[i]
+priv fn ruby_iteration_key(mut vm: RubyVm, key: str, at: Token) -> Option<Value> fails { CompileError } {
     if key == "nil" { return .Some(.Nil) }
     if key == "b:true" || key == "b:false" { return .Some(.Bool(key == "b:true")) }
     if key.starts_with("i:") { return .Some(ruby_decimal(key[2..], at)?) }
@@ -114,15 +113,20 @@ priv fn ruby_iteration(mut vm: RubyVm, mut p: RubyCursor, mut scope: RubyScope, 
     let receiver = ruby_expr(mut vm, mut p, scope, 1)?
     if p.pos != dot { fail diagnostic(ruby_peek(p), "unsupported iterator receiver") }
     p.pos = p.tokens.len() - 1
+    let keys: Vec<str> = []
+    let iterating = false
     let limit = match receiver {
         .List(id) if !times => vm.arrays[id].len(),
         .Object(id) if each => {
             if !subclass_of(vm, vm.objects[id].klass, "Hash") { fail diagnostic(at, "expected Hash for each") }
-            vm.objects[id].fields.len()
+            for key in vm.objects[id].fields.keys_view() { keys.push(key.clone()) }
+            iterating = std.mem.replace(mut vm.objects[id].iterating, true)
+            keys.len()
         },
         .Int(n) if times => if n > 0 { n.to_u64() } else { 0 },
         _ => fail diagnostic(at, "unsupported receiver for ${ruby_word(p, at)}"),
     }
+    defer { if receiver is .Object(id) { vm.objects[id].iterating = iterating } }
     if times && limit >= 8 && params.is_empty() && last == start + 1 && vm.stack.len() < 128 &&
         (try ruby_counted_update(vm.files[file], mut scope, start, last, limit)) is .Ok(true) {
         record_iterations(mut vm, scope, limit)
@@ -142,7 +146,7 @@ priv fn ruby_iteration(mut vm: RubyVm, mut p: RubyCursor, mut scope: RubyScope, 
     }
     let block = RubyScope {
         owner: scope.owner, receiver: scope.receiver, method: scope.method, sample: scope.sample,
-        in_lambda: scope.in_lambda, singleton: scope.singleton, private_methods: scope.private_methods,
+        in_lambda: scope.in_lambda, literal: scope.literal, given: scope.given, singleton: scope.singleton, private_methods: scope.private_methods,
         arguments: std.mem.replace(mut scope.arguments, []),
     }
     defer {
@@ -162,9 +166,10 @@ priv fn ruby_iteration(mut vm: RubyVm, mut p: RubyCursor, mut scope: RubyScope, 
             if indexed { second = item }
             item = vm.arrays[id][i]
         } else if receiver is .Object(id) {
-            let .Some(key) = ruby_iteration_key(mut vm, id, i, at)? else { i += 1; continue }
+            let .Some(current) = vm.objects[id].fields.lookup(keys[i]) else { i += 1; continue }
+            let .Some(key) = ruby_iteration_key(mut vm, keys[i], at)? else { i += 1; continue }
             item = key
-            second = vm.objects[id].fields.values_view()[i]
+            second = current
             if params.len() == 1 && !unpack { item = ruby_array(mut vm, [item, second]) }
         }
         ruby_bind_iteration(vm, mut block.locals, params, item, second, expand)
@@ -172,7 +177,6 @@ priv fn ruby_iteration(mut vm: RubyVm, mut p: RubyCursor, mut scope: RubyScope, 
         if block.returned { scope.returned = true; return (value, last + 1) }
         if mapping { mapped.push(value) }
         if receiver is .List(id) { limit = vm.arrays[id].len() }
-        if receiver is .Object(id) && vm.objects[id].fields.len() > limit { fail diagnostic(at, "can't add a new key into hash during iteration") }
         record_iterations(mut vm, scope, 1)
         i += 1
     }

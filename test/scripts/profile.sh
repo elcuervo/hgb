@@ -80,7 +80,60 @@ class Sink
     end
   end
 end
+class ParentDefault
+  def pick(seed, *rest)
+    seed
+  end
+end
+class ChildDefault < ParentDefault
+  def pick(seed, value = super)
+    [value]
+  end
+end
+def inline_probe(&action)
+  probe = lambda { block_given? }
+  probe.call
+end
+def with_item(item, &work)
+  work.call(item)
+end
+def decorate(prefix)
+  lambda { |name| return prefix + name }
+end
+def accumulator(total)
+  lambda { |step| total += step }
+end
+def transform(number)
+  with_item(number) { |n| n * 2 }
+end
+UPPER = lambda { |s| s.upcase }
 class Batch
+  def classify(log, value)
+    log << 'body'
+    require_relative 'absent_in_profile' if value == 0
+    raise 'bad' if value == 1
+    return 'early' if value == 2
+    value
+  rescue LoadError
+    log << 'missing'
+    'load'
+  rescue RuntimeError, StandardError => error
+    log << 'raised'
+    error.message
+  else
+    log << 'else'
+    'ok'
+  ensure
+    log << 'cleanup'
+  end
+  def replace_failure
+    require_relative 'absent_in_profile'
+  ensure
+    return 'override'
+  end
+  def matches(text)
+    /ab/ === text
+  end
   def forward(first, *tail, label:, &format)
     pack(first, *tail, label:, size: tail.length, &format)
   end
@@ -149,7 +202,7 @@ puts REPORT.call({}).inspect
 puts Params.new({id: 'A'})[:id]
 puts Params.new({id: 'B'})[:id]
 pipe = Pipeline.new(Sink.new)
-upper = lambda { |s| s.upcase }
+upper = UPPER
 puts pipe.relay!({message: 'one'}, &upper).inspect
 puts pipe.relay!({message: 7}).inspect
 puts pipe.relay!({}).inspect
@@ -175,6 +228,25 @@ a = counter(10)
 b = counter(40)
 puts a[0].call(2), b[0].call(3), a[0].call(4)
 puts b[1].call, a[1].call
+log = []
+puts batch.classify(log, 0), batch.classify(log, 1)
+puts batch.classify(log, 2), batch.classify(log, 3)
+puts log.inspect
+puts batch.replace_failure, batch.replace_failure
+puts batch.matches('abc'), batch.matches('xyz')
+prefix_a = decorate('a')
+prefix_b = decorate('b')
+puts prefix_a.call('1'), prefix_b.call('2')
+increment = accumulator(5)
+other = accumulator(20)
+puts increment.call(1), other.call(2), increment.call(3)
+puts transform(3), transform(5)
+puts inline_probe()
+with = inline_probe { 7 }
+puts with
+child = ChildDefault.new
+puts child.pick(23).inspect, child.pick(17).inspect
+puts child.pick(2, 11).inspect, child.pick(3, 12).inspect
 RUBY
 
 PATH='' "$hgb" run "$entry" --runtime blood --profile-out "$profile" > "$work/training"
@@ -194,6 +266,12 @@ PATH='' "$exe" --trace > "$work/out" 2> "$work/log"
 diff -u "$work/training" "$work/out"
 for method in sum saved add rem scale rendered ratio; do grep -q "^native $method " "$work/log"; done
 test "$(grep -c '^native <block> ' "$work/log")" = 7
+test "$(grep -c '^native <inline> ' "$work/log")" = 12
+test "$(grep -c '^native classify ' "$work/log")" = 4
+test "$(grep -c '^native replace_failure ' "$work/log")" = 2
+test "$(grep -c '^native matches ' "$work/log")" = 2
+test "$(grep -c '^native pick ' "$work/log")" = 4
+test "$(grep -c '^native super ' "$work/log")" = 2
 for method in attempt checked recover; do test "$(grep -c "^native $method " "$work/log")" = 2; done
 for method in forward pair; do test "$(grep -c "^native $method " "$work/log")" = 4; done
 test "$(grep -c '^native pack ' "$work/log")" = 8

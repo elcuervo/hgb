@@ -158,7 +158,17 @@ priv fn DispatchEmitter.atom(mut e: DispatchEmitter, mut p: RubyCursor, body: Pr
         let id = e.expr(mut p, body)?
         return e.value("ruby_raise(mut vm, v$id, $site)?")
     }
-    if ruby_runtime_keyword(name) || (name is "require" | "require_relative" | "warn" | "next" | "lambda" | "defined?" | "block_given?" | "autoload" | "autoload?" | "extend" | "include" | "module_function") {
+    if name == "block_given?" {
+        if ruby_take(mut p, .Open) { let _ = ruby_expect(mut p, .Close, "expected empty arguments")? }
+        return e.value(".Bool(ruby_block_given(scope))")
+    }
+    if name is "require" | "require_relative" {
+        let id = e.expr(mut p, body)?
+        let path = "feature${e.next}"
+        e.code.push("let $path = ruby_path_arg(vm, v$id, $site)?\n")
+        return e.value("ruby_require(mut vm, $path, ${name == "require_relative"}, $site)?")
+    }
+    if ruby_runtime_keyword(name) || (name is "warn" | "next" | "lambda" | "defined?" | "autoload" | "autoload?" | "extend" | "include" | "module_function") {
         fail diagnostic(at, "special form")
     }
     if ruby_peek(p).kind != .Open && (e.locals.contains(name) || !ruby_command(p, name)) { return e.read(name, site) }
@@ -214,7 +224,7 @@ priv fn DispatchEmitter.expression(mut e: DispatchEmitter, mut p: RubyCursor, bo
     if min <= 3 && ruby_take(mut p, .CaseEq) {
         let site = profile_site(body, p.tokens[p.pos - 1])
         let rhs = e.expression(mut p, body, 4)?
-        id = e.value("if v$id is .Space(_) { ruby_send(mut vm, v$rhs, \"is_a?\", [v$id], $site, .None)? } else { .Bool(ruby_equal(vm, v$id, v$rhs)) }")
+        id = e.value("ruby_case_equal(mut vm, v$id, v$rhs, $site)?")
     }
     while ruby_peek(p).kind is .And | .Or {
         let both = ruby_peek(p).kind == .And
@@ -246,11 +256,12 @@ priv fn DispatchEmitter.expression(mut e: DispatchEmitter, mut p: RubyCursor, bo
 priv fn DispatchEmitter.signature(mut e: DispatchEmitter, mut p: RubyCursor, body: ProfileBody) -> u64 fails { CompileError } {
     let block = body.name == "<block>"
     if block {
-        while !ruby_take(mut p, .Do) {
+        let opener = if body.lines.len() == 1 { Kind.LeftBrace } else { Kind.Do }
+        while !ruby_take(mut p, opener) {
             if ruby_peek(p).kind is .Newline | .Eof { fail diagnostic(ruby_peek(p), "expected block") }
             p.pos += 1
         }
-        if !ruby_take(mut p, .Pipe) { return 0 }
+        if !ruby_take(mut p, .Pipe) { let _ = ruby_take(mut p, .Or); return 0 }
     } else {
         let at = ruby_expect(mut p, .Def, "expected method")?
         let name = if ruby_take(mut p, .LeftBracket) {
@@ -390,8 +401,12 @@ priv fn DispatchEmitter.statements(mut e: DispatchEmitter, mut p: RubyCursor, bo
                 if ruby_postfix_guard(p, p.tokens[j]) { break j }
             } else { start }
             let exit = at.kind == .Return || (body.name == "<block>" && at.kind == .Name && ruby_word(p, at) == "next")
+            let check_return = if at.kind == .Return && body.name == "<block>" {
+                "if scope.literal { fail diagnostic(${profile_site(body, at)}, \"nonlocal return from a literal block is unsupported\") }\n"
+            } else { "" }
             if stop == start && exit {
                 if depth != 0 { fail diagnostic(at, "nested exit") }
+                e.code.push(check_return)
                 p.pos += 1
                 let value = if ruby_peek(p).kind == .Newline { e.value(".Nil") } else { e.expr(mut p, body)? }
                 let _ = ruby_expect(mut p, .Newline, "expected end of return")?
@@ -410,7 +425,7 @@ priv fn DispatchEmitter.statements(mut e: DispatchEmitter, mut p: RubyCursor, bo
                 p.tokens[stop].kind = .Newline
                 if exit {
                     if depth != 0 { fail diagnostic(at, "nested exit") }
-                    e.code.push("if taken$id {\n")
+                    e.code.push("if taken$id {\n$check_return")
                     p.pos += 1
                     let value = if p.pos == stop { e.value(".Nil") } else { e.expr(mut p, body)? }
                     e.code.push("scope.returned = true\nreturn v$value\n}\n")
@@ -434,12 +449,31 @@ priv fn DispatchEmitter.statements(mut e: DispatchEmitter, mut p: RubyCursor, bo
 }
 
 priv fn profile_dispatch(body: ProfileBody, index: u64) -> (ProfileEmitter, u64) fails { CompileError } {
-    let source = profile_source(body)?
+    let inline = body.name == "<block>" && body.lines.len() == 1
+    let source = if inline {
+        if body.start == 0 || body.lines[0].contains("\n") { fail CompileError { line: body.start, column: 1, message: "invalid inline block" } }
+        body.lines[0].clone()
+    } else { profile_source(body)? }
     let tokens = lex_tokens(source, true)?
     let p = RubyCursor { source: move source, tokens: move tokens }
     let e = DispatchEmitter {}
     let arity = e.signature(mut p, body)?
-    let _ = ruby_expect(mut p, .Newline, "expected method body")?
+    if inline {
+        // Match the interpreter's expression-relative columns. The invocation
+        // guard outside the closing brace belongs to the caller.
+        let first = ruby_peek(p)
+        let end = for i in p.pos..p.tokens.len() {
+            if p.tokens[i].kind == .LeftBrace { fail diagnostic(first, "nested inline braces") }
+            if p.tokens[i].kind == .RightBrace { break p.tokens[i].start }
+        } else { fail diagnostic(first, "missing inline block end") }
+        if first.start >= end { fail diagnostic(first, "empty inline block") }
+        for token in p.tokens {
+            if token.start > end && token.kind == .LeftBrace { fail diagnostic(token, "ambiguous inline block") }
+        }
+        let expr = "${p.source[first.start..end]}\nend"
+        let body_tokens = lex_tokens(expr, true)?
+        p = RubyCursor { source: move expr, tokens: move body_tokens }
+    } else { let _ = ruby_expect(mut p, .Newline, "expected method body")? }
     let protected = for i in 1..body.lines.len() {
         let line = std.text.trim_view(body.lines[i])
         if line == "ensure" || line == "rescue" || line.starts_with("rescue ") { break true }
@@ -457,24 +491,33 @@ priv fn profile_dispatch(body: ProfileBody, index: u64) -> (ProfileEmitter, u64)
     let result = e.statements(mut p, body, 0)?
     let handler: Option<u64> = .None
     if protected {
-        let clause = ruby_peek(p)
-        if clause.kind != .Name || !(ruby_word(p, clause) is "rescue" | "ensure") { fail diagnostic(clause, "expected exception handler") }
-        handler = .Some(body.start + clause.line - 2)
-        while !ruby_take(mut p, .Newline) {
-            if ruby_peek(p).kind == .Eof { fail diagnostic(clause, "missing handler") }
-            p.pos += 1
-        }
         let main = std.mem.replace(mut e.code, "")
-        let alternate = e.statements(mut p, body, 0)?
+        let cases = ""
+        while ruby_peek(p).kind != .End {
+            let clause = ruby_peek(p)
+            if clause.kind != .Else && !(clause.kind == .Name && (ruby_word(p, clause) is "rescue" | "ensure")) {
+                fail diagnostic(clause, "expected exception handler")
+            }
+            let first = body.start + clause.line - 1
+            if handler.is_none() { handler = .Some(first - 1) }
+            while !ruby_take(mut p, .Newline) {
+                if ruby_peek(p).kind == .Eof { fail diagnostic(clause, "missing handler") }
+                p.pos += 1
+            }
+            let alternate = e.statements(mut p, body, 0)?
+            cases.push("$first => {\n${e.code}v$alternate\n},\n")
+            e.code = ""
+        }
+        if handler.is_none() { fail diagnostic(ruby_peek(p), "missing handler") }
         if wrapped {
             let _ = ruby_expect(mut p, .End, "expected end of protected body")?
             let _ = ruby_expect(mut p, .Newline, "expected method end")?
             e.depth += 1
         }
-        e.code = "if handler {\n${e.code}v$alternate\n} else {\n${main}v$result\n}\n"
+        e.code = "match start {\n${cases}_ => {\n${main}v$result\n},\n}\n"
     } else { e.code.push("v$result\n") }
     let _ = ruby_expect(mut p, .End, "expected method end")?
     if ruby_peek(p).kind != .Eof { fail diagnostic(ruby_peek(p), "unexpected statement") }
-    let code = "priv fn dispatch_$index(mut vm: RubyVm, mut scope: RubyScope, args: Vec<Value>, handler: bool) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {\nlet receiver = scope.receiver\n${e.code}}\n"
+    let code = "priv fn dispatch_$index(mut vm: RubyVm, mut scope: RubyScope, args: Vec<Value>, start: u64) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {\nlet receiver = scope.receiver\n${e.code}}\n"
     (ProfileEmitter { start: body.start, argument: "", depth: e.depth, handler, code: move code }, arity)
 }

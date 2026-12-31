@@ -25,6 +25,21 @@ test "Hash each preserves key types, yields pairs to one parameter and sees upda
     }
 }
 
+test "hash iteration tolerates deletion and forbids replacing a deleted key with a new key" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let session = hirb_session()?
+        assert hirb_eval(mut session, [
+            "h = {a: 1, b: 2, c: 3}", "seen = []", "h.each do |k, v|",
+            "  seen << v", "  h.delete(k)", "end", "[seen, h.size]",
+        ])? == "[[1, 2, 3], 0]"
+        assert hirb_eval(mut session, [
+            "h = {a: 1, b: 2}", "h.each do |k, v|", "  h.delete(k)", "  h[:new] = v", "end",
+        ])? == ""
+        assert hirb_eval(mut session, ["[h.size, h[:new]]"])? == "[1, nil]"
+        assert hirb_eval(mut session, ["h[:new] = 8", "h[:new]"])? == "8"
+    }
+}
+
 test "iteration keeps lexical self and a return exits the surrounding method before map assignment" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session = hirb_session()?

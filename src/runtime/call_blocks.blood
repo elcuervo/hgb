@@ -43,7 +43,7 @@ priv fn ruby_call_block(mut vm: RubyVm, mut p: RubyCursor, mut scope: RubyScope,
         ruby_store(mut vm, mut scope, p, .Nil)
     }
     p.pos += 1
-    let id = ruby_lambda(mut vm, mut p, mut scope, next, last, false)?
+    let id = ruby_lambda(mut vm, mut p, mut scope, next, last, false, true)?
     if block.alternate < last { vm.lambdas[id].handler = .Some(block.alternate) }
     args.push(.Block(id))
     if !inline { next = last + 1 }

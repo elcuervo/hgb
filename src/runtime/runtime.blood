@@ -26,11 +26,13 @@ priv struct RubySpace {
     constructors: Vec<str> = []
     fields: Map<str, Value> = Map.new()
 }
-priv struct RubyObject { klass: u64, fields: Map<str, Value> = Map.new(), frozen: bool = false, locked: bool = false }
+priv struct RubyObject { klass: u64, fields: Map<str, Value> = Map.new(), frozen: bool = false, locked: bool = false, iterating: bool = false }
 priv struct RubyBindings { locals: Map<str, Value>, parent: Option<u64> }
 priv struct RubyLambda {
     file: u64
     profile: Option<u64> = .None
+    literal: bool = false
+    given: bool = false
     handler: Option<u64> = .None
     expression: str = ""
     start: u64
@@ -46,6 +48,8 @@ priv struct RubyScope {
     locals: Map<str, Value> = Map.new()
     captured: Option<u64> = .None
     in_lambda: bool = false
+    literal: bool = false
+    given: bool = false
     private_methods: bool = false
     singleton: bool = false
     returned: bool = false
@@ -737,6 +741,7 @@ priv fn ruby_hash_access(mut vm: RubyVm, id: u64, name: str, args: Vec<Value>, a
     let key = hash_key(vm, args[0], at)?
     if name == "[]=" {
         if vm.objects[id].frozen { fail diagnostic(at, "cannot modify frozen Hash") }
+        if vm.objects[id].iterating && !vm.objects[id].fields.contains(key) { fail diagnostic(at, "can't add a new key into hash during iteration") }
         vm.objects[id].fields.insert(move key, args[1])
         return args[1]
     }
@@ -767,11 +772,13 @@ priv fn ruby_responds(vm: RubyVm, receiver: Value, args: Vec<Value>, at: Token) 
     }
     if name is "inspect" | "to_s" | "nil?" | "respond_to?" { return .Bool(true) }
     .Bool(match receiver {
-        .Text(_) => name is "to_str" | "bytesize" | "size" | "length" | "split" | "empty?" | "[]",
+        .Text(_) => name is "to_str" | "bytesize" | "size" | "length" | "split" | "empty?" | "[]" | "rjust",
+        .Int(_) => name == "between?",
+        .Regex(_) => name is "match" | "match?",
         .List(_) => name is "each" | "map" | "size" | "length" | "empty?" | "[]" | "[]=" | "push" | "join",
         .Lambda(_) | .Bound(_) => name is "call" | "[]",
         .Space(i) => (name == "new" && vm.spaces[i].is_class) || ruby_clock_method(vm.spaces[i].name, name),
-        .Object(i) => subclass_of(vm, vm.objects[i].klass, "Hash") && (name is "each" | "merge" | "[]" | "[]=" | "size"),
+        .Object(i) => subclass_of(vm, vm.objects[i].klass, "Hash") && (name is "each" | "merge" | "[]" | "[]=" | "size" | "delete" | "fetch" | "key?" | "has_key?"),
         _ => false,
     })
 }
@@ -779,19 +786,19 @@ priv fn ruby_responds(vm: RubyVm, receiver: Value, args: Vec<Value>, at: Token) 
 priv fn ruby_call_lambda(mut vm: RubyVm, id: u64, receiver: Value, args: Vec<Value>, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     if args.len() != vm.lambdas[id].params.len() { fail diagnostic(at, "wrong number of arguments to lambda") }
     if vm.lambdas[id].profile is .Some(slot) {
+        let message = if vm.lambdas[id].expression.is_empty() { "<block>" } else { "<inline>" }
         if vm.recorder.active {
-            let sample = profile_observe(mut vm, slot, "<block>", receiver, args)
+            let sample = profile_observe(mut vm, slot, message, receiver, args)
             if vm.lambdas[id].captured.is_some() {
                 let definition = vm.recorder.data.observations[sample].definition
                 vm.recorder.data.definitions[definition].captured = true
             }
         } else {
-            let captured = vm.lambdas[id].captured
-            if profile_enter(mut vm, slot, "<block>", receiver, args, at, captured)? is .Some(value) { return value }
+            if profile_enter(mut vm, slot, message, receiver, args, at, .Some(id))? is .Some(value) { return value }
         }
     }
     let body = vm.lambdas[id]
-    let scope = RubyScope { owner: body.owner, receiver, captured: body.captured, in_lambda: true }
+    let scope = RubyScope { owner: body.owner, receiver, captured: body.captured, in_lambda: true, given: body.given, literal: body.literal }
     for i in 0..args.len() {
         if args[i] is .Keyword(_) { fail diagnostic(at, "unsupported lambda keyword argument") }
         scope.locals.insert(body.params[i].clone(), args[i])
@@ -869,6 +876,9 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
         }
     }
     if name == "inspect" && args.is_empty() {
+        if receiver is .Object(id) && ruby_lookup(vm, vm.objects[id].klass, false, name) is .Some(method) {
+            return vm.invoke(method, name, receiver, args, at)?
+        }
         let out = ""
         let parents: Vec<Value> = []
         ruby_inspect(vm, receiver, mut parents, mut out)
@@ -879,7 +889,7 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
         if receiver is .Nil { return .Int(RUBY_NIL_TO_I) }
         if receiver is .Text(i) { return ruby_decimal(vm.strings[i], at)? }
     }
-    if receiver is .Regex(id) && name != "to_s" { return ruby_pattern_send(mut vm, id, name, args, at)? }
+    if receiver is .Regex(id) && (name is "match" | "match?") { return ruby_pattern_send(mut vm, id, name, args, at)? }
     if receiver is .Int(n) && name == "between?" && args.len() == 2 && args[0] is .Int(lo) && args[1] is .Int(hi) {
         return .Bool(lo <= n && n <= hi)
     }

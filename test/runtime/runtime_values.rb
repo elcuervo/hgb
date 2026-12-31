@@ -59,6 +59,60 @@ Dir.mktmpdir do |dir|
   RUBY
 
   compare.call <<~'RUBY'
+    class Label
+      def inspect
+        'custom'
+      end
+    end
+    puts Label.new.inspect
+    puts /a/.respond_to?(:to_s), 'x'.respond_to?(:rjust), 2.respond_to?('between?')
+    h = {a: 1, b: 2, c: 3}
+    puts h.respond_to?(:delete)
+    h.each do |k, v|
+      h.delete(:b)
+      h[:c] = 9
+      puts v
+    end
+    probe = lambda do
+      begin
+        while true
+          raise 'failed'
+        end
+      rescue StandardError
+        next 7
+      end
+    end
+    puts probe.call
+    def guarded(log)
+      raise 'initial'
+    rescue => e
+      log << e.message
+      raise 'replacement'
+    rescue StandardError
+      log << 'wrong'
+    ensure
+      log << 'cleanup'
+    end
+    events = []
+    begin
+      guarded(events)
+    rescue => error
+      events << error.message
+    end
+    puts events.inspect
+  RUBY
+
+  {
+    "while true\n  puts 'wrong'\n  return\nend if false" => 'unsupported expression after end',
+    "value = lambda do\n  7\nend.call" => 'unsupported expression after end',
+    "def invoke(&f)\n  f.call\nend\ndef run\n  invoke { return 7 }\n  9\nend\nputs run" => 'nonlocal return',
+    "def invoke(&f)\n  f.call\nend\ndef run\n  invoke do\n    return 7\n  end\nend\nputs run" => 'nonlocal return'
+  }.each do |source, reason|
+    out, errors, status = run.call(source)
+    abort "expected #{reason}: #{out} #{errors}" unless !status.success? && out.empty? && errors.include?(reason)
+  end
+
+  compare.call <<~'RUBY'
     module Fallback
       def value; 8; end
     end

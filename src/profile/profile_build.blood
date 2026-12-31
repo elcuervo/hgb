@@ -28,6 +28,7 @@ priv fn profile_build(profile: str, path: str, rails: bool, output: str) -> u8 n
     defer std.r#test.TempDir.close_quiet(move dir)
     std.sys.write_text(dir.join("package.blood")?, "Package { name: \"hgb\", entry: \"hgb.main\" }\n")?
     let runtime_sources = [
+        RuntimeSource { from: "profile/profile.blood", to: "profile.blood" },
         RuntimeSource { from: "syntax/lexer.blood", to: "lexer.blood" },
         RuntimeSource { from: "syntax/parser.blood", to: "parser.blood" },
         RuntimeSource { from: "syntax/parser_expression.blood", to: "parser_expression.blood" },
@@ -63,21 +64,23 @@ priv fn profile_build(profile: str, path: str, rails: bool, output: str) -> u8 n
         RuntimeSource { from: "passes/series_math.blood", to: "series_math.blood" },
         RuntimeSource { from: "passes/recurrence.blood", to: "recurrence.blood" },
     ]
-    for source_file in runtime_sources {
-        let source = std.sys.Fs.read(std.path.join(src, source_file.from))?
-        std.sys.Fs.write(dir.join(source_file.to)?, source)?
-    }
     // Blood's stored function pointers cannot carry effects. Link the generated
     // calls directly so Ruby sends retain their capabilities and errors.
     let cases = ""
     let main = profile_emit(data, mut cases)
-    let runtime = std.sys.Fs.read_text(std.path.join(src, "profile/profile.blood")) catch {
-        std.Malformed { .. } => { std.sys.Stdio.eprintln("invalid profile runtime source"); return 2 },
-        _ => ?,
+    for source_file in runtime_sources {
+        let source_path = std.path.join(src, source_file.from)
+        let dest = dir.join(source_file.to)?
+        if source_file.to == "profile.blood" {
+            let runtime = std.sys.Fs.read_text(source_path) catch {
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("invalid profile runtime source"); return 2 },
+                _ => ?,
+            }
+            let marker = "// Generated dispatch cases"
+            if !runtime.contains(marker) { std.sys.Stdio.eprintln("incompatible profile runtime source"); return 2 }
+            std.sys.write_text(dest, runtime.replace(marker, cases))?
+        } else { std.sys.Fs.write(dest, std.sys.Fs.read(source_path)?)? }
     }
-    let marker = "// Generated dispatch cases"
-    if !runtime.contains(marker) { std.sys.Stdio.eprintln("incompatible profile runtime source"); return 2 }
-    std.sys.write_text(dir.join("profile.blood")?, runtime.replace(marker, cases))?
     std.sys.write_text(dir.join("main.blood")?, main)?
     let cmd = std.sys.command("blood")
     std.sys.in_dir(mut cmd, dir.path())

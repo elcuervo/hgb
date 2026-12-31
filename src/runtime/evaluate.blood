@@ -35,6 +35,10 @@ priv fn ruby_postfix_guard(p: RubyCursor, t: Token) -> bool {
 priv fn ruby_line_block(mut p: RubyCursor, file: RubyFile, start: u64, limit: u64, at: Token) -> RubyBlock fails { CompileError } {
     if p.block is .Some(block) { return block }
     let block = ruby_block(file, start, limit, at)?
+    let closing = std.text.trim_view(file.lines[block.last])
+    if closing.starts_with("end.") || closing.starts_with("end if ") || closing.starts_with("end unless ") || closing.starts_with("end)") {
+        fail diagnostic(at, "unsupported expression after end")
+    }
     p.block = .Some(block)
     block
 }
@@ -184,7 +188,12 @@ priv fn ruby_statement(mut vm: RubyVm, mut p: RubyCursor, mut scope: RubyScope) 
 
 priv fn ruby_evaluate(mut vm: RubyVm, move text: str, mut scope: RubyScope, line: u64) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let p = ruby_line(move text, line)?
-    let value = ruby_statement(mut vm, mut p, mut scope)?
+    let first = ruby_peek(p)
+    let value = if scope.in_lambda && (first.kind == .Return || (first.kind == .Name && ruby_word(p, first) == "next")) {
+        if first.kind == .Return && scope.literal { fail diagnostic(first, "nonlocal return from a literal block is unsupported") }
+        p.pos += 1
+        if ruby_peek(p).kind == .Eof { Value.Nil } else { ruby_expr(mut vm, mut p, scope, 1)? }
+    } else { ruby_statement(mut vm, mut p, mut scope)? }
     let _ = ruby_expect(mut p, .Eof, "unsupported trailing syntax")?
     value
 }
@@ -403,7 +412,7 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
             let last = if inline { i } else { ruby_line_block(mut p, vm.files[file], i, end, at)?.last }
             let receiver = if rhs == 4 { ruby_atom(mut vm, mut p, scope)? } else { scope.receiver }
             p.pos = rhs + 2
-            let id = ruby_lambda(mut vm, mut p, mut scope, i, last, rhs == 2)?
+            let id = ruby_lambda(mut vm, mut p, mut scope, i, last, rhs == 2, false)?
             if p.block is .Some(range) && range.alternate < last { vm.lambdas[id].handler = .Some(range.alternate) }
             result = .Lambda(id)
             if rhs == 4 {
@@ -457,10 +466,9 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
                 let taken = !(condition is .Nil | .Bool(false)) == (at.kind == .While)
                 if vm.features.trace && (first || !taken) { observe_branch(mut vm.files[file], at, taken, false) }
                 if !taken { break }
-                let in_lambda = scope.in_lambda
-                scope.in_lambda = false
+                let in_lambda = std.mem.replace(mut scope.in_lambda, false)
+                defer { scope.in_lambda = in_lambda }
                 let value = ruby_execute(mut vm, file, i, block.last, mut scope)?
-                scope.in_lambda = in_lambda
                 if scope.returned { result = value; break }
                 record_iterations(mut vm, scope, 1)
                 if first {
@@ -586,6 +594,7 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
                 guard_at = guard
                 p.tokens[guard].kind = .Eof
             }
+            if at.kind == .Return && scope.literal { fail diagnostic(at, "nonlocal return from a literal block is unsupported") }
             result = if ruby_peek(p).kind == .Eof { .Nil } else { ruby_expr(mut vm, mut p, scope, 1)? }
             let _ = ruby_expect(mut p, .Eof, "unsupported return")?
             scope.returned = true

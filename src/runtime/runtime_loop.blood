@@ -188,7 +188,7 @@ priv fn decode_loop(file: RubyFile, mut guard: RubyCursor, scope: RubyScope, sta
         let at = ruby_peek(p)
         if at.kind == .Eof { continue }
         if at.kind is .While | .Until {
-            let block = ruby_block(file, cursor, end, at)?
+            let block = ruby_line_block(mut p, file, cursor, end, at)?
             let child = decode_loop(file, mut p, scope, cursor, block.last, depth + 1)?
             // Nested loops share Ruby locals. Link registers once, without
             // looking up names or allocating on subsequent entries.

@@ -67,6 +67,26 @@ test "dispatch keeps positional arity separate from keyword, rest and block bind
     assert (try profile_dispatch(body, 0)).is_err()
 }
 
+test "inline workers preserve parameter arity and reject ambiguous brace sites" {
+    let block = ProfileBody {
+        name: "<block>", file: "work.rb", version: 1, owner: 0, start: 10, captured: true,
+        lines: ["run { |n| count += n } unless skip"],
+    }
+    let (_, arity) = profile_dispatch(block, 0)?
+    assert arity == 1
+    block.lines[0] = "run({}) { |n| n + 1 }"
+    assert (try profile_dispatch(block, 0)).is_err()
+}
+
+test "multiline regexp preserves handler offsets across ordinary and escaped newlines" {
+    let body = ProfileBody {
+        name: "read", file: "work.rb", version: 1, owner: 0, start: 12,
+        lines: ["def read(s)", "  /a", "b\\", "c/ === s", "rescue", "  false", "end"],
+    }
+    let (worker, _) = profile_dispatch(body, 1)?
+    assert worker.handler == .Some(15)
+}
+
 test "profile shapes name each runtime value kind" {
     let shape = profile_shape([.Nil, .Bool(true), .Int(1), .Text(0), .Path(0), .Version(0), .List(0), .Set(0), .Symbol(0), .Space(0), .Object(0), .Keyword(0), .Missing(0), .Lambda(0)])
     assert shape == "nil,bool,Integer,String,Pathname,Version,Array,Set,Symbol,Module,Object,Keyword,LoadError,Proc"

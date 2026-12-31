@@ -203,7 +203,7 @@ priv fn profile_emit(data: RubyProfile, mut cases: str) -> str needs { std.sys.S
                 if !classes.insert("${call.klass}:${call.message}:${call.shape}") { continue }
             } else if call.calls == 1 && call.backedges == 0 { continue }
             if !compiled {
-                if dynamic { cases.push("$i => dispatch_$i(mut vm, mut scope, args, handler)?,\n") }
+                if dynamic { cases.push("$i => dispatch_$i(mut vm, mut scope, args, start)?,\n") }
                 code.push(worker.code)
                 count += 1
                 compiled = true
