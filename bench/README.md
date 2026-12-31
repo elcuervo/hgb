@@ -60,6 +60,37 @@ Each round launches every engine at every size, measuring monotonic wall time fr
 
 The table shows median nanoseconds per iteration and the middle half of the round estimates (quartiles, **not** confidence limits). The last row summarizes **within-round** hgb minus Spinel slopes. If its interval crosses zero, treat the direction as unsettled. These measure optimized loops, not isolated call or field access latency: either compiler may inline calls or keep fields in registers. They supplement, not replace, the 75-program launch comparison.
 
+## Project compatibility and speed
+
+Run the [project testbed](harnesses/projects.rb) from the repository root on trusted inputs. Use a fresh private directory for each report. The locked gems are separate from the default test suite.
+
+```sh
+nix develop
+blood build hgb.main --release -o hgb
+export GEM_HOME="$PWD/build/project-gems"
+BUNDLE_PATH__SYSTEM=true BUNDLE_FROZEN=true BUNDLE_GEMFILE="$PWD/bench/projects/Gemfile" \
+  bundle install --prefer-local
+out=$(mktemp -d)
+ruby --disable-gems bench/harnesses/projects.rb ./hgb "$out/results"
+```
+
+- **Savings** runs the pure Ruby calculator under CRuby, native hgb (AOT) and the Blood interpreter. **Shipping** exercises the gem-free Rack interface with 100 calls under CRuby and Blood.
+- **Rack, Hanami, Sinatra and Rails** run small [deposit quote applications](projects/) on the real gems. Each receives the same five GETs via `Rack::MockRequest`: two terms, a rounding boundary, an invalid term and a missing route. Rails uses `Rails::Application` and Action Controller without a database. No network server is involved.
+- **Blood** attempts each original entry without Ruby. **Hybrid** keeps the entire framework on CRuby and replaces only the [interest calculation](projects/deposit.rb) with an hgb shared library via Fiddle. A hybrid match does not mean hgb can boot the framework.
+- **Profiled** trains on Rack, Sinatra and Hanami separately and builds release executables with native application handlers, helpers and eligible framework methods. Remaining code runs in the Blood interpreter. Each launch must match CRuby and enter the native route, `quote` and `maturity` workers as often as observed in training. The harness also checks `[]` on Sinatra and Hanami parameters and Sinatra’s `convert_key`. `native_calls` includes the five initial requests. Rack handles its own 404; Sinatra and Hanami skip the route on a miss. Invalid terms enter `quote` but skip `maturity`. Training and compilation are excluded. Keep the output private: profiles include Ruby source.
+
+`summary.json` records versions, commands, streams, exit/signal, compile and runtime failures, mismatches and raw nanosecond samples. Only successful byte-for-byte matches to CRuby are paired. Each launch is checked again; changing output invalidates the timing. Shipping, Rack, Sinatra and Hanami must pass on Blood. Other Blood-only exit-1 diagnostics are compatibility gaps. A failed reference, build, required run, crash or output difference fails the run.
+
+Each profiled sample also records `native_versions` for every worker entered during the launch. Join these counts to `definitions[].version` in the corresponding project profile to see which middleware and dispatch methods actually ran natively.
+
+The Blood Rack run interprets the original application and driver. It loads Rack 3.2.9's Ruby classes and uses native Blood paths for common mock GETs, request parameters, headers and response buffering when the installed sources match the supported revision. It also supplies the Rack utility/query-parser subset and the required URI, StringIO and time operations. Tracing and profiling keep the Ruby method bodies. This checks in-process GETs, not arbitrary middleware, uploads, cookies or HTTP serving. Each launch includes all 105 requests. The Blood timings are **not** for an AOT-compiled application.
+
+The Blood Sinatra run uses the same Rack path and the unchanged app. Its **test-only** adapter interprets selected Sinatra 4.2.2 methods from the installed gem, including `get`, `call!`, `invoke`, `halt` and `Response#finish`. Blood supplies boot, route registration and dispatch, literal and named path matching, and a subset of response helpers and middleware behavior. Timings include this smaller boot, not the complete Sinatra stack. No server, templates, sessions or full Rack::Protection stack.
+
+The Blood Hanami run loads the app, routes and actions from the project directory. It executes Hanami 3.1.0's `boot` and `setup` entry files and selected gem methods, including `Slice.call`, `Router#call`, `Action#call` and `Action#finish`. The test adapter replaces container setup, component discovery, route lookup, default configuration and parts of parameter and response handling. This is not full Zeitwerk, middleware, provider or slice support.
+
+Launch medians include startup and output capture but exclude compilation. Ruby/hgb above 1 favors hgb. **Requests/s** is the median batch rate using the monotonic clock inside each engine: five initial GETs before timing, then 100 sequential `Rack::MockRequest` calls including response checks. This measures neither network traffic nor concurrent load. `summary.json` also records µs/request and raw batch durations. Order rotates each round. Defaults: three warmups and 15 measured launches per engine. For a quick smoke run only, prefix the last command with `HGB_PROJECT_WARMUPS=0 HGB_PROJECT_RUNS=1`.
+
 ## Ruby applications
 
 With CRuby 4, Blood and Hyperfine 2 on `PATH`, choose a fresh directory and run from the repository root:

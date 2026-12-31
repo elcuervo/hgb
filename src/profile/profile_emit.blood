@@ -3,7 +3,7 @@ namespace hgb
 // Compile only the intersection of the runtime and AOT grammars. In
 // particular, a bare name must mean a local in *both* frontends; the runtime
 // recognizes some statements and pseudo-variables before consulting locals.
-priv fn profile_program(body: ProfileBody) -> Program fails { CompileError } {
+priv fn profile_source(body: ProfileBody) -> str fails { CompileError } {
     let at = Token { kind: .Def, start: 0, end: 0, line: body.start, column: 1 }
     if body.lines.len() < 3 || body.start == 0 || body.start > std.u64.MAX - body.lines.len() {
         fail diagnostic(at, "invalid definition span")
@@ -12,6 +12,11 @@ priv fn profile_program(body: ProfileBody) -> Program fails { CompileError } {
     let header = std.text.trim(body.lines[0])
     let source = if header.starts_with("def self.") { "def ${header[9..]}" } else { move header }
     for i in 1..body.lines.len() { source.push("\n"); source.push(body.lines[i]) }
+    move source
+}
+
+priv fn profile_program(body: ProfileBody) -> Program fails { CompileError } {
+    let source = profile_source(body)?
     let tokens = lex(source)?
     for i in 0..tokens.len() {
         let token = tokens[i]
@@ -25,14 +30,22 @@ priv fn profile_program(body: ProfileBody) -> Program fails { CompileError } {
                     "private" | "public" | "private_constant" | "attr_reader" | "alias" | "alias_method" |
                     "undef" | "module" | "class" | "and" { fail diagnostic(token, "runtime keyword") }
             },
+            .Dot => {
+                // The shared parser binds the trip count once and lowers times
+                // to a while. Don't admit arbitrary sends or block arguments.
+                if i < 2 || tokens[i - 2].kind != .Newline || !(tokens[i - 1].kind is .Name | .Number) ||
+                    i + 2 >= tokens.len() || source[tokens[i + 1].start..tokens[i + 1].end] != "times" ||
+                    tokens[i + 2].kind != .Do { fail diagnostic(token, "not a counted loop") }
+            },
             .Op(op) | .Update(op) => {
-                if op is .Div | .BitAnd | .BitOr | .BitXor | .Left | .Right { fail diagnostic(token, "AOT-only operator") }
+                if op is .BitAnd | .BitOr | .BitXor | .Left | .Right { fail diagnostic(token, "AOT-only operator") }
             },
             .Def | .End | .While | .Until | .Do | .Return | .Number | .Newline | .Eof | .Comma |
                 .Open | .Close | .Assign => {},
             _ => fail diagnostic(token, "not an integer region"),
         }
     }
+    let at = tokens[0]
     let program = parse_tokens(move source, move tokens)?
     if program.functions.len() != 1 || program.functions[0].name != body.name || !program.main.is_empty() {
         fail diagnostic(at, "expected one method")
@@ -48,6 +61,8 @@ priv fn profile_program(body: ProfileBody) -> Program fails { CompileError } {
 
 priv struct ProfileEmitter {
     start: u64
+    argument: str = "Integer"
+    handler: Option<u64> = .None
     loops: Vec<u64> = []
     depth: u64 = 0
     code: str = ""
@@ -55,7 +70,7 @@ priv struct ProfileEmitter {
 
 priv fn ProfileEmitter.trap(e: ProfileEmitter, at: Token, message: str) -> str {
     let line = e.start + at.line - 1
-    "return .Trap { error: CompileError { line: $line, column: ${at.column}, message: \"$message\" }, loops: ${std.json.encode(e.loops)} }"
+    "{ out = .Trap { error: CompileError { line: $line, column: ${at.column}, message: \"$message\" }, loops: ${std.json.encode(e.loops)} }; return }"
 }
 
 // Unlike a standalone executable, an embedded worker must preserve runtime
@@ -74,6 +89,10 @@ priv fn ProfileEmitter.expr(mut e: ProfileEmitter, p: Program, id: u64) fails { 
                 let trap = e.trap(at, "integer overflow")
                 e.code.push("let t$id = t$a.$operation(t$b) catch { std.Overflow { .. } => $trap }\n")
             } else {
+                if op == .Div {
+                    e.code.push("if t$b == 0 { ${e.trap(at, "division by zero")} }\n")
+                    e.code.push("if t$a == std.i64.MIN && t$b == -1 { ${e.trap(at, "integer overflow")} }\n")
+                }
                 if op == .Mod { e.code.push("if t$b == 0 { ${e.trap(at, "modulo by zero")} }\n") }
                 let expr = binary(op, "t$a", "t$b")
                 e.code.push("let t$id = $expr\n")
@@ -85,11 +104,11 @@ priv fn ProfileEmitter.expr(mut e: ProfileEmitter, p: Program, id: u64) fails { 
 
 priv fn profile_worker(body: ProfileBody, p: Program, index: u64) -> ProfileEmitter fails { CompileError } {
     let f = p.functions[0]
-    let e = ProfileEmitter { start: body.start, code: "priv fn worker_$index(args: Vec<Value>) -> NativeResult {\n" }
+    let e = ProfileEmitter { start: body.start, code: "priv fn worker_$index(args: Vec<Value>, _strings: Vec<str>, mut out: NativeResult) {\n" }
     // This prologue is the only place a worker can miss a guard. After the
     // first instruction of the body it can only return a value or a trap.
     for i in 0..f.params.len() {
-        e.code.push("let .Int(v${f.params[i]}) = args[$i] else { return .ShapeMiss }\n")
+        e.code.push("let .Int(v${f.params[i]}) = args[$i] else { return }\n")
     }
     for stmt in f.statements {
         match stmt {
@@ -117,7 +136,7 @@ priv fn profile_worker(body: ProfileBody, p: Program, index: u64) -> ProfileEmit
         }
     }
     e.expr(p, f.body)?
-    e.code.push(".Number(t${f.body})\n}\n\n")
+    e.code.push("out = .Number(t${f.body})\n}\n\n")
     move e
 }
 
@@ -127,53 +146,73 @@ priv fn profile_quote(value: str) -> str {
     quoted.replace("$", "\\x24")
 }
 
-priv fn profile_target(mut out: str, body: ProfileBody, call: ProfileCall, index: u64, arity: u64, depth: u64) {
+priv fn profile_target(mut out: str, body: ProfileBody, call: ProfileCall, index: u64, arity: u64, worker: ProfileEmitter) {
     let kind = if call.instance { "Object" } else { "Space" }
     out.push("targets.push(NativeTarget { version: ${body.version}, owner: ${body.owner}, name: ${profile_quote(body.name)},\n")
     out.push("file: ${profile_quote(body.file)}, start: ${body.start}, lines: [")
     for line in body.lines { out.push(profile_quote(line)); out.push(",") }
     out.push("], message: ${profile_quote(call.message)}, receiver: .$kind(${call.receiver}), klass: ${call.klass},\n")
-    out.push("class_name: ${profile_quote(call.class_name)}, depth: $depth, arity: $arity, worker: worker_$index })\n")
+    let entry = if worker.argument.is_empty() { ".Dispatch($index), shape: ${profile_quote(call.shape)}" } else { ".Pure(worker_$index)" }
+    if body.captured { out.push("captured: true, ") }
+    if worker.handler is .Some(line) { out.push("handler: .Some($line), ") }
+    out.push("class_name: ${profile_quote(call.class_name)}, depth: ${worker.depth}, arity: $arity, worker: $entry })\n")
 }
 
-priv fn profile_emit(data: RubyProfile) -> str needs { std.sys.Stdio } {
+priv fn profile_compile(body: ProfileBody, index: u64) -> (ProfileEmitter, u64) fails { CompileError } {
+    if body.name != "<block>" && !body.lines.is_empty() && !body.lines[0].contains("=") {
+        if (try profile_program(body)) is .Ok(program) {
+            if (try profile_worker(body, program, index)) is .Ok(worker) {
+                return (move worker, program.functions[0].params.len())
+            }
+        }
+        if (try profile_wrapper(body, index)) is .Ok(wrapper) { return move wrapper }
+    }
+    profile_dispatch(body, index)?
+}
+
+priv fn profile_emit(data: RubyProfile, mut cases: str) -> str needs { std.sys.Stdio } {
     let code = "namespace hgb\n\n"
     let targets = ""
     let count: u64 = 0
     let hot: Vec<Vec<u64>> = Vec.filled(data.definitions.len(), [])
     for i in 0..data.observations.len() {
         let call = data.observations[i]
-        if call.definition < hot.len() && (call.calls >= 2 || (call.calls == 1 && call.backedges > 0)) {
-            hot[call.definition].push(i)
-        }
+        if call.definition >= hot.len() || call.calls == 0 { continue }
+        hot[call.definition].push(i)
     }
     for i in 0..data.definitions.len() {
         if hot[i].is_empty() { continue }
         let body = data.definitions[i]
-        let program = profile_program(body) catch { CompileError { .. } => continue }
-        let arity = program.functions[0].params.len()
+        let first = data.observations[hot[i][0]]
+        if hot[i].len() == 1 && first.calls == 1 && first.backedges == 0 { continue }
+        let (worker, arity) = profile_compile(body, i) catch { CompileError { .. } => continue }
+        let dynamic = worker.argument.is_empty()
         let shape = ""
-        for j in 0..arity {
-            if j > 0 { shape.push(",") }
-            shape.push("Integer")
+        if !dynamic {
+            for j in 0..arity {
+                if j > 0 { shape.push(",") }
+                shape.push(worker.argument)
+            }
         }
         let compiled = false
-        let depth: u64 = 0
+        let classes = Set.new<str>()
         for j in hot[i] {
             let call = data.observations[j]
-            if call.shape != shape { continue }
+            if !dynamic && call.shape != shape { continue }
+            if call.instance && (dynamic || body.owner == 0) {
+                if !classes.insert("${call.klass}:${call.message}:${call.shape}") { continue }
+            } else if call.calls == 1 && call.backedges == 0 { continue }
             if !compiled {
-                let worker = profile_worker(body, program, i) catch { CompileError { .. } => break }
+                if dynamic { cases.push("$i => dispatch_$i(mut vm, mut scope, args, start)?,\n") }
                 code.push(worker.code)
                 count += 1
                 compiled = true
-                depth = worker.depth
             }
-            profile_target(mut targets, body, call, i, arity, depth)
+            profile_target(mut targets, body, call, i, arity, worker)
         }
     }
     std.sys.Stdio.eprintln("hgb profile: $count native region(s), ${data.backedges} observed back-edges")
-    code.push("pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {\n")
+    code.push("pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {\n")
     code.push("let args = std.os.args()\nlet trace = !args.is_empty() && args[0] == \"--trace\"\nlet first: u64 = if trace { 1 } else { 0 }\n")
     code.push("if first < args.len() { if ${data.rails} || args[first] != \"--\" { std.sys.Stdio.eprintln(\"usage: PROGRAM [--trace] [-- ARGS...]\"); return 2 }; first += 1 }\n")
     code.push("let targets: Vec<NativeTarget> = []\n")

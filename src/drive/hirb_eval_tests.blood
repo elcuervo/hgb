@@ -1,7 +1,7 @@
 namespace hgb
 
 test "hirb restores the prompt scope and releases a lock when a method fails" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session = hirb_session()?
         let _ = hirb_eval(mut session, ["require 'thread'", "lock = Mutex.new", "n = 6"])?
         let _ = hirb_eval(mut session, ["def divide(x)", "  42 / x", "end"])?
@@ -12,8 +12,21 @@ test "hirb restores the prompt scope and releases a lock when a method fails" {
     }
 }
 
+test "hirb lambdas retain their code and share captured locals across prompts" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let session = hirb_session()?
+        let _ = hirb_eval(mut session, ["total = 1", "add = lambda do |n|", "  total += n", "end"])?
+        let _ = hirb_eval(mut session, ["read = lambda do", "  total", "end"])?
+        assert hirb_eval(mut session, ["total = 20", "add.call(2)"])? == "22"
+        assert hirb_eval(mut session, ["read.call"])? == "22"
+        assert hirb_eval(mut session, ["add.call"])? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("wrong number of arguments to lambda")
+        assert hirb_eval(mut session, ["add[3]"])? == "25"
+    }
+}
+
 test "hirb prompt reuse does not replay a previous branch body" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session = hirb_session()?
         assert hirb_eval(mut session, ["if true", "  17", "end"])? == "17"
         assert hirb_eval(mut session, ["if true", "  21", "end"])? == "21"
@@ -21,7 +34,7 @@ test "hirb prompt reuse does not replay a previous branch body" {
 }
 
 test "hirb distinguishes shared values from recursive arrays and hashes" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session = hirb_session()?
         let _ = hirb_eval(mut session, ["a = ['hi', :ok, nil]"])?
         assert hirb_eval(mut session, ["[a, a]"])? == "[[\"hi\", :ok, nil], [\"hi\", :ok, nil]]"
@@ -31,7 +44,7 @@ test "hirb distinguishes shared values from recursive arrays and hashes" {
 }
 
 test "hirb retries a failed require without reloading a successful one" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session = hirb_session()?
         std.sys.write_text("feature.rb", "1 / 0\n")?
         assert hirb_eval(mut session, ["require_relative 'feature'"])? == ""

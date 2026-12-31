@@ -1,0 +1,304 @@
+namespace hgb
+
+priv struct HanamiRoute { pattern: RoutePath, fixed: bool, action: Value }
+priv struct HanamiRuntime {
+    root: u64 = 0
+    app: u64 = 0
+    response: u64 = 0
+    router: Value = .Nil
+    routes: Vec<HanamiRoute> = []
+}
+
+// Keep the installed source and its line numbers. Never substitute an adapter
+// for a different revision or a project-local library of the same name.
+priv fn hanami_source(mut vm: RubyVm, feature: str, digest: str, at: Token) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { CompileError, MissingFeature, std.sys.IoError } {
+    let path = feature_resolve(vm.features, feature, vm.files[vm.file].path, false, at)?
+    let source = feature_source(path, at)?
+    if std.enc.hex_32(std.crypto.sha256(source)) != digest { fail diagnostic(at, "unsupported Hanami library revision: $path") }
+    if vm.features.trace { std.sys.Stdio.eprintln("builtin $feature (test GET subset; source methods from $path)") }
+    vm.features.loaded.insert(path.clone(), true)
+    vm.files.push(RubyFile { path: move path, lines: std.text.lines(source) })
+    vm.files.len() - 1
+}
+
+priv fn hanami_install(mut vm: RubyVm, file: u64, at: Token) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    let env = feature_env(vm.features, "HANAMI_ENV") ?? feature_env(vm.features, "RACK_ENV") ?? "development"
+    if env != "test" { fail diagnostic(at, "Blood supports Hanami in-process tests only; set HANAMI_ENV=test") }
+    for feature in ["rack", "rack/request", "rack/response"] { let _ = ruby_require(mut vm, feature, false, at)? }
+    for name in ["Hanami", "Hanami::Http", "Hanami::Utils", "Hanami::Utils::Callbacks"] { ruby_namespace_for(mut vm, name, false, at)? }
+    for name in ["Hanami::Slice", "Hanami::App", "Hanami::Routes", "Hanami::Router", "Hanami::Action", "Hanami::Action::Config", "Hanami::Action::Request", "Hanami::Action::Params", "Hanami::Action::Response", "Hanami::Http::Status", "Hanami::Utils::Callbacks::Chain"] {
+        ruby_namespace_for(mut vm, name, true, at)?
+    }
+    ruby_namespace_for(mut vm, "Hanami::Action::BodyParser", false, at)?
+    let root = ruby_library_class(vm, "Hanami", at)?
+    let app = ruby_library_class(vm, "Hanami::App", at)?
+    let slice = ruby_library_class(vm, "Hanami::Slice", at)?
+    let routes = ruby_library_class(vm, "Hanami::Routes", at)?
+    let router = ruby_library_class(vm, "Hanami::Router", at)?
+    vm.spaces[app].base = slice
+    ruby_bind(mut vm, file, root, false, 0, ["def self.boot"], at)?
+    let src = hanami_source(mut vm, "hanami/slice", "532e674b93ddc96995537d566b4dd110a0643780902cc3ce21d21683e9f31750", at)?
+    ruby_bind(mut vm, src, slice, true, 0, ["def call(rack_env)"], at)?
+    src = hanami_source(mut vm, "hanami/routes", "869662c7e93a77408b48dd1c53a6ec701f84d9e7adaebac8edb28d783b2234b3", at)?
+    ruby_bind(mut vm, src, routes, true, 0, ["def definitions"], at)?
+    src = hanami_source(mut vm, "hanami/router", "38dd2ae7c0ea752bbc162c2638428d4eb40a3f1c5f4861c7fa16b5d0621ecdb1", at)?
+    ruby_bind(mut vm, src, router, false, 0, ["def call(env)", "HTTP_STATUS_NOT_FOUND = 404", "HTTP_BODY_NOT_FOUND = ::Rack::Utils::HTTP_STATUS_CODES.fetch(HTTP_STATUS_NOT_FOUND)", "HTTP_BODY_NOT_FOUND_LENGTH = HTTP_BODY_NOT_FOUND.bytesize.to_s"], at)?
+    hanami_action_install(mut vm, at)?
+    vm.hanami.root = root
+}
+
+priv fn hanami_action_install(mut vm: RubyVm, at: Token) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    let action = ruby_library_class(vm, "Hanami::Action", at)?
+    let request = ruby_library_class(vm, "Hanami::Action::Request", at)?
+    let response = ruby_library_class(vm, "Hanami::Action::Response", at)?
+    let params = ruby_library_class(vm, "Hanami::Action::Params", at)?
+    let parser = ruby_library_class(vm, "Hanami::Action::BodyParser", at)?
+    let chain = ruby_library_class(vm, "Hanami::Utils::Callbacks::Chain", at)?
+    let status = ruby_library_class(vm, "Hanami::Http::Status", at)?
+    vm.spaces[request].base = ruby_library_class(vm, "Rack::Request", at)?
+    vm.spaces[response].base = ruby_library_class(vm, "Rack::Response", at)?
+    vm.hanami.response = response
+    let src = hanami_source(mut vm, "hanami/action", "e20214c853a7ba5de80f5e913bb62c125cd6cada55fe5fff7a2ac32a1156e854", at)?
+    ruby_bind(mut vm, src, action, false, 0, [
+        "private attr_reader :config", "private attr_reader :contract", "private attr_reader :default_charset",
+        "private attr_reader :default_response_content_type, :default_response_format", "def call(env)",
+        "def enforce_accepted_media_types(request)", "def session_enabled?", "def build_request(env:, params:, session_enabled:, default_tld_length:)",
+        "def build_response(request:, config:, content_type:, env:, headers:, session_enabled:, charset: nil,",
+        "def _run_before_callbacks(request, response)", "def _run_after_callbacks(request, response)", "def _empty_body(response)", "def finish(request, response, halted)"
+    ], at)?
+    src = hanami_source(mut vm, "hanami/action/constants", "fcd0e0d71744d3a8db43305aa6af8e8818b8fa6eba331e6dce4059e1abc2b22b", at)?
+    ruby_bind(mut vm, src, action, false, 0, ["REQUEST_METHOD = ::Rack::REQUEST_METHOD", "HEAD = ::Rack::HEAD", "GET = ::Rack::GET", "HTTP_ACCEPT = \"HTTP_ACCEPT\"", "DEFAULT_ACCEPT       = \"*/*\"", "DEFAULT_CONTENT_TYPE = \"application/octet-stream\"", "ACTION_PARSED_BODY = \"hanami.action.parsed_body\"", "ROUTER_PARSED_BODY = \"router.parsed_body\"", "DEFAULT_REQUEST_METHOD = GET", "DEFAULT_CHARSET = \"utf-8\"", "ACTION_INSTANCE = \"hanami.action_instance\""], at)?
+    src = hanami_source(mut vm, "hanami/action/body_parser", "84e5f02455d8075df52bec3a484debcd1713316b0d58050897a0f9ac9854ea6c", at)?
+    ruby_bind(mut vm, src, parser, true, 0, ["def parse(env, config)"], at)?
+    src = hanami_source(mut vm, "hanami/action/request", "bb870aa5d4f59100d5872de4e889c6f51f21e9b5f633c6e480524e22ae323747", at)?
+    ruby_bind(mut vm, src, request, false, 0, ["attr_reader :params", "def initialize(env:, params:, default_tld_length: 1, session_enabled: false)", "def session_enabled?", "def accept_header?", "def accept"], at)?
+    src = hanami_source(mut vm, "hanami/action/params", "67a52d1d57e12a87db985ce36f907d5e9f837bff65bbc5e1db978878d959796d", at)?
+    ruby_bind(mut vm, src, params, false, 0, ["attr_reader :env", "def [](key)", "def to_h", "def _query_params", "def _rack_request"], at)?
+    src = hanami_source(mut vm, "hanami/action/response", "6abac8208e8fd2b28da17ec31f045e73e9b79ac64dcdff51410ed74d294787e6", at)?
+    ruby_bind(mut vm, src, response, false, 0, ["EMPTY_BODY = [].freeze", "attr_reader :request, :exposures, :env, :view_options", "attr_accessor :charset", "def status=(code)", "def format", "def [](key)", "def []=(key, value)", "def session_enabled?", "def set_format(value) # rubocop:disable Naming/AccessorMethodName", "def head?"], at)?
+    src = hanami_source(mut vm, "hanami/http/status", "b4de03d2f81f182e0c4212b039479941b453ae0b1a4a2c4d950b8b129ae07f94", at)?
+    ruby_bind(mut vm, src, status, false, 0, ["def self.lookup(code)", "def self.message_for(code)"], at)?
+    src = hanami_source(mut vm, "hanami/utils/callbacks", "f739c8d2314eb9775634b8b8fca71a5a28bf0dc081157b415c49e6e364cb02ad", at)?
+    ruby_bind(mut vm, src, chain, false, 0, ["def run(context, *args)"], at)?
+}
+
+// Only dotted component identifiers may reach the filesystem, never request data.
+priv fn hanami_component(key: str, at: Token) -> (str, str) fails { CompileError } {
+    let path = "./app/actions"
+    let name = "Actions"
+    for part in std.text.split(key, ".") {
+        if part.is_empty() || !std.text.is_ascii_lower(part.byte(0)) { fail diagnostic(at, "invalid Hanami action key") }
+        path.push("/$part")
+        name.push("::")
+        for word in std.text.split(part, "_") {
+            if word.is_empty() { fail diagnostic(at, "invalid Hanami action key") }
+            for i in 0..word.len() {
+                if !std.text.is_ascii_lower(word.byte(i)) && !std.text.is_ascii_digit(word.byte(i)) { fail diagnostic(at, "invalid Hanami action key") }
+            }
+            name.push(std.text.ascii_upper_str(word[0..1].clone()))
+            name.push(word[1..])
+        }
+    }
+    (move path, move name)
+}
+
+priv fn hanami_action(mut vm: RubyVm, key: str, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    let (path, name) = hanami_component(key, at)?
+    let _ = ruby_require(mut vm, path, false, at)?
+    let qualified = ruby_qualified(vm, vm.spaces[vm.hanami.app].outer, name)
+    let klass = ruby_library_class(vm, qualified, at)?
+    if !subclass_of(vm, klass, "Hanami::Action") || ruby_lookup(vm, klass, false, "handle") is .None {
+        fail diagnostic(at, "expected $qualified to implement Hanami::Action#handle")
+    }
+    let config: Map<str, Value> = Map.new()
+    config.insert("default_headers", ruby_hash(mut vm, Map.new(), at)?)
+    config.insert("default_tld_length", .Int(1))
+    config.insert("formats", ruby_array(mut vm, []))
+    for callbacks in ["before_callbacks", "after_callbacks"] {
+        let fields: Map<str, Value> = Map.new()
+        fields.insert("chain", ruby_array(mut vm, []))
+        config.insert(callbacks.clone(), .Object(ruby_library_object(mut vm, "Hanami::Utils::Callbacks::Chain", move fields, at)?))
+    }
+    let options = ruby_library_object(mut vm, "Hanami::Action::Config", move config, at)?
+    let fields: Map<str, Value> = Map.new()
+    fields.insert("config", .Object(options))
+    let .Some(.Text(mime)) = vm.constants.lookup("Hanami::Action::DEFAULT_CONTENT_TYPE") else { fail diagnostic(at, "missing Hanami default type") }
+    let .Some(.Text(charset)) = vm.constants.lookup("Hanami::Action::DEFAULT_CHARSET") else { fail diagnostic(at, "missing Hanami charset") }
+    fields.insert("default_charset", .Text(charset))
+    fields.insert("default_response_format", ruby_symbol(mut vm, "all"))
+    let content = "${vm.strings[mime]}; charset=${vm.strings[charset]}"
+    fields.insert("default_response_content_type", ruby_text(mut vm, move content))
+    vm.objects.push(RubyObject { klass, fields: move fields, frozen: true })
+    .Object(vm.objects.len() - 1)
+}
+
+priv fn hanami_boot(mut vm: RubyVm, at: Token) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    if vm.hanami.router != .Nil { return }
+    let _ = ruby_require(mut vm, "./config/routes", false, at)?
+    let namespace_id = vm.spaces[vm.hanami.app].outer
+    let routes = ruby_library_class(vm, ruby_qualified(vm, namespace_id, "Routes"), at)?
+    if !subclass_of(vm, routes, "Hanami::Routes") { fail diagnostic(at, "expected Hanami::Routes subclass") }
+    let .List(defs) = ruby_send(mut vm, .Space(routes), "definitions", [], at, .None)? else { fail diagnostic(at, "expected Hanami routes") }
+    let compiled: Vec<HanamiRoute> = []
+    for i in 0..vm.arrays[defs].len() {
+        let .List(pair) = vm.arrays[defs][i] else { fail diagnostic(at, "invalid route definition") }
+        if vm.arrays[pair].len() != 2 { fail diagnostic(at, "expected route and action") }
+        let .Text(path) = vm.arrays[pair][0] else { fail diagnostic(at, "expected route path") }
+        let .Text(target) = vm.arrays[pair][1] else { fail diagnostic(at, "expected action name") }
+        let fixed = !vm.strings[path].contains(":")
+        let pattern = route_compile(vm.strings[path], at)?
+        let key = vm.strings[target].clone()
+        let action = hanami_action(mut vm, key, at)?
+        compiled.push(HanamiRoute { pattern: move pattern, fixed, action })
+    }
+    let router = ruby_library_object(mut vm, "Hanami::Router", Map.new(), at)?
+    vm.objects[router].frozen = true
+    vm.hanami.routes = move compiled
+    vm.hanami.router = .Object(router)
+}
+
+priv fn hanami_class_send(mut vm: RubyVm, id: u64, name: str, args: Vec<Value>, at: Token) -> Option<Value> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    if id == vm.hanami.root && args.is_empty() {
+        if name == "setup" {
+            let first = vm.spaces.len()
+            let _ = ruby_require(mut vm, "./config/app", false, at)?
+            for index in first..vm.spaces.len() {
+                if subclass_of(vm, index, "Hanami::App") {
+                    if vm.hanami.app != 0 { fail diagnostic(at, "multiple Hanami apps") }
+                    vm.hanami.app = index
+                }
+            }
+        }
+        if name is "setup" | "app" {
+            if vm.hanami.app == 0 { fail diagnostic(at, "expected a Hanami::App in config/app.rb") }
+            return .Some(.Space(vm.hanami.app))
+        }
+    }
+    if id != 0 && id == vm.hanami.app && args.is_empty() {
+        if name == "boot" { hanami_boot(mut vm, at)?; return .Some(.Space(id)) }
+        if name == "rack_app" && vm.hanami.router != .Nil { return .Some(vm.hanami.router) }
+    }
+    if name == "get" && subclass_of(vm, id, "Hanami::Routes") {
+        if args.len() != 2 || !(args[0] is .Text(_)) { fail diagnostic(at, "expected get path, to: action") }
+        let .Keyword(k) = args[1] else { fail diagnostic(at, "expected to: action") }
+        if vm.keywords[k].name != "to" || !(vm.keywords[k].value is .Text(_)) { fail diagnostic(at, "expected to: action name") }
+        let .List(defs) = ruby_send(mut vm, .Space(id), "definitions", [], at, .None)? else { fail diagnostic(at, "expected Hanami routes") }
+        let target = vm.keywords[k].value
+        let pair = ruby_array(mut vm, [args[0], target])
+        ruby_array_push(mut vm, defs, pair, at)?
+        return .Some(.Space(id))
+    }
+    if name == "new" && vm.spaces[id].name == "Hanami::Action::Params" { return .Some(hanami_params(mut vm, args, at)?) }
+    if name == "new" && id == vm.hanami.response { return .Some(hanami_response(mut vm, args, at)?) }
+    if name == "for_code" && vm.spaces[id].name == "Hanami::Http::Status" && args.len() == 1 && args[0] is .Int(code) {
+        let .Some(.Object(table)) = vm.constants.lookup("Rack::Utils::HTTP_STATUS_CODES") else { fail diagnostic(at, "missing Rack status codes") }
+        let .Some(message) = vm.objects[table].fields.lookup("i:$code") else { fail diagnostic(at, "unknown HTTP status: $code") }
+        return .Some(ruby_array(mut vm, [args[0], message]))
+    }
+    .None
+}
+
+priv fn hanami_send(mut vm: RubyVm, id: u64, klass: u64, name: str, args: Vec<Value>, at: Token) -> Option<Value> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    if vm.hanami.router == .Object(id) && name == "route" && args.len() == 1 && args[0] is .Object(env) {
+        return .Some(hanami_route(mut vm, env, at)?)
+    }
+    if vm.spaces[klass].name == "Hanami::Action::Config" && args.is_empty() { return vm.objects[id].fields.lookup(name) }
+    if name == "_requires_empty_headers?" && subclass_of(vm, klass, "Hanami::Action") && args.len() == 1 && args[0] is .Object(response) {
+        let .Some(.Int(code)) = vm.objects[response].fields.lookup("status") else { fail diagnostic(at, "expected HTTP status") }
+        return .Some(.Bool((code >= 100 && code < 200) || (code is 204 | 205 | 304)))
+    }
+    .None
+}
+
+priv fn hanami_route(mut vm: RubyVm, env: u64, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    let .Some(.Text(method)) = vm.objects[env].fields.lookup("s:REQUEST_METHOD") else { fail diagnostic(at, "missing request method") }
+    if !(vm.strings[method] is "GET" | "HEAD") || vm.objects[env].fields.contains("s:rack.input") { fail diagnostic(at, "expected a Hanami GET or HEAD without a body") }
+    let .Some(.Text(path)) = vm.objects[env].fields.lookup("s:PATH_INFO") else { fail diagnostic(at, "missing request path") }
+    for fixed in [true, false] {
+        for i in 0..vm.hanami.routes.len() {
+            let route = vm.hanami.routes[i]
+            if route.fixed != fixed { continue }
+            let .Some(captures) = route_match(route.pattern, vm.strings[path], true, at)? else { continue }
+            let action = route.action
+            let fields: Map<str, Value> = Map.new()
+            for capture in captures {
+                let (key, text) = capture
+                fields.insert("y:$key", ruby_text(mut vm, text.clone()))
+            }
+            let params = ruby_hash(mut vm, move fields, at)?
+            vm.objects[env].fields.insert("s:router.path_params", params)
+            let response = ruby_send(mut vm, action, "call", [.Object(env)], at, .None)?
+            return ruby_send(mut vm, response, "to_a", [], at, .None)?
+        }
+    }
+    let .Some(status) = vm.constants.lookup("Hanami::Router::HTTP_STATUS_NOT_FOUND") else { fail diagnostic(at, "missing router status") }
+    let .Some(text) = vm.constants.lookup("Hanami::Router::HTTP_BODY_NOT_FOUND") else { fail diagnostic(at, "missing router body") }
+    let .Some(length) = vm.constants.lookup("Hanami::Router::HTTP_BODY_NOT_FOUND_LENGTH") else { fail diagnostic(at, "missing router length") }
+    let fields: Map<str, Value> = Map.new()
+    fields.insert("s:content-length", length)
+    let headers = ruby_hash(mut vm, move fields, at)?
+    let body = ruby_array(mut vm, [text])
+    ruby_array(mut vm, [status, headers, body])
+}
+
+priv fn hanami_params(mut vm: RubyVm, args: Vec<Value>, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    if args.len() != 2 { fail diagnostic(at, "expected Hanami request parameters") }
+    let .Keyword(e) = args[0] else { fail diagnostic(at, "expected env:") }
+    let .Keyword(c) = args[1] else { fail diagnostic(at, "expected contract:") }
+    if vm.keywords[e].name != "env" || vm.keywords[c].name != "contract" || vm.keywords[c].value != .Nil { fail diagnostic(at, "unsupported Hanami parameter contract") }
+    let .Object(env) = vm.keywords[e].value else { fail diagnostic(at, "expected Rack environment") }
+    let fields: Map<str, Value> = Map.new()
+    fields.insert("env", .Object(env))
+    let id = ruby_library_object(mut vm, "Hanami::Action::Params", move fields, at)?
+    let query = ruby_send(mut vm, .Object(id), "_query_params", [], at, .None)?
+    let values: Map<str, Value> = Map.new()
+    if query is .Object(q) {
+        for j in 0..vm.objects[q].fields.len() {
+            let key = vm.objects[q].fields.keys_view()[j]
+            let item = vm.objects[q].fields.values_view()[j]
+            if !(item is .Text(_) | .Nil) { fail diagnostic(at, "expected flat Hanami query parameters") }
+            values.insert("y:${key[2..]}", item)
+        }
+    }
+    if vm.objects[env].fields.lookup("s:router.path_params") is .Some(.Object(path)) {
+        let keys = vm.objects[path].fields.keys_view()
+        let items = vm.objects[path].fields.values_view()
+        for i in 0..keys.len() { values.insert(keys[i].clone(), items[i]) }
+    }
+    let params = ruby_hash(mut vm, move values, at)?
+    vm.objects[env].fields.insert("s:router.params", params)
+    vm.objects[id].fields.insert("params", params)
+    vm.objects[id].frozen = true
+    .Object(id)
+}
+
+priv fn hanami_response(mut vm: RubyVm, args: Vec<Value>, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    let fields: Map<str, Value> = Map.new()
+    for arg in args {
+        let .Keyword(k) = arg else { fail diagnostic(at, "expected response keywords") }
+        let kw = vm.keywords[k]
+        if !(kw.name is "env" | "request" | "config" | "headers" | "charset" | "content_type" | "session_enabled" | "view_options") { fail diagnostic(at, "unsupported Hanami response option") }
+        fields.insert(kw.name.clone(), kw.value)
+    }
+    let .Some(headers) = fields.remove("headers") else { fail diagnostic(at, "missing response headers") }
+    let .Some(content) = fields.remove("content_type") else { fail diagnostic(at, "missing response content type") }
+    fields.insert("exposures", ruby_hash(mut vm, Map.new(), at)?)
+    let id = ruby_library_object(mut vm, "Hanami::Action::Response", move fields, at)?
+    let _ = ruby_send(mut vm, .Object(id), "initialize", [.Nil, .Int(200), headers], at, .None)?
+    let _ = ruby_send(mut vm, .Object(id), "content_type=", [content], at, .None)?
+    .Object(id)
+}
+
+priv fn hanami_body(mut vm: RubyVm, id: u64, args: Vec<Value>, at: Token) -> Value fails { CompileError } {
+    if args.len() != 1 || vm.objects[id].frozen { fail diagnostic(at, "expected a mutable Hanami response") }
+    let body = args[0]
+    let length: i64 = 0
+    if body is .Text(text) {
+        length = vm.strings[text].len().to_i64()
+        body = ruby_array(mut vm, [body])
+    } else if body == .Nil { body = ruby_array(mut vm, []) }
+    else if vm.constants.lookup("Hanami::Action::Response::EMPTY_BODY") != .Some(body) { fail diagnostic(at, "expected a text response body") }
+    vm.objects[id].fields.insert("length", .Int(length))
+    vm.objects[id].fields.insert("body", body)
+    args[0]
+}

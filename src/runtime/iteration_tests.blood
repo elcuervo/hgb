@@ -1,0 +1,87 @@
+namespace hgb
+
+test "map destructures rows and nested indexed blocks update outer locals without leaking parameters" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let session = hirb_session()?
+        assert hirb_eval(mut session, [
+            "rows = [[3, 7, 1], [5, 8]]", "x = 90", "total = 0",
+            "pairs = rows.map do |x, y, z|", "  [x + y, z]", "end",
+            "rounds = 2.times do", "  rows.each_with_index do |(x, _, _), index|",
+            "    total += x + index", "  end", "end",
+            "[pairs, rounds, total, x]",
+        ])? == "[[[10, 1], [13, nil]], 2, 18, 90]"
+    }
+}
+
+test "Hash each preserves key types, yields pairs to one parameter and sees updated values" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let session = hirb_session()?
+        assert hirb_eval(mut session, [
+            "h = {'x' => 1, :x => 2, -3 => 3, true => 4, nil => 5}", "keys = []", "sum = 0",
+            "same = h.each { |key, value|", "  keys << key", "  sum += value", "  h[:x] = 20", "}",
+            "pairs = []", "same.each do |pair|", "  pairs << pair", "end",
+            "[keys, sum, pairs[1]]",
+        ])? == "[[\"x\", :x, -3, true, nil], 33, [:x, 20]]"
+    }
+}
+
+test "hash iteration tolerates deletion and forbids replacing a deleted key with a new key" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let session = hirb_session()?
+        assert hirb_eval(mut session, [
+            "h = {a: 1, b: 2, c: 3}", "seen = []", "h.each do |k, v|",
+            "  seen << v", "  h.delete(k)", "end", "[seen, h.size]",
+        ])? == "[[1, 2, 3], 0]"
+        assert hirb_eval(mut session, [
+            "h = {a: 1, b: 2}", "h.each do |k, v|", "  h.delete(k)", "  h[:new] = v", "end",
+        ])? == ""
+        assert hirb_eval(mut session, ["[h.size, h[:new]]"])? == "[1, nil]"
+        assert hirb_eval(mut session, ["h[:new] = 8", "h[:new]"])? == "8"
+    }
+}
+
+test "iteration keeps lexical self and a return exits the surrounding method before map assignment" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let session = hirb_session()?
+        assert hirb_eval(mut session, [
+            "class Counter", "  OFFSET = 10", "  def search(items)", "    @items = items", "    @sum = 0",
+            "    result = @items.map do |item|", "      @sum += item", "      return @sum + OFFSET if item > 3",
+            "      @sum", "    end", "    result", "  end", "end",
+            "c = Counter.new", "[c.search([1, 2, 4, 8]), c.search([2, 3])]",
+        ])? == "[17, [2, 5]]"
+    }
+}
+
+test "next finishes one yield through ensure while return exits the enclosing lambda" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let session = hirb_session()?
+        assert hirb_eval(mut session, [
+            "f = lambda do |limit|", "  seen = []", "  values = [1, 2, 3].map do |x|",
+            "    begin", "      return x if x == limit", "      next x * 2 if x < 3", "      x",
+            "    ensure", "      seen << x", "    end", "  end", "  [values, seen]", "end",
+            "[f.call(0), f.call(2)]",
+        ])? == "[[[2, 4, 3], [1, 2, 3]], 2]"
+    }
+}
+
+test "closures retain fresh block parameters and share enclosing writes after iteration" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let session = hirb_session()?
+        assert hirb_eval(mut session, [
+            "base = 10", "readers = []", "2.times do |i|", "  reader = lambda do", "    base + i", "  end",
+            "  readers << reader", "end", "base += 5", "[readers[0].call, readers[1].call]",
+        ])? == "[15, 16]"
+    }
+}
+
+test "array each follows live receiver length and empty iterations skip the body" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let session = hirb_session()?
+        assert hirb_eval(mut session, [
+            "a = [1]", "sum = 0", "seen = a.each { |x|", "  a << 3 if x == 1", "  sum += x", "}",
+            "empty = [].map do |item|", "  raise 'unexpected'", "end",
+            "count = (-1).times do", "  raise 'unexpected'", "end",
+            "[seen.map { |n| n + 1 }, sum, empty, count]",
+        ])? == "[[2, 4], 4, [], -1]"
+    }
+}

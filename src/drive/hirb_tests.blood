@@ -35,6 +35,9 @@ test "hirb matches nested delimiters and word lists without treating text as Rub
     assert hirb_more(mut pending, "    class [")
     assert hirb_more(mut pending, "    do) }")
     assert !hirb_more(mut pending, "])")
+    assert hirb_more(mut pending, "route = %r{")
+    assert hirb_more(mut pending, "  /items/(\\d+)")
+    assert !hirb_more(mut pending, "}x")
 }
 
 test "hirb submits mismatched delimiters and lexical errors instead of swallowing later input" {

@@ -54,6 +54,7 @@ The script runs `blood check`, `blood lint`, `tools/coverage.sh` (Blood unit tes
 - `test/external/chatwoot.rb` and `test/external/chatwoot_imports.rb` require a trusted pinned Chatwoot checkout and installed gems; see [Rails verification plan](plans/rails-verification.md).
 - `test/external/rails_boot.rb` generates an isolated Rails 8.1 app and compares hybrid CRuby/JRuby hosts with ordinary `bin/rails`; install the documented gems before running.
 - RubySpec and Spinel harnesses are documented in [Differential testing](guides/differential-testing.md) and [Benchmarks](guides/benchmarks.md).
+- The [project testbed](../bench/README.md#project-compatibility-and-speed) compares pure Ruby, Rack, Hanami, Sinatra and Rails with CRuby 4, separating whole-program execution from native services hosted by Ruby.
 
 Only run `--diff`, replay tests, and external tests on trusted programs: both sides execute code on your machine.
 

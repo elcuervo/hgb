@@ -1,0 +1,111 @@
+namespace hgb
+
+// Keep the original method table, including aliases. Only lower bodies from
+// these Rack 3.2.9 sources; an altered dependency disables the group.
+@derive(Copy, Eq)
+priv enum RackSource { Other, Changed, Constants, Mock, Request, Response, Sinatra }
+
+priv fn rack_source(path: str, source: str) -> RackSource {
+    let (kind, digest) = if path.ends_with("/rack/mock_request.rb") {
+        (RackSource.Mock, "e73b294593d0e71a0c1b2eebf464ccf30a73b39a312c02b28c6596aec4551cbb")
+    } else if path.ends_with("/rack/request.rb") {
+        (RackSource.Request, "9241af9b98246fea255b2be54b31a0c8efa5d2a28b26e57dc1c85ba1c9e79658")
+    } else if path.ends_with("/rack/mock_response.rb") {
+        (RackSource.Response, "e9177152f58aef1e2325867d5a7fce2f873fee133603dd8b0d0e9e7c510b18b3")
+    } else if path.ends_with("/rack/response.rb") {
+        (RackSource.Response, "0e96b707e75207379df37045d0d50bcd7fb05da20bc56e5f00bf225835762b21")
+    } else if path.ends_with("/rack/headers.rb") {
+        (RackSource.Response, "deb54188fe4ce4cda7a0ae77bb924b7ab104cd4fa5e5306dab407f11a9148dea")
+    } else if path.ends_with("/rack/constants.rb") {
+        (RackSource.Constants, "08123d97e80763288c886c58f7051864855a6f7484d01c9f61e1c35cbc67a965")
+    } else { return .Other }
+    if std.enc.hex_32(std.crypto.sha256(source)) == digest { kind } else { .Changed }
+}
+
+priv fn rack_mutation(mut vm: RubyVm, name: str) {
+    if vm.rack_changed || vm.files.is_empty() || vm.files[vm.file].rack != .Other { return }
+    if (name is "Hash" | "String" | "StringIO" | "URI" | "URI::Parser" | "URI::Generic" | "Rack" | "Sinatra::Request" | "Sinatra::Response") ||
+        name.starts_with("Rack::Request") || name.starts_with("Rack::Response") || name.starts_with("Rack::Mock") ||
+        name.starts_with("Rack::QueryParser") || name.starts_with("Rack::Headers") || name.starts_with("Rack::Utils") {
+        vm.rack_changed = true
+    }
+}
+
+priv fn rack_invoke(mut vm: RubyVm, method: u64, receiver: Value, args: Vec<Value>, at: Token) -> Option<Value> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    let file = vm.bodies[method].file
+    let name = vm.bodies[method].name.clone()
+    match vm.files[file].rack {
+        .Request => rack_request_fast(mut vm, receiver, name, args, at)?,
+        .Response => rack_response_fast(mut vm, receiver, name, args, at)?,
+        .Mock => rack_mock_fast(mut vm, method, receiver, name, args, at)?,
+        _ => .None,
+    }
+}
+
+// The first call initializes Rack's URI parser normally. Only origin-form
+// targets with default options can skip the general URI and options objects.
+priv fn rack_mock_fast(mut vm: RubyVm, method: u64, receiver: Value, name: str, args: Vec<Value>, at: Token) -> Option<Value> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    if !(name is "get" | "head") || args.len() != 1 { return .None }
+    let .Object(id) = receiver else { return .None }
+    let .Text(index) = args[0] else { return .None }
+    let klass = vm.objects[id].klass
+    if vm.spaces[klass].name != "Rack::MockRequest" { return .None }
+    let .Some(.Object(parser)) = vm.spaces[klass].fields.lookup("parser") else { return .None }
+    if vm.spaces[vm.objects[parser].klass].name != "URI::Parser" { return .None }
+    let .Some(app) = vm.objects[id].fields.lookup("app") else { return .None }
+    let uri = vm.strings[index]
+    if !uri.starts_with("/") || uri.starts_with("//") { return .None }
+    let end = std.text.find_byte_in(uri, 0, uri.len(), '#')
+    let split = std.text.find_byte_in(uri, 0, end, '?')
+    if (try ruby_uri_validate(uri, 0, at)).is_err() { return .None }
+    let path = uri[..split].clone()
+    let query = if split < end { uri[split + 1..end].clone() } else { "" }
+    let fields: Map<str, Value> = Map.new()
+    fields.insert("s:REQUEST_METHOD", ruby_text(mut vm, if name == "get" { "GET" } else { "HEAD" }))
+    fields.insert("s:SERVER_NAME", ruby_text(mut vm, "example.org"))
+    fields.insert("s:SERVER_PORT", ruby_text(mut vm, "80"))
+    fields.insert("s:SERVER_PROTOCOL", ruby_text(mut vm, "HTTP/1.1"))
+    fields.insert("s:QUERY_STRING", ruby_text(mut vm, move query))
+    fields.insert("s:PATH_INFO", ruby_text(mut vm, move path))
+    fields.insert("s:rack.url_scheme", ruby_text(mut vm, "http"))
+    fields.insert("s:HTTPS", ruby_text(mut vm, "off"))
+    fields.insert("s:SCRIPT_NAME", ruby_text(mut vm, ""))
+    let buffer = ruby_text(mut vm, "")
+    let errors = ruby_stringio_new(mut vm, buffer, at)?
+    fields.insert("s:rack.errors", errors)
+    let env = ruby_hash(mut vm, move fields, at)?
+    let caller = RubyFrame { file: vm.file, line: vm.line }
+    vm.stack.push(caller)
+    vm.file = vm.bodies[method].file
+    vm.line = vm.bodies[method].start
+    vm.stack.push(RubyFrame { file: vm.file, line: vm.line })
+    vm.line = 76 // app.call in the verified MockRequest#request
+    let checked = ruby_explicit_target(mut vm, app, "call", at)?
+    let result = ruby_send(mut vm, app, "call", [env], at, checked)?
+    let status = if result is .List(i) { ruby_array_load(vm.arrays[i], 0) } else { result }
+    let headers: Value = if result is .List(i) { ruby_array_load(vm.arrays[i], 1) } else { .Nil }
+    let body: Value = if result is .List(i) { ruby_array_load(vm.arrays[i], 2) } else { .Nil }
+    vm.line += 1
+    let response = ruby_library_class(vm, "Rack::MockResponse", at)?
+    let value = ruby_send(mut vm, .Space(response), "new", [status, headers, body, errors], at, .None) catch {
+        e => {
+            rack_close_body(mut vm, body, at)?
+            fail e
+        },
+    }
+    rack_close_body(mut vm, body, at)?
+    let _ = vm.stack.try_pop()
+    let _ = vm.stack.try_pop()
+    vm.file = caller.file
+    vm.line = caller.line
+    .Some(value)
+}
+
+priv fn rack_close_body(mut vm: RubyVm, body: Value, at: Token) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    if !(body is .Object(_) | .Space(_)) { return }
+    let close = ruby_symbol(mut vm, "close")
+    if ruby_truthy(ruby_send(mut vm, body, "respond_to?", [close], at, .None)?) {
+        let visible = ruby_explicit_target(mut vm, body, "close", at)?
+        let _ = ruby_send(mut vm, body, "close", [], at, visible)?
+    }
+}

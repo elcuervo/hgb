@@ -1,0 +1,189 @@
+namespace hgb
+
+// Only a block opener (and optional parameters) may follow the send. In
+// particular, leave single-line map expressions to the expression parser.
+priv fn ruby_iteration_open(source: str, tokens: Vec<Token>) -> Option<u64> {
+    if tokens.len() < 5 { return .None }
+    let pos = tokens.len() - 2
+    if tokens[pos].kind == .Pipe {
+        pos -= 1
+        while pos > 0 && tokens[pos].kind != .Pipe { pos -= 1 }
+        if pos == 0 { return .None }
+        pos -= 1
+    } else if tokens[pos].kind == .Or { pos -= 1 }
+    if pos < 3 || !(tokens[pos].kind is .Do | .LeftBrace) { return .None }
+    if tokens[0].kind is .While | .Until | .If | .Def | .Return | .Puts { return .None }
+    if tokens[pos - 1].kind == .Close && tokens[pos - 2].kind == .Open { pos -= 2 }
+    if pos < 3 || tokens[pos - 2].kind != .Dot { return .None }
+    let method = tokens[pos - 1]
+    if method.kind != .Name { return .None }
+    let name = source[method.start..method.end]
+    if name != "each" && name != "map" && name != "each_with_index" && name != "times" { return .None }
+    .Some(pos - 2)
+}
+
+priv fn ruby_iteration_header(p: RubyCursor) -> bool {
+    ruby_iteration_open(p.source, p.tokens) is .Some(_)
+}
+
+priv struct RubyBlockParam { name: str, tuple: Vec<RubyBlockParam> = [] }
+
+priv fn ruby_block_params(mut p: RubyCursor, first: u64, close: Kind) -> Vec<RubyBlockParam> fails { CompileError } {
+    let params: Vec<RubyBlockParam> = []
+    while !ruby_take(mut p, close) {
+        if ruby_take(mut p, .Open) {
+            let tuple = ruby_block_params(mut p, first, .Close)?
+            params.push(RubyBlockParam { name: "", tuple: move tuple })
+        } else {
+            let at = ruby_expect(mut p, .Name, "expected block parameter")?
+            let name = ruby_word(p, at)
+            if !name.starts_with("_") {
+                for i in first..p.pos - 1 {
+                    let other = p.tokens[i]
+                    if other.kind == .Name && p.source[other.start..other.end] == name { fail diagnostic(at, "duplicate block parameter") }
+                }
+            }
+            params.push(RubyBlockParam { name: move name })
+        }
+        if !ruby_take(mut p, .Comma) {
+            let _ = ruby_expect(mut p, close, "expected end of block parameters")?
+            break
+        }
+    }
+    params
+}
+
+// Array#each yields one object, even when that object is an Array. Only
+// expand it for a tuple or several parameters, never in place of an index.
+priv fn ruby_bind_iteration(vm: RubyVm, mut locals: Map<str, Value>, params: Vec<RubyBlockParam>, first: Value, second: Value, expand: bool) {
+    for i in 0..params.len() {
+        let item: Value = if expand && first is .List(id) { ruby_array_load(vm.arrays[id], i.to_i64()) }
+            else if i == 0 { first } else if i == 1 { second } else { .Nil }
+        let param = params[i]
+        if param.name.is_empty() { ruby_bind_iteration(vm, mut locals, param.tuple, item, .Nil, true) }
+        else if !param.name.starts_with("_") || !locals.contains(param.name) { locals.insert(param.name.clone(), item) }
+    }
+}
+
+// Instance variables on Hash subclasses share the fields map but are not
+// entries. Decode one key at a time; the body can grow any of the VM pools.
+priv fn ruby_iteration_key(mut vm: RubyVm, key: str, at: Token) -> Option<Value> fails { CompileError } {
+    if key == "nil" { return .Some(.Nil) }
+    if key == "b:true" || key == "b:false" { return .Some(.Bool(key == "b:true")) }
+    if key.starts_with("i:") { return .Some(ruby_decimal(key[2..], at)?) }
+    if key.starts_with("y:") {
+        if vm.symbols.lookup(key[2..]) is .Some(symbol) { return .Some(.Symbol(symbol)) }
+        let name = key[2..].clone()
+        return .Some(ruby_symbol(mut vm, move name))
+    }
+    if key.starts_with("s:") {
+        let text = key[2..].clone()
+        return .Some(ruby_text(mut vm, move text))
+    }
+    .None
+}
+
+priv fn ruby_iteration(mut vm: RubyVm, mut p: RubyCursor, mut scope: RubyScope, start: u64, end: u64) -> (Value, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    let target = p.tokens[0]
+    let .Some(dot) = ruby_iteration_open(p.source, p.tokens) else { fail diagnostic(target, "expected iterator block") }
+    let at = p.tokens[dot + 1]
+    let mapping = p.source[at.start..at.end] == "map"
+    let indexed = p.source[at.start..at.end] == "each_with_index"
+    let times = p.source[at.start..at.end] == "times"
+    let each = p.source[at.start..at.end] == "each"
+    p.pos = dot + 2
+    if ruby_take(mut p, .Open) { p.pos += 1 }
+    let opener = ruby_peek(p)
+    p.pos += 1
+    let first = p.pos + 1
+    let params = if ruby_take(mut p, .Pipe) { ruby_block_params(mut p, first, .Pipe)? }
+        else { let _ = ruby_take(mut p, .Or); [] }
+    let unpack = params.len() > 1 || p.tokens[p.pos - 2].kind == .Comma
+    let _ = ruby_expect(mut p, .Eof, "unexpected iterator syntax")?
+    let file = vm.file
+    let last = ruby_line_block(mut p, vm.files[file], start, end, opener)?.last
+    let assign = if target.kind == .Name && p.tokens[1].kind == .Assign { ruby_word(p, target) } else { "" }
+    if !assign.is_empty() && ruby_local(vm, scope, assign) is .None {
+        ruby_assign(mut vm, mut scope, assign.clone(), .Nil)
+    }
+    p.pos = if assign.is_empty() { 0 } else { 2 }
+    // Reuse normal expression dispatch for the entire receiver chain.
+    p.tokens[dot].kind = .Eof
+    defer { p.tokens[dot].kind = .Dot }
+    let receiver = ruby_expr(mut vm, mut p, scope, 1)?
+    if p.pos != dot { fail diagnostic(ruby_peek(p), "unsupported iterator receiver") }
+    p.pos = p.tokens.len() - 1
+    let keys: Vec<str> = []
+    let iterating = false
+    let limit = match receiver {
+        .List(id) if !times => vm.arrays[id].len(),
+        .Object(id) if each => {
+            if !subclass_of(vm, vm.objects[id].klass, "Hash") { fail diagnostic(at, "expected Hash for each") }
+            for key in vm.objects[id].fields.keys_view() { keys.push(key.clone()) }
+            iterating = std.mem.replace(mut vm.objects[id].iterating, true)
+            keys.len()
+        },
+        .Int(n) if times => if n > 0 { n.to_u64() } else { 0 },
+        _ => fail diagnostic(at, "unsupported receiver for ${ruby_word(p, at)}"),
+    }
+    defer { if receiver is .Object(id) { vm.objects[id].iterating = iterating } }
+    if times && limit >= 8 && params.is_empty() && last == start + 1 && vm.stack.len() < 128 &&
+        (try ruby_counted_update(vm.files[file], mut scope, start, last, limit)) is .Ok(true) {
+        record_iterations(mut vm, scope, limit)
+        if !assign.is_empty() { ruby_assign(mut vm, mut scope, move assign, receiver) }
+        return (receiver, last + 1)
+    }
+    let mapped: Vec<Value> = if mapping { Vec.with_capacity(limit) } else { [] }
+    let expand = unpack && receiver is .List(_) && !indexed
+    // A block sees and writes the caller's existing bindings. Reclaim the
+    // temporary frame unless a lambda could still refer to it after the loop.
+    let promoted = !scope.locals.is_empty()
+    let lambdas = vm.lambdas.len()
+    if promoted {
+        let locals = std.mem.replace(mut scope.locals, Map.new())
+        vm.bindings.push(RubyBindings { locals: move locals, parent: scope.captured })
+        scope.captured = .Some(vm.bindings.len() - 1)
+    }
+    let block = RubyScope {
+        owner: scope.owner, receiver: scope.receiver, method: scope.method, sample: scope.sample,
+        in_loop: true, in_lambda: scope.in_lambda, literal: scope.literal, given: scope.given,
+        singleton: scope.singleton, private_methods: scope.private_methods,
+        arguments: std.mem.replace(mut scope.arguments, []),
+    }
+    defer {
+        scope.arguments = std.mem.replace(mut block.arguments, [])
+        if promoted && vm.lambdas.len() == lambdas && vm.bindings.try_pop() is .Some(frame) {
+            scope.captured = frame.parent
+            scope.locals = move frame.locals
+        }
+    }
+    let i: u64 = 0
+    while i < limit {
+        block.locals.clear()
+        block.captured = scope.captured
+        let item: Value = .Int(i.to_i64())
+        let second: Value = .Nil
+        if receiver is .List(id) {
+            if indexed { second = item }
+            item = vm.arrays[id][i]
+        } else if receiver is .Object(id) {
+            let .Some(current) = vm.objects[id].fields.lookup(keys[i]) else { i += 1; continue }
+            let .Some(key) = ruby_iteration_key(mut vm, keys[i], at)? else { i += 1; continue }
+            item = key
+            second = current
+            if params.len() == 1 && !unpack { item = ruby_array(mut vm, [item, second]) }
+        }
+        ruby_bind_iteration(vm, mut block.locals, params, item, second, expand)
+        let value = ruby_execute(mut vm, file, start, last, mut block)?
+        if block.flow == .Return { scope.flow = .Return; return (value, last + 1) }
+        // `next value` finishes this yield, including map collection and bookkeeping.
+        block.flow = .Normal
+        if mapping { mapped.push(value) }
+        if receiver is .List(id) { limit = vm.arrays[id].len() }
+        record_iterations(mut vm, scope, 1)
+        i += 1
+    }
+    let result = if mapping { ruby_array(mut vm, move mapped) } else { receiver }
+    if !assign.is_empty() { ruby_assign(mut vm, mut scope, move assign, result) }
+    (result, last + 1)
+}

@@ -1,0 +1,71 @@
+namespace hgb
+
+test "action-style assignment, keyword forwarding and rescue preserve block locals" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let session = hirb_session()?
+        assert hirb_eval(mut session, [
+            "def send_value(value:)", "  value", "end", "env = {key: 3}", "value = nil",
+            "catch :exit do", "  env[:key] ||= 1 / 0", "  value =", "    if env[:key] == 3",
+            "      'yes'", "    else", "      'no'", "    end", "  raise 'failed'",
+            "rescue StandardError => ex", "  value = value + ex.message", "end", "send_value(value:)",
+        ])? == "\"yesfailed\""
+    }
+}
+
+test "implicit sends forward captured blocks separately from positional arguments" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let session = hirb_session()?
+        assert hirb_eval(mut session, [
+            "def run(value, &action)", "  return nil unless block_given?", "  action.call(value)", "end",
+            "def forward(value, &action)", "  run(value, &action)", "end",
+            "prefix = 'a'", "item = 'outer'", "result = forward 'b' do |item|",
+            "  prefix = prefix + item", "end", "[result, prefix, item, forward('c')]",
+        ])? == "[\"ab\", \"ab\", \"outer\", nil]"
+    }
+}
+
+test "matching catch unwinds nested sends and runs ensure across source files" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let session = hirb_session()?
+        let _ = hirb_eval(mut session, [
+            "def invoke(&block)", "  catch(:done, &block)", "end",
+            "def finish(*items)", "  throw :done, items", "end",
+            "def dispatch!(events)", "  catch(:other) do", "    finish 17, 'ok'", "  end",
+            "  events << 'unreachable'", "ensure", "  events << 'clean'", "end",
+        ])?
+        assert hirb_eval(mut session, [
+            "events = []", "invoke { events << 'skipped' } unless true",
+            "result = invoke { dispatch!(events) } unless false", "[result, events]",
+        ])? == "[[17, \"ok\"], [\"clean\"]]"
+    }
+}
+
+test "catch propagates errors including errors that replace a pending throw" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let session = hirb_session()?
+        assert hirb_eval(mut session, ["catch(:done) { 1 / 0 }"])? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("division by zero")
+        assert hirb_eval(mut session, [
+            "def fail_cleanup", "  throw :done, 1", "ensure", "  1 % 0", "end",
+            "catch(:done) { fail_cleanup }",
+        ])? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("modulo by zero")
+        assert hirb_eval(mut session, ["catch(:done) { throw :other, 2 }"])? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("uncaught throw")
+    }
+}
+
+test "guarded module functions evaluate predicate chains and map symbol blocks" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let session = hirb_session()?
+        assert hirb_eval(mut session, [
+            "module Sizes", "  def count(parts)",
+            "    parts = [parts] if (Integer === parts) || (String === parts)",
+            "    if (Array === parts) && (Integer === parts.first)", "      parts.first",
+            "    elsif (values = parts)", "      values.map(&:bytesize).reduce(0, :+)", "    end",
+            "  end if Gem::Version.new(RUBY_VERSION) >= Gem::Version.new('3.0')",
+            "  module_function :count", "  def future", "    true", "  end if false", "end",
+            "[Sizes.count(['a', 'é']), Sizes.count(5), Sizes.count('abc'), Sizes.method_defined?(:future)]",
+        ])? == "[3, 5, 3, false]"
+    }
+}

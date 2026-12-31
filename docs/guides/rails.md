@@ -43,6 +43,32 @@ APP = Endpoint.new
 
 The interpreter calls `APP.call` once with a fresh request hash and writes the status, headers and joined body as JSON. No socket, server, Rack gem, authentication or database is provided. This is a GET probe, not the entire Rack protocol: localhost, raw path and query, string headers, and an array of text chunks. App `puts` output still goes to stdout; keep it separate from parsed responses. Unsupported response shapes fail rather than returning a successful empty response.
 
+An endpoint can also be a multiline `APP = lambda do |env|` with fixed positional parameters. Lambdas share captured locals and enforce argument counts. `require 'rack'` can register lazy constants with `autoload`. A read loads the feature from the same paths as `require`; `autoload?` and `defined?` can inspect a pending constant without loading it. To compare a GET through the actual `Rack::NullLogger` middleware and a lambda with CRuby, use the [testbed gems](../../bench/README.md#project-compatibility-and-speed):
+
+```sh
+ruby --disable-gems test/rails/rack.rb ./hgb "$GEM_HOME/gems/rack-3.2.9/lib" bench/projects/Gemfile
+```
+
+The test also runs `Rack::MockRequest` through a second endpoint with path captures, nested query parameters, case-insensitive headers and a multi-chunk body. To run all 105 GETs from the project testbed without a Ruby executable on `PATH`:
+
+```sh
+BUNDLE_GEMFILE="$PWD/bench/projects/Gemfile" PATH='' ./hgb run bench/projects/rack_app.rb --runtime blood
+RACK_ENV=test BUNDLE_GEMFILE="$PWD/bench/projects/Gemfile" PATH='' ./hgb run bench/projects/sinatra_app.rb --runtime blood
+```
+
+The interpreter loads Rack's request, response, mock and header classes from the installed gem. For verified Rack 3.2.9 sources it can run common `MockRequest` GET/HEAD operations, request parameters and buffered responses directly in Blood. The application still runs for every request. `--trace` runs the Ruby methods instead and lists the separate built-ins for `Rack::Utils`, `Rack::QueryParser`, URI, StringIO and time. This is not full Rack compatibility: multipart parsing, cookie handling and arbitrary regular expressions are outside the tested GET path.
+
+For Sinatra 4.2.2, use `RACK_ENV=test` with `APP_ENV` unset. The Blood adapter loads selected methods from `sinatra/base` instead of booting the whole gem. It supports in-process modular `get` routes with literal and `:name` segments, query parameters, text bodies and `halt`. It does not provide a server, template engines, sessions or the full middleware and protection stack. Use only with trusted test requests.
+
+For the Hanami 3.1.0 testbed, start in the application directory with the locked gems installed:
+
+```sh
+hgb="$PWD/hgb"
+(cd bench/projects/hanami && HANAMI_ENV=test BUNDLE_GEMFILE="$PWD/../Gemfile" PATH='' "$hgb" run main.rb --runtime blood --trace)
+```
+
+Blood loads `config/app.rb`, `config/routes.rb` and `app/actions/` for modular GET routes with dotted action names. The test adapter runs selected Hanami methods, including the action lifecycle, without the full container, providers, middleware or template engines. Use only with trusted in-process requests.
+
 ## Offline native regions
 
 ```sh
@@ -51,7 +77,15 @@ The interpreter calls `APP.call` once with a fresh request hash and writes the s
 ./app --trace
 ```
 
-Training executes the program and records body source, receiver identities, argument shapes, calls and loop back-edges. Treat the profile as private source code. Build in `nix develop` or set `HGB_RUNTIME_SRC` to the matching trusted `src` directory. The executable reloads the original absolute entry path. Repeated pure integer methods and those with observed loops can use native workers. Live method version, body, receiver and argument guards run before choosing the worker. Changed code and other shapes stay interpreted; arithmetic failures do not replay the call.
+Training executes the program and records body source, receiver identities, argument shapes, calls and loop back-edges. Treat the profile as private source code. Build in `nix develop` or set `HGB_RUNTIME_SRC` to the matching trusted `src` directory. The release executable reloads the original absolute entry path. Repeated pure integer methods and those with observed loops can use native workers, including checked integer division and `n.times do` loops without block parameters. Changed code and other argument shapes stay interpreted; arithmetic failures do not replay the call.
+
+A worker can also convert string arguments with `Integer(value, 10, exception: false)`, return `nil` unless each result passes `&.between?` with nonnegative integer bounds, and return `helper(...).to_s`. The helper is looked up on the live receiver, so overrides still apply. Other argument shapes or unsupported statements use the interpreter.
+
+Native dispatch is selected by Ruby syntax and observed argument types, not by method or library name. Workers support positional defaults, `*args`, required and optional keywords, and `&block` forwarding. Calls bind the current arguments and evaluate missing defaults once. Multiline closures and single-expression brace blocks can read and update live outer locals. `return` exits an explicit lambda; a nonlocal `return` from a literal block is rejected.
+
+Methods and `begin` blocks covering the whole body can combine ordered `rescue` clauses, `else` and `ensure`. The first matching clause handles a Ruby raise (`RuntimeError`) or a missing feature (`LoadError`). `else` runs only on normal completion; cleanup also runs on early return or failure. Unsupported exception classes and syntax are diagnostics, not Ruby raises. Unsupported native bodies stay interpreted.
+
+After Ruby lookup, dispatch workers can serve fresh instances of the recorded class. They use the current receiver, field values and block, so method redefinitions still apply. Run `HGB_NATIVE_STATS=1 ./app` to report `HGB_NATIVE_CALLS=VERSION COUNT` on stderr. Counts include native dispatch entries that exit via `throw`. Match the version to `definitions[].version` in the profile. Unlike `--trace`, this keeps the optimized Rack path enabled.
 
 ## JRuby (without CRuby)
 

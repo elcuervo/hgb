@@ -28,6 +28,7 @@ priv fn profile_build(profile: str, path: str, rails: bool, output: str) -> u8 n
     defer std.r#test.TempDir.close_quiet(move dir)
     std.sys.write_text(dir.join("package.blood")?, "Package { name: \"hgb\", entry: \"hgb.main\" }\n")?
     let runtime_sources = [
+        RuntimeSource { from: "profile/profile.blood", to: "profile.blood" },
         RuntimeSource { from: "syntax/lexer.blood", to: "lexer.blood" },
         RuntimeSource { from: "syntax/parser.blood", to: "parser.blood" },
         RuntimeSource { from: "syntax/parser_expression.blood", to: "parser_expression.blood" },
@@ -44,8 +45,18 @@ priv fn profile_build(profile: str, path: str, rails: bool, output: str) -> u8 n
         RuntimeSource { from: "runtime/evaluate.blood", to: "evaluate.blood" },
         RuntimeSource { from: "runtime/evaluate_expression.blood", to: "evaluate_expression.blood" },
         RuntimeSource { from: "runtime/blocks.blood", to: "blocks.blood" },
+        RuntimeSource { from: "runtime/call_blocks.blood", to: "call_blocks.blood" },
+        RuntimeSource { from: "runtime/sinatra.blood", to: "sinatra.blood" },
+        RuntimeSource { from: "runtime/hanami.blood", to: "hanami.blood" },
+        RuntimeSource { from: "runtime/sinatra_paths.blood", to: "sinatra_paths.blood" },
+        RuntimeSource { from: "runtime/iteration.blood", to: "iteration.blood" },
+        RuntimeSource { from: "runtime/inspect.blood", to: "inspect.blood" },
+        RuntimeSource { from: "runtime/pattern.blood", to: "pattern.blood" },
+        RuntimeSource { from: "runtime/rack_libraries.blood", to: "rack_libraries.blood" },
+        RuntimeSource { from: "runtime/rack_fast.blood", to: "rack_fast.blood" },
+        RuntimeSource { from: "runtime/rack_params.blood", to: "rack_params.blood" },
+        RuntimeSource { from: "runtime/rack_response.blood", to: "rack_response.blood" },
         RuntimeSource { from: "check/features.blood", to: "features.blood" },
-        RuntimeSource { from: "profile/profile.blood", to: "profile.blood" },
         RuntimeSource { from: "runtime/rack.blood", to: "rack.blood" },
         RuntimeSource { from: "runtime/runtime_loop.blood", to: "runtime_loop.blood" },
         RuntimeSource { from: "runtime/runtime_reduce.blood", to: "runtime_reduce.blood" },
@@ -53,14 +64,28 @@ priv fn profile_build(profile: str, path: str, rails: bool, output: str) -> u8 n
         RuntimeSource { from: "passes/series_math.blood", to: "series_math.blood" },
         RuntimeSource { from: "passes/recurrence.blood", to: "recurrence.blood" },
     ]
+    // Blood's stored function pointers cannot carry effects. Link the generated
+    // calls directly so Ruby sends retain their capabilities and errors.
+    let cases = ""
+    let main = profile_emit(data, mut cases)
     for source_file in runtime_sources {
-        let source = std.sys.Fs.read(std.path.join(src, source_file.from))?
-        std.sys.Fs.write(dir.join(source_file.to)?, source)?
+        let source_path = std.path.join(src, source_file.from)
+        let dest = dir.join(source_file.to)?
+        if source_file.to == "profile.blood" {
+            let runtime = std.sys.Fs.read_text(source_path) catch {
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("invalid profile runtime source"); return 2 },
+                _ => ?,
+            }
+            let marker = "// Generated dispatch cases"
+            if !runtime.contains(marker) { std.sys.Stdio.eprintln("incompatible profile runtime source"); return 2 }
+            std.sys.write_text(dest, runtime.replace(marker, cases))?
+        } else { std.sys.Fs.write(dest, std.sys.Fs.read(source_path)?)? }
     }
-    std.sys.write_text(dir.join("main.blood")?, profile_emit(data))?
+    std.sys.write_text(dir.join("main.blood")?, main)?
     let cmd = std.sys.command("blood")
     std.sys.in_dir(mut cmd, dir.path())
     std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, "--release")
     std.sys.arg(mut cmd, "-o")
     std.sys.arg(mut cmd, std.path.join(std.path.resolve(".")?, output))
     let result = std.sys.Process.run_status(cmd)?
@@ -69,7 +94,7 @@ priv fn profile_build(profile: str, path: str, rails: bool, output: str) -> u8 n
     1
 }
 
-priv fn blood_runtime(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Process } fails { std.sys.IoError } {
+priv fn blood_runtime(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
     let rails = args[0] == "rails"
     if args.len() >= 4 && args[2] == "--runtime" && args[3] == "blood" {
         if args.len() == 8 && args[4] == "--profile-in" && args[6] == "-o" {

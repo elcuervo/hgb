@@ -38,6 +38,186 @@ Dir.mktmpdir do |dir|
   end
 
   compare.call <<~'RUBY'
+    def line(value)
+      prefix + value
+    end
+    class Record
+      def prefix
+        'row:'
+      end
+      def output
+        line('one')
+      end
+    end
+    puts Record.new.output
+    headers = {'type' => 'text'}
+    puts headers.delete('type'), headers.delete('type').nil?, headers.size
+    pieces = ['a', 'bb', 'ccc']
+    parts = pieces.dup
+    puts parts.shift, parts.map(&:bytesize).reduce(0, :+), pieces.length
+    puts [].shift.nil?
+  RUBY
+
+  compare.call <<~'RUBY'
+    class Label
+      def inspect
+        'custom'
+      end
+    end
+    puts Label.new.inspect
+    puts /a/.respond_to?(:to_s), 'x'.respond_to?(:rjust), 2.respond_to?('between?')
+    h = {a: 1, b: 2, c: 3}
+    puts h.respond_to?(:delete)
+    h.each do |k, v|
+      h.delete(:b)
+      h[:c] = 9
+      puts v
+    end
+    probe = lambda do
+      begin
+        while true
+          raise 'failed'
+        end
+      rescue StandardError
+        next 7
+      end
+    end
+    puts probe.call
+    def guarded(log)
+      raise 'initial'
+    rescue => e
+      log << e.message
+      raise 'replacement'
+    rescue StandardError
+      log << 'wrong'
+    ensure
+      log << 'cleanup'
+    end
+    events = []
+    begin
+      guarded(events)
+    rescue => error
+      events << error.message
+    end
+    puts events.inspect
+  RUBY
+
+  {
+    "while true\n  puts 'wrong'\n  return\nend if false" => 'unsupported expression after end',
+    "value = lambda do\n  7\nend.call" => 'unsupported expression after end',
+    "def invoke(&f)\n  f.call\nend\ndef run\n  invoke { return 7 }\n  9\nend\nputs run" => 'nonlocal return',
+    "def invoke(&f)\n  f.call\nend\ndef run\n  invoke do\n    return 7\n  end\nend\nputs run" => 'nonlocal return'
+  }.each do |source, reason|
+    out, errors, status = run.call(source)
+    abort "expected #{reason}: #{out} #{errors}" unless !status.success? && out.empty? && errors.include?(reason)
+  end
+
+  compare.call <<~'RUBY'
+    f = lambda do
+      values = [1, 2].map do |x|
+        next x * 2
+      end
+      seen = []
+      values.each do |x|
+        values << 6 if x == 2
+        next if x == 2
+        seen << x
+      end
+      [9, values, seen]
+    end
+    puts f.call.inspect
+    find = lambda do
+      [1, 2].each do |x|
+        return x if x == 2
+      end
+      9
+    end
+    puts find.call
+    first = lambda do
+      while true
+        return 7
+      end
+      9
+    end
+    second = lambda do
+      i = 0
+      until i == 3
+        i += 1
+        next if i == 1
+        return i
+      end
+      9
+    end
+    puts first.call, second.call
+    def probe(&action)
+      inline = [1].map { |item| block_given? }
+      total = [1].sum { |item| block_given? ? 1 : 0 }
+      multiline = [1].map do |item|
+        block_given?
+      end
+      [inline, multiline, total]
+    end
+    with_block = probe { 7 }
+    puts with_block.inspect, probe.inspect
+  RUBY
+
+  compare.call <<~'RUBY'
+    module Fallback
+      def value; 8; end
+    end
+    class Box
+      include Fallback
+      attr_accessor :label
+      def value
+        @value ||= super
+      end
+      def read(log)
+        return [label, value]
+      ensure
+        log << 'closed'
+      end
+    end
+    b = Box.new
+    prefix = 'o'
+    b.label = lambda { |suffix| prefix + suffix }
+    b.label = b.label.call('k')
+    log = []
+    text, number = b.read(log)
+    puts [text, number, *log].inspect
+    puts [[text, number]] == [['ok', 8]]
+    puts [[text, 9]] == [['ok', 8]]
+    puts nil&.between?(1 / 0, 5) ? 'bad' : 'skipped'
+    puts (true ? 1 : 1 / 0)
+    puts /ab+c/.match?('abbc')
+    puts %r{\A/(\w+)/(\d+)\z}.match('/items/17')[2]
+    puts Integer(' +1_2 ', 10, exception: false)
+    puts Integer('2x', 10, exception: false).nil?
+    puts Integer(nil, 10, exception: false).nil?
+    puts [1, 3, 5].sum { |n| n * n }
+    begin
+      raise 'failed'
+    rescue => error
+      puts error.message
+    end
+  RUBY
+
+  compare.call <<~'RUBY'
+    version = '1.1.1'
+    same = version
+    version.freeze
+    puts same.to_s.frozen?
+    puts version.split('.').map{|s| s.rjust(2, '0')}.join.freeze
+    prefix = 'x'
+    s = 'outer'
+    puts 'a::b::::c::'.split('::').map { |s| prefix + s }.join('|')
+    puts s
+    puts '  a   b  '.split.join(':')
+    puts 'éa'.split('').join(':')
+    puts 'é'.rjust(4, 'ab'), 'xyz'.rjust(2), 'a'.rjust(3)
+    puts [].map { |item| missing(item) }.length
+  RUBY
+
+  compare.call <<~'RUBY'
     a = Array.new
     puts(a.first == nil, a.last == nil, a.pop == nil)
     a << 3 * 4 + 2 << 1
@@ -122,6 +302,43 @@ Dir.mktmpdir do |dir|
     x >>= 1
     puts x
     puts(false && (1 / 0), true || (1 / 0))
+  RUBY
+
+  compare.call <<~'RUBY'
+    class Base
+      def cost
+        10
+      end
+    end
+    class Small < Base; end
+    class Large < Base
+      def cost
+        super() + 2
+      end
+    end
+    class Free
+      def cost
+        0
+      end
+      def self.cost
+        5
+      end
+    end
+    def quote(item)
+      item.cost
+    end
+    items = [Base.new, Small.new, Large.new, Free.new, Free]
+    items.each do |item|
+      puts quote(item)
+    end
+    class Base
+      def cost
+        20
+      end
+    end
+    items.each do |item|
+      puts quote(item)
+    end
   RUBY
 
   # Revisit the same call sites as the method tables change. In particular,
@@ -283,7 +500,9 @@ Dir.mktmpdir do |dir|
     '-9223372036854775808 / -1' => 'integer overflow',
     '1 << 63' => 'integer overflow',
     '2 >> -64' => 'integer overflow',
-    'r = /ab+c/' => 'unsupported regexp literal'
+    'r = /ab+c' => 'unterminated regexp literal',
+    'Integer("1__0", 10)' => 'invalid value for Integer',
+    'Integer("9223372036854775808", 10, exception: false)' => 'integer overflow'
   }.each do |source, message|
     _, errors, status = run.call("#{source}\n")
     abort "#{source}: #{errors}" if status.success? || !errors.include?(message)

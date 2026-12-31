@@ -14,7 +14,7 @@ priv enum Kind {
     Name, Constant, Number, Float, String, Words, True, False, Def, If, Else, End, Return, Puts,
     While, Until, Do, Unless, Then, Elsif, Raise, Pipe, Or, And, Break, Next, Range(bool), ArrayClass, Argv, Annotation, Arrow,
     Op(Operator), Assign, Update(Operator), Append, Scope, OrAssign, Instance, Predicate, Bang, Power, Semicolon,
-    Global, Rocket, Not, Numbered, Yield, StringPart, WordLogical(bool),
+    Global, Rocket, Not, Numbered, Yield, StringPart, WordLogical(bool), Regex, Character, CaseEq,
     Open, Close, LeftBracket, RightBracket, LeftBrace, RightBrace, Amp, Tilde, Colon, Dot, Comma, Newline, Eof,
 }
 
@@ -227,9 +227,32 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
                 let exclusive = pos < source.len() && source.byte(pos) == '.'
                 if exclusive { pos += 1 }
                 t.kind = .Range(exclusive)
-            } else if runtime && c == '/' && (tokens.is_empty() || !(tokens[tokens.len() - 1].kind is
-                .Number | .Name | .Constant | .Close | .RightBracket | .RightBrace | .String | .True | .False | .Predicate | .Bang)) {
-                fail diagnostic(t, "unsupported regexp literal")
+            } else if runtime && c == '=' && next == '=' && pos + 1 < source.len() && source.byte(pos + 1) == '=' {
+                t.kind = .CaseEq
+                pos += 2
+            } else if runtime && c == '?' && next != 0 && next != '\\' && next > ' ' &&
+                (tokens.is_empty() || tokens[tokens.len() - 1].kind is .Op(_) | .Assign | .Open | .Comma) {
+                pos += std.bytes.utf8_step(source, pos) ?? 1
+                t.kind = .Character
+            } else if runtime && ((c == '%' && next == 'r' && pos + 1 < source.len() && source.byte(pos + 1) == '{') ||
+                (c == '/' && (tokens.is_empty() || !(tokens[tokens.len() - 1].kind is
+                .Number | .Name | .Constant | .Close | .RightBracket | .RightBrace | .String | .True | .False | .Predicate | .Bang)))) {
+                let close = if c == '/' { '/' } else { '}' }
+                if c == '%' { pos += 2 }
+                let depth: u64 = 1
+                while depth != 0 {
+                    if pos == source.len() { fail diagnostic(t, "unterminated regexp literal") }
+                    let b = source.byte(pos)
+                    pos += 1
+                    if b == '\\' && pos < source.len() {
+                        if source.byte(pos) == '\n' { line += 1; base = pos + 1 }
+                        pos += 1
+                    } else if b == '\n' { line += 1; base = pos }
+                    else if c == '%' && b == '{' { depth += 1 }
+                    else if b == close { depth -= 1 }
+                }
+                while pos < source.len() && std.text.is_ascii_alpha(source.byte(pos)) { pos += 1 }
+                t.kind = .Regex
             } else if (c == '<' || c == '>') && next == c {
                 pos += 1
                 if pos < source.len() && source.byte(pos) == '=' {

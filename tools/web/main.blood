@@ -74,7 +74,8 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         if std.sys.Stdio.read_in_max(mut mode, 1)? != 1 { return 2 }
         if mode.byte(0) is 'p' | 'v' | 'o' { return inspect_source(mode.byte(0))? }
         if mode.byte(0) != 'h' { return 2 }
-        provide { std.sys.MemFs, std.sys.Env.Test, NoEntropy } {
+        // The WASI interpreter does not expose Process.clock_gettime.
+        provide { std.sys.MemFs, std.sys.Env.Test, NoEntropy, std.sys.Clock.Fixed } {
             return hgb.hirb(true)?
         }
     } catch {

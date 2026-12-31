@@ -1,0 +1,50 @@
+namespace hgb
+
+test "Sinatra captures preserve order, decode UTF-8 once and keep path plus signs" {
+    let at = Token { kind: .Eof, start: 0, end: 0, line: 1, column: 1 }
+    let route = route_compile("/users/:user_id/:_file2", at)?
+    let .Some(args) = route_match(route, "/%75sers/Ren%C3%A9+a/a%2Fb%3F%23%2520", false, at)? else { assert false; return }
+    assert args.len() == 2
+    let (name, user) = args[0]
+    let (key, file) = args[1]
+    assert name == "user_id" && user == "René+a"
+    assert key == "_file2" && file == "a/b?#%20"
+    for path in ["/users//a", "/users/a/", "/users/a/b/", "/users/a/b?c", "/users/a/b#c", "/Users/a/b", "users/a/b"] {
+        assert route_match(route, path, false, at)? is .None
+    }
+    assert (try route_match(route, "/users/a/%FF", false, at)).is_err()
+    assert (try route_match(route, "/users/a/%A", false, at)).is_err()
+}
+
+test "Sinatra literals distinguish spaces, plus signs, escaped percent and final slash" {
+    let at = Token { kind: .Eof, start: 0, end: 0, line: 1, column: 1 }
+    let route = route_compile("/café menu/a+b/100%/", at)?
+    assert route_match(route, "/caf%C3%A9+menu/a%2bb/100%25/", false, at)? is .Some(_)
+    assert route_match(route, "/caf%c3%a9%20menu/a+b/100%25/", false, at)? is .Some(_)
+    assert route_match(route, "/caf%C3%A9+menu/a%20b/100%25/", false, at)? is .None
+    assert route_match(route, "/caf%C3%A9+menu/a+b/100%25", false, at)? is .None
+    let root = route_compile("/", at)?
+    assert route_match(root, "/", false, at)? is .Some(_)
+    assert route_match(root, "//", false, at)? is .None
+}
+
+test "Sinatra rejects invalid captures and unsupported pattern syntax at definition" {
+    let at = Token { kind: .Eof, start: 0, end: 0, line: 1, column: 1 }
+    for path in ["/:id/:id", "/:", "/:9", "/:Name", "/:splat", "/:captures", "/:file.txt", "/a:id", "/:id?", "/*", "/(a|b)", "/{id}"] {
+        assert (try route_compile(path, at)).is_err()
+    }
+}
+
+test "Rack path traversal expands separators before matching but leaves other escapes intact" {
+    let at = Token { kind: .Eof, start: 0, end: 0, line: 1, column: 1 }
+    assert sinatra_clean_path("/a//b/%2e%2E%2fc%5Cd\\./", at)? == "/a/c/d/"
+    assert sinatra_clean_path("/a/b/%2E.", at)? == "/a/"
+    assert sinatra_clean_path("/../../a/.", at)? == "/a/"
+    assert sinatra_clean_path("/a/%2E%2E/", at)? == "/"
+    assert sinatra_clean_path("/a%2eb/%252F/%20+%C3%A9", at)? == "/a.b/%252F/%20+%C3%A9"
+    let route = route_compile("/item/:name", at)?
+    assert route_match(route, sinatra_clean_path("/item/a%2Fb", at)?, false, at)? is .None
+    let .Some(args) = route_match(route, sinatra_clean_path("/item/a%252Fb", at)?, false, at)? else { assert false; return }
+    let (key, value) = args[0]
+    assert key == "name" && value == "a%2Fb"
+}

@@ -1,0 +1,84 @@
+namespace hgb
+
+test "URI parser preserves relative targets and separates escaped HTTP request components" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let session = hirb_session()?
+        let _ = hirb_eval(mut session, ["require 'uri'", "parser = URI::Parser.new", "u = parser.parse('items/a%2Fb?tags[]=a+b#skip')"])?
+        assert hirb_eval(mut session, ["[u.scheme, u.host, u.port, u.path, u.query]"])? == "[nil, nil, nil, \"items/a%2Fb\", \"tags[]=a+b\"]"
+        assert hirb_eval(mut session, ["u = parser.parse('https://user@[::1]:8443/a?')", "[u.scheme, u.host, u.port, u.path, u.query]"])? == "[\"https\", \"[::1]\", 8443, \"/a\", \"\"]"
+        assert hirb_eval(mut session, ["u = parser.parse('https://example.org')", "u.path = '/'", "[u.port, u.path, u.query]"])? == "[443, \"/\", nil]"
+        assert hirb_eval(mut session, ["parser.parse('/bad%2')"])? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid URI escape")
+    }
+}
+
+test "StringIO writes at the current byte position and updates the original buffer" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let session = hirb_session()?
+        let _ = hirb_eval(mut session, ["require 'stringio'", "buf = 'old!'", "io = StringIO.new(buf)"])?
+        assert hirb_eval(mut session, ["io.write('new')"])? == "3"
+        assert hirb_eval(mut session, ["buf"])? == "\"new!\""
+        assert hirb_eval(mut session, ["io.write('é')"])? == "2"
+        assert hirb_eval(mut session, ["[io.respond_to?(:string), io.string, io.size]"])? == "[true, \"newé\", 5]"
+        assert hirb_eval(mut session, ["errors = StringIO.new", "errors.write('first')", "errors.write(' second')", "errors.string"])? == "\"first second\""
+    }
+}
+
+test "Time.httpdate accepts HTTP wire formats without granting wall time" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let session = hirb_session()?
+        let _ = hirb_eval(mut session, ["require 'time'"])?
+        for date in ["Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994"] {
+            assert hirb_eval(mut session, ["Time.httpdate('$date').to_i"])? == "784111777"
+        }
+        assert hirb_eval(mut session, ["Time.httpdate('Thu, 29 Feb 2023 00:00:00 GMT')"])? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid HTTP date")
+        assert hirb_eval(mut session, ["Time.now"])? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("runtime clock unavailable")
+    }
+}
+
+test "Rack nested queries group repeated records and preserve nil, empty and decoded values" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let session = hirb_session()?
+        let at = Token { kind: .Eof, start: 0, end: 0, line: 1, column: 1 }
+        ruby_library_install(mut session.vm, "rack/utils", at)?
+        let _ = hirb_eval(mut session, ["q = Rack::Utils.default_query_parser", "p = q.parse_nested_query('items[][sku]=a&items[][tags][]=red&items[][tags][]=blue&items[][sku]=b')"])?
+        assert hirb_eval(mut session, ["[p['items'][0]['tags'], p['items'][1]['sku']]"])? == "[[\"red\", \"blue\"], \"b\"]"
+        let _ = hirb_eval(mut session, ["p = q.parse_nested_query('a%5Bb%5D=x+y%26%2B; empty=;flag;dup=1;dup=2', ';')"])?
+        assert hirb_eval(mut session, ["[p['a']['b'], p['empty'], p.key?('flag'), p['flag'], p['dup']]"])? == "[\"x y&+\", \"\", true, nil, \"2\"]"
+        assert hirb_eval(mut session, ["params = q.make_params", "q.normalize_params(params, 'ids[]', '42')", "h = params.to_params_hash", "params['ids'] = nil", "[h.class, h['ids']]"])? == "[Hash, [\"42\"]]"
+    }
+}
+
+test "Rack query limits reject oversized, conflicting and malformed input" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("RACK_QUERY_PARSER_BYTESIZE_LIMIT", "128")
+        std.sys.Env.Test.set("RACK_QUERY_PARSER_PARAMS_LIMIT", "2")
+        let session = hirb_session()?
+        let at = Token { kind: .Eof, start: 0, end: 0, line: 1, column: 1 }
+        ruby_library_install(mut session.vm, "rack/utils", at)?
+        let _ = hirb_eval(mut session, ["q = Rack::Utils.default_query_parser"])?
+        assert hirb_eval(mut session, ["q.parse_nested_query('a=1&b=2').size"])? == "2"
+        let big = std.text.repeat("x", 129)
+        let deep = std.text.repeat("[b]", 32)
+        for query in [move big, "a&b&c", "a$deep=1", "a=x&a[]=y", "a[]=1&a[b]=2", "a=%G0"] {
+            assert hirb_eval(mut session, ["q.parse_nested_query('$query')"])? == ""
+        }
+        let errors = std.sys.Stdio.Capture.stderr_text()?
+        assert errors.contains("total query size exceeds limit (128)")
+        assert errors.contains("total number of query parameters exceeds limit (2)")
+        assert errors.contains("nesting exceeds limit (32)")
+        assert errors.contains("expected Array for param") && errors.contains("expected Hash for param")
+        assert errors.contains("invalid query encoding")
+    }
+}
+
+test "Rack entity-free status keys are integers" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let session = hirb_session()?
+        let at = Token { kind: .Eof, start: 0, end: 0, line: 1, column: 1 }
+        ruby_library_install(mut session.vm, "rack/utils", at)?
+        assert hirb_eval(mut session, ["s = Rack::Utils::STATUS_WITH_NO_ENTITY_BODY", "[s[99], s[100], s[199], s[200], s[204], s[304], s['204']]"])? == "[nil, true, true, nil, true, true, nil]"
+    }
+}

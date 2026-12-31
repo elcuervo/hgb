@@ -1,0 +1,115 @@
+namespace hgb
+
+priv fn ruby_arguments(mut vm: RubyVm, mut p: RubyCursor, scope: RubyScope, name: str) -> Vec<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    if ruby_take(mut p, .Open) { return ruby_values(mut vm, mut p, scope, .Close)? }
+    if ruby_command(p, name) { return ruby_values(mut vm, mut p, scope, .Eof)? }
+    []
+}
+
+priv fn ruby_command(p: RubyCursor, name: str) -> bool {
+    let t = ruby_peek(p)
+    match t.kind {
+        .Constant | .ArrayClass | .Argv | .Instance | .Number | .String | .True | .False => true,
+        .Name => p.source[t.start..t.end] != "and",
+        .Colon => t.end == p.tokens[p.pos + 1].start,
+        .Amp => t.start > p.tokens[p.pos - 1].end && t.end == p.tokens[p.pos + 1].start && p.tokens[p.pos + 1].kind == .Name,
+        _ => name is "require" | "require_relative" | "puts" | "extend" | "include" | "warn" | "autoload" | "autoload?",
+    }
+}
+
+// A do block binds to the command, but braces on a command argument
+// (such as `report items.map { ... }`) belong to the inner send.
+priv fn ruby_call_opener(p: RubyCursor, rhs: u64, pos: u64) -> bool {
+    if rhs > 2 || pos <= rhs || p.tokens[rhs].kind != .Name { return false }
+    let first = rhs + 1
+    if (p.tokens[first].kind is .Bang | .Predicate) && p.tokens[first].start == p.tokens[rhs].end { first += 1 }
+    if first == pos { return true }
+    if p.tokens[first].kind == .Open { return p.tokens[pos - 1].kind == .Close }
+    p.tokens[pos].kind == .Do && p.tokens[first].kind != .Dot
+}
+
+priv fn ruby_call_block(mut vm: RubyVm, mut p: RubyCursor, mut scope: RubyScope, rhs: u64, opener: u64, mut next: u64, limit: u64) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    p.pos = rhs
+    let at = ruby_peek(p)
+    let name = ruby_message(mut p)?
+    let args = ruby_arguments(mut vm, mut p, scope, name)?
+    if p.pos != opener { fail diagnostic(ruby_peek(p), "unexpected block arguments") }
+    if !args.is_empty() && args[args.len() - 1] is .Block(_) { fail diagnostic(at, "both block argument and literal block given") }
+    let opener_token = ruby_peek(p)
+    let inline = opener_token.kind == .LeftBrace
+    let block = if inline { RubyBlock { alternate: next, last: next } } else { ruby_line_block(mut p, vm.files[vm.file], next, limit, opener_token)? }
+    let last = block.last
+    if rhs == 2 && p.tokens[0].kind == .Name && ruby_local(vm, scope, ruby_word(p, p.tokens[0])) is .None {
+        ruby_store(mut vm, mut scope, p, .Nil)
+    }
+    p.pos += 1
+    let id = ruby_lambda(mut vm, mut p, mut scope, next, last, false, true)?
+    if block.alternate < last { vm.lambdas[id].handler = .Some(block.alternate) }
+    args.push(.Block(id))
+    if !inline { next = last + 1 }
+    let result = ruby_implicit_send(mut vm, scope.receiver, name, args, at)?
+    if rhs == 2 { ruby_store(mut vm, mut scope, p, result) }
+    result
+}
+
+priv fn ruby_implicit_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, at: Token) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    if name == "throw" {
+        if args.is_empty() || args.len() > 2 { fail diagnostic(at, "expected a throw tag and optional value") }
+        vm.thrown = .Some((args[0], if args.len() == 2 { args[1] } else { .Nil }))
+        fail diagnostic(at, "uncaught throw")
+    }
+    if name != "catch" { return ruby_send(mut vm, receiver, name, args, at, .None)? }
+    if args.len() != 2 { fail diagnostic(at, "expected a catch tag and block") }
+    let .Block(id) = args[1] else { fail diagnostic(at, "expected a catch block") }
+    let depth = vm.stack.len()
+    let caller = RubyFrame { file: vm.file, line: vm.line }
+    let yielded: Vec<Value> = if vm.lambdas[id].params.is_empty() { [] } else { [args[0]] }
+    ruby_send(mut vm, .Lambda(id), "call", yielded, at, .None) catch {
+        CompileError { line, column, message } => {
+            if vm.thrown is .Some((tag, value)) && tag == args[0] {
+                vm.thrown = .None
+                vm.stack.truncate(depth)
+                vm.file = caller.file
+                vm.line = caller.line
+                return value
+            }
+            fail CompileError { line, column, message: move message }
+        },
+        _ => ?,
+    }
+}
+
+priv fn ruby_explicit_target(mut vm: RubyVm, value: Value, name: str, at: Token) -> Option<RubyTarget> fails { CompileError } {
+    if value is .Object(id) {
+        let klass = vm.objects[id].klass
+        return .Some(ruby_visible_target(mut vm, klass, name, at)?)
+    }
+    .None
+}
+
+priv fn ruby_symbol_map(mut vm: RubyVm, id: u64, method: str, at: Token) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    let items: Vec<Value> = Vec.with_capacity(vm.arrays[id].len())
+    while items.len() < vm.arrays[id].len() {
+        let receiver = vm.arrays[id][items.len()]
+        let checked = ruby_explicit_target(mut vm, receiver, method, at)?
+        items.push(ruby_send(mut vm, receiver, method, [], at, checked)?)
+    }
+    ruby_array(mut vm, move items)
+}
+
+priv fn ruby_module_function(mut vm: RubyVm, mut p: RubyCursor, owner: u64, at: Token) fails { CompileError } {
+    if owner == 0 || vm.spaces[owner].is_class { fail diagnostic(at, "expected module for module_function") }
+    loop {
+        let name = method_symbol(mut p)?
+        let .Some(id) = ruby_lookup(vm, owner, false, name) else { fail diagnostic(at, "undefined module function '$name'") }
+        // Keep visibility local to this name, even if it aliases another method.
+        let copy = vm.bodies.len()
+        let body = vm.bodies[id].clone()
+        let hidden = body.hidden
+        body.hidden = !hidden
+        vm.bodies.push(move body)
+        ruby_install_method(mut vm, "$owner#$name", if hidden { id } else { copy })
+        ruby_install_method(mut vm, "$owner.$name", if hidden { copy } else { id })
+        if !ruby_take(mut p, .Comma) { break }
+    }
+}

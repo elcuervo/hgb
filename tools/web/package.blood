@@ -1,8 +1,8 @@
 Package {
     name: "web"
     entry: "web.main"
-    caps: [.Env, .Fs, .Process, .Random, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
     deps: [
-        Dep { name: "hgb", caps: [.Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "hgb", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
     ]
 }

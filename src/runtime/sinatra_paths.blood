@@ -1,0 +1,113 @@
+namespace hgb
+
+// Empty segments are significant: Mustermann anchors both ends of a route.
+priv struct RoutePath { segments: Vec<str> }
+
+priv fn route_compile(path: str, at: Token) -> RoutePath fails { CompileError } {
+    let segments = std.text.split(path, "/")
+    for i in 0..segments.len() {
+        let part = segments[i]
+        if part.starts_with(":") {
+            if part.len() == 1 || !(std.text.is_ascii_lower(part.byte(1)) || part.byte(1) == '_') ||
+                (part is ":splat" | ":captures") {
+                fail diagnostic(at, "invalid route capture: $part")
+            }
+            for j in 2..part.len() {
+                if !std.text.is_ascii_alnum(part.byte(j)) && part.byte(j) != '_' {
+                    fail diagnostic(at, "unsupported route capture: $part")
+                }
+            }
+            for j in 0..i {
+                if segments[j] == part { fail diagnostic(at, "duplicate route capture: $part") }
+            }
+        } else {
+            for j in 0..part.len() {
+                if part.byte(j) is ':' | '*' | '?' | '(' | ')' | '|' | '{' | '}' | '\\' {
+                    fail diagnostic(at, "unsupported route pattern: $path")
+                }
+            }
+        }
+    }
+    RoutePath { segments: move segments }
+}
+
+priv fn sinatra_escape(path: str, pos: u64, at: Token) -> u8 fails { CompileError } {
+    if pos + 2 >= path.len() { fail diagnostic(at, "invalid URI escape") }
+    let hi = std.num.digit_value(path.byte(pos + 1))
+    let lo = std.num.digit_value(path.byte(pos + 2))
+    if hi >= 16 || lo >= 16 { fail diagnostic(at, "invalid URI escape") }
+    hi * 16 + lo
+}
+
+// Mustermann accepts percent escapes for literal characters, and '+' for a
+// pattern space. This is not form decoding: a pattern '+' only matches '+'.
+priv fn sinatra_literal(literal: str, raw: str, at: Token) -> bool fails { CompileError } {
+    let pos = 0u64
+    for i in 0..literal.len() {
+        if pos == raw.len() { return false }
+        let c = raw.byte(pos)
+        if c == '%' {
+            c = sinatra_escape(raw, pos, at)?
+            pos += 3
+        } else {
+            if c < 32 || c >= 127 || (c is '"' | '#' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}') { return false }
+            pos += 1
+        }
+        if c != literal.byte(i) && !(c == '+' && literal.byte(i) == ' ') { return false }
+    }
+    pos == raw.len()
+}
+
+// Hanami reads MatchData captures directly; Sinatra URI-decodes them.
+priv fn route_match(pattern: RoutePath, path: str, raw_captures: bool, at: Token) -> Option<Vec<(str, str)>> fails { CompileError } {
+    let captures: Vec<(str, str)> = []
+    let start = 0u64
+    for i in 0..pattern.segments.len() {
+        let end = std.text.find_byte_in(path, start, path.len(), '/')
+        if (end == path.len()) != (i + 1 == pattern.segments.len()) { return .None }
+        let raw = path[start..end]
+        let part = pattern.segments[i]
+        if part.starts_with(":") {
+            if raw.is_empty() || raw.contains("?") || raw.contains("#") { return .None }
+            let value = if raw_captures { raw.clone() } else {
+                let decoded = ""
+                std.url.decode_segment(raw, mut decoded) catch { std.Malformed { .. } => fail diagnostic(at, "invalid Sinatra path encoding") }
+                move decoded
+            }
+            captures.push((part[1..].clone(), move value))
+        } else if raw_captures {
+            if part != raw { return .None }
+        } else if !sinatra_literal(part, raw, at)? { return .None }
+        start = end + 1
+    }
+    .Some(move captures)
+}
+
+priv fn sinatra_normalize(path: str) -> str {
+    let clean = std.path.normalize(path)
+    if clean != "/" && (path.ends_with("/") || path.ends_with("/.") || path.ends_with("/..")) { clean.push("/") }
+    move clean
+}
+
+// Rack::Protection::PathTraversal expands only dots and separators. All other
+// escapes must reach Mustermann intact, including double-escaped separators.
+priv fn sinatra_clean_path(path: str, at: Token) -> str fails { CompileError } {
+    let expanded = ""
+    if !path.starts_with("/") { expanded.push("/") }
+    let start = 0u64
+    let pos = 0u64
+    while pos < path.len() {
+        let c = path.byte(pos)
+        let width: u64 = if c == '%' { 3 } else { 1 }
+        if c == '%' { c = sinatra_escape(path, pos, at)? }
+        if c == '\\' || (width == 3 && (c is '.' | '/')) {
+            expanded.push(path[start..pos])
+            expanded.push(if c == '.' { "." } else { "/" })
+            start = pos + width
+        }
+        pos += width
+    }
+    if expanded.is_empty() { return sinatra_normalize(path) }
+    expanded.push(path[start..])
+    sinatra_normalize(expanded)
+}

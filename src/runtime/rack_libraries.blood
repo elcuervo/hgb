@@ -1,0 +1,392 @@
+namespace hgb
+
+// Only use with digest-verified library files. Execute declarations in their
+// original source slots so errors, overrides and profiles keep their locations.
+priv fn ruby_bind(mut vm: RubyVm, file: u64, owner: u64, singleton: bool, from: u64, declarations: [str], at: Token) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    let cursor = from
+    let scope = RubyScope { owner, receiver: .Space(owner), singleton }
+    let limit = vm.files[file].lines.len()
+    for declaration in declarations {
+        while cursor < limit && std.text.trim_view(vm.files[file].lines[cursor]) != declaration { cursor += 1 }
+        if cursor == limit { fail diagnostic(at, "missing library declaration: $declaration") }
+        let end = if declaration.starts_with("def ") || declaration.starts_with("class ") {
+            ruby_block(vm.files[file], cursor + 1, limit, at)?.last + 1
+        } else if declaration.ends_with(" = {") {
+            let last = cursor + 1
+            while last < limit && std.text.trim_view(vm.files[file].lines[last]) != "}" { last += 1 }
+            if last == limit { fail diagnostic(at, "unterminated library Hash") }
+            last + 1
+        } else { cursor + 1 }
+        let _ = ruby_execute(mut vm, file, cursor, end, mut scope)?
+        cursor = end
+    }
+}
+
+priv fn ruby_library_class(vm: RubyVm, name: str, at: Token) -> u64 fails { CompileError } {
+    let .Some(.Space(id)) = vm.constants.lookup(name) else { fail diagnostic(at, "expected $name") }
+    id
+}
+
+priv fn ruby_library_object(mut vm: RubyVm, name: str, move fields: Map<str, Value>, at: Token) -> u64 fails { CompileError } {
+    let klass = ruby_library_class(vm, name, at)?
+    let id = vm.objects.len()
+    vm.objects.push(RubyObject { klass, fields: move fields })
+    id
+}
+
+priv fn rack_query_limit(vm: RubyVm, key: str, fallback: i64, at: Token) -> i64 needs { std.sys.Env } fails { CompileError } {
+    let .Some(text) = feature_env(vm.features, key) else { return fallback }
+    std.num.parse_i64(std.text.trim_view(text)) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail diagnostic(at, "non-integer value provided for environment variable $key"),
+    }
+}
+
+priv const RACK_QUERY_DEPTH: u64 = 32
+
+priv fn ruby_library_install(mut vm: RubyVm, name: str, at: Token) needs { std.sys.Env } fails { CompileError } {
+    if name == "stringio" { ruby_namespace_for(mut vm, "StringIO", true, at)?; return }
+    if name == "time" { ruby_namespace_for(mut vm, "Time", true, at)?; return }
+    if name == "uri" {
+        ruby_namespace_for(mut vm, "URI", false, at)?
+        ruby_namespace_for(mut vm, "URI::Parser", true, at)?
+        ruby_namespace_for(mut vm, "URI::Generic", true, at)?
+        return
+    }
+    if name != "rack/utils" { fail diagnostic(at, "unsupported native library $name") }
+    ruby_namespace_for(mut vm, "Rack", false, at)?
+    let hash = ruby_library_class(vm, "Hash", at)?
+    let bytes = rack_query_limit(vm, "RACK_QUERY_PARSER_BYTESIZE_LIMIT", 4194304, at)?
+    let params = rack_query_limit(vm, "RACK_QUERY_PARSER_PARAMS_LIMIT", 4096, at)?
+    ruby_namespace_for(mut vm, "Rack::Utils", false, at)?
+    ruby_namespace_for(mut vm, "Rack::QueryParser", true, at)?
+    ruby_namespace_for(mut vm, "Rack::QueryParser::Params", true, at)?
+    let klass = ruby_library_class(vm, "Rack::QueryParser::Params", at)?
+    vm.spaces[klass].base = hash
+    let limits: Map<str, Value> = Map.new()
+    limits.insert("bytesize_limit", .Int(bytes))
+    limits.insert("params_limit", .Int(params))
+    let parser = ruby_library_object(mut vm, "Rack::QueryParser", move limits, at)?
+    let utils = ruby_library_class(vm, "Rack::Utils", at)?
+    vm.spaces[utils].fields.insert("default_query_parser", .Object(parser))
+    let statuses: Map<str, Value> = Map.new()
+    for code in 100..200 { statuses.insert("i:$code", .Bool(true)) }
+    statuses.insert("i:204", .Bool(true))
+    statuses.insert("i:304", .Bool(true))
+    let excluded = ruby_hash(mut vm, move statuses, at)?
+    vm.constants.insert("Rack::Utils::STATUS_WITH_NO_ENTITY_BODY", excluded)
+}
+
+priv fn ruby_uri_validate(text: str, start: u64, at: Token) fails { CompileError } {
+    for i in start..text.len() {
+        let c = text.byte(i)
+        if c <= 32 || c >= 127 || (c is '<' | '>' | '"' | '\\' | '^' | '`' | '{' | '|' | '}') {
+            fail diagnostic(at, "invalid URI character")
+        }
+        if c == '%' && (i + 2 >= text.len() || std.num.digit_value(text.byte(i + 1)) >= 16 || std.num.digit_value(text.byte(i + 2)) >= 16) {
+            fail diagnostic(at, "invalid URI escape")
+        }
+    }
+}
+
+// Split the request target without WHATWG normalization. In particular, Rack
+// expects escaped path bytes, literal query brackets, and nil for absent parts.
+priv fn ruby_uri_parse(mut vm: RubyVm, index: u64, at: Token) -> Value fails { CompileError } {
+    let text = vm.strings[index]
+    let end = std.text.find_byte_in(text, 0, text.len(), '#')
+    let path_end = std.text.find_byte_in(text, 0, end, '?')
+    let slash = std.text.find_byte_in(text, 0, path_end, '/')
+    let colon = std.text.find_byte_in(text, 0, slash, ':')
+    let start: u64 = if colon < slash { colon + 1 } else { 0 }
+    let authority = text[start..path_end].starts_with("//")
+    let host = ""
+    let scheme = ""
+    let port: Value = .Nil
+    if authority || start > 0 {
+        if authority { start = std.text.find_byte_in(text, start + 2, path_end, '/') }
+        // A network-path reference has an authority but no scheme of its own.
+        let prefix = if colon < slash { text[..start].clone() } else { "x:${text[..start]}" }
+        let uri = std.url.parse_view(prefix) catch { std.Malformed { .. } => fail diagnostic(at, "invalid URI") }
+        if colon < slash { scheme = std.text.ascii_lower_str(uri.scheme.to_owned()) }
+        host = uri.host.to_owned()
+        if uri.port is .Some(n) { port = .Int(n.to_i64()) }
+        else if scheme == "http" { port = .Int(80) }
+        else if scheme == "https" { port = .Int(443) }
+    }
+    ruby_uri_validate(text, start, at)?
+    let path = text[start..path_end].clone()
+    let query = if path_end < end { text[path_end + 1..end].clone() } else { "" }
+    let fields: Map<str, Value> = Map.new()
+    fields.insert("path", ruby_text(mut vm, move path))
+    if path_end < end { fields.insert("query", ruby_text(mut vm, move query)) }
+    if !host.is_empty() { fields.insert("host", ruby_text(mut vm, move host)) }
+    if !scheme.is_empty() { fields.insert("scheme", ruby_text(mut vm, move scheme)) }
+    fields.insert("port", port)
+    .Object(ruby_library_object(mut vm, "URI::Generic", move fields, at)?)
+}
+
+priv fn ruby_stringio_new(mut vm: RubyVm, buffer: Value, at: Token) -> Value fails { CompileError } {
+    let fields: Map<str, Value> = Map.new()
+    fields.insert("string", buffer)
+    fields.insert("pos", .Int(0))
+    .Object(ruby_library_object(mut vm, "StringIO", move fields, at)?)
+}
+
+priv fn ruby_stringio_write(mut vm: RubyVm, id: u64, args: Vec<Value>, at: Token) -> Value fails { CompileError } {
+    let .Some(.Text(index)) = vm.objects[id].fields.lookup("string") else { fail diagnostic(at, "uninitialized StringIO") }
+    let .Some(.Int(offset)) = vm.objects[id].fields.lookup("pos") else { fail diagnostic(at, "uninitialized StringIO") }
+    if vm.objects[id].frozen || vm.frozen_strings.contains(index) { fail diagnostic(at, "cannot write to frozen StringIO") }
+    let pos = offset.to_u64()
+    for arg in args {
+        let chunk = ruby_string_of(vm, arg, at)?
+        let size = vm.strings[index].len()
+        if pos > size { vm.strings[index].push(std.text.repeat("\0", pos - size)) }
+        if pos >= size { vm.strings[index].push(chunk) }
+        else {
+            let stop = std.num.min(pos + chunk.len(), size)
+            if !std.text.is_char_boundary(vm.strings[index], pos) || !std.text.is_char_boundary(vm.strings[index], stop) {
+                fail diagnostic(at, "StringIO write would split a UTF-8 character")
+            }
+            let result = vm.strings[index][..pos].clone()
+            result.push(chunk)
+            result.push(vm.strings[index][stop..])
+            vm.strings[index] = move result
+        }
+        pos += chunk.len()
+        vm.objects[id].fields.insert("pos", .Int(pos.to_i64()))
+    }
+    .Int(pos.to_i64() - offset)
+}
+
+priv fn ruby_http_number(s: str, at: Token) -> i32 fails { CompileError } {
+    let n: i32 = 0
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { fail diagnostic(at, "invalid HTTP date") }
+        n = n * 10 + (s.byte(i) - '0').to_i32()
+    }
+    n
+}
+
+// HTTP accepts IMF-fixdate and the two obsolete RFC 850 and asctime forms.
+priv fn ruby_httpdate(s: str, at: Token) -> std.time.DateTime fails { CompileError } {
+    if !std.text.is_ascii(s) { fail diagnostic(at, "invalid HTTP date") }
+    let parts = std.text.split_whitespace(s)
+    if parts.is_empty() { fail diagnostic(at, "invalid HTTP date") }
+    let weekday = std.text.ascii_lower_str(parts[0])
+    let day = ""
+    let month = ""
+    let year = ""
+    let clock = ""
+    if parts.len() == 6 && (weekday is "mon," | "tue," | "wed," | "thu," | "fri," | "sat," | "sun,") && std.text.eq_ignore_ascii_case(parts[5], "GMT") {
+        day = parts[1].clone(); month = parts[2].clone(); year = parts[3].clone(); clock = parts[4].clone()
+    } else if parts.len() == 4 && (weekday is "monday," | "tuesday," | "wednesday," | "thursday," | "friday," | "saturday," | "sunday,") && std.text.eq_ignore_ascii_case(parts[3], "GMT") {
+        let date = std.text.split(parts[1], "-")
+        if date.len() != 3 { fail diagnostic(at, "invalid HTTP date") }
+        day = date[0].clone(); month = date[1].clone(); year = date[2].clone(); clock = parts[2].clone()
+    } else if parts.len() == 5 && (weekday is "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun") {
+        month = parts[1].clone(); day = parts[2].clone(); clock = parts[3].clone(); year = parts[4].clone()
+    } else { fail diagnostic(at, "invalid HTTP date") }
+    if day.is_empty() || day.len() > 2 || year.len() != (if parts.len() == 4 { 2 } else { 4 }) ||
+        clock.len() != 8 || clock.byte(2) != ':' || clock.byte(5) != ':' { fail diagnostic(at, "invalid HTTP date") }
+    let y = ruby_http_number(year, at)?
+    if year.len() == 2 { y += if y < 50 { 2000 } else { 1900 } }
+    let m: u8 = 1
+    while m <= 12 && !std.text.eq_ignore_ascii_case(std.time.month_short(std.time.Month(m)), month) { m += 1 }
+    let d = ruby_http_number(day, at)?
+    let h = ruby_http_number(clock[..2], at)?
+    let min = ruby_http_number(clock[3..5], at)?
+    let sec = ruby_http_number(clock[6..], at)?
+    if d < 1 || d > 31 || m > 12 || h > 23 || min > 59 || sec > 59 { fail diagnostic(at, "invalid HTTP date") }
+    let date = std.time.date(y, std.time.Month(m), std.time.Day(d.to_u8())) catch { std.Malformed { .. } => fail diagnostic(at, "invalid HTTP date") }
+    let time = std.time.TimeOfDay { hour: std.time.Hour(h.to_u8()), minute: std.time.Minute(min.to_u8()), second: std.time.Second(sec.to_u8()), nano: std.time.Nano(0) }
+    std.time.DateTime { date, time }
+}
+
+priv fn rack_query_decode(s: str, at: Token) -> str fails { CompileError } {
+    let result = ""
+    std.url.decode_component(s, mut result) catch { std.Malformed { .. } => fail diagnostic(at, "invalid query encoding") }
+    move result
+}
+
+// A repeated key starts a new hash inside an array; distinct child keys
+// continue the last hash. Array-valued children always append in place.
+priv fn rack_query_has_key(vm: RubyVm, id: u64, name: str) -> bool {
+    if name.contains("[]") { return false }
+    let value: Value = .Object(id)
+    let pos: u64 = 0
+    while pos < name.len() {
+        if name.byte(pos) is '[' | ']' { pos += 1; continue }
+        let start = pos
+        while pos < name.len() && !(name.byte(pos) is '[' | ']') { pos += 1 }
+        let .Object(hash) = value else { return false }
+        let .Some(next) = vm.objects[hash].fields.lookup("s:${name[start..pos]}") else { return false }
+        value = next
+    }
+    true
+}
+
+priv fn rack_normalize_param(mut vm: RubyVm, id: u64, name: str, value: Value, depth: u64, at: Token) -> Value fails { CompileError } {
+    if depth >= RACK_QUERY_DEPTH { fail diagnostic(at, "query parameter nesting exceeds limit ($RACK_QUERY_DEPTH)") }
+    if name.is_empty() { return .Nil }
+    if vm.objects[id].frozen { fail diagnostic(at, "cannot modify frozen Hash") }
+    let start: u64 = 0
+    let end = name.len()
+    let next = end
+    if depth == 0 {
+        end = std.text.find_byte_in(name, 1, name.len(), '[')
+        next = end
+    } else if name.starts_with("[]") {
+        end = 2; next = 2
+    } else if name.starts_with("[") {
+        end = std.text.find_byte_in(name, 1, name.len(), ']')
+        if end < name.len() { start = 1; next = end + 1 }
+    }
+    let rest = name[next..]
+    let part = name[start..end]
+    if rest.is_empty() && depth > 0 && part == "[]" { return ruby_array(mut vm, [value]) }
+    let key = if rest == "[" { "s:$name" } else { "s:$part" }
+    if rest.is_empty() || rest == "[" {
+        vm.objects[id].fields.insert(move key, value)
+        return .Object(id)
+    }
+    let current = vm.objects[id].fields.lookup(key) ?? .Nil
+    if rest.starts_with("[]") {
+        let list = current
+        if !ruby_truthy(list) {
+            list = ruby_array(mut vm, [])
+            vm.objects[id].fields.insert(move key, list)
+        }
+        let .List(array) = list else { fail diagnostic(at, "expected Array for param `$part'") }
+        if rest == "[]" { ruby_array_push(mut vm, array, value, at)? }
+        else {
+            let simple = rest.len() > 4 && rest.byte(2) == '[' && rest.ends_with("]") && !rest[3..rest.len() - 1].contains("[") && !rest[3..rest.len() - 1].contains("]")
+            let child = if simple { rest[3..rest.len() - 1] } else { rest[2..] }
+            let last = ruby_array_load(vm.arrays[array], -1)
+            if last is .Object(hash) && vm.spaces[vm.objects[hash].klass].name == "Rack::QueryParser::Params" && !rack_query_has_key(vm, hash, child) {
+                let _ = rack_normalize_param(mut vm, hash, child, value, depth + 1, at)?
+            } else {
+                let hash = ruby_library_object(mut vm, "Rack::QueryParser::Params", Map.new(), at)?
+                let nested = rack_normalize_param(mut vm, hash, child, value, depth + 1, at)?
+                ruby_array_push(mut vm, array, nested, at)?
+            }
+        }
+    } else {
+        let child = if !ruby_truthy(current) { ruby_library_object(mut vm, "Rack::QueryParser::Params", Map.new(), at)? }
+            else if current is .Object(obj) && vm.spaces[vm.objects[obj].klass].name == "Rack::QueryParser::Params" { obj }
+            else { fail diagnostic(at, "expected Hash for param `$part'") }
+        let nested = rack_normalize_param(mut vm, child, rest, value, depth + 1, at)?
+        vm.objects[id].fields.insert(move key, nested)
+    }
+    .Object(id)
+}
+
+priv fn rack_nested_query(mut vm: RubyVm, parser: u64, args: Vec<Value>, at: Token) -> Value fails { CompileError } {
+    if args.is_empty() || args.len() > 2 { fail diagnostic(at, "wrong number of arguments to parse_nested_query") }
+    if !ruby_truthy(args[0]) { return ruby_hash(mut vm, Map.new(), at)? }
+    let .Text(text) = args[0] else { fail diagnostic(at, "expected query string") }
+    let size = vm.strings[text].len()
+    let .Some(.Int(bytes)) = vm.objects[parser].fields.lookup("bytesize_limit") else { fail diagnostic(at, "uninitialized query parser") }
+    let .Some(.Int(limit)) = vm.objects[parser].fields.lookup("params_limit") else { fail diagnostic(at, "uninitialized query parser") }
+    if size == 0 { return ruby_hash(mut vm, Map.new(), at)? }
+    if size.to_i64() > bytes { fail diagnostic(at, "total query size exceeds limit ($bytes)") }
+    let separator = if args.len() == 1 || !ruby_truthy(args[1]) { "&" } else {
+        let .Text(sep) = args[1] else { fail diagnostic(at, "expected query separator string") }
+        vm.strings[sep].clone()
+    }
+    if separator.is_empty() || !std.text.is_ascii(separator) { fail diagnostic(at, "invalid query separator") }
+    let result = ruby_library_object(mut vm, "Hash", Map.new(), at)?
+    let count: i64 = 0
+    let pos: u64 = 0
+    while pos <= size {
+        count += 1
+        if count > limit { fail diagnostic(at, "total number of query parameters exceeds limit ($limit)") }
+        let end = std.text.find_byte_in(vm.strings[text], pos, size, separator.byte(0))
+        for i in 1..separator.len() { end = std.text.find_byte_in(vm.strings[text], pos, end, separator.byte(i)) }
+        while pos < end && vm.strings[text].byte(pos) == ' ' { pos += 1 }
+        if pos < end {
+            let split = std.text.find_byte_in(vm.strings[text], pos, end, '=')
+            let key = rack_query_decode(vm.strings[text][pos..split], at)?
+            let value: Value = .Nil
+            if split < end {
+                let decoded = rack_query_decode(vm.strings[text][split + 1..end], at)?
+                value = ruby_text(mut vm, move decoded)
+            }
+            let _ = rack_normalize_param(mut vm, result, key, value, 0, at)?
+        }
+        pos = end + 1
+    }
+    .Object(result)
+}
+
+priv fn ruby_library_send(mut vm: RubyVm, receiver: Value, owner: str, name: str, args: Vec<Value>, at: Token) -> Option<Value> fails { CompileError } {
+    if owner == "Time" && !vm.features.loaded.contains("time") { return .None }
+    if owner == "StringIO" && !vm.features.loaded.contains("stringio") { return .None }
+    if (owner is "URI::Parser" | "URI::Generic") && !vm.features.loaded.contains("uri") { return .None }
+    if receiver is .Space(space) {
+        if owner == "StringIO" && name == "new" {
+            if args.len() > 1 || (!args.is_empty() && !(args[0] is .Text(_))) { fail diagnostic(at, "expected optional StringIO buffer") }
+            let buffer = if args.is_empty() { ruby_text(mut vm, "") } else { args[0] }
+            return .Some(ruby_stringio_new(mut vm, buffer, at)?)
+        }
+        if owner == "Time" {
+            if name is "now" | "new" { fail diagnostic(at, "runtime clock unavailable for Time.$name") }
+            if name == "httpdate" && args.len() == 1 && args[0] is .Text(i) {
+                let dt = ruby_httpdate(vm.strings[i], at)?
+                let seconds = std.time.days_from_civil(dt.date) * 86400 + dt.time.hour.to_i64() * 3600 + dt.time.minute.to_i64() * 60 + dt.time.second.to_i64()
+                let fields: Map<str, Value> = Map.new()
+                fields.insert("to_i", .Int(seconds))
+                fields.insert("httpdate", ruby_text(mut vm, std.time.format_civil(dt, "%a, %d %b %Y %T GMT")))
+                return .Some(.Object(ruby_library_object(mut vm, owner, move fields, at)?))
+            }
+        }
+        if owner == "Rack::Utils" && vm.spaces[space].fields.contains("default_query_parser") &&
+            name == "status_code" && args.len() == 1 && args[0] is .Int(_) {
+            return .Some(args[0])
+        }
+        if owner == "Rack::Utils" && (name == "default_query_parser" || name == "parse_nested_query") {
+            let .Some(.Object(parser)) = vm.spaces[space].fields.lookup("default_query_parser") else { return .None }
+            if name == "parse_nested_query" { return .Some(rack_nested_query(mut vm, parser, args, at)?) }
+            if args.is_empty() { return .Some(.Object(parser)) }
+        }
+        return .None
+    }
+    let .Object(id) = receiver else { return .None }
+    if owner == "URI::Parser" && name == "parse" && args.len() == 1 && args[0] is .Text(i) {
+        return .Some(ruby_uri_parse(mut vm, i, at)?)
+    }
+    if owner == "URI::Generic" {
+        if args.is_empty() && (name is "path" | "query" | "host" | "port" | "scheme") { return .Some(vm.objects[id].fields.lookup(name) ?? .Nil) }
+        if name == "path=" && args.len() == 1 && args[0] is .Text(_) {
+            if vm.objects[id].frozen { fail diagnostic(at, "cannot modify frozen URI") }
+            vm.objects[id].fields.insert("path", args[0])
+            return .Some(args[0])
+        }
+    }
+    if owner == "StringIO" {
+        if name == "respond_to?" && args.len() == 1 && args[0] is .Symbol(i) | .Text(i) {
+            if vm.strings[i] is "string" | "size" | "write" | "<<" { return .Some(.Bool(true)) }
+        }
+        if name == "string" && args.is_empty() { return vm.objects[id].fields.lookup("string") }
+        if name == "size" && args.is_empty() && vm.objects[id].fields.lookup("string") is .Some(.Text(i)) { return .Some(.Int(vm.strings[i].len().to_i64())) }
+        if name == "write" || (name == "<<" && args.len() == 1) {
+            let written = ruby_stringio_write(mut vm, id, args, at)?
+            return .Some(if name == "<<" { receiver } else { written })
+        }
+    }
+    if owner == "Time" && args.is_empty() && (name is "httpdate" | "to_i") { return vm.objects[id].fields.lookup(name) }
+    if owner == "Rack::QueryParser" {
+        if name == "parse_nested_query" { return .Some(rack_nested_query(mut vm, id, args, at)?) }
+        if name == "make_params" && args.is_empty() { return .Some(.Object(ruby_library_object(mut vm, "Rack::QueryParser::Params", Map.new(), at)?)) }
+        if name == "param_depth_limit" && args.is_empty() { return .Some(.Int(RACK_QUERY_DEPTH.to_i64())) }
+        if name == "bytesize_limit" && args.is_empty() { return vm.objects[id].fields.lookup(name) }
+        if name == "normalize_params" && (args.len() == 3 || args.len() == 4) && args[0] is .Object(params) && args[1] is .Text(i) {
+            if !subclass_of(vm, vm.objects[params].klass, "Hash") { fail diagnostic(at, "expected Hash parameters") }
+            let key = vm.strings[i].clone()
+            return .Some(rack_normalize_param(mut vm, params, key, args[2], 0, at)?)
+        }
+    }
+    if owner == "Rack::QueryParser::Params" && (name is "to_params_hash" | "to_h") && args.is_empty() {
+        let fields = vm.objects[id].fields.clone()
+        return .Some(ruby_hash(mut vm, move fields, at)?)
+    }
+    .None
+}

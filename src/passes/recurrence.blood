@@ -70,7 +70,7 @@ priv fn recurrence_table(r: Recurrence, count: u64) -> Vec<i64> {
 priv struct RubySeries { proof: Recurrence, table: Vec<i64> }
 
 priv fn ruby_series(file: RubyFile, body: RubyMethod) -> Option<RubySeries> {
-    if body.end - body.start != 5 || body.params.len() != 1 || !body.default_expr.is_empty() ||
+    if body.end - body.start != 5 || body.params.len() != 1 || !body.defaults.is_empty() ||
         !body.named.is_empty() || !body.block.is_empty() || !body.rest.is_empty() { return .None }
     let name = body.name
     let param = body.params[0]

@@ -28,6 +28,24 @@ Dir.mktmpdir('hgb-loops') do |dir|
   end
 
   compare.call(<<~'RUBY', '--profile-out', profile)
+    def compound(value, n)
+      result = n.times do
+        value += (value - 2) / 3
+      end
+      puts [result, value].inspect
+    end
+    compound(-5, 10)
+    compound(25, 17)
+    compound(0, -3)
+    x = 1
+    12.times do |i|
+      x += i
+    end
+    puts x
+  RUBY
+  raise 'times backedges' unless JSON.parse(File.read(profile)).fetch('backedges') == 39
+
+  compare.call(<<~'RUBY', '--profile-out', profile)
     def sequence(x, k, c, m, n)
       while n > 0
         x = (x * k + c) % m
