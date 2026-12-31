@@ -401,6 +401,7 @@ priv fn DispatchEmitter.statements(mut e: DispatchEmitter, mut p: RubyCursor, bo
                 if ruby_postfix_guard(p, p.tokens[j]) { break j }
             } else { start }
             let exit = at.kind == .Return || (body.name == "<block>" && at.kind == .Name && ruby_word(p, at) == "next")
+            let flow = if at.kind == .Return { ".Return" } else { ".Next" }
             let check_return = if at.kind == .Return && body.name == "<block>" {
                 "if scope.literal { fail diagnostic(${profile_site(body, at)}, \"nonlocal return from a literal block is unsupported\") }\n"
             } else { "" }
@@ -411,7 +412,7 @@ priv fn DispatchEmitter.statements(mut e: DispatchEmitter, mut p: RubyCursor, bo
                 let value = if ruby_peek(p).kind == .Newline { e.value(".Nil") } else { e.expr(mut p, body)? }
                 let _ = ruby_expect(mut p, .Newline, "expected end of return")?
                 while ruby_take(mut p, .Newline) {}
-                e.code.push("scope.returned = true\n")
+                e.code.push("scope.flow = $flow\n")
                 return value
             } else if stop == start {
                 last = .Some(e.statement(mut p, body, depth > 0)?)
@@ -428,7 +429,7 @@ priv fn DispatchEmitter.statements(mut e: DispatchEmitter, mut p: RubyCursor, bo
                     e.code.push("if taken$id {\n$check_return")
                     p.pos += 1
                     let value = if p.pos == stop { e.value(".Nil") } else { e.expr(mut p, body)? }
-                    e.code.push("scope.returned = true\nreturn v$value\n}\n")
+                    e.code.push("scope.flow = $flow\nreturn v$value\n}\n")
                     last = .None
                 } else {
                     let dst = e.next

@@ -42,17 +42,20 @@ priv struct RubyLambda {
     receiver: Value
     captured: Option<u64>
 }
+@derive(Copy, Eq)
+priv enum RubyFlow { Normal, Next, Return }
 priv struct RubyScope {
     owner: u64 = 0
     receiver: Value = .Space(0)
     locals: Map<str, Value> = Map.new()
     captured: Option<u64> = .None
     in_lambda: bool = false
+    in_loop: bool = false
     literal: bool = false
     given: bool = false
     private_methods: bool = false
     singleton: bool = false
-    returned: bool = false
+    flow: RubyFlow = .Normal
     method: Option<u64> = .None
     arguments: Vec<Value> = []
     sample: Option<u64> = .None

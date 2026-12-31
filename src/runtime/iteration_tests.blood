@@ -52,6 +52,18 @@ test "iteration keeps lexical self and a return exits the surrounding method bef
     }
 }
 
+test "next finishes one yield through ensure while return exits the enclosing lambda" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let session = hirb_session()?
+        assert hirb_eval(mut session, [
+            "f = lambda do |limit|", "  seen = []", "  values = [1, 2, 3].map do |x|",
+            "    begin", "      return x if x == limit", "      next x * 2 if x < 3", "      x",
+            "    ensure", "      seen << x", "    end", "  end", "  [values, seen]", "end",
+            "[f.call(0), f.call(2)]",
+        ])? == "[[[2, 4, 3], [1, 2, 3]], 2]"
+    }
+}
+
 test "closures retain fresh block parameters and share enclosing writes after iteration" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session = hirb_session()?

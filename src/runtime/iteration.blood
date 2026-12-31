@@ -146,7 +146,8 @@ priv fn ruby_iteration(mut vm: RubyVm, mut p: RubyCursor, mut scope: RubyScope, 
     }
     let block = RubyScope {
         owner: scope.owner, receiver: scope.receiver, method: scope.method, sample: scope.sample,
-        in_lambda: scope.in_lambda, literal: scope.literal, given: scope.given, singleton: scope.singleton, private_methods: scope.private_methods,
+        in_loop: true, in_lambda: scope.in_lambda, literal: scope.literal, given: scope.given,
+        singleton: scope.singleton, private_methods: scope.private_methods,
         arguments: std.mem.replace(mut scope.arguments, []),
     }
     defer {
@@ -174,7 +175,9 @@ priv fn ruby_iteration(mut vm: RubyVm, mut p: RubyCursor, mut scope: RubyScope, 
         }
         ruby_bind_iteration(vm, mut block.locals, params, item, second, expand)
         let value = ruby_execute(mut vm, file, start, last, mut block)?
-        if block.returned { scope.returned = true; return (value, last + 1) }
+        if block.flow == .Return { scope.flow = .Return; return (value, last + 1) }
+        // `next value` finishes this yield, including map collection and bookkeeping.
+        block.flow = .Normal
         if mapping { mapped.push(value) }
         if receiver is .List(id) { limit = vm.arrays[id].len() }
         record_iterations(mut vm, scope, 1)

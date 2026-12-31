@@ -113,6 +113,55 @@ Dir.mktmpdir do |dir|
   end
 
   compare.call <<~'RUBY'
+    f = lambda do
+      values = [1, 2].map do |x|
+        next x * 2
+      end
+      seen = []
+      values.each do |x|
+        values << 6 if x == 2
+        next if x == 2
+        seen << x
+      end
+      [9, values, seen]
+    end
+    puts f.call.inspect
+    find = lambda do
+      [1, 2].each do |x|
+        return x if x == 2
+      end
+      9
+    end
+    puts find.call
+    first = lambda do
+      while true
+        return 7
+      end
+      9
+    end
+    second = lambda do
+      i = 0
+      until i == 3
+        i += 1
+        next if i == 1
+        return i
+      end
+      9
+    end
+    puts first.call, second.call
+    def probe(&action)
+      inline = [1].map { |item| block_given? }
+      total = [1].sum { |item| block_given? ? 1 : 0 }
+      multiline = [1].map do |item|
+        block_given?
+      end
+      [inline, multiline, total]
+    end
+    with_block = probe { 7 }
+    puts with_block.inspect, probe.inspect
+  RUBY
+
+  compare.call <<~'RUBY'
     module Fallback
       def value; 8; end
     end

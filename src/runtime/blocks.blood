@@ -206,7 +206,7 @@ priv fn ruby_rescued(mut vm: RubyVm, mut scope: RubyScope, file: u64, start: u64
         },
         _ => ?,
     }
-    if !scope.returned && arms.otherwise is .Some(branch) {
+    if scope.flow == .Normal && arms.otherwise is .Some(branch) {
         return ruby_region(mut vm, mut scope, file, branch.alternate, branch.last, native, [])?
     }
     value
@@ -219,20 +219,20 @@ priv fn rescue_load(mut vm: RubyVm, mut scope: RubyScope, file: u64, start: u64,
     let base = vm.stack.len()
     let value = ruby_rescued(mut vm, mut scope, file, start, block.alternate, arms, at, native) catch {
         MissingFeature { line, column, message } => {
-            scope.returned = false
+            scope.flow = .Normal
             let result = ruby_region(mut vm, mut scope, file, arms.cleanup + 1, block.last, native, [])?
-            if !scope.returned { fail MissingFeature { line, column, message: move message } }
+            if scope.flow == .Normal { fail MissingFeature { line, column, message: move message } }
             vm.stack.truncate(base)
             vm.file = caller.file
             vm.line = caller.line
             return result
         },
         e => {
-            scope.returned = false
+            scope.flow = .Normal
             let pending = std.mem.replace(mut vm.thrown, .None)
             let raised = std.mem.replace(mut vm.raised, false)
             let result = ruby_region(mut vm, mut scope, file, arms.cleanup + 1, block.last, native, [])?
-            if scope.returned && (raised || pending.is_some()) {
+            if scope.flow != .Normal && (raised || pending.is_some()) {
                 vm.stack.truncate(base)
                 vm.file = caller.file
                 vm.line = caller.line
@@ -243,10 +243,10 @@ priv fn rescue_load(mut vm: RubyVm, mut scope: RubyScope, file: u64, start: u64,
             fail e
         },
     }
-    let returning = std.mem.replace(mut scope.returned, false)
+    let flow = std.mem.replace(mut scope.flow, .Normal)
     let final_value = ruby_region(mut vm, mut scope, file, arms.cleanup + 1, block.last, native, [])?
-    if scope.returned { return final_value }
-    scope.returned = returning
+    if scope.flow != .Normal { return final_value }
+    scope.flow = flow
     value
 }
 
@@ -298,7 +298,7 @@ priv fn ruby_map(mut vm: RubyVm, mut p: RubyCursor, scope: RubyScope, id: u64, s
         skip_operand(mut p, 1)?
         let _ = ruby_expect(mut p, .RightBrace, "expected '}'")?
     } else {
-        let block = RubyScope { owner: scope.owner, receiver: scope.receiver, captured: scope.captured, locals: scope.locals.clone() }
+        let block = RubyScope { owner: scope.owner, receiver: scope.receiver, captured: scope.captured, locals: scope.locals.clone(), given: ruby_block_given(scope) }
         let i: u64 = 0
         while i < vm.arrays[id].len() {
             block.locals.insert(name.clone(), vm.arrays[id][i])

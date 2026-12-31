@@ -399,7 +399,7 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
         if ruby_iteration_header(p) {
             let (value, next) = ruby_iteration(mut vm, mut p, mut scope, i, end)?
             result = value
-            if scope.returned { break }
+            if scope.flow != .Normal { break }
             i = next
             continue
         }
@@ -426,7 +426,7 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
             std.text.trim_view(vm.files[file].lines[i]).starts_with("if ") {
             let branch = ruby_line_block(mut p, vm.files[file], i + 1, end, at)?
             result = ruby_execute(mut vm, file, i, branch.last + 1, mut scope)?
-            if scope.returned { break }
+            if scope.flow != .Normal { break }
             ruby_assign(mut vm, mut scope, ruby_word(p, at), result)
             i = branch.last + 1
             continue
@@ -435,7 +435,7 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
             let target = ruby_qualified(vm, scope.owner, ruby_word(p, at))
             let branch = select_branch(mut vm, mut scope, i, end, at)?
             result = if branch.first < branch.last { ruby_execute(mut vm, file, branch.first, branch.last, mut scope)? } else { .Nil }
-            if scope.returned { break }
+            if scope.flow != .Normal { break }
             ruby_store_constant(mut vm, move target, result)
             i = branch.next
             continue
@@ -443,7 +443,7 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
             p.pos += 1
             let block = ruby_line_block(mut p, vm.files[file], i, end, at)?
             result = rescue_load(mut vm, mut scope, file, i, block, at, .None)?
-            if scope.returned { break }
+            if scope.flow != .Normal { break }
             i = block.last + 1
         } else if word == "private_constant" {
             p.pos += 1
@@ -456,6 +456,8 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
             i = ruby_define(mut vm, mut p, scope, end)?
         } else if at.kind is .While | .Until {
             let block = ruby_line_block(mut p, vm.files[file], i, end, at)?
+            let outer_loop = std.mem.replace(mut scope.in_loop, true)
+            defer { scope.in_loop = outer_loop }
             result = .Nil
             let first = true
             loop {
@@ -466,17 +468,16 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
                 let taken = !(condition is .Nil | .Bool(false)) == (at.kind == .While)
                 if vm.features.trace && (first || !taken) { observe_branch(mut vm.files[file], at, taken, false) }
                 if !taken { break }
-                let in_lambda = std.mem.replace(mut scope.in_lambda, false)
-                defer { scope.in_lambda = in_lambda }
                 let value = ruby_execute(mut vm, file, i, block.last, mut scope)?
-                if scope.returned { result = value; break }
+                if scope.flow == .Return { result = value; break }
+                scope.flow = .Normal
                 record_iterations(mut vm, scope, 1)
                 if first {
                     first = false
                     if run_hot_loop(mut vm, mut scope, mut p, i, block.last)? { break }
                 }
             }
-            if scope.returned { break }
+            if scope.flow != .Normal { break }
             i = block.last + 1
         } else if at.kind == .If || (word is "unless" | "elsif") {
             p.pos += 1
@@ -501,7 +502,7 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
                 result = ruby_execute(mut vm, file, branch.alternate + 1, branch.last, mut scope)?
             } else { result = .Nil }
             i = branch.last + 1
-            if scope.returned { break }
+            if scope.flow != .Normal { break }
         } else if (word is "private" | "public" | "protected") && p.tokens[1].kind == .Eof {
             p.pos += 1
             scope.private_methods = word != "public"
@@ -571,8 +572,8 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
             if ruby_take(mut p, .Semicolon) {
                 let _ = ruby_expect(mut p, .End, "only an empty class or module may end inline")?
             } else { outer.push(std.mem.replace(mut scope, RubyScope { owner: id, receiver: .Space(id) })) }
-        } else if at.kind == .Return || (scope.in_lambda && word == "next") {
-            if scope.method is .None && !scope.in_lambda { fail diagnostic(at, "unexpected return") }
+        } else if at.kind == .Return || ((scope.in_lambda || scope.in_loop) && word == "next") {
+            if at.kind == .Return && scope.method is .None && !scope.in_lambda { fail diagnostic(at, "unexpected return") }
             p.pos += 1
             let saved = p.pos
             for j in saved..p.tokens.len() {
@@ -597,7 +598,7 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
             if at.kind == .Return && scope.literal { fail diagnostic(at, "nonlocal return from a literal block is unsupported") }
             result = if ruby_peek(p).kind == .Eof { .Nil } else { ruby_expr(mut vm, mut p, scope, 1)? }
             let _ = ruby_expect(mut p, .Eof, "unsupported return")?
-            scope.returned = true
+            scope.flow = if at.kind == .Return { .Return } else { .Next }
             break
         } else {
             let opener: u64 = 0
