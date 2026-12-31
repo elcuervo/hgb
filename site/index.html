@@ -77,7 +77,7 @@
           <a class="primary" href="#install">Install hgb</a>
           <a href="#visibility">Explore the compiler</a>
         </div>
-        <a class="speed-link" href="#benchmarks">2.55× vs Spinel · 40.64× vs CRuby <span>· 75 programs, geometric mean</span></a>
+        <a class="speed-link" href="#benchmarks">2.55× vs Spinel · 38.04× vs CRuby <span>· 75 programs, geometric mean</span></a>
       </div>
       <div class="line bar">
         <span>01 / Hemoglobin</span
@@ -454,7 +454,7 @@ hgb fib.rb -o fib
     <article id="benchmarks">
       <div>
         <span class="label">Execution speed / 75 Ruby programs</span>
-        <h2><em>2.55×</em> vs Spinel<br /><em>40.64×</em> vs CRuby</h2>
+        <h2><em>2.55×</em> vs Spinel<br /><em>38.04×</em> vs CRuby</h2>
         <canvas
           width="448"
           height="262"
@@ -462,14 +462,14 @@ hgb fib.rb -o fib
           aria-label="One ridge per program, comparing hgb with the best other result for the selected metric."
         ></canvas>
         <p>
-          hgb ran faster than Spinel on 72 of 75 programs and faster than
-          CRuby on all 75. Both compilers matched CRuby’s stdout on every
-          unmodified program. Spinel led on Ackermann, Splay and Tarai.
+          hgb ran faster than Spinel and CRuby on all 75 programs. Both
+          compilers matched CRuby’s stdout on every unmodified program.
+          Spinel came closest on Ackermann at 31.906 vs 31.728 ms.
         </p>
         <small>Geometric means of per-program speed ratios on an Apple M5 Pro,
           macOS arm64. Spinel 2026.12.22.1 and CRuby 4.0.10 without JIT.
           Short runs are sensitive to startup costs.</small>
-        <a href="https://github.com/elcuervo/hgb/blob/main/docs/performance.md#full-native-comparison-2026-12-29"
+        <a href="https://github.com/elcuervo/hgb/blob/main/docs/performance.md#full-native-comparison-2026-12-31"
           >Read the methodology</a>
         · <a href="native.csv?v=three-way">Download CSV</a>
       </div>

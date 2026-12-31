@@ -73,24 +73,24 @@ We built the same trusted inputs with hgb `1faeafc` and `9635740`, both with def
 
 Before/after: median of 30 launches per binary, 15 in each order with three warmups per order. Paired: a separate run of `bench/harnesses/spinel.rb` with the six names above, Blood 0.0.25 and the Spinel release below. Times include startup. Even `puts`, with unchanged temporary count, varied substantially. These short runs do not isolate a speedup from inlining. The six pairs do not replace the 75-program record.
 
-## Full native comparison (2026-12-29)
+## Full native comparison (2026-12-31)
 
-[All 75 measurements](../site/native.csv) come from one run of every `bm_*.rb` in [Spinel 2026.12.22.1](https://github.com/matz/spinel/tree/955e161b4b8b7ddd0b366c81505caae6a6588631/benchmark) with [hgb `080510ce1f`](https://github.com/elcuervo/hgb/commit/080510ce1f) and regular CRuby 4.0.10 (`--disable-gems`, no JIT). The host was an Apple M5 Pro running macOS 27.3.1 arm64, with Blood 0.0.26 and Apple Clang 21. No local programs, scaled inputs, skips or replacement timings. Both compilers matched CRuby stdout byte for byte and exited successfully. Stderr also matched except for `bm_sort_by`, whose variable timings were checked for format and input sizes.
+[All 75 measurements](../site/native.csv) come from one run of every `bm_*.rb` in [Spinel 2026.12.22.1](https://github.com/matz/spinel/tree/955e161b4b8b7ddd0b366c81505caae6a6588631/benchmark) with [hgb `91d53d1253`](https://github.com/elcuervo/hgb/commit/91d53d1253) and regular CRuby 4.0.10 (`--disable-gems`, no JIT). The host was an Apple M5 Pro running macOS 27.3.1 arm64, with Blood 0.0.28 and Apple Clang 21. No local programs, scaled inputs, skips or replacement timings. Both compilers matched CRuby stdout byte for byte and exited successfully. Stderr also matched except for `bm_sort_by`, whose variable timings were checked for format and input sizes.
 
 | 75 unmodified programs | hgb | Spinel | CRuby |
 | --- | ---: | ---: | ---: |
-| Geometric mean of time / hgb time | 1.00× | 2.55× | 40.64× |
-| Median program launch time | 2.429 ms | 10.182 ms | 184.149 ms |
-| Sum of median launch times | 940.817 ms | 2,944.262 ms | 58,692.008 ms |
-| Median peak RSS | 1.77 MiB | 2.09 MiB | 11.16 MiB |
-| Median executable | 148.3 KiB | 361.4 KiB | — |
-| Combined executable size | 11.87 MiB | 24.82 MiB | — |
+| Geometric mean of time / hgb time | 1.00× | 2.55× | 38.04× |
+| Median program launch time | 1.886 ms | 8.728 ms | 156.357 ms |
+| Sum of median launch times | 662.549 ms | 2,516.972 ms | 51,609.721 ms |
+| Median peak RSS | 1.78 MiB | 2.16 MiB | 11.16 MiB |
+| Median executable | 148.3 KiB | 361.6 KiB | — |
+| Combined executable size | 11.56 MiB | 25.33 MiB | — |
 
-hgb had lower launch medians than Spinel on **72/75** programs and CRuby on **75/75**. Spinel led on `bm_ackermann` (31.159 vs 33.445 ms), `bm_tarai` (18.194 vs 19.487 ms) and `bm_splay` (9.376 vs 9.400 ms). Four Spinel/hgb ratios were within 5% of parity, including `bm_splay`. Small differences can change direction across runs.
+hgb had lower launch medians than Spinel on **75/75** programs and CRuby on **75/75**. The closest pair was `bm_ackermann` (31.728 vs 31.906 ms); `bm_getivar` (1.624 vs 1.692 ms) and `bm_so_mandelbrot` (13.828 vs 14.438 ms) were also within 5% of parity. Small differences can change direction across runs.
 
 hgb produced smaller unstripped executables and had lower peak resident memory than Spinel on all 75. Only `bm_csv_build` used more peak memory with hgb than with CRuby. CRuby runs the source directly, so there is no corresponding application executable.
 
-**Launch order matters.** The [previous comparison](https://github.com/elcuervo/hgb/blob/f1f39f5dbd/site/native.csv) always launched hgb first. This run rotated hgb → Spinel → CRuby by one position in each of three Hyperfine 2.0.0 batches per program. Each engine had one warmup and five measured launches in each position. The CSV reports the median of all 15 wall times and the median of all 15 process peaks. Timings include startup but exclude compilation. Each program has equal weight in the geometric mean of paired time ratios, not a ratio of totals. Differences between runs cannot isolate compiler changes.
+**Launch order matters.** This run rotated hgb → Spinel → CRuby by one position in each of three Hyperfine 2.0.0 batches per program. Each engine had one warmup and five measured launches in each position. The CSV reports the median of all 15 wall times and the median of all 15 process peaks. Timings include startup but exclude compilation. Each program has equal weight in the geometric mean of paired time ratios, not a ratio of totals. Differences between runs cannot isolate compiler changes.
 
 The benchmark name is not necessarily the operation being timed. For example, `hgb --inspect bm_range_each.rb --optimizations` reports an exact checked sum of 1,499,999,997 for 500 million terms. `bm_getivar_module`, `bm_send_bmethod` and `bm_throw` also trigger loop reductions. To measure dispatch rather than launch cost, compare multiple input sizes with a runtime-dependent result and check the generated code before attributing a difference to individual field reads or calls.
 
