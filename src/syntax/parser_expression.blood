@@ -545,6 +545,7 @@ priv fn parser_receiver(mut p: Parser) -> u64 fails { CompileError } {
             } else if name == "length" || name == "size" {
                 parser_empty_parens(mut p)?
                 lhs = parser_node(mut p, at, .Length(lhs))
+                if name == "size" { p.program.sizes.insert(lhs) }
             } else if (name is "sum" | "count" | "map" | "sort_by") && parser_block_follows(p) {
                 parser_empty_parens(mut p)?
                 lhs = parser_value_block(mut p, method, lhs, move name)?

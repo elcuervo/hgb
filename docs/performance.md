@@ -221,22 +221,22 @@ The [target harness](../bench/targets.mjs) measured 14.63 ns per bound call from
 
 ## RubySpec coverage
 
-On 2026-12-29, hgb `8aff014aed` matched CRuby 4.0.10 on 206 complete examples (503 expectations) from [68 pinned files](guides/differential-testing.md#rubyspec-differential-checks). No compiled probe failed or differed. This selection measures the native compiler, not hirb or RubySpec as a whole.
+On 2026-12-31, the current compiler matched CRuby 4.0.10 on 216 complete examples (539 expectations) from [68 pinned files](guides/differential-testing.md#rubyspec-differential-checks). No compiled probe failed or differed. This selection measures the native compiler, not hirb or RubySpec as a whole.
 
 | Area | Matched | Rejected by compiler | Not translated | Selected |
 | --- | ---: | ---: | ---: | ---: |
-| Integer | 67 | 25 | 60 | 152 |
+| Integer | 73 | 19 | 60 | 152 |
 | Numeric | 6 | 0 | 4 | 10 |
-| Array | 52 | 43 | 86 | 181 |
-| String | 76 | 102 | 102 | 280 |
+| Array | 54 | 41 | 86 | 181 |
+| String | 78 | 100 | 102 | 280 |
 | Nil | 5 | 2 | 1 | 8 |
-| Total | 206 | 172 | 253 | 631 |
+| Total | 216 | 162 | 253 | 631 |
 
 Rejections include missing methods such as `String#chomp!` and references to fixture constants such as `ArraySpecs`. The adapter skipped 71 examples with context hooks and 182 with other unsupported fixtures, matchers or nested bodies.
 
-### Historical checkpoint
+### Historical checkpoints
 
-Both builds ran the same adapter and pinned upstream suites under CRuby 4.0.10. The 68-file, 631-example checkpoint moved 24 examples into native matches: `strip`/`lstrip`/`rstrip` selectors (15), `end_with?` (5), and `start_with?` (4). The 206 matching examples exercise 503 expectations. Of 253 unsupported examples, 71 require context hooks and 182 require other fixtures, matchers, or bodies. See [Differential testing](guides/differential-testing.md) for commands and the [history](history/optimizations.md) for all checkpoints.
+Both builds ran the same adapter and pinned upstream suites under CRuby 4.0.10. A 2026-12-29 checkpoint moved 24 examples into native matches: `strip`/`lstrip`/`rstrip` selectors (15), `end_with?` (5), and `start_with?` (4). Subsequent changes retained those matches and added 10: shared method fixtures (`floor`, `to_int`, `truncate`), `Integer#size` (2), `Array#first` with `%w{}`, `Array#uniq` and printing for string arrays, `Integer#divmod`, and `String#codepoints.to_a` (2). Of 253 unsupported examples, 71 require context hooks and 182 require other fixtures, matchers, or bodies. See [Differential testing](guides/differential-testing.md) for commands and the [history](history/optimizations.md) for all checkpoints.
 
 ## Reproduce
 

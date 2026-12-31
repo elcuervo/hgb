@@ -44,16 +44,21 @@ priv fn core_method(name: str) -> bool {
         "allbits?" | "anybits?" | "nobits?" | "at" | "first" | "last" | "take" | "drop" |
         "compact" | "reverse" | "delete_prefix" | "delete_suffix" | "ascii_only?" |
         "min" | "max" | "minmax" | "uniq" | "sort" | "sort!" | "rotate" | "rotate!" | "equal?" |
-        "chr" | "ord" | "codepoints" | "chop" | "chomp" | "integer?" | "to_int" | "magnitude"
+        "chr" | "ord" | "codepoints" | "chop" | "chomp" | "integer?" | "to_int" | "magnitude" |
+        "divmod" | "to_a"
 }
 
-priv fn core_result(name: str, ty: Type, count: u64) -> Type {
+priv fn core_result(name: str, ty: Type, count: u64, arg: Option<Type>) -> Type {
     match name {
         "zero?" | "positive?" | "negative?" | "allbits?" | "anybits?" | "nobits?" | "end_with?" | "ascii_only?" => .Bool,
         "integer?" | "equal?" | "start_with?" => .Bool,
         "at" | "min" | "max" => .Maybe,
-        "first" | "last" => if count == 1 { .Maybe } else { .Array },
-        "digits" | "take" | "drop" | "compact" | "minmax" | "uniq" | "sort" | "sort!" | "rotate" | "rotate!" | "codepoints" => .Array,
+        "first" | "last" => if count == 1 { if ty == .Strings { .MaybeText } else { .Maybe } }
+            else if ty == .Strings { .Strings } else { .Array },
+        "digits" | "take" | "drop" | "compact" | "minmax" | "sort" | "sort!" | "rotate" | "rotate!" | "codepoints" => .Array,
+        "uniq" => if ty == .Strings { .Strings } else { .Array },
+        "divmod" => if arg == .Some(.Float) { .Pair } else { .Array },
+        "to_a" => ty,
         "delete_prefix" | "delete_suffix" | "chr" | "chop" | "chomp" => .Text,
         "reverse" | "strip" | "lstrip" | "rstrip" => if ty == .MaybeText { .Text } else { ty },
         "abs" | "magnitude" => if ty == .Float { .Float } else { .Int },
@@ -69,11 +74,17 @@ priv fn inference_core(mut s: Inference, p: Program, id: u64, name: str, args: V
             if p.labels.contains(arg) { fail diagnostic(at, "expected positional argument") }
             inference_string(mut s, arg, p.nodes[arg].at)?
         }
-        if s.types[a] is .Some(ty) { inference_produce(mut s, id, core_result(name, ty, args.len()), at)? }
+        if s.types[a] is .Some(ty) { inference_produce(mut s, id, core_result(name, ty, args.len(), .None), at)? }
+        return
+    }
+    if name == "to_a" {
+        if args.len() != 1 { fail diagnostic(at, "wrong arguments for 'to_a'") }
+        inference_exact(mut s, a, .Array, at)?
+        if s.types[a] is .Some(ty) { inference_produce(mut s, id, ty, at)? }
         return
     }
     let optional = name is "first" | "last" | "digits" | "rotate" | "rotate!" | "ceil" | "floor" | "truncate" | "chomp"
-    let binary = name is "gcd" | "lcm" | "div" | "remainder" | "allbits?" | "anybits?" | "nobits?" |
+    let binary = name is "gcd" | "lcm" | "div" | "remainder" | "divmod" | "allbits?" | "anybits?" | "nobits?" |
         "at" | "take" | "drop" | "delete_prefix" | "delete_suffix" | "equal?"
     if args.len() > 2 || (!optional && binary != (args.len() == 2)) || (args.len() == 2 && p.labels.contains(args[1])) {
         fail diagnostic(at, "wrong arguments for '$name'")
@@ -96,8 +107,14 @@ priv fn inference_core(mut s: Inference, p: Program, id: u64, name: str, args: V
             inference_exact(mut s, args[1], .Text, at)?
         },
         "ascii_only?" => inference_string(mut s, a, at)?,
-        "at" | "first" | "last" | "take" | "drop" | "compact" | "min" | "max" | "minmax" |
-        "rotate" | "rotate!" | "sort" | "sort!" | "uniq" => inference_exact(mut s, a, .Array, at)?,
+        "first" | "last" => {
+            if s.types[a] == .Some(.Strings) {
+                if args.len() != 1 { fail diagnostic(at, "String array '$name' with a count is not supported") }
+            } else { inference_exact(mut s, a, .Array, at)? }
+        },
+        "at" | "take" | "drop" | "compact" | "min" | "max" | "minmax" |
+        "rotate" | "rotate!" | "sort" | "sort!" => inference_exact(mut s, a, .Array, at)?,
+        "uniq" => if s.types[a] != .Some(.Strings) { inference_exact(mut s, a, .Array, at)? },
         "reverse" => {
             inference_hint(mut s, a, .Array)
             if s.checking && !(s.types[a] is .Some(.Text) | .Some(.MaybeText) | .Some(.Array)) { fail diagnostic(at, "expected String or integer Array") }
@@ -105,10 +122,11 @@ priv fn inference_core(mut s: Inference, p: Program, id: u64, name: str, args: V
         _ => inference_integer(mut s, a, at)?,
     }
     if args.len() == 2 && !(name is "delete_prefix" | "delete_suffix" | "equal?" | "chomp") {
-        if name == "div" { inference_numeric(mut s, args[1], at)? }
+        if name is "div" | "divmod" { inference_numeric(mut s, args[1], at)? }
         else { inference_integer(mut s, args[1], at)? }
     }
-    if s.types[a] is .Some(ty) { inference_produce(mut s, id, core_result(name, ty, args.len()), at)? }
+    let arg: Option<Type> = if args.len() == 2 { s.types[args[1]] } else { .None }
+    if s.types[a] is .Some(ty) { inference_produce(mut s, id, core_result(name, ty, args.len(), arg), at)? }
 }
 
 priv fn builtin_type(name: str) -> Type {

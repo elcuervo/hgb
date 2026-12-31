@@ -46,6 +46,7 @@ priv struct Program {
     runtime_constants: Vec<u64> = []
     dict_iterations: Map<u64, u64> = Map.new()
     iterations: Set<u64> = Set.new()
+    sizes: Set<u64> = Set.new()
     global_count: u64 = 0
     labels: Map<u64, str> = Map.new()
     shifts: bool = false

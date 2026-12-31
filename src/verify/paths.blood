@@ -2,11 +2,15 @@ namespace hgb
 
 // Keep two independent bindings per cursor. Eviction widens to unknown;
 // it can admit extra paths but never rule out a real one. Point zero exits.
-// Bits: nil = 1, false = 2, truthy = 4.
+// Bits: nil = 1, false = 2, truthy = 4. The integer interval is only used
+// when is_int is set, so comparisons never assume an unchecked argument type.
 @derive(Copy, Eq, Hash)
-priv struct PathFact { slot: u64 = 0, values: u8 = 7, line: u64 = 0 }
+priv struct PathFact {
+    slot: u64 = 0, values: u8 = 7, is_int: bool = false
+    lo: i64 = 0, hi: i64 = 0, line: u64 = 0
+}
 
-@derive(Copy, Eq, Hash)
+@derive(Eq, Hash)
 priv struct PathCursor { pc: u64, recent: PathFact = PathFact {}, prior: PathFact = PathFact {} }
 
 priv fn path_fact(s: PathCursor, slot: u64) -> PathFact {
@@ -17,7 +21,7 @@ priv fn path_fact(s: PathCursor, slot: u64) -> PathFact {
 
 priv fn path_remember(s: PathCursor, pc: u64, fact: PathFact) -> PathCursor {
     let other = if s.recent.slot == fact.slot { s.prior } else { s.recent }
-    if fact.values == 7 {
+    if fact.values == 7 && !fact.is_int {
         if s.recent.slot != fact.slot && s.prior.slot != fact.slot {
             return PathCursor { pc, recent: s.recent, prior: s.prior }
         }
@@ -27,7 +31,88 @@ priv fn path_remember(s: PathCursor, pc: u64, fact: PathFact) -> PathCursor {
 }
 
 @derive(Copy)
-priv enum PathRule { Plain, Test(u64, u8, u64), Assign(u64, u8, u64) }
+priv enum PathRule {
+    Plain, Test(u64, u8, u64), Compare(u64, Operator, i64, u64),
+    Assign(u64, u8, bool, i64, i64, u64),
+}
+
+@derive(Copy)
+priv struct PathBounds { lo: i64, hi: i64 }
+
+@derive(Copy)
+priv struct PathCompare { slot: u64, read: u64, op: Operator, value: i64 }
+
+priv fn path_compare(p: Program, id: u64) -> Option<PathCompare> {
+    let .Binary(op, a, b) = p.nodes[id].expr else { return .None }
+    if !(op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge) { return .None }
+    if p.nodes[a].expr is .Read(slot) && p.nodes[b].expr is .Integer(n) {
+        return .Some(PathCompare { slot, read: a, op, value: n })
+    }
+    if p.nodes[b].expr is .Read(slot) && p.nodes[a].expr is .Integer(n) {
+        let flipped = match op {
+            Operator.Lt => Operator.Gt, Operator.Le => Operator.Ge,
+            Operator.Gt => Operator.Lt, Operator.Ge => Operator.Le, _ => op,
+        }
+        return .Some(PathCompare { slot, read: b, op: flipped, value: n })
+    }
+    .None
+}
+
+priv fn path_compare_possible(lo: i64, hi: i64, op: Operator, n: i64) -> (bool, bool) {
+    match op {
+        .Eq => (lo <= n && n <= hi, lo < n || hi > n),
+        .Ne => (lo < n || hi > n, lo <= n && n <= hi),
+        .Lt => (lo < n, hi >= n),
+        .Le => (lo <= n, hi > n),
+        .Gt => (hi > n, lo <= n),
+        .Ge => (hi >= n, lo < n),
+        _ => (true, true),
+    }
+}
+
+priv fn path_narrow(lo: i64, hi: i64, op: Operator, n: i64, yes: bool) -> Option<PathBounds> {
+    let out_lo = lo
+    let out_hi = hi
+    match op {
+        .Eq => if yes {
+            out_lo = std.num.max(lo, n)
+            out_hi = std.num.min(hi, n)
+        } else if lo == n && hi == n {
+            return .None
+        } else {
+            if lo == n { out_lo = n + 1 }
+            if hi == n { out_hi = n - 1 }
+        },
+        .Ne => if !yes {
+            out_lo = std.num.max(lo, n)
+            out_hi = std.num.min(hi, n)
+        } else if lo == n && hi == n {
+            return .None
+        } else {
+            if lo == n { out_lo = n + 1 }
+            if hi == n { out_hi = n - 1 }
+        },
+        .Lt => if yes {
+            if n == std.i64.MIN { return .None }
+            out_hi = std.num.min(hi, n - 1)
+        } else { out_lo = std.num.max(lo, n) },
+        .Le => if yes { out_hi = std.num.min(hi, n) } else {
+            if n == std.i64.MAX { return .None }
+            out_lo = std.num.max(lo, n + 1)
+        },
+        .Gt => if yes {
+            if n == std.i64.MAX { return .None }
+            out_lo = std.num.max(lo, n + 1)
+        } else { out_hi = std.num.min(hi, n) },
+        .Ge => if yes { out_lo = std.num.max(lo, n) } else {
+            if n == std.i64.MIN { return .None }
+            out_hi = std.num.min(hi, n - 1)
+        },
+        _ => {},
+    }
+    if out_lo > out_hi { return .None }
+    .Some(PathBounds { lo: out_lo, hi: out_hi })
+}
 
 @derive(Copy)
 priv struct PathEdges { yes: u64, no: u64, rule: PathRule = .Plain }
@@ -40,12 +125,17 @@ priv struct PathSite { at: Token, kind: PathKind, condition: u64, scope: u64, ar
 priv struct PathModel {
     states: Vec<PathEdges> = [PathEdges { yes: 0, no: 0 }]
     roots: Vec<u64> = []
+    seeds: Vec<PathCursor> = []
     sites: Vec<PathSite> = []
 }
 
 impl verify.Model<PathCursor, bool> for PathModel {
     fn init(m: Self, mut out: Vec<PathCursor>) {
-        for root in m.roots { out.push(PathCursor { pc: root }) }
+        if m.seeds.len() == m.roots.len() {
+            for seed in m.seeds { out.push(seed.clone()) }
+        } else {
+            for root in m.roots { out.push(PathCursor { pc: root }) }
+        }
     }
 
     fn actions(m: Self, s: PathCursor, mut out: Vec<bool>) {
@@ -55,6 +145,14 @@ impl verify.Model<PathCursor, bool> for PathModel {
             let values = path_fact(s, slot).values
             if (values & mask) != 0 { out.push(true) }
             if (values & (7 ^ mask)) != 0 { out.push(false) }
+            return
+        }
+        if edge.rule is .Compare(slot, op, n, _) {
+            let fact = path_fact(s, slot)
+            if !fact.is_int { out.push(true); out.push(false); return }
+            let (can_true, can_false) = path_compare_possible(fact.lo, fact.hi, op, n)
+            if can_true { out.push(true) }
+            if can_false { out.push(false) }
             return
         }
         out.push(true)
@@ -70,9 +168,23 @@ impl verify.Model<PathCursor, bool> for PathModel {
                 let prior = path_fact(s, slot)
                 let values = prior.values & (if a { mask } else { 7 ^ mask })
                 let origin = if prior.values == values { prior.line } else { line }
-                return .Some(path_remember(s, pc, PathFact { slot, values, line: origin }))
+                return .Some(path_remember(s, pc, PathFact { slot, values, is_int: prior.is_int,
+                    lo: prior.lo, hi: prior.hi, line: origin }))
             },
-            .Assign(slot, values, line) => return .Some(path_remember(s, pc, PathFact { slot, values, line })),
+            .Compare(slot, op, n, line) => {
+                let prior = path_fact(s, slot)
+                if !prior.is_int { return .Some(PathCursor { pc, recent: s.recent, prior: s.prior }) }
+                let bounds = match path_narrow(prior.lo, prior.hi, op, n, a) {
+                    .Some(b) => b,
+                    .None => return .None,
+                }
+                let changed = bounds.lo != prior.lo || bounds.hi != prior.hi
+                let origin = if changed { line } else { prior.line }
+                return .Some(path_remember(s, pc, PathFact { slot, values: prior.values, is_int: true,
+                    lo: bounds.lo, hi: bounds.hi, line: origin }))
+            },
+            .Assign(slot, values, is_int, lo, hi, line) =>
+                return .Some(path_remember(s, pc, PathFact { slot, values, is_int, lo, hi, line })),
             .Plain => {},
         }
         .Some(PathCursor { pc, recent: s.recent, prior: s.prior })
@@ -124,7 +236,20 @@ priv fn path_assignment(mut m: PathModel, p: Program, slot: u64, id: u64, next: 
         .Nil => 1, .Boolean(false) => 2,
         _ => if path_truth(p, id) == .Some(true) { 4 } else { 7 },
     }
-    let store = path_state(mut m, PathEdges { yes: next, no: next, rule: .Assign(slot, values, p.nodes[id].at.line) })
+    let is_int = false
+    let lo: i64 = 0
+    let hi: i64 = 0
+    match p.nodes[id].expr {
+        .Integer(n) => { is_int = true; lo = n; hi = n },
+        .ArgInt(_, _) | .Builtin("Integer", _) => {
+            is_int = true
+            lo = std.i64.MIN
+            hi = std.i64.MAX
+        },
+        _ => {},
+    }
+    let store = path_state(mut m, PathEdges { yes: next, no: next,
+        rule: .Assign(slot, values, is_int, lo, hi, p.nodes[id].at.line) })
     path_value(mut m, p, id, store)
 }
 
@@ -170,6 +295,8 @@ priv fn path_expr(mut m: PathModel, p: Program, root: u64, targets: PathEdges) -
                 dest.rule = .Test(slot, 4, at.line)
             } else if p.nodes[id].expr is .IsNil(arg) && p.nodes[arg].expr is .Read(slot) {
                 dest.rule = .Test(slot, 1, at.line)
+            } else if path_compare(p, id) is .Some(cmp) {
+                dest.rule = .Compare(cmp.slot, cmp.op, cmp.value, at.line)
             }
         }
         let next = if dest.yes == dest.no { dest.yes }
@@ -288,6 +415,13 @@ priv fn path_reason(p: Program, source: str, id: u64, yes: bool, no: bool, cause
     let predicate = id
     let positive = yes
     while p.nodes[predicate].expr is .Not(inner) { predicate = inner; positive = !positive }
+    if path_compare(p, predicate) is .Some(cmp) {
+        let at = p.nodes[cmp.read].at
+        let name = source[at.start..at.end]
+        let claim = "$name ${infix_symbol(cmp.op)} ${cmp.value} is ${if positive { "true" } else { "false" }}"
+        if cause != 0 { return "$claim after L$cause" }
+        return "$claim on every incoming path"
+    }
     let read = if p.nodes[predicate].expr is .IsNil(arg) { arg } else { predicate }
     if p.nodes[read].expr is .Read(_) {
         let at = p.nodes[read].at
@@ -367,6 +501,20 @@ priv fn explore_paths(p: Program, options: verify.ExploreOptions, capture: bool)
         path_scope(mut m, p, f.statements, body)
     }
     if m.sites.is_empty() { return .Complete(PathAnalysis {}) }
+    if !p.declarations.is_empty() && m.roots.len() == p.functions.len() + 1 {
+        m.seeds.push(PathCursor { pc: m.roots[0] })
+        for i in 0..p.functions.len() {
+            let params = p.functions[i].params
+            let seed = PathCursor { pc: m.roots[i + 1] }
+            for d in p.declarations {
+                if d.ty == .Int && params.contains(d.id) {
+                    seed = path_remember(seed, seed.pc, PathFact { slot: d.id, values: 4, is_int: true,
+                        lo: std.i64.MIN, hi: std.i64.MAX, line: 0 })
+                }
+            }
+            m.seeds.push(seed)
+        }
+    }
     let spec = verify.spec<PathModel, PathCursor, bool>(move m)
     let run = spec.try_explore(options)
     match run.verdict {
@@ -399,6 +547,13 @@ priv fn explore_paths(p: Program, options: verify.ExploreOptions, capture: bool)
             let arm = if (fact.values & mask) == 0 { edge.no } else { edge.yes }
             if causes[arm] == 0 { causes[arm] = fact.line }
             else if causes[arm] != fact.line { causes[arm] = std.u64.MAX }
+        } else if edge.rule is .Compare(slot, op, n, _) {
+            let fact = path_fact(s, slot)
+            if !fact.is_int || fact.line == 0 { continue }
+            let (can_true, can_false) = path_compare_possible(fact.lo, fact.hi, op, n)
+            let arm = if !can_true { edge.no } else if !can_false { edge.yes } else { continue }
+            if causes[arm] == 0 { causes[arm] = fact.line }
+            else if causes[arm] != fact.line { causes[arm] = std.u64.MAX }
         }
     }
     let excluded: u64 = 0
@@ -425,6 +580,11 @@ priv fn path_semantics(mut out: str) {
 }
 
 priv fn path_subject(p: Program, source: str, id: u64, kind: str) -> str {
+    if path_compare(p, id) is .Some(cmp) {
+        let at = p.nodes[cmp.read].at
+        let name = source[at.start..at.end]
+        return "$name ${infix_symbol(cmp.op)} ${cmp.value}"
+    }
     let read = if p.nodes[id].expr is .IsNil(arg) { arg } else { id }
     if p.nodes[read].expr is .Read(_) {
         let at = p.nodes[read].at

@@ -9,6 +9,19 @@ test "integer precedence, parentheses and left associativity" {
     assert p.nodes[b].expr is .Integer(16)
 }
 
+test "word lists, integer size, to_a and divmod type-check through emission" {
+    for source in [
+        "p (%w{a b c}.first)",
+        "p ((256**8).size)",
+        "p ([1, 2].to_a)",
+        "p (13.divmod(4.0))",
+        "p (['a', 'b'].uniq)",
+    ] {
+        let view = inspect(source, false)
+        assert view.error.is_empty() && !view.blood.is_empty()
+    }
+}
+
 test "recursive result and arguments share a concrete integer type" {
     let p = parse("def f(n)\n  return n if n <= 1\n  f(n - 1) + f(n - 2)\nend\nputs f(7)")?
     let types = infer(p)?

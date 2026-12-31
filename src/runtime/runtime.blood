@@ -896,6 +896,13 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
     if receiver is .Int(n) && name == "between?" && args.len() == 2 && args[0] is .Int(lo) && args[1] is .Int(hi) {
         return .Bool(lo <= n && n <= hi)
     }
+    if receiver is .Int(n) && name == "divmod" && args.len() == 1 && args[0] is .Int(d) {
+        if d == 0 { fail diagnostic(at, "division by zero") }
+        if n == std.i64.MIN && d == -1 { fail diagnostic(at, "integer overflow") }
+        let q = n.div_floor(d)
+        let r = if d == -1 { 0i64 } else { n.rem_floor(d) }
+        return ruby_array(mut vm, [.Int(q), .Int(r)])
+    }
     if receiver is .Int(n) && args.is_empty() {
         if name == "size" { return .Int(8) }
         if name == "negative?" { return .Bool(n < 0) }
@@ -1080,6 +1087,7 @@ priv fn ruby_send(mut vm: RubyVm, receiver: Value, name: str, args: Vec<Value>, 
             let items = vm.arrays[i].clone()
             return ruby_array(mut vm, move items)
         }
+        if name == "to_a" && args.is_empty() { return receiver }
         if name == "shift" && args.is_empty() {
             ruby_array_mutable(vm, i, at)?
             return vm.arrays[i].remove(0) catch { std.NotFound { .. } => .Nil }

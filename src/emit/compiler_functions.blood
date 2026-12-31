@@ -67,6 +67,17 @@ priv fn emitter_print_value(mut e: Emitter, p: Program, types: Vec<Type>, id: u6
             emitter_line(mut e, "    .Nil => std.sys.Stdio.write_out(\"$missing\\n\")?,")
             emitter_line(mut e, "}")
         },
+        .Strings => {
+            if debug { emitter_line(mut e, "debug_strings(collections.strings[t$id])?") }
+            else {
+                emitter_line(mut e, "for item in collections.strings[t$id] {")
+                e.depth += 1
+                emitter_line(mut e, "std.sys.Stdio.write_out(item)?")
+                emitter_line(mut e, "std.sys.Stdio.write_out(\"\\n\")?")
+                e.depth -= 1
+                emitter_line(mut e, "}")
+            }
+        },
         .Buffer => emitter_line(mut e, "puts_buffer(buffers[t$id])?"),
         .Float => emitter_line(mut e, "std.sys.Stdio.write_out(\"\x24{float_text(t$id)}\\n\")?"),
         _ => emitter_line(mut e, "std.sys.Stdio.write_out(\"\x24t$id\\n\")?"),
@@ -207,6 +218,15 @@ priv fn emitter_wide_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64)
         .Builtin(name, args) => {
             if name == "constant" || args.is_empty() { return false }
             let a = args[0]
+            if name == "divmod" && types[a] == .Int && args.len() == 2 && types[args[1]] != .Float &&
+                    (e.wide.values[a] || e.wide.values[args[1]]) {
+                let lhs = emitter_wide_operand(mut e, p, types, a)
+                let rhs = emitter_wide_operand(mut e, p, types, args[1])
+                emitter_line(mut e, "let (q$id, r$id) = wide_divmod($lhs, $rhs)")
+                emitter_line(mut e, "let t$id = arrays.len()")
+                emitter_line(mut e, "arrays.push(array_dense([wide_checked(q$id), wide_checked(r$id)]))")
+                return true
+            }
             if (name is "gcd" | "lcm" | "allbits?" | "anybits?" | "nobits?" | "div" | "remainder") && types[a] == .Int &&
                     (e.wide.values[a] || e.wide.values[args[1]]) {
                 let lhs = emitter_wide_operand(mut e, p, types, a)
@@ -265,6 +285,12 @@ priv fn emitter_wide_expr(mut e: Emitter, p: Program, types: Vec<Type>, id: u64)
             emitter_expr(mut e, p, types, index)
             let n = as_int(types, index)
             emitter_line(mut e, "let t$id = if $n < 0 { 0i64 } else { $input.shr($n.to_u64()).to_i64_wrapping() & 1 }")
+            return true
+        },
+        .Length(arg) => {
+            if types[arg] != .Int || !e.wide.values[arg] { return false }
+            let input = emitter_wide_operand(mut e, p, types, arg)
+            emitter_line(mut e, "let t$id = wide_size($input)")
             return true
         },
         .Branch(condition, yes, no) => {

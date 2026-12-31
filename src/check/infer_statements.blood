@@ -36,7 +36,10 @@ priv fn expression_type(p: Program, types: Vec<Type>, id: u64) -> Type {
             if name == "push" { return types[args[0]] }
             if name == "print_chr" && (types[args[0]] is .Text | .MaybeText) { return .Text }
             if name == "round" { return round_type(p, args) }
-            if core_method(name) { return core_result(name, types[args[0]], args.len()) }
+            if core_method(name) {
+                let arg: Option<Type> = if args.len() == 2 { .Some(types[args[1]]) } else { .None }
+                return core_result(name, types[args[0]], args.len(), arg)
+            }
             builtin_type(name)
         },
         .Binary(op, a, b) => binary_type(op, types[a], types[b]),
@@ -249,7 +252,7 @@ priv fn inference_statements(mut s: Inference, p: Program, stmts: Vec<Statement>
                 if s.types[value] is .Some(ty) {
                     if object_class(ty).is_some() { fail diagnostic(p.nodes[value].at, "object printing is not supported") }
                     if ty == Type.Poly { fail diagnostic(p.nodes[value].at, "narrow with is_a? before printing") }
-                    if ty is .MaybeArray | .Objects(_) | Type.MaybeObjects(_) | .Strings | .Rows | Type.Buffers | .Dict | .TextDict | .MixedDict {
+                    if ty is .MaybeArray | .Objects(_) | Type.MaybeObjects(_) | .Rows | Type.Buffers | .Dict | .TextDict | .MixedDict {
                         fail diagnostic(p.nodes[value].at, "printing ${ruby_type(ty)} is not supported")
                     }
                 }
@@ -408,7 +411,8 @@ priv fn inference_node(mut s: Inference, p: Program, id: u64) fails { CompileErr
         .Length(arg) => {
             inference_hint(mut s, arg, .Array)
             if s.checking && s.types[arg] is .Some(ty) {
-                if !(ty is .Text | .MaybeText | .Buffer | .Array | .MaybeArray | .Floats | .Objects(_) | Type.MaybeObjects(_) | .Strings | .Rows | Type.Buffers | .Dict | .TextDict | .MixedDict | .Parts(_)) {
+                if !(ty is .Text | .MaybeText | .Buffer | .Array | .MaybeArray | .Floats | .Objects(_) | Type.MaybeObjects(_) | .Strings | .Rows | Type.Buffers | .Dict | .TextDict | .MixedDict | .Parts(_)) &&
+                        !(ty == .Int && p.sizes.contains(id)) {
                     fail diagnostic(at, "expected Array or String, got ${ruby_type(ty)}")
                 }
                 if (ty is .Text | .MaybeText | .Buffer | .TextDict | .MixedDict) && p.iterations.contains(id) {
