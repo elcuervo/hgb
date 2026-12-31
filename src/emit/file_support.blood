@@ -30,16 +30,15 @@ priv fn file_puts(fd: std.os.Fd, s: str) needs { std.sys.Fs } fails { std.sys.Io
 
 priv fn needs_inspect_text(p: Program, types: Vec<Type>) -> bool {
     if types.contains(.Entry) { return true }
-    if !types.contains(.Text) && !types.contains(.MaybeText) { return false }
-    for stmt in p.main { if stmt is .Debug(id) && (types[id] is .Text | .MaybeText) { return true } }
+    for stmt in p.main { if stmt is .Debug(id) && (types[id] is .Text | .MaybeText | .Strings) { return true } }
     for f in p.functions {
-        for stmt in f.statements { if stmt is .Debug(id) && (types[id] is .Text | .MaybeText) { return true } }
+        for stmt in f.statements { if stmt is .Debug(id) && (types[id] is .Text | .MaybeText | .Strings) { return true } }
     }
     false
 }
 
 priv const INSPECT_TEXT_SUPPORT: str = """
-priv fn inspect_text(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn inspect_bytes(s: str) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(s.len() + 3)
     out.push_byte(34)
     let digits = "0123456789ABCDEF"
@@ -64,8 +63,23 @@ priv fn inspect_text(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
         } else { out.push_byte(c) }
     }
     out.push_byte(34)
+    move out
+}
+
+priv fn inspect_text(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = inspect_bytes(s)
     out.push_byte(10)
     std.sys.Stdio.write_out(out.view_of())?
+}
+
+priv fn debug_strings(items: [str]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("[")?
+    for i in 0..items.len() {
+        if i > 0 { std.sys.Stdio.write_out(", ")? }
+        let out = inspect_bytes(items[i])
+        std.sys.Stdio.write_out(out.view_of())?
+    }
+    std.sys.Stdio.write_out("]\\n")?
 }
 
 """

@@ -18,6 +18,18 @@ class RubySpecExamples
     nil: %w[nil to_f to_i to_s]
   }.flat_map { |group, names| names.map { |name| "core/#{group}/#{name}_spec.rb" } }.freeze
 
+  FIXTURES = {}
+
+  module FixtureHook
+    def it_behaves_like(desc, meth, obj = nil)
+      context = MSpec.current
+      if context && meth.is_a?(Symbol)
+        (RubySpecExamples::FIXTURES[context.object_id] ||= []) << meth
+      end
+      super
+    end
+  end
+
   attr_reader :rows
 
   def initialize(root)
@@ -31,6 +43,7 @@ class RubySpecExamples
     require 'mspec'
     require 'mspec/utils/script'
     @shared_helper = method(:it_behaves_like).source_location.first
+    Object.prepend(FixtureHook) unless Object.ancestors.include?(FixtureHook)
     %i[before expectation passed exception].each { |event| MSpec.register(event, self) }
     MSpec.register_files(files.map { |file| File.realpath(file, @root) })
     MSpec.process
@@ -69,7 +82,12 @@ class RubySpecExamples
       @current[:reason] = 'indirect or ambiguous example'
       return
     end
-    fixture = block.binding.receiver.instance_variable_get(:@method) unless hooks.empty?
+    fixture = unless hooks.empty?
+      methods = FIXTURES[state.context.object_id]
+      chosen = methods && methods.uniq.one? ? methods.first : nil
+      chosen || block.binding.receiver.instance_variable_get(:@method) ||
+        state.context.instance_variable_get(:@method)
+    end
     source = translate(body.first.body, @current[:expectations], fixture)
     if source
       @current[:source] = source

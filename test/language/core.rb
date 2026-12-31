@@ -95,6 +95,19 @@ Dir.mktmpdir('hgb-core') do |dir|
     raise "#{passes}: #{out}" unless status.success? && out.include?('native output matches CRuby')
   end
 
+  File.write(file, <<~'RUBY')
+    p 13.divmod(4), (-13).divmod(4), 13.divmod(4.0), 1.divmod(2.0), 200.divmod(2 ** 64)
+    p (-1).size, 0.size, (256**7).size, (256**8).size, (256**20 - 1).size
+    items = [1, 2]
+    p items.to_a.equal?(items), (1..2).to_a, %w{a b c}.first, %w{a b c}.size
+    p (%w{a b c})
+    p (['a', 'a', 'b'].uniq)
+    p (['a', 'b'])
+    p (%w{x y})
+  RUBY
+  out, status = Open3.capture2e(hgb, '--diff', file)
+  raise out unless status.success? && out.include?('native output matches CRuby')
+
   # These cases cannot produce a native value. Preserve earlier output
   # rather than wrapping the unsigned magnitude or allocating huge integers.
   exe = File.join(dir, 'errors')

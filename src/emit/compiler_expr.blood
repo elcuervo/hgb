@@ -409,6 +409,10 @@ priv fn emitter_value(mut e: Emitter, p: Program, types: Vec<Type>, id: u64) {
             emitter_line(mut e, "let t$id = $reader(arrays[t$array], ${as_int(types, index)})")
         },
         .Length(array) => {
+            if types[array] == .Int {
+                emitter_line(mut e, "let t$id: i64 = 8")
+                return
+            }
             if p.nodes[array].expr is .Read(slot) && e.shapes.contains(slot) {
                 let .Builtin("hash", args) = p.nodes[slot].expr else { assert false; return }
                 emitter_line(mut e, "let t$id: i64 = ${args.len() / 2}")

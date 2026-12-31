@@ -305,7 +305,7 @@ priv fn infer_wide(p: Program, types: Vec<Type>) -> Wide {
                 if name is "to_s" | "to_f" | "to_i" | "even?" | "odd?" | "succ" | "next" | "pred" | "bit_length" |
                         "zero?" | "positive?" | "negative?" | "abs" | "ceil" | "floor" | "truncate" | "ord" | "integer?" | "to_int" | "magnitude" ||
                         (name == "power" && (types[args[1]] is .Int | .Maybe)) { accepts[args[0]] = true }
-                if (name is "gcd" | "lcm" | "allbits?" | "anybits?" | "nobits?" | "div" | "remainder") &&
+                if (name is "gcd" | "lcm" | "allbits?" | "anybits?" | "nobits?" | "div" | "remainder" | "divmod") &&
                         args.len() == 2 && types[args[0]] == .Int && types[args[1]] != .Float {
                     accepts[args[0]] = true
                     accepts[args[1]] = true
@@ -313,6 +313,7 @@ priv fn infer_wide(p: Program, types: Vec<Type>) -> Wide {
             },
             .Template(_, args) => { for arg in args { accepts[arg] = true } },
             .IsNil(id) | .Not(id) | .IsA(id, _) | .Index(id, _) => accepts[id] = true,
+            .Length(arg) => if types[arg] == .Int { accepts[arg] = true },
             _ => {},
         }
     }
@@ -382,6 +383,22 @@ priv fn wide_div(a: std.bigint.BigInt, b: std.bigint.BigInt, modulo: bool) -> st
         return q.sub(std.bigint.BigInt.one())
     }
     if modulo { r } else { q }
+}
+
+priv fn wide_divmod(x: std.bigint.BigInt, y: std.bigint.BigInt) -> (std.bigint.BigInt, std.bigint.BigInt) {
+    let (q, r) = x.div_rem(y) catch { std.DivByZero { .. } => {
+        assert false
+        return (std.bigint.BigInt.zero(), std.bigint.BigInt.zero())
+    } }
+    if !r.is_zero() && x.is_neg() != y.is_neg() {
+        return (q.sub(std.bigint.BigInt.one()), r.add(y))
+    }
+    (q, r)
+}
+
+priv fn wide_size(x: std.bigint.BigInt) -> i64 {
+    let bytes = (x.abs().bit_len().to_i64() + 7) / 8
+    if bytes < 8 { 8 } else { bytes }
 }
 
 // Do not turn one oversized literal into an unbounded allocation. Cap

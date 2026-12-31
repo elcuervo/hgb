@@ -38,6 +38,12 @@ Dir.mktmpdir do |dir|
   end
 
   compare.call <<~'RUBY'
+    puts 13.divmod(4).join(','), (-13).divmod(4).join(',')
+    x = -13
+    puts x.divmod(4).join(','), [1, 2].to_a.size
+  RUBY
+
+  compare.call <<~'RUBY'
     def line(value)
       prefix + value
     end

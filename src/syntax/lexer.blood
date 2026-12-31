@@ -186,11 +186,11 @@ priv fn lex_tokens(source: str, runtime: bool) -> Vec<Token> fails { CompileErro
                 t.kind = .Rocket
                 pos += 1
             } else if c == '%' && next == 'w' && pos + 1 < source.len() &&
-                      ((runtime && source.byte(pos + 1) == '(') || (!runtime && (source.byte(pos + 1) is '(' | '[') &&
+                      ((runtime && (source.byte(pos + 1) is '(' | '[' | '{')) || (!runtime && (source.byte(pos + 1) is '(' | '[' | '{') &&
                        (tokens.is_empty() || !(tokens[tokens.len() - 1].kind is .Name | .Constant | .Number | .Float |
                            .Close | .RightBracket | .RightBrace | .Global | .Numbered)))) {
                 let open = source.byte(pos + 1)
-                let close = if open == '(' { ')' } else { ']' }
+                let close = if open == '(' { ')' } else if open == '[' { ']' } else { '}' }
                 pos += 2
                 let depth: u64 = 1
                 while depth > 0 {

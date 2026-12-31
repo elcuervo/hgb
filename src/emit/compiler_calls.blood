@@ -130,9 +130,14 @@ priv fn emitter_builtin(mut e: Emitter, p: Program, types: Vec<Type>, id: u64, n
         emitter_line(mut e, "let t$id = t${args[0]}")
         return
     }
+    if name == "to_a" {
+        emitter_line(mut e, "let t$id = t${args[0]}")
+        return
+    }
     if core_method(name) {
         let result = core_expression(types, name, args)
-        if core_result(name, types[args[0]], args.len()) == .Array {
+        let arg: Option<Type> = if args.len() == 2 { .Some(types[args[1]]) } else { .None }
+        if core_result(name, types[args[0]], args.len(), arg) == .Array {
             emitter_line(mut e, "let data$id = $result")
             if name is "rotate!" | "sort!" {
                 invalidate(mut e.passes)

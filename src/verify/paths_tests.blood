@@ -68,3 +68,29 @@ test "a partial walk cannot certify an absent outcome" {
     assert view.decisions.is_empty() && view.traces.is_empty()
     assert report.contains("Bounded") && !report.contains("excluded")
 }
+
+test "known integers exclude later comparisons without assuming argument types" {
+    let report = ruby_paths("n = 0\nputs 1 if n == 0\nputs 2 if n == 1\nputs 3 if n > 0\nputs 4 if n < 0\nputs 5 if n >= 0")?
+    assert report.contains("5 of 10 outcomes excluded")
+    assert report.contains("n == 0 is true after L1")
+    assert report.contains("n == 1 is false after L1")
+    assert report.contains("n > 0 is false after L1")
+    assert report.contains("n < 0 is false after L1")
+    assert report.contains("n >= 0 is true after L1")
+    let unknown = ruby_paths("def pick(x)\n  puts 1 if x == 0\n  puts 2 if x == 0\nend\npick(1)")?
+    assert unknown.contains("0 of 4 outcomes excluded")
+}
+
+test "integer guards narrow ranges and keep boundary comparisons safe" {
+    let range = ruby_paths("def pick\n  x = ARGV[0].to_i\n  return 1 if x > 0\n  return 2 if x <= 0\n  3\nend\nputs pick")?
+    assert range.contains("x <= 0 is true after L3")
+    assert range.contains("falsy excluded")
+    assert range.contains("1 of 6 outcomes excluded")
+    let edge = ruby_paths("n = 9223372036854775807\nputs 1 if n <= 9223372036854775807\nputs 2 if n > 9223372036854775807")?
+    assert edge.contains("2 of 4 outcomes excluded")
+    assert edge.contains("n <= 9223372036854775807 is true after L1")
+    assert edge.contains("n > 9223372036854775807 is false after L1")
+    let typed = ruby_paths("#: (Integer) -> Integer\ndef pick(x)\n  return 1 if x > 0\n  return 2 if x <= 0\n  3\nend\nputs pick(1)")?
+    assert typed.contains("1 of 4 outcomes excluded")
+    assert typed.contains("x <= 0 is true after L3")
+}

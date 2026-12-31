@@ -111,6 +111,16 @@ Dir.mktmpdir('hgb-inline') do |dir|
   end
   graph, err, status = Open3.capture3({ 'PATH' => '' }, hgb, '--proof', file, '--dot')
   raise graph + err unless status.success? && graph.include?('style=dashed') && graph.include?('n cannot be nil after L2')
+  File.write(file, "n = 0\nputs 1 if n == 0\nputs 2 if n == 1\n")
+  out, err, status = Open3.capture3(hgb, '--proof', file)
+  raise out + err unless status.success? && out.include?('2 of 4 outcomes excluded') &&
+                         out.include?('n == 0 is true after L1') && out.include?('n == 1 is false after L1')
+  File.write(file, "def pick\n  x = ARGV[0].to_i\n  return 1 if x > 0\n  return 2 if x <= 0\n  3\nend\nputs pick\n")
+  out, err, status = Open3.capture3(hgb, '--proof', file)
+  raise out + err unless status.success? && out.include?('x <= 0 is true after L3')
+  File.write(file, "def pick(x)\n  puts 1 if x == 0\n  puts 2 if x == 0\nend\npick(1)\n")
+  out, err, status = Open3.capture3(hgb, '--proof', file)
+  raise out + err unless status.success? && out.include?('0 of 4 outcomes excluded')
   File.write(file, "if false\n  puts [1, 'bad']\nend\n")
   out, err, status = Open3.capture3(hgb, '--proof', file)
   raise out + err unless status.exitstatus == 1 && out.include?('then excluded') && out.include?('Type check failed') &&

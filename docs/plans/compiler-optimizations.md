@@ -1,6 +1,6 @@
 # Native compiler optimizations
 
-Status: implemented and measured, 2026-12-29. See the [full 75-program comparison](../performance.md#full-native-comparison-2026-12-29) and [scaled memory tests](../performance.md#memory-before-and-after).
+Status: implemented and measured, 2026-12-29. See the [full 75-program comparison](../performance.md#full-native-comparison-2026-12-31) and [scaled memory tests](../performance.md#memory-before-and-after).
 
 ## Baseline
 

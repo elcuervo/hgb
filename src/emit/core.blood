@@ -53,9 +53,18 @@ priv fn core_expression(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
         "div" => if types[args[1]] == .Float { "float_integer(($x.to_f64() / $y).floor())" } else { "$x.div_floor($y)" },
         "remainder" => "if $y == -1 { 0i64 } else { $x % $y }",
         "gcd" | "lcm" => "integer_multiple($x, $y, ${name == "lcm"})",
+        "divmod" => if types[args[1]] == .Float {
+            "{ let q = float_integer(($x.to_f64() / $y).floor()); NumericPair { first: .Some(q), second: $x.to_f64() - q.to_f64() * $y } }"
+        } else {
+            "array_dense([$x.div_floor($y), if $y == -1 { 0i64 } else { $x.rem_floor($y) }])"
+        },
+        "to_a" => "t$a",
         "digits" => "integer_digits($x, ${if args.len() == 1 { "10" } else { y.clone() }})",
         "at" => "array_read(arrays[t$a], $y)",
         "first" | "last" | "take" | "drop" => {
+            if types[a] == .Strings && (name is "first" | "last") {
+                return "strings_at(collections.strings[t$a], ${if name == "last" { -1i64 } else { 0i64 }})"
+            }
             if args.len() == 1 { return "array_read(arrays[t$a], ${if name == "last" { -1i64 } else { 0i64 }})" }
             "array_part(arrays[t$a], $y, ${name == "last"}, ${name == "drop"})"
         },
@@ -66,7 +75,9 @@ priv fn core_expression(types: Vec<Type>, name: str, args: Vec<u64>) -> str {
         "min" | "max" => "array_extreme(arrays[t$a], ${name == "max"})",
         "minmax" => "array_extremes(arrays[t$a])",
         "sort" | "sort!" => "sorted_array(arrays[t$a])",
-        "uniq" => "unique_array(arrays[t$a])",
+        "uniq" => if types[a] == .Strings {
+            "{ let items = unique_strings(collections.strings[t$a]); strings_new(mut collections, move items) }"
+        } else { "unique_array(arrays[t$a])" },
         "ord" => if types[a] is .Text | .MaybeText { "text_ord(t$a)" } else { x.clone() },
         "chr" => "text_slice(t$a, 0, 1)",
         "codepoints" => "text_codepoints(t$a)",
