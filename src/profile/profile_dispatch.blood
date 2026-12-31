@@ -7,6 +7,7 @@ priv struct DispatchEmitter {
     locals: Map<str, u64> = Map.new()
     next: u64 = 0
     depth: u64 = 0
+    scoped: bool = false
 }
 
 priv fn DispatchEmitter.value(mut e: DispatchEmitter, expr: str) -> u64 {
@@ -18,38 +19,54 @@ priv fn DispatchEmitter.value(mut e: DispatchEmitter, expr: str) -> u64 {
 
 priv fn DispatchEmitter.items(mut e: DispatchEmitter, mut p: RubyCursor, body: ProfileBody, close: Kind) -> str fails { CompileError } {
     let items = ""
-    if !ruby_take(mut p, close) {
-        loop {
-            let op = ruby_peek(p)
-            if (op.kind == .Amp && close != .RightBracket) || op.kind == .Op(.Star) {
-                p.pos += 1
-                let site = profile_site(body, ruby_peek(p))
-                let id = e.expr(mut p, body)?
-                let _ = ruby_expect(mut p, close, "expected final argument")?
-                let list = "items${e.next}"
+    let list = ""
+    while ruby_peek(p).kind != close {
+        let op = ruby_peek(p)
+        if (op.kind == .Amp && close != .RightBracket) || op.kind == .Op(.Star) {
+            p.pos += 1
+            let site = profile_site(body, ruby_peek(p))
+            let id = e.expr(mut p, body)?
+            if list.is_empty() {
+                list = "items${e.next}"
                 e.next += 1
                 e.code.push("let $list: Vec<Value> = [$items]\n")
-                if op.kind == .Amp { e.code.push("ruby_forward_block(mut $list, v$id, $site)?\n") }
-                else { e.code.push("ruby_splat(vm, mut $list, v$id)\n") }
-                return list
             }
-            let id = e.expr(mut p, body)?
-            items.push("v$id,")
-            if ruby_take(mut p, close) { break }
-            let _ = ruby_expect(mut p, .Comma, "expected argument separator")?
+            if op.kind == .Amp {
+                e.code.push("ruby_forward_block(mut $list, v$id, $site)?\n")
+                break
+            }
+            e.code.push("ruby_splat(vm, mut $list, v$id)\n")
+        } else {
+            let id = if op.kind == .Name && p.tokens[p.pos + 1].kind == .Colon && op.end == p.tokens[p.pos + 1].start {
+                let key = ruby_word(p, op)
+                p.pos += 2
+                let value = if ruby_peek(p).kind == close || ruby_peek(p).kind == .Comma {
+                    e.read(key, profile_site(body, op))
+                } else { e.expr(mut p, body)? }
+                e.value("ruby_keyword(mut vm, ${profile_quote(key)}, v$value)")
+            } else { e.expr(mut p, body)? }
+            if list.is_empty() { items.push("v$id,") } else { e.code.push("$list.push(v$id)\n") }
         }
+        if !ruby_take(mut p, .Comma) { break }
     }
-    "[$items]"
+    let _ = ruby_expect(mut p, close, "expected end of arguments")?
+    if close == .Newline { p.pos -= 1 }
+    if list.is_empty() { "[$items]" } else { move list }
 }
 
 priv fn DispatchEmitter.arguments(mut e: DispatchEmitter, mut p: RubyCursor, body: ProfileBody, name: str) -> str fails { CompileError } {
     if ruby_take(mut p, .Open) { return e.items(mut p, body, .Close)? }
-    if ruby_command(p, name) {
-        let arg = e.expr(mut p, body)?
-        if ruby_peek(p).kind != .Newline { fail diagnostic(ruby_peek(p), "unsupported command") }
-        return "[v$arg]"
-    }
+    if ruby_command(p, name) { return e.items(mut p, body, .Newline)? }
     "[]"
+}
+
+// A send can mutate a sibling closure's bindings, so never cache a captured read.
+priv fn DispatchEmitter.read(mut e: DispatchEmitter, name: str, site: str) -> u64 {
+    if e.locals.lookup(name) is .Some(id) { return id }
+    let key = profile_quote(name)
+    let send = "ruby_implicit_send(mut vm, receiver, $key, [], $site)?"
+    if !e.scoped { return e.value(send) }
+    e.value("if ruby_local(vm, scope, $key) is .Some(local) { local } else { $send }")
 }
 
 priv fn DispatchEmitter.atom(mut e: DispatchEmitter, mut p: RubyCursor, body: ProfileBody) -> u64 fails { CompileError } {
@@ -62,7 +79,7 @@ priv fn DispatchEmitter.atom(mut e: DispatchEmitter, mut p: RubyCursor, body: Pr
     }
     if ruby_take(mut p, .True) || ruby_take(mut p, .False) { return e.value(".Bool(${at.kind == .True})") }
     if ruby_take(mut p, .Bang) {
-        let id = e.expression(mut p, body, 4)?
+        let id = e.expression(mut p, body, 101)?
         return e.value(".Bool(!ruby_truthy(v$id))")
     }
     if at.kind == .Number { return e.value(".Int(${profile_bound(mut p)?})") }
@@ -86,6 +103,7 @@ priv fn DispatchEmitter.atom(mut e: DispatchEmitter, mut p: RubyCursor, body: Pr
     }
     if ruby_take(mut p, .LeftBrace) {
         let map = "fields${e.next}"
+        e.next += 1
         e.code.push("let $map = Map.new<str, Value>()\n")
         while !ruby_take(mut p, .RightBrace) {
             let key = ruby_expect(mut p, .String, "expected literal header")?
@@ -136,10 +154,14 @@ priv fn DispatchEmitter.atom(mut e: DispatchEmitter, mut p: RubyCursor, body: Pr
     let name = ruby_message(mut p)?
     if name == "nil" { return e.value(".Nil") }
     if name == "self" { return e.value("receiver") }
+    if name == "raise" {
+        let id = e.expr(mut p, body)?
+        return e.value("ruby_raise(mut vm, v$id, $site)?")
+    }
     if ruby_runtime_keyword(name) || (name is "require" | "require_relative" | "warn" | "next" | "lambda" | "defined?" | "block_given?" | "autoload" | "autoload?" | "extend" | "include" | "module_function") {
         fail diagnostic(at, "special form")
     }
-    if ruby_peek(p).kind != .Open && e.locals.lookup(name) is .Some(id) { return id }
+    if ruby_peek(p).kind != .Open && (e.locals.contains(name) || !ruby_command(p, name)) { return e.read(name, site) }
     let args = e.arguments(mut p, body, name)?
     e.value("ruby_implicit_send(mut vm, receiver, ${profile_quote(name)}, $args, $site)?")
 }
@@ -174,9 +196,20 @@ priv fn DispatchEmitter.expression(mut e: DispatchEmitter, mut p: RubyCursor, bo
         }
         let quoted = profile_quote(name)
         let check = "check${e.next}"
+        e.next += 1
         e.code.push("let $check = ruby_explicit_target(mut vm, v$id, $quoted, $site)?\n")
         let args = e.arguments(mut p, body, name)?
         id = e.value("ruby_send(mut vm, v$id, $quoted, $args, $site, $check)?")
+    }
+    while ruby_binary_operator(ruby_peek(p).kind) is .Some(op) && precedence(op) >= min {
+        let site = profile_site(body, ruby_peek(p))
+        p.pos += 1
+        let rhs = e.expression(mut p, body, precedence(op) + 1)?
+        if op == .Left {
+            id = e.value("if v$id is .Object(_) { ruby_send(mut vm, v$id, \"<<\", [v$rhs], $site, .None)? } else { ruby_operation(mut vm, v$id, v$rhs, .Left, $site)? }")
+        } else {
+            id = e.value("ruby_operation(mut vm, v$id, v$rhs, $op, $site)?")
+        }
     }
     if min <= 3 && ruby_take(mut p, .CaseEq) {
         let site = profile_site(body, p.tokens[p.pos - 1])
@@ -229,34 +262,55 @@ priv fn DispatchEmitter.signature(mut e: DispatchEmitter, mut p: RubyCursor, bod
         if !ruby_take(mut p, .Open) || ruby_take(mut p, .Close) { return 0 }
     }
     let close = if block { Kind.Pipe } else { Kind.Close }
+    let arity: u64 = 0
+    let params = Set.new<str>()
     loop {
         let capture = !block && ruby_take(mut p, .Amp)
+        let rest = !block && !capture && ruby_take(mut p, .Op(.Star))
         let name = profile_name(mut p)?
-        let slot = e.locals.len()
-        if e.locals.contains(name) { fail diagnostic(ruby_peek(p), "duplicate parameter") }
-        if capture {
-            let _ = ruby_expect(mut p, .Close, "expected final block parameter")?
-            let id = e.value("if args.len() > $slot && args[$slot] is .Block(b) { .Lambda(b) } else { .Nil }")
+        if !params.insert(name.clone()) { fail diagnostic(ruby_peek(p), "duplicate parameter") }
+        let keyword = !block && !capture && !rest && ruby_take(mut p, .Colon)
+        let default = if keyword { !(ruby_peek(p).kind is .Comma | .Close) }
+            else { !block && !capture && !rest && ruby_take(mut p, .Assign) }
+        if default { let _ = ruby_default(mut p)? }
+        if keyword || rest || default { e.scoped = true }
+        if !e.scoped {
+            let id = if capture { e.value("if args.len() > $arity && args[$arity] is .Block(b) { .Lambda(b) } else { .Nil }") }
+                else { e.value("args[$arity]") }
             e.locals.insert(move name, id)
-            return slot
         }
-        let id = e.value("args[$slot]")
-        e.locals.insert(move name, id)
+        if !capture && !rest && !keyword { arity += 1 }
         if ruby_take(mut p, close) { break }
+        if capture { fail diagnostic(ruby_peek(p), "expected final block parameter") }
         let _ = ruby_expect(mut p, .Comma, "expected parameter separator")?
     }
-    e.locals.len()
+    arity
 }
 
 priv fn DispatchEmitter.statement(mut e: DispatchEmitter, mut p: RubyCursor, body: ProfileBody, conditional: bool) -> u64 fails { CompileError } {
     let at = ruby_peek(p)
-    if at.kind != .Name || p.tokens[p.pos + 1].kind != .Assign { return e.expr(mut p, body)? }
+    if at.kind != .Name || !(p.tokens[p.pos + 1].kind is .Assign | .Update(_)) { return e.expr(mut p, body)? }
     let name = profile_name(mut p)?
+    let assign = ruby_peek(p)
     p.pos += 1
-    let rhs = e.expr(mut p, body)?
+    let rhs = if assign.kind is .Update(op) {
+        let old = if e.locals.lookup(name) is .Some(id) { id }
+            else if e.scoped {
+                let id = e.next
+                e.next += 1
+                e.code.push("let .Some(v$id) = ruby_local(vm, scope, ${profile_quote(name)}) else { fail diagnostic(${profile_site(body, at)}, ${profile_quote("uninitialized local $name")}) }\n")
+                id
+            } else { fail diagnostic(at, "uninitialized local") }
+        let value = e.expr(mut p, body)?
+        e.value("ruby_operation(mut vm, v$old, v$value, $op, ${profile_site(body, assign)})?")
+    } else { e.expr(mut p, body)? }
     if e.locals.lookup(name) is .Some(slot) {
         e.code.push("v$slot = v$rhs\n")
         return slot
+    }
+    if e.scoped {
+        e.code.push("ruby_assign(mut vm, mut scope, ${profile_quote(name)}, v$rhs)\n")
+        return rhs
     }
     if conditional { fail diagnostic(at, "conditional local binding") }
     // Separate local slots: assigning a copy must not alias its source.
@@ -323,6 +377,7 @@ priv fn DispatchEmitter.statements(mut e: DispatchEmitter, mut p: RubyCursor, bo
         while ruby_take(mut p, .Newline) {}
         let at = ruby_peek(p)
         if (at.kind is .End | .Else) || dispatch_elsif(p) { break }
+        if at.kind == .Name && (ruby_word(p, at) is "rescue" | "ensure") { break }
         if at.kind == .Eof || depth >= 128 { fail diagnostic(at, "invalid method body") }
         e.code.push("vm.line = ${body.start + at.line - 1}\n")
         if ruby_postfix_guard(p, at) {
@@ -334,7 +389,16 @@ priv fn DispatchEmitter.statements(mut e: DispatchEmitter, mut p: RubyCursor, bo
                 if p.tokens[j].kind is .Newline | .Eof { break start }
                 if ruby_postfix_guard(p, p.tokens[j]) { break j }
             } else { start }
-            if stop == start {
+            let exit = at.kind == .Return || (body.name == "<block>" && at.kind == .Name && ruby_word(p, at) == "next")
+            if stop == start && exit {
+                if depth != 0 { fail diagnostic(at, "nested exit") }
+                p.pos += 1
+                let value = if ruby_peek(p).kind == .Newline { e.value(".Nil") } else { e.expr(mut p, body)? }
+                let _ = ruby_expect(mut p, .Newline, "expected end of return")?
+                while ruby_take(mut p, .Newline) {}
+                e.code.push("scope.returned = true\n")
+                return value
+            } else if stop == start {
                 last = .Some(e.statement(mut p, body, depth > 0)?)
             } else {
                 let guard = p.tokens[stop]
@@ -344,13 +408,12 @@ priv fn DispatchEmitter.statements(mut e: DispatchEmitter, mut p: RubyCursor, bo
                 let end = p.pos
                 p.pos = start
                 p.tokens[stop].kind = .Newline
-                let exit = at.kind == .Return || (body.name == "<block>" && at.kind == .Name && ruby_word(p, at) == "next")
                 if exit {
                     if depth != 0 { fail diagnostic(at, "nested exit") }
                     e.code.push("if taken$id {\n")
                     p.pos += 1
                     let value = if p.pos == stop { e.value(".Nil") } else { e.expr(mut p, body)? }
-                    e.code.push("return v$value\n}\n")
+                    e.code.push("scope.returned = true\nreturn v$value\n}\n")
                     last = .None
                 } else {
                     let dst = e.next
@@ -377,9 +440,41 @@ priv fn profile_dispatch(body: ProfileBody, index: u64) -> (ProfileEmitter, u64)
     let e = DispatchEmitter {}
     let arity = e.signature(mut p, body)?
     let _ = ruby_expect(mut p, .Newline, "expected method body")?
+    let protected = for i in 1..body.lines.len() {
+        let line = std.text.trim_view(body.lines[i])
+        if line == "ensure" || line == "rescue" || line.starts_with("rescue ") { break true }
+    } else { false }
+    // For flexible signatures, even earlier required parameters can bind from
+    // the right. Read all slots from the shared binder, not positional offsets.
+    if protected || e.scoped {
+        e = DispatchEmitter { scoped: true }
+    } else if body.captured { e.scoped = true }
+    let wrapped = protected && std.text.trim_view(body.lines[1]) == "begin"
+    if wrapped {
+        profile_tokens(mut p, ["begin"])?
+        let _ = ruby_expect(mut p, .Newline, "expected protected body")?
+    }
     let result = e.statements(mut p, body, 0)?
+    let handler: Option<u64> = .None
+    if protected {
+        let clause = ruby_peek(p)
+        if clause.kind != .Name || !(ruby_word(p, clause) is "rescue" | "ensure") { fail diagnostic(clause, "expected exception handler") }
+        handler = .Some(body.start + clause.line - 2)
+        while !ruby_take(mut p, .Newline) {
+            if ruby_peek(p).kind == .Eof { fail diagnostic(clause, "missing handler") }
+            p.pos += 1
+        }
+        let main = std.mem.replace(mut e.code, "")
+        let alternate = e.statements(mut p, body, 0)?
+        if wrapped {
+            let _ = ruby_expect(mut p, .End, "expected end of protected body")?
+            let _ = ruby_expect(mut p, .Newline, "expected method end")?
+            e.depth += 1
+        }
+        e.code = "if handler {\n${e.code}v$alternate\n} else {\n${main}v$result\n}\n"
+    } else { e.code.push("v$result\n") }
     let _ = ruby_expect(mut p, .End, "expected method end")?
     if ruby_peek(p).kind != .Eof { fail diagnostic(ruby_peek(p), "unexpected statement") }
-    let code = "priv fn dispatch_$index(mut vm: RubyVm, receiver: Value, args: Vec<Value>) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {\n${e.code}v$result\n}\n"
-    (ProfileEmitter { start: body.start, argument: "", depth: e.depth, code: move code }, arity)
+    let code = "priv fn dispatch_$index(mut vm: RubyVm, mut scope: RubyScope, args: Vec<Value>, handler: bool) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {\nlet receiver = scope.receiver\n${e.code}}\n"
+    (ProfileEmitter { start: body.start, argument: "", depth: e.depth, handler, code: move code }, arity)
 }

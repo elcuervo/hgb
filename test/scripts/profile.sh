@@ -80,6 +80,47 @@ class Sink
     end
   end
 end
+class Batch
+  def forward(first, *tail, label:, &format)
+    pack(first, *tail, label:, size: tail.length, &format)
+  end
+  def pack(first, *tail, size:, label: 'default', &format)
+    first = format.call(first) if format
+    [label, first, size, tail]
+  end
+  def pair(left = 'default', right)
+    [left, right]
+  end
+  def checked(log, value)
+    log << 'start'
+    raise 'rejected' if value == 0
+    return value
+  ensure
+    log << 'finish'
+  end
+  def attempt(log, value)
+    checked(log, value)
+  rescue StandardError => error
+    error.message
+  end
+  def recover(value)
+    begin
+      raise 'bad' if value == 0
+      value
+    rescue
+      'recovered'
+    end
+  end
+end
+def counter(seed)
+  add = lambda do |step|
+    seed += step
+  end
+  read = lambda do
+    seed
+  end
+  [add, read]
+end
 REPORT = lambda do |query|
   next [404, ['missing']] unless query[:enabled] && query['data']
   text = rendered(query['data'][:count], query['divisor'])
@@ -112,6 +153,28 @@ upper = lambda { |s| s.upcase }
 puts pipe.relay!({message: 'one'}, &upper).inspect
 puts pipe.relay!({message: 7}).inspect
 puts pipe.relay!({}).inspect
+batch = Batch.new
+puts batch.forward('first', label: 'empty').inspect
+puts batch.forward('again', label: 'empty').inspect
+puts batch.forward('two', 3, 4, label: 'args', &upper).inspect
+puts batch.forward('three', 5, 6, label: 'args', &upper).inspect
+puts batch.pack('a', size: 0).inspect
+puts batch.pack('b', size: 0).inspect
+puts batch.pair('right').inspect
+puts batch.pair('again').inspect
+puts batch.pair('left', 'right').inspect
+puts batch.pair('left', 'again').inspect
+events = []
+puts batch.attempt(events, 0)
+puts batch.attempt(events, 7)
+puts events.inspect
+puts batch.recover(0), batch.recover(3)
+puts batch.pack('z', label: 'a', size: 0).inspect
+puts batch.pack('z', size: 1, label: 'b').inspect
+a = counter(10)
+b = counter(40)
+puts a[0].call(2), b[0].call(3), a[0].call(4)
+puts b[1].call, a[1].call
 RUBY
 
 PATH='' "$hgb" run "$entry" --runtime blood --profile-out "$profile" > "$work/training"
@@ -130,7 +193,10 @@ test ! -s "$work/build"
 PATH='' "$exe" --trace > "$work/out" 2> "$work/log"
 diff -u "$work/training" "$work/out"
 for method in sum saved add rem scale rendered ratio; do grep -q "^native $method " "$work/log"; done
-test "$(grep -c '^native <block> ' "$work/log")" = 2
+test "$(grep -c '^native <block> ' "$work/log")" = 7
+for method in attempt checked recover; do test "$(grep -c "^native $method " "$work/log")" = 2; done
+for method in forward pair; do test "$(grep -c "^native $method " "$work/log")" = 4; done
+test "$(grep -c '^native pack ' "$work/log")" = 8
 test "$(grep -c '^native relay! ' "$work/log")" = 3
 test "$(grep -c '^native deliver ' "$work/log")" = 3
 grep -q '^interpret cold ' "$work/log"
@@ -268,6 +334,27 @@ compare
 test "$(grep -c '^native relay! ' "$work/log")" = 2
 test "$(grep -c '^native deliver ' "$work/log")" = 1
 grep -q '^interpret deliver ' "$work/log"
+
+# A profile contains argument kinds, not keyword names, defaults or closure values.
+cat > "$entry" <<'RUBY'
+require_relative 'definitions'
+batch = Batch.new
+puts batch.pack('x', size: 1, label: 'live').inspect
+puts batch.forward('x', 3, label: 'new shape').inspect
+c = counter(100)
+puts c[0].call(-4), c[1].call
+RUBY
+compare
+grep -q '^interpret forward ' "$work/log"
+test "$(grep -c '^native pack ' "$work/log")" = 1
+test "$(grep -c '^native <block> ' "$work/log")" = 2
+for call in "pack('x', label: 1)" "forward('x', unknown: 1)" "pack('x', size: 0, extra: 1)"; do
+  printf "require_relative 'definitions'\nputs Batch.new.%s\n" "$call" > "$entry"
+  if PATH='' "$hgb" run "$entry" --runtime blood > "$work/plain" 2> "$work/plain.err"; then exit 1; fi
+  if PATH='' "$exe" > "$work/out" 2> "$work/log"; then exit 1; fi
+  grep -Eq 'missing keyword|unknown keyword' "$work/log"
+  diff -u "$work/plain.err" "$work/log"
+done
 
 # Arguments belong to this invocation, not to training or code generation.
 cat > "$entry" <<'RUBY'

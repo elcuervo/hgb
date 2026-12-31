@@ -81,7 +81,9 @@ Training executes the program and records body source, receiver identities, argu
 
 A worker can also convert string arguments with `Integer(value, 10, exception: false)`, return `nil` unless each result passes `&.between?` with nonnegative integer bounds, and return `helper(...).to_s`. The helper is looked up on the live receiver, so overrides still apply. Other argument shapes or unsupported statements use the interpreter.
 
-Native dispatch is selected by Ruby syntax and observed argument types, not by method or library name. It supports fixed positional methods, optional `&block` forwarding and multiline blocks without captured locals. Workers can read and write instance variables and indexed values, call other methods, and branch on live results. Unsupported bodies and unobserved argument shapes stay interpreted.
+Native dispatch is selected by Ruby syntax and observed argument types, not by method or library name. Workers support positional defaults, `*args`, required and optional keywords, and `&block` forwarding. Calls bind the current arguments and evaluate missing defaults once. Multiline closures read and update live outer locals, even when several closures share a binding. Inline closures and unsupported bodies stay interpreted.
+
+A worker can raise, handle a Ruby raise with `rescue` or `rescue StandardError => error`, or run `ensure` on normal return and unwinding. This covers a single handler on a method or a `begin` covering its body. A missing feature is separate (`LoadError`); interpreter diagnostics are not Ruby raises.
 
 After Ruby lookup, dispatch workers can serve fresh instances of the recorded class. They use the current receiver, field values and block, so method redefinitions still apply. Run `HGB_NATIVE_STATS=1 ./app` to report `HGB_NATIVE_CALLS=VERSION COUNT` on stderr. Counts include native dispatch entries that exit via `throw`. Match the version to `definitions[].version` in the profile. Unlike `--trace`, this keeps the optimized Rack path enabled.
 

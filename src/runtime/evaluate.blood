@@ -285,7 +285,7 @@ priv fn ruby_define(mut vm: RubyVm, mut p: RubyCursor, scope: RubyScope, limit: 
     let start = ruby_peek(p).line
     let block_range = if inline { RubyBlock { alternate: start, last: start } } else { ruby_block(vm.files[vm.file], start, limit, ruby_peek(p))? }
     let end = block_range.last
-    let cleanup: Option<u64> = if block_range.alternate < end && std.text.trim_view(vm.files[vm.file].lines[block_range.alternate]) == "ensure" { .Some(block_range.alternate) } else { .None }
+    let handler: Option<u64> = if block_range.alternate < end { .Some(block_range.alternate) } else { .None }
     if !inline && std.text.trim_view(vm.files[vm.file].lines[end]).starts_with("end if ") {
         let guard = ruby_line(vm.files[vm.file].lines[end].clone(), end + 1)?
         guard.pos = 2
@@ -304,11 +304,10 @@ priv fn ruby_define(mut vm: RubyVm, mut p: RubyCursor, scope: RubyScope, limit: 
     let method = vm.bodies.len()
     ruby_install_method(mut vm, "$owner$sep$name", method)
     let hidden = !singleton && scope.private_methods
-    vm.bodies.push(RubyMethod { owner, name: move name, file: vm.file, start, end, params: move params, optional, defaults: move defaults, named: move named, rest: move rest, block: move block, hidden, expression: move expression, cleanup })
+    vm.bodies.push(RubyMethod { owner, name: move name, file: vm.file, start, end, params: move params, optional, defaults: move defaults, named: move named, rest: move rest, block: move block, hidden, expression: move expression, handler })
     if inline { return start }
-    if cleanup is .Some(_) { return end + 1 }
     if !vm.targets.is_empty() { profile_bind(mut vm, method) }
-    else if !vm.recorder.active {
+    else if !vm.recorder.active && handler.is_none() {
         let series = ruby_series(vm.files[vm.file], vm.bodies[method])
         vm.bodies[method].series = move series
     }
@@ -404,7 +403,9 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
             let last = if inline { i } else { ruby_line_block(mut p, vm.files[file], i, end, at)?.last }
             let receiver = if rhs == 4 { ruby_atom(mut vm, mut p, scope)? } else { scope.receiver }
             p.pos = rhs + 2
-            result = .Lambda(ruby_lambda(mut vm, mut p, mut scope, i, last, rhs == 2)?)
+            let id = ruby_lambda(mut vm, mut p, mut scope, i, last, rhs == 2)?
+            if p.block is .Some(range) && range.alternate < last { vm.lambdas[id].handler = .Some(range.alternate) }
+            result = .Lambda(id)
             if rhs == 4 {
                 let name = "${ruby_word(p, p.tokens[2])}="
                 let _ = ruby_send(mut vm, receiver, name, [result], at, .None)?
@@ -432,7 +433,7 @@ priv fn ruby_execute(mut vm: RubyVm, file: u64, start: u64, end: u64, mut scope:
         } else if word == "begin" {
             p.pos += 1
             let block = ruby_line_block(mut p, vm.files[file], i, end, at)?
-            result = rescue_load(mut vm, mut scope, i, block, at)?
+            result = rescue_load(mut vm, mut scope, file, i, block, at, .None)?
             if scope.returned { break }
             i = block.last + 1
         } else if word == "private_constant" {

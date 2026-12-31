@@ -10,6 +10,7 @@ priv struct ProfileBody {
     file: str
     start: u64
     lines: Vec<str>
+    captured: bool = false
 }
 
 @derive(std.Json)
@@ -65,9 +66,13 @@ priv fn profile_shape(args: Vec<Value>) -> str {
 // block is not a positional Proc, even though profiles spell both "Proc".
 priv fn profile_matches(shape: str, arity: u64, block: bool, args: Vec<Value>) -> bool {
     if args.len() != arity && !(block && args.len() == arity + 1 && args[arity] is .Block(_)) { return false }
+    for i in 0..arity { if args[i] is .Block(_) | .Keyword(_) { return false } }
+    profile_shape_matches(shape, args)
+}
+
+priv fn profile_shape_matches(shape: str, args: Vec<Value>) -> bool {
     let pos: u64 = 0
-    for i in 0..arity {
-        if args[i] is .Block(_) | .Keyword(_) { return false }
+    for i in 0..args.len() {
         if i > 0 {
             if pos == shape.len() || shape.byte(pos) != ',' { return false }
             pos += 1
@@ -77,8 +82,7 @@ priv fn profile_matches(shape: str, arity: u64, block: bool, args: Vec<Value>) -
         if end > shape.len() || shape[pos..end] != kind { return false }
         pos = end
     }
-    if args.len() == arity { pos == shape.len() }
-    else { shape[pos..] == (if arity == 0 { "Proc" } else { ",Proc" }) }
+    pos == shape.len()
 }
 
 priv fn profile_observe(mut vm: RubyVm, method: u64, message: str, receiver: Value, args: Vec<Value>) -> u64 {
@@ -139,6 +143,8 @@ priv struct NativeTarget {
     arity: u64
     worker: NativeWorker
     shape: str = ""
+    captured: bool = false
+    handler: Option<u64> = .None
     calls: u64 = 0
 }
 
@@ -146,11 +152,12 @@ priv struct NativeTarget {
 // never evidence that a slot in a new VM contains the same program.
 priv fn profile_bind(mut vm: RubyVm, method: u64) {
     let body = vm.bodies[method]
-    if !body.defaults.is_empty() || !body.named.is_empty() || !body.rest.is_empty() { return }
+    let flexible = !body.defaults.is_empty() || !body.named.is_empty() || !body.rest.is_empty()
     let file = vm.files[body.file]
     let matches: Vec<u64> = []
     for i in 0..vm.targets.len() {
         let target = vm.targets[i]
+        if (flexible || body.handler.is_some()) && target.worker is .Pure(_) { continue }
         if target.version != method || target.owner != body.owner || target.name != body.name ||
             target.file != file.path || target.start != body.start || target.arity != body.params.len() ||
             target.lines.len() != body.end - body.start + 2 { continue }
@@ -162,32 +169,64 @@ priv fn profile_bind(mut vm: RubyVm, method: u64) {
     vm.bodies[method].targets = move matches
 }
 
-priv fn profile_enter(mut vm: RubyVm, method: u64, message: str, receiver: Value, args: Vec<Value>) -> Option<Value> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+// Both halves of a protected body run against the same live Ruby bindings.
+priv fn ruby_region(mut vm: RubyVm, mut scope: RubyScope, file: u64, start: u64, end: u64, native: Option<u64>, handler: bool, args: Vec<Value>) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    let .Some(index) = native else { return ruby_execute(mut vm, file, start, end, mut scope)? }
+    if vm.stack.len() >= 128 { fail CompileError { line: vm.line, column: 1, message: "Ruby call depth exceeded" } }
+    let caller = RubyFrame { file: vm.file, line: vm.line }
+    vm.stack.push(caller)
+    vm.file = file
+    let value: Value = match index {
+        // Generated dispatch cases
+        _ => fail CompileError { line: vm.line, column: 1, message: "unbound native worker" },
+    }
+    let _ = vm.stack.try_pop()
+    vm.file = caller.file
+    vm.line = caller.line
+    value
+}
+
+priv fn profile_enter(mut vm: RubyVm, method: u64, message: str, receiver: Value, args: Vec<Value>, at: Token, captured: Option<u64>) -> Option<Value> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     for j in 0..vm.bodies[method].targets.len() {
         let i = vm.bodies[method].targets[j]
         let target = vm.targets[i]
-        if target.message != message || vm.stack.len() + target.depth >= 128 { continue }
+        if target.message != message || vm.stack.len() + target.depth >= 128 || (captured.is_some() && !target.captured) { continue }
         // Dispatch workers use only live fields and sends, never a captured object.
         let shared = target.owner == 0 || target.worker is .Dispatch(_)
         if target.receiver != receiver && !(shared && target.receiver is .Object(_) && receiver is .Object(_)) { continue }
         let klass = match receiver { .Object(id) => vm.objects[id].klass, .Space(id) => id, _ => continue }
         if klass != target.klass || vm.spaces[klass].name != target.class_name { continue }
         if target.worker is .Dispatch(index) {
-            if !profile_matches(target.shape, target.arity, !vm.bodies[method].block.is_empty(), args) { continue }
-            let caller = RubyFrame { file: vm.file, line: vm.line }
-            vm.stack.push(caller)
-            vm.file = vm.bodies[method].file
+            let body = vm.bodies[method]
+            let flexible = !body.defaults.is_empty() || !body.named.is_empty() || !body.rest.is_empty()
+            if flexible {
+                if !profile_shape_matches(target.shape, args) { continue }
+            } else if !profile_matches(target.shape, target.arity, !body.block.is_empty(), args) { continue }
+            let file = body.file
+            let start = body.start
+            let end = body.end
+            let handler = target.handler
+            let wrapped = handler.is_some() && std.text.trim_view(target.lines[1]) == "begin"
+            let scope = RubyScope { owner: body.owner, receiver, captured, method: .Some(method) }
+            if flexible || handler.is_some() {
+                ruby_bind_arguments(mut vm, method, args, at, mut scope)?
+            }
             if vm.features.trace { std.sys.Stdio.eprintln("native $message version=$method") }
             // A throw can leave the worker through the caller's catch.
             vm.targets[i].calls += 1
-            let value: Value = match index {
-                // Generated dispatch cases
-                _ => fail CompileError { line: vm.line, column: 1, message: "unbound native worker" },
+            if handler is .Some(alternate) {
+                if !wrapped { return .Some(rescue_load(mut vm, mut scope, file, start, RubyBlock { alternate, last: end }, at, .Some(index))?) }
+                let caller = RubyFrame { file: vm.file, line: vm.line }
+                vm.stack.push(caller)
+                vm.file = file
+                vm.line = start + 1
+                let result = rescue_load(mut vm, mut scope, file, start + 1, RubyBlock { alternate, last: end - 1 }, at, .Some(index))?
+                let _ = vm.stack.try_pop()
+                vm.file = caller.file
+                vm.line = caller.line
+                return .Some(result)
             }
-            let _ = vm.stack.try_pop()
-            vm.file = caller.file
-            vm.line = caller.line
-            return .Some(value)
+            return .Some(ruby_region(mut vm, mut scope, file, start, end, .Some(index), false, args)?)
         }
         if target.arity != args.len() { continue }
         let .Pure(run) = target.worker else { continue }
@@ -198,12 +237,12 @@ priv fn profile_enter(mut vm: RubyVm, method: u64, message: str, receiver: Value
             .ShapeMiss => return .None,
             .Nil => { vm.targets[i].calls += 1; return .Some(.Nil) },
             .Number(n) => { vm.targets[i].calls += 1; return .Some(.Int(n)) },
-            .StringCall { name, args: values, at, format } => {
+            .StringCall { name, args: values, at: site, format } => {
                 let caller = RubyFrame { file: vm.file, line: vm.line }
                 vm.stack.push(caller)
                 vm.file = vm.bodies[method].file
-                vm.line = at.line
-                let value = ruby_implicit_send(mut vm, receiver, name, values, at)?
+                vm.line = site.line
+                let value = ruby_implicit_send(mut vm, receiver, name, values, site)?
                 let text = ruby_send(mut vm, value, "to_s", [], format, .None)?
                 let _ = vm.stack.try_pop()
                 vm.file = caller.file

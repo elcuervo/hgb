@@ -23,6 +23,21 @@ priv fn ruby_splat(vm: RubyVm, mut args: Vec<Value>, value: Value) {
     else if value != .Nil { args.push(value) }
 }
 
+priv fn ruby_keyword(mut vm: RubyVm, move name: str, value: Value) -> Value {
+    let id = vm.keywords.len()
+    vm.keywords.push(Keyword { name: move name, value })
+    .Keyword(id)
+}
+
+priv fn ruby_raise(mut vm: RubyVm, exception: Value, at: Token) -> Value fails { CompileError, MissingFeature } {
+    if exception is .Missing(i) {
+        fail MissingFeature { line: at.line, column: at.column, message: vm.errors[i].message.clone() }
+    }
+    let message = ruby_string_of(vm, exception, at)?
+    vm.raised = true
+    fail diagnostic(at, move message)
+}
+
 priv fn ruby_values(mut vm: RubyVm, mut p: RubyCursor, scope: RubyScope, close: Kind) -> Vec<Value> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let args: Vec<Value> = []
     if ruby_peek(p).kind != close {
@@ -43,8 +58,7 @@ priv fn ruby_values(mut vm: RubyVm, mut p: RubyCursor, scope: RubyScope, close: 
                     if ruby_local(vm, scope, name) is .Some(local) { local }
                     else { ruby_implicit_send(mut vm, scope.receiver, name, [], label)? }
                 } else { ruby_expr(mut vm, mut p, scope, 1)? }
-                args.push(.Keyword(vm.keywords.len()))
-                vm.keywords.push(Keyword { name: move name, value })
+                args.push(ruby_keyword(mut vm, move name, value))
             } else { args.push(ruby_expr(mut vm, mut p, scope, 1)?) }
             if !ruby_take(mut p, .Comma) || ruby_peek(p).kind == close { break }
         }
@@ -204,12 +218,7 @@ priv fn ruby_atom(mut vm: RubyVm, mut p: RubyCursor, scope: RubyScope) -> Value 
         if name == "self" { return scope.receiver }
         if name == "raise" {
             let exception = ruby_expr(mut vm, mut p, scope, 1)?
-            if exception is .Missing(i) {
-                fail MissingFeature { line: at.line, column: at.column, message: vm.errors[i].message.clone() }
-            }
-            let message = ruby_string_of(vm, exception, at)?
-            vm.raised = true
-            fail diagnostic(at, move message)
+            return ruby_raise(mut vm, exception, at)?
         }
         if name == "super" {
             if ruby_peek(p).kind is .Eof | .RightBrace | .Close { return ruby_super(mut vm, scope, scope.arguments, at)? }

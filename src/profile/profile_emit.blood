@@ -62,6 +62,7 @@ priv fn profile_program(body: ProfileBody) -> Program fails { CompileError } {
 priv struct ProfileEmitter {
     start: u64
     argument: str = "Integer"
+    handler: Option<u64> = .None
     loops: Vec<u64> = []
     depth: u64 = 0
     code: str = ""
@@ -152,11 +153,13 @@ priv fn profile_target(mut out: str, body: ProfileBody, call: ProfileCall, index
     for line in body.lines { out.push(profile_quote(line)); out.push(",") }
     out.push("], message: ${profile_quote(call.message)}, receiver: .$kind(${call.receiver}), klass: ${call.klass},\n")
     let entry = if worker.argument.is_empty() { ".Dispatch($index), shape: ${profile_quote(call.shape)}" } else { ".Pure(worker_$index)" }
+    if body.captured { out.push("captured: true, ") }
+    if worker.handler is .Some(line) { out.push("handler: .Some($line), ") }
     out.push("class_name: ${profile_quote(call.class_name)}, depth: ${worker.depth}, arity: $arity, worker: $entry })\n")
 }
 
 priv fn profile_compile(body: ProfileBody, index: u64) -> (ProfileEmitter, u64) fails { CompileError } {
-    if body.name != "<block>" {
+    if body.name != "<block>" && !body.lines.is_empty() && !body.lines[0].contains("=") {
         if (try profile_program(body)) is .Ok(program) {
             if (try profile_worker(body, program, index)) is .Ok(worker) {
                 return (move worker, program.functions[0].params.len())
@@ -200,7 +203,7 @@ priv fn profile_emit(data: RubyProfile, mut cases: str) -> str needs { std.sys.S
                 if !classes.insert("${call.klass}:${call.message}:${call.shape}") { continue }
             } else if call.calls == 1 && call.backedges == 0 { continue }
             if !compiled {
-                if dynamic { cases.push("$i => dispatch_$i(mut vm, receiver, args)?,\n") }
+                if dynamic { cases.push("$i => dispatch_$i(mut vm, mut scope, args, handler)?,\n") }
                 code.push(worker.code)
                 count += 1
                 compiled = true

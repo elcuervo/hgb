@@ -40,7 +40,7 @@ priv fn ruby_block(file: RubyFile, start: u64, limit: u64, at: Token) -> RubyBlo
             (at.kind == .LeftBrace && depth == 0 && line == "}") {
             if depth == 0 { return RubyBlock { alternate: if alternate == limit { i } else { alternate }, last: i } }
             depth -= 1
-        } else if depth == 0 && alternate == limit && (line == "else" || line.starts_with("elsif ") || line == "ensure" || line.starts_with("rescue ")) { alternate = i }
+        } else if depth == 0 && alternate == limit && (line == "else" || line.starts_with("elsif ") || line == "ensure" || line == "rescue" || line.starts_with("rescue ")) { alternate = i }
         else if opens_block(line) { depth += 1 }
     }
     fail diagnostic(at, "missing end")
@@ -101,17 +101,21 @@ priv fn ruby_lambda(mut vm: RubyVm, mut p: RubyCursor, mut scope: RubyScope, sta
         vm.bindings.push(RubyBindings { locals: move locals, parent: scope.captured })
         scope.captured = .Some(vm.bindings.len() - 1)
     }
-    // A closed block can use the same version and source guards as a method.
-    // Never install its slot in Ruby's method lookup table.
+    // Share code by source location, never the bindings of a prior invocation.
     let profile: Option<u64> = .None
-    if !inline && scope.captured.is_none() && (vm.recorder.active || !vm.targets.is_empty()) {
-        let slot = vm.bodies.len()
-        vm.bodies.push(RubyMethod {
-            owner: scope.owner, name: "<block>", file: vm.file, start, end, params: params.clone(),
-            optional: params.len(), defaults: [], named: [], rest: "", block: "", hidden: true,
-        })
-        if !vm.targets.is_empty() { profile_bind(mut vm, slot) }
-        profile = .Some(slot)
+    if !inline && (vm.recorder.active || !vm.targets.is_empty()) {
+        profile = vm.files[vm.file].block_slots.lookup(start)
+        if profile is .Some(existing) && vm.bodies[existing].owner != scope.owner { profile = .None }
+        if profile.is_none() {
+            let slot = vm.bodies.len()
+            vm.bodies.push(RubyMethod {
+                owner: scope.owner, name: "<block>", file: vm.file, start, end, params: params.clone(),
+                optional: params.len(), defaults: [], named: [], rest: "", block: "", hidden: true,
+            })
+            vm.files[vm.file].block_slots.insert(start, slot)
+            if !vm.targets.is_empty() { profile_bind(mut vm, slot) }
+            profile = .Some(slot)
+        }
     }
     vm.lambdas.push(RubyLambda { file: vm.file, start, end, profile, params: move params, owner: scope.owner, receiver: scope.receiver, captured: scope.captured, expression: move expression })
     id
@@ -119,20 +123,30 @@ priv fn ruby_lambda(mut vm: RubyVm, mut p: RubyCursor, mut scope: RubyScope, sta
 
 // Cleanup runs even on an early return or failed nested send. Keep the
 // failing frame intact for diagnostics unless cleanup itself fails.
-priv fn ruby_ensured(mut vm: RubyVm, mut scope: RubyScope, file: u64, start: u64, cleanup: u64, end: u64) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
-    let value = ruby_execute(mut vm, file, start, cleanup, mut scope) catch {
+priv fn ruby_ensured(mut vm: RubyVm, mut scope: RubyScope, file: u64, start: u64, cleanup: u64, end: u64, native: Option<u64>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
+    let caller = RubyFrame { file: vm.file, line: vm.line }
+    let base = vm.stack.len()
+    let value = ruby_region(mut vm, mut scope, file, start, cleanup, native, false, []) catch {
         e => {
             scope.returned = false
             // A failing ensure replaces the original exit, including a pending throw.
             let pending = std.mem.replace(mut vm.thrown, .None)
-            let _ = ruby_execute(mut vm, file, cleanup + 1, end, mut scope)?
+            let raised = std.mem.replace(mut vm.raised, false)
+            let result = ruby_region(mut vm, mut scope, file, cleanup + 1, end, native, true, [])?
+            if scope.returned && (raised || pending.is_some()) {
+                vm.stack.truncate(base)
+                vm.file = caller.file
+                vm.line = caller.line
+                return result
+            }
+            vm.raised = raised
             vm.thrown = pending
             fail e
         },
     }
     let returning = scope.returned
     scope.returned = false
-    let final_value = ruby_execute(mut vm, file, cleanup + 1, end, mut scope)?
+    let final_value = ruby_region(mut vm, mut scope, file, cleanup + 1, end, native, true, [])?
     if scope.returned { return final_value }
     scope.returned = returning
     value
@@ -140,48 +154,52 @@ priv fn ruby_ensured(mut vm: RubyVm, mut scope: RubyScope, file: u64, start: u64
 
 // A Ruby raise and a missing feature are rescuable separately. Syntax and
 // unsupported native extensions must never be mistaken for either.
-priv fn rescue_load(mut vm: RubyVm, mut scope: RubyScope, start: u64, block: RubyBlock, at: Token) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
-    let file = vm.file
+priv fn rescue_load(mut vm: RubyVm, mut scope: RubyScope, file: u64, start: u64, block: RubyBlock, at: Token, native: Option<u64>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let depth = vm.stack.len()
+    let caller = RubyFrame { file: vm.file, line: vm.line }
     if block.alternate < block.last && std.text.trim_view(vm.files[file].lines[block.alternate]) == "ensure" {
-        return ruby_ensured(mut vm, mut scope, file, start, block.alternate, block.last)?
+        return ruby_ensured(mut vm, mut scope, file, start, block.alternate, block.last, native)?
     }
     let standard = false
     let target = if block.alternate == block.last { "" } else {
         let handler = std.text.split_whitespace(vm.files[file].lines[block.alternate])
-        standard = (handler.len() == 3 && handler[1] == "=>") ||
-            (handler.len() == 4 && handler[1] == "StandardError" && handler[2] == "=>")
-        if !standard && ((handler.len() != 2 && handler.len() != 4) || handler[0] != "rescue" || handler[1] != "LoadError" || (handler.len() == 4 && handler[2] != "=>")) {
-            fail diagnostic(at, "unsupported rescue clause")
-        }
-        if handler.len() == 4 { handler[3].clone() } else if standard { handler[2].clone() } else { "" }
+        if handler.is_empty() || handler[0] != "rescue" { fail diagnostic(at, "unsupported rescue clause") }
+        let bare = handler.len() == 1 || handler[1] == "=>"
+        standard = bare || handler[1] == "StandardError"
+        if !standard && handler[1] != "LoadError" { fail diagnostic(at, "unsupported rescue clause") }
+        let first: u64 = if bare { 1 } else { 2 }
+        if handler.len() == first { "" }
+        else if handler.len() == first + 2 && handler[first] == "=>" { handler[first + 1].clone() }
+        else { fail diagnostic(at, "unsupported rescue clause") }
     }
-    ruby_execute(mut vm, file, start, block.alternate, mut scope) catch {
+    ruby_region(mut vm, mut scope, file, start, block.alternate, native, false, []) catch {
         MissingFeature { line, column, message } => {
             if standard || block.alternate == block.last { fail MissingFeature { line, column, message: move message } }
             vm.stack.truncate(depth)
-            vm.file = file
-            vm.line = at.line
+            vm.file = caller.file
+            vm.line = caller.line
             if !target.is_empty() {
                 let index = vm.errors.len()
                 ruby_assign(mut vm, mut scope, move target, .Missing(index))
                 vm.errors.push(MissingFeature { line, column, message: move message })
             }
-            ruby_execute(mut vm, file, block.alternate + 1, block.last, mut scope)?
+            ruby_region(mut vm, mut scope, file, block.alternate + 1, block.last, native, true, [])?
         },
         CompileError { line, column, message } => {
             if !standard || !vm.raised { fail CompileError { line, column, message: move message } }
             vm.raised = false
             vm.stack.truncate(depth)
-            vm.file = file
-            vm.line = at.line
-            let .Some(.Space(klass)) = vm.constants.lookup("RuntimeError") else { fail diagnostic(at, "missing RuntimeError") }
-            let value = ruby_text(mut vm, move message)
-            let obj = RubyObject { klass }
-            obj.fields.insert("exception:message", value)
-            ruby_assign(mut vm, mut scope, move target, .Object(vm.objects.len()))
-            vm.objects.push(move obj)
-            ruby_execute(mut vm, file, block.alternate + 1, block.last, mut scope)?
+            vm.file = caller.file
+            vm.line = caller.line
+            if !target.is_empty() {
+                let .Some(.Space(klass)) = vm.constants.lookup("RuntimeError") else { fail diagnostic(at, "missing RuntimeError") }
+                let value = ruby_text(mut vm, move message)
+                let obj = RubyObject { klass }
+                obj.fields.insert("exception:message", value)
+                ruby_assign(mut vm, mut scope, move target, .Object(vm.objects.len()))
+                vm.objects.push(move obj)
+            }
+            ruby_region(mut vm, mut scope, file, block.alternate + 1, block.last, native, true, [])?
         },
         _ => ?,
     }

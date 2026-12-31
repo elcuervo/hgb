@@ -9,7 +9,13 @@ priv struct RubyBound { receiver: Value, method: u64 }
 priv struct RubySet { entries: Map<str, bool> = Map.new(), frozen: bool = false }
 priv struct Keyword { name: str, value: Value }
 priv struct NamedParam { name: str, default_expr: str }
-priv struct RubyFile { path: str, lines: Vec<str>, observed: Vec<u8> = [], rack: RackSource = .Other }
+priv struct RubyFile {
+    path: str
+    lines: Vec<str>
+    observed: Vec<u8> = []
+    rack: RackSource = .Other
+    block_slots: Map<u64, u64> = Map.new()
+}
 priv struct RubySpace {
     name: str
     is_class: bool
@@ -65,7 +71,7 @@ priv struct RubyMethod {
     reader: bool = false
     writer: bool = false
     expression: str = ""
-    cleanup: Option<u64> = .None
+    handler: Option<u64> = .None
     series: Option<RubySeries> = .None
     targets: Vec<u64> = []
     warmup: u64 = METHOD_WARMUP
@@ -405,7 +411,7 @@ priv fn RubyVm.invoke(mut vm: RubyVm, method: u64, message: str, receiver: Value
         if rack_invoke(mut vm, method, receiver, args, at)? is .Some(value) { return value }
     }
     if !vm.targets.is_empty() {
-        if profile_enter(mut vm, method, message, receiver, args)? is .Some(value) { return value }
+        if profile_enter(mut vm, method, message, receiver, args, at, .None)? is .Some(value) { return value }
         if vm.features.trace { std.sys.Stdio.eprintln("interpret $message version=$method") }
     }
     // An alias, super or a redefinition can change where a recursive send
@@ -417,7 +423,7 @@ priv fn RubyVm.invoke(mut vm: RubyVm, method: u64, message: str, receiver: Value
     let sample: Option<u64> = if vm.recorder.active && vm.bodies[method].start < vm.bodies[method].end {
         .Some(profile_observe(mut vm, method, message, receiver, args))
     } else { .None }
-    if vm.bodies[method].warmup > 0 && vm.bodies[method].expression.is_empty() && vm.bodies[method].cleanup is .None {
+    if vm.bodies[method].warmup > 0 && vm.bodies[method].expression.is_empty() && vm.bodies[method].handler is .None {
         vm.bodies[method].warmup -= 1
         if vm.bodies[method].warmup == 0 {
             let file = vm.bodies[method].file
@@ -428,6 +434,22 @@ priv fn RubyVm.invoke(mut vm: RubyVm, method: u64, message: str, receiver: Value
     if vm.bodies[method].hot is .Some(_) && vm.stack.len() < 128 && args.len() == vm.bodies[method].params.len() &&
         run_hot_method(mut vm, method, receiver, args)? is .Some(value) { return value }
     let scope = RubyScope { owner: vm.bodies[method].owner, receiver, method: .Some(method), arguments: args.clone(), sample }
+    ruby_bind_arguments(mut vm, method, args, at, mut scope)?
+    let file = vm.bodies[method].file
+    let start = vm.bodies[method].start
+    let end = vm.bodies[method].end
+    if !vm.bodies[method].expression.is_empty() {
+        let expression = vm.bodies[method].expression.clone()
+        return ruby_inline(mut vm, file, start, move expression, mut scope)?
+    }
+    if vm.bodies[method].handler is .Some(alternate) {
+        return rescue_load(mut vm, mut scope, file, start, RubyBlock { alternate, last: end }, at, .None)?
+    }
+    ruby_execute(mut vm, file, start, end, mut scope)?
+}
+
+// Evaluate defaults and bind keywords exactly once, before either execution path.
+priv fn ruby_bind_arguments(mut vm: RubyVm, method: u64, args: Vec<Value>, at: Token, mut scope: RubyScope) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     let count_args = args.len()
     let block: Value = .Nil
     if count_args > 0 && args[count_args - 1] is .Block(id) {
@@ -481,15 +503,6 @@ priv fn RubyVm.invoke(mut vm: RubyVm, method: u64, message: str, receiver: Value
         }
     }
     if consumed != count_args - positional { fail diagnostic(at, "unknown keyword argument") }
-    let file = vm.bodies[method].file
-    let start = vm.bodies[method].start
-    let end = vm.bodies[method].end
-    if !vm.bodies[method].expression.is_empty() {
-        let expression = vm.bodies[method].expression.clone()
-        return ruby_inline(mut vm, file, start, move expression, mut scope)?
-    }
-    if vm.bodies[method].cleanup is .Some(cleanup) { return ruby_ensured(mut vm, mut scope, file, start, cleanup, end)? }
-    ruby_execute(mut vm, file, start, end, mut scope)?
 }
 
 // A fresh definition or alias directly replaces an earlier undef tombstone.
@@ -765,10 +778,17 @@ priv fn ruby_responds(vm: RubyVm, receiver: Value, args: Vec<Value>, at: Token) 
 
 priv fn ruby_call_lambda(mut vm: RubyVm, id: u64, receiver: Value, args: Vec<Value>, at: Token) -> Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { CompileError, MissingFeature, std.sys.IoError } {
     if args.len() != vm.lambdas[id].params.len() { fail diagnostic(at, "wrong number of arguments to lambda") }
-    if vm.lambdas[id].profile is .Some(slot) && vm.lambdas[id].handler.is_none() {
+    if vm.lambdas[id].profile is .Some(slot) {
         if vm.recorder.active {
-            let _ = profile_observe(mut vm, slot, "<block>", receiver, args)
-        } else if profile_enter(mut vm, slot, "<block>", receiver, args)? is .Some(value) { return value }
+            let sample = profile_observe(mut vm, slot, "<block>", receiver, args)
+            if vm.lambdas[id].captured.is_some() {
+                let definition = vm.recorder.data.observations[sample].definition
+                vm.recorder.data.definitions[definition].captured = true
+            }
+        } else {
+            let captured = vm.lambdas[id].captured
+            if profile_enter(mut vm, slot, "<block>", receiver, args, at, captured)? is .Some(value) { return value }
+        }
     }
     let body = vm.lambdas[id]
     let scope = RubyScope { owner: body.owner, receiver, captured: body.captured, in_lambda: true }
@@ -780,11 +800,7 @@ priv fn ruby_call_lambda(mut vm: RubyVm, id: u64, receiver: Value, args: Vec<Val
     let start = body.start
     let end = body.end
     if body.handler is .Some(alternate) {
-        let caller = vm.file
-        vm.file = file
-        let result = rescue_load(mut vm, mut scope, start, RubyBlock { alternate, last: end }, at)?
-        vm.file = caller
-        return result
+        return rescue_load(mut vm, mut scope, file, start, RubyBlock { alternate, last: end }, at, .None)?
     }
     if !body.expression.is_empty() {
         let expr = body.expression.clone()
